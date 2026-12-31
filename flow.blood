@@ -325,6 +325,42 @@ pub fn tick(mut g: game.Game) {
     }
 }
 
+/// How water at a place pushes what is in it, for one tick.
+pub fn current(g: game.Game, at: body.Place) -> body.Place {
+    let still = body.Place { x: 0.0, y: 0.0, z: 0.0 }
+    let here = wire.Block { x: at.x.floor().to_i32(), y: at.y.floor().to_i32(), z: at.z.floor().to_i32() }
+    let state = g.world.block(here) ?? return still
+    if !g.table.has(state, blocks.HAS_WATER) { return still }
+    let .Some(own) = fluid_of(g.table, state) else { return still }
+    let x = 0.0f64
+    let z = 0.0f64
+    for side in [face.NORTH, face.SOUTH, face.WEST, face.EAST] {
+        let to = face.step(here, side)
+        let next = g.world.block(to) ?? return still
+        let less = 0.0f64
+        match fluid_of(g.table, next) {
+            .Some(f) => { if !f.lava { less = (own.amount.to_f64() - f.amount.to_f64()) / 9.0 } },
+            .None => {
+                if !g.table.has(next, blocks.SOLID) {
+                    if fluid_of(g.table, g.world.block(face.step(to, face.DOWN)) ?? blocks.AIR) is .Some(f) { if !f.lava { less = (own.amount.to_f64() - f.amount.to_f64()) / 9.0 + 0.8888889 } }
+                }
+            },
+        }
+        x += (to.x - here.x).to_f64() * less
+        z += (to.z - here.z).to_f64() * less
+    }
+    let y = 0.0f64
+    let far = (x * x + z * z).sqrt()
+    if own.falls && far > 0.0 {
+        y = -6.0
+        x = x / far
+        z = z / far
+        far = (1.0f64 + 36.0).sqrt()
+    }
+    if far < 1.0e-4 { return still }
+    body.Place { x: x / far * 0.014, y: y / far * 0.014, z: z / far * 0.014 }
+}
+
 /// A glass bottle takes water from a source and leaves it there. False if the slot holds none.
 pub fn bottle(mut g: game.Game, fd: i32, slot: u64) -> bool {
     let .Some(p) = g.players.lookup(fd) else { return false }

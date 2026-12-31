@@ -209,8 +209,16 @@ pub fn tick(mut g: game.Game) {
         }
         i.age += 1
         if i.delay > 0 { i.delay -= 1 }
+        let push = flow.current(g, i.at)
+        if push.x != 0.0 || push.z != 0.0 {
+            i.v = body.Place { x: i.v.x + push.x, y: i.v.y + push.y, z: i.v.z + push.z }
+            i.lies = false
+        }
         // One that lies still looks for its ground only now and then.
         if !i.lies || i.v.x.abs() > 0.003 || i.v.z.abs() > 0.003 || (i.age + i.id) % 4 == 0 { i.move_on(g) }
+        // The stream pushes a second time after the move.
+        let again = flow.current(g, i.at)
+        i.v = body.Place { x: i.v.x + again.x, y: i.v.y + again.y, z: i.v.z + again.z }
         if i.age > LASTS || i.at.y < chunk.MIN_Y.to_f64() - 64.0 {
             for fd in i.seen.items_view() { g.send(fd, ids.PLAY_OUT_REMOVE_ENTITIES, gone(i.id)) }
             continue

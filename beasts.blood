@@ -1111,6 +1111,10 @@ priv fn Beast.move_on(mut b: Beast, mut g: game.Game) {
     let tall = b.tall(g)
     let here = g.world.block(block(b)) ?? blocks.AIR
     let wet = g.table.has(here, blocks.HAS_WATER)
+    if wet {
+        let push = flow.current(g, b.at)
+        b.v = body.Place { x: b.v.x + push.x, y: b.v.y + push.y, z: b.v.z + push.z }
+    }
     let lava = g.table.has(here, blocks.HAS_LAVA)
     let x = 0.0f64
     let z = 0.0f64
