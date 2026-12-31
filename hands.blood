@@ -93,6 +93,8 @@ priv fn work(g: game.Game, p: game.Player, state: u16) -> f32 {
     let eyes = wire.Block { x: p.x.floor().to_i32(), y: (p.y + EYES).floor().to_i32(), z: p.z.floor().to_i32() }
     if g.table.has(g.world.block(eyes) ?? blocks.AIR, blocks.HAS_WATER) { speed = speed / HINDERED }
     if !p.ground { speed = speed / HINDERED }
+    speed = speed * (1.0 + 0.2 * effects.level(p, "haste").to_f32())
+    for _ in 0..effects.level(p, "mining_fatigue") { speed = speed * 0.3 }
     speed / (hard * (if right { RIGHT_TOOL } else { WRONG_TOOL }))
 }
 

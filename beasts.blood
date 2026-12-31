@@ -850,7 +850,7 @@ priv fn Beast.hunt(mut b: Beast, mut g: game.Game, eyes: body.Place) {
         b.bites = 20
         b.tell(mut g, ids.PLAY_OUT_SWING_ANIMATION, fight.swinging(b.id))
         let me = fight.Striker { entity: b.id, name: "entity.minecraft.${k.name}", at: b.at }
-        let _ = health.struck(mut g, fd, harm, "mob_attack", "death.attack.mob", .Some(me))
+        if health.struck(mut g, fd, harm, "mob_attack", "death.attack.mob", .Some(me)) { effects.bite(mut g, fd, k.name) }
         let _ = entity
     }
 }

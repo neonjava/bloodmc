@@ -64,6 +64,9 @@ pub fn attack(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.M
         hurts = g.items.kind(held).damage
         speed = g.items.kind(held).speed
     }
+    hurts += 3.0 * effects.level(p, "strength").to_f64() - 4.0 * effects.level(p, "weakness").to_f64()
+    if hurts < 0.0 { hurts = 0.0 }
+    speed = speed * (1.0 + 0.1 * effects.level(p, "haste").to_f64() - 0.1 * effects.level(p, "mining_fatigue").to_f64())
     if speed < 0.1 { speed = 0.1 }
     let charge = (((g.tick - p.struck_at).to_f64() + 0.5) * speed / 20.0).to_f32()
     if charge > 1.0 { charge = 1.0 }

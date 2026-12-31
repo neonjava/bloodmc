@@ -84,6 +84,7 @@ pub struct Player {
     pub eats: Option<health.Meal>
     pub sprints: bool
     pub xp: orbs.Points
+    pub effects: Vec<effects.Effect>
     /// The bed they come back to, and the one they sleep in.
     pub home: Option<wire.Block>
     pub nap: Option<sleep.Nap>
@@ -179,6 +180,7 @@ priv fn Game.file_of(g: Game, p: Player) -> nbt.Tag {
     t = t.put("Dimension", .Text("minecraft:overworld"))
     t = t.put("playerGameType", .Int(p.mode.to_i32()))
     t = t.put("SelectedItemSlot", .Int(p.held.to_i32()))
+    t = t.put("active_effects", effects.saved(p.effects))
     t = t.put("XpLevel", .Int(p.xp.level.cast_signed()))
     t = t.put("XpP", .Float(p.xp.progress))
     t = t.put("XpTotal", .Int(p.xp.total.cast_signed()))
@@ -219,6 +221,7 @@ priv fn restore(mut p: Player, kinds: items.Items, move file: nbt.Tag) {
         if worn.at(pair.1) is .Some(entry) { p.slots[pair.0] = kinds.restored(entry) }
     }
     p.health = health.read(file)
+    p.effects = effects.restored(file.at("active_effects") ?? .List([]))
     p.xp = orbs.Points { level: ((file.at("XpLevel") ?? .Int(0)).whole() ?? 0).to_i32().cast_unsigned(), progress: (file.at("XpP") ?? .Float(0.0)).real_or(0.0).to_f32(), total: ((file.at("XpTotal") ?? .Int(0)).whole() ?? 0).to_i32().cast_unsigned() }
     if p.xp.level > 1_000_000 || p.xp.progress < 0.0 || p.xp.progress >= 1.0 { p.xp = orbs.none() }
     if (file.at("respawn") ?? .Group([])).at("pos") is .Some(there) {
@@ -383,6 +386,7 @@ pub fn Game.join(mut g: Game, fd: i32, move file: Option<nbt.Tag>) {
         drag: windows.no_drag(),
         health: health.new(),
         xp: orbs.none(),
+        effects: [],
         home: .None,
         nap: .None,
         eats: .None,
@@ -416,6 +420,7 @@ pub fn Game.join(mut g: Game, fd: i32, move file: Option<nbt.Tag>) {
     g.recentre(fd)
     g.show_all_slots(fd)
     orbs.tell(mut g, fd)
+    effects.tell_all(mut g, fd)
 }
 
 /// Puts the player where the server has them; the client has to confirm.

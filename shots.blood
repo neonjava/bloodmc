@@ -220,7 +220,9 @@ priv fn Arrow.fly(mut a: Arrow, mut g: game.Game) -> bool {
                     .Some(p) => p.mode,
                     .None => join.CREATIVE,
                 }
-                health.hurts(mode) && health.struck(mut g, fd, harm.to_f32(), "arrow", "death.attack.arrow", .Some(from))
+                let landed = health.hurts(mode) && health.struck(mut g, fd, harm.to_f32(), "arrow", "death.attack.arrow", .Some(from))
+                if landed && a.who.name.starts_with("entity.minecraft.") { effects.bite(mut g, fd, (a.who.name.strip_prefix("entity.minecraft.") ?? "").clone()) }
+                landed
             },
             .Beast(id) => match beasts.number(g, id) {
                 .Some(i) => beasts.hurt(mut g, i, harm.to_f32(), "arrow", .Some(from)),

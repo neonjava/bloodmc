@@ -1,0 +1,335 @@
+/// Effects such as poison and speed, and what is in potions.
+///
+/// Why: food, potions and some monsters change for a while what a player can do.
+/// Done: all effects as the client shows them; what poison, regeneration, wither, hunger,
+/// saturation, healing and harming, absorption, resistance, fire resistance, water breathing,
+/// strength, weakness, speed, slowness, haste, fatigue, jumping and slow falling do.
+const ENTITY_EFFECT: u32 = 28
+/// TODO: a weaker effect that waits behind a stronger one, effects of creatures, invisibility for
+/// monsters, luck, what the newest potions do.
+/// Sources: minecraft.wiki `Effect`, `Potion`; RustMC.
+namespace effects
+
+@derive(Copy)
+pub struct Effect {
+    /// The place in `KINDS`, which is its number in the protocol.
+    pub kind: u32
+    pub strength: u8
+    /// Ticks that are left.
+    pub left: u32
+}
+
+/// All effects in the order of the official registry, with the colours of their swirls.
+pub const KINDS: [(str, u32); 40] = [("speed", 0x33EBFF), ("slowness", 0x8BAFE0), ("haste", 0xD9C043), ("mining_fatigue", 0x4A4217), ("strength", 0xFFC700), ("instant_health", 0xF82423), ("instant_damage", 0xA9656A), ("jump_boost", 0xFDFF84), ("nausea", 0x551D4A), ("regeneration", 0xCD5CAB), ("resistance", 0x9146F0), ("fire_resistance", 0xFF9900), ("water_breathing", 0x98DAC0), ("invisibility", 0xF6F6F6), ("blindness", 0x1F1F23), ("night_vision", 0xC2FF66), ("hunger", 0x587653), ("weakness", 0x484D48), ("poison", 0x87A363), ("wither", 0x736156), ("health_boost", 0xF87D23), ("absorption", 0x2552A5), ("saturation", 0xF82423), ("glowing", 0x94A061), ("levitation", 0xCEFFFF), ("luck", 0x59C106), ("unluck", 0xC0A44D), ("slow_falling", 0xF3CFB9), ("conduit_power", 0x1DC2D1), ("dolphins_grace", 0x88A3BE), ("bad_omen", 0x0B6138), ("hero_of_the_village", 0x44FF44), ("darkness", 0x292721), ("trial_omen", 0x808080), ("raid_omen", 0x808080), ("wind_charged", 0x808080), ("weaving", 0x808080), ("oozing", 0x808080), ("infested", 0x808080), ("breath_of_the_nautilus", 0x00FFEE)]
+
+/// All potions in the order of the official registry: up to two effects with strength and ticks.
+pub const POTIONS: [(str, str, u8, u32, str, u8, u32); 46] = [
+    ("water", "", 0, 0, "", 0, 0),
+    ("mundane", "", 0, 0, "", 0, 0),
+    ("thick", "", 0, 0, "", 0, 0),
+    ("awkward", "", 0, 0, "", 0, 0),
+    ("night_vision", "night_vision", 0, 3600, "", 0, 0),
+    ("long_night_vision", "night_vision", 0, 9600, "", 0, 0),
+    ("invisibility", "invisibility", 0, 3600, "", 0, 0),
+    ("long_invisibility", "invisibility", 0, 9600, "", 0, 0),
+    ("leaping", "jump_boost", 0, 3600, "", 0, 0),
+    ("long_leaping", "jump_boost", 0, 9600, "", 0, 0),
+    ("strong_leaping", "jump_boost", 1, 1800, "", 0, 0),
+    ("fire_resistance", "fire_resistance", 0, 3600, "", 0, 0),
+    ("long_fire_resistance", "fire_resistance", 0, 9600, "", 0, 0),
+    ("swiftness", "speed", 0, 3600, "", 0, 0),
+    ("long_swiftness", "speed", 0, 9600, "", 0, 0),
+    ("strong_swiftness", "speed", 1, 1800, "", 0, 0),
+    ("slowness", "slowness", 0, 1800, "", 0, 0),
+    ("long_slowness", "slowness", 0, 4800, "", 0, 0),
+    ("strong_slowness", "slowness", 3, 400, "", 0, 0),
+    ("turtle_master", "slowness", 3, 400, "resistance", 2, 400),
+    ("long_turtle_master", "slowness", 3, 800, "resistance", 2, 800),
+    ("strong_turtle_master", "slowness", 5, 400, "resistance", 3, 400),
+    ("water_breathing", "water_breathing", 0, 3600, "", 0, 0),
+    ("long_water_breathing", "water_breathing", 0, 9600, "", 0, 0),
+    ("healing", "instant_health", 0, 1, "", 0, 0),
+    ("strong_healing", "instant_health", 1, 1, "", 0, 0),
+    ("harming", "instant_damage", 0, 1, "", 0, 0),
+    ("strong_harming", "instant_damage", 1, 1, "", 0, 0),
+    ("poison", "poison", 0, 900, "", 0, 0),
+    ("long_poison", "poison", 0, 1800, "", 0, 0),
+    ("strong_poison", "poison", 1, 432, "", 0, 0),
+    ("regeneration", "regeneration", 0, 900, "", 0, 0),
+    ("long_regeneration", "regeneration", 0, 1800, "", 0, 0),
+    ("strong_regeneration", "regeneration", 1, 450, "", 0, 0),
+    ("strength", "strength", 0, 3600, "", 0, 0),
+    ("long_strength", "strength", 0, 9600, "", 0, 0),
+    ("strong_strength", "strength", 1, 1800, "", 0, 0),
+    ("weakness", "weakness", 0, 1800, "", 0, 0),
+    ("long_weakness", "weakness", 0, 4800, "", 0, 0),
+    ("luck", "luck", 0, 6000, "", 0, 0),
+    ("slow_falling", "slow_falling", 0, 1800, "", 0, 0),
+    ("long_slow_falling", "slow_falling", 0, 4800, "", 0, 0),
+    ("wind_charged", "wind_charged", 0, 3600, "", 0, 0),
+    ("weaving", "weaving", 0, 3600, "", 0, 0),
+    ("oozing", "oozing", 0, 3600, "", 0, 0),
+    ("infested", "infested", 0, 3600, "", 0, 0),
+]
+
+/// The damage of an item stands for its potion from here on: tools never have that much.
+pub const BREW: u16 = 60_000
+
+/// The potion in a stack, if it is one.
+pub fn potion_of(s: items.Stack) -> Option<u64> { if s.damage >= BREW { .Some((s.damage - BREW).to_u64()) } else { .None } }
+
+pub fn potion_named(name: str) -> Option<u16> {
+    let short = (name.strip_prefix("minecraft:") ?? name).clone()
+    for i in 0..POTIONS.len { if POTIONS[i].0 == short { return .Some(BREW + i.to_u16()) } }
+    .None
+}
+
+/// What a potion does.
+pub fn of_potion(n: u64) -> Vec<Effect> {
+    let out: Vec<Effect> = []
+    if n >= POTIONS.len { return out }
+    let p = POTIONS[n]
+    if number(p.1) is .Some(kind) { out.push(Effect { kind, strength: p.2, left: p.3 }) }
+    if number(p.4) is .Some(kind) { out.push(Effect { kind, strength: p.5, left: p.6 }) }
+    out
+}
+
+pub fn color(n: u64) -> u32 {
+    for e in of_potion(n) { return KINDS[e.kind.to_u64()].1 }
+    0x385DC6
+}
+
+pub fn number(name: str) -> Option<u32> {
+    let short = (name.strip_prefix("minecraft:") ?? name).clone()
+    for i in 0..KINDS.len { if KINDS[i].0 == short { return .Some(i.to_u32()) } }
+    .None
+}
+
+/// The level of an effect: 0 without it, 1 for the plain one.
+pub fn level(p: game.Player, name: str) -> u32 {
+    for e in p.effects { if KINDS[e.kind.to_u64()].0 == name { return e.strength.to_u32() + 1 } }
+    0
+}
+
+priv fn tell(mut g: game.Game, fd: i32, e: Effect, new: bool) {
+    let .Some(p) = g.players.get_view(fd) else { return }
+    let b = std.bytes.Bytes.new()
+    wire.put_varint(mut b, p.entity)
+    wire.put_varint(mut b, e.kind)
+    wire.put_varint(mut b, e.strength.to_u32())
+    wire.put_varint(mut b, e.left)
+    // Swirls, an icon, and a soft beginning.
+    b.push_byte(if new { 14 } else { 6 })
+    g.send(fd, ids.PLAY_OUT_UPDATE_MOB_EFFECT, b)
+}
+
+/// Shows a client all effects again, as after joining.
+pub fn tell_all(mut g: game.Game, fd: i32) {
+    let .Some(p) = g.players.lookup(fd) else { return }
+    for e in p.effects { tell(mut g, fd, e, false) }
+    if !p.effects.is_empty() { pace(mut g, fd) }
+}
+
+/// The speeds that effects change; the client does not work them out by itself.
+priv fn pace(mut g: game.Game, fd: i32) {
+    let .Some(p) = g.players.get_view(fd) else { return }
+    let b = std.bytes.Bytes.new()
+    wire.put_varint(mut b, p.entity)
+    wire.put_varint(mut b, 2)
+    let walk: Vec<(str, f64)> = []
+    if p.sprints { walk.push(("minecraft:sprinting", 0.3)) }
+    if level(p, "speed") > 0 { walk.push(("minecraft:effect.speed", 0.2 * level(p, "speed").to_f64())) }
+    if level(p, "slowness") > 0 { walk.push(("minecraft:effect.slowness", -0.15 * level(p, "slowness").to_f64())) }
+    let hit: Vec<(str, f64)> = []
+    if level(p, "haste") > 0 { hit.push(("minecraft:effect.haste", 0.1 * level(p, "haste").to_f64())) }
+    if level(p, "mining_fatigue") > 0 { hit.push(("minecraft:effect.mining_fatigue", -0.1 * level(p, "mining_fatigue").to_f64())) }
+    let walks = (MOVEMENT_SPEED, 0.1f64, move walk)
+    let hits = (ATTACK_SPEED, 4.0f64, move hit)
+    for one in [walks, hits] {
+        wire.put_varint(mut b, one.0)
+        wire.put_f64(mut b, one.1)
+        wire.put_varint(mut b, one.2.len().to_u32())
+        for m in one.2 {
+            wire.put_text(mut b, m.0)
+            wire.put_f64(mut b, m.1)
+            // Times the whole.
+            b.push_byte(2)
+        }
+    }
+    g.send(fd, ids.PLAY_OUT_UPDATE_ATTRIBUTES, b)
+}
+
+const MOVEMENT_SPEED: u32 = 26
+const ATTACK_SPEED: u32 = 5
+
+/// Gives a player an effect. A weaker or shorter one changes nothing.
+pub fn give(mut g: game.Game, fd: i32, e: Effect) -> bool {
+    let .Some(p) = g.players.lookup(fd) else { return false }
+    if !p.alive() || e.left == 0 { return false }
+    let name = KINDS[e.kind.to_u64()].0.clone()
+    if name == "instant_health" || name == "instant_damage" || name == "saturation" && e.left == 1 {
+        act(mut g, fd, name, e.strength)
+        return true
+    }
+    let new = true
+    for old in p.effects {
+        if old.kind != e.kind { continue }
+        new = false
+        if old.strength > e.strength || old.strength == e.strength && old.left >= e.left { return false }
+    }
+    let .Some(i) = g.players.index_of_opt(fd) else { return false }
+    g.players.with_value_mut(i) { mut q =>
+        let kept: Vec<Effect> = []
+        for old in q.effects { if old.kind != e.kind { kept.push(old) } }
+        kept.push(e)
+        q.effects = kept
+        if name == "absorption" { q.health.extra = 4.0 * (e.strength.to_f32() + 1.0) }
+    }
+    tell(mut g, fd, e, new)
+    pace(mut g, fd)
+    true
+}
+
+/// Ends an effect, or all of them. False if there was none.
+pub fn take(mut g: game.Game, fd: i32, kind: Option<u32>) -> bool {
+    let .Some(p) = g.players.lookup(fd) else { return false }
+    let any = false
+    for e in p.effects {
+        if kind is .Some(only) { if e.kind != only { continue } }
+        any = true
+        let b = std.bytes.Bytes.new()
+        wire.put_varint(mut b, p.entity)
+        wire.put_varint(mut b, e.kind)
+        g.send(fd, ids.PLAY_OUT_REMOVE_MOB_EFFECT, b)
+    }
+    if !any { return false }
+    if g.players.index_of_opt(fd) is .Some(i) {
+        g.players.with_value_mut(i) { mut q =>
+            let kept: Vec<Effect> = []
+            for e in q.effects { if kind is .Some(only) { if e.kind != only { kept.push(e) } } }
+            q.effects = kept
+            if level(q, "absorption") == 0 { q.health.extra = 0.0 }
+        }
+    }
+    pace(mut g, fd)
+    true
+}
+
+/// How often an effect does its work, or 0 for every tick.
+priv fn every(name: str, strength: u8) -> u32 {
+    let plain = match name {
+        "poison" => 25u32,
+        "wither" => 40,
+        "regeneration" => 50,
+        _ => 0,
+    }
+    plain >> (if strength > 31 { 31u32 } else { strength.to_u32() })
+}
+
+priv fn act(mut g: game.Game, fd: i32, name: str, strength: u8) {
+    let .Some(p) = g.players.get_view(fd) else { return }
+    let .Some(i) = g.players.index_of_opt(fd) else { return }
+    let points = p.health.points
+    let harmed = health.hurts(p.mode)
+    let times = (1u32 << (if strength > 20 { 20u32 } else { strength.to_u32() })).to_f32()
+    match name {
+        "poison" => { if harmed && points > 1.0 { let _ = health.hurt(mut g, fd, 1.0, "magic", "death.attack.magic") } },
+        "wither" => { if harmed { let _ = health.hurt(mut g, fd, 1.0, "wither", "death.attack.wither") } },
+        "instant_damage" => { if harmed { let _ = health.hurt(mut g, fd, 6.0 * times, "magic", "death.attack.magic") } },
+        "regeneration" | "instant_health" => {
+            let more = if name == "regeneration" { 1.0f32 } else { 4.0 * times }
+            g.players.with_value_mut(i) { mut q => q.health.points = if q.health.points + more > health.MOST { health.MOST } else { q.health.points + more } }
+        },
+        "hunger" => { if harmed { g.players.with_value_mut(i) { mut q => q.health.tire(0.005 * (strength.to_f32() + 1.0)) } } },
+        "saturation" => { g.players.with_value_mut(i) { mut q => q.health.feed(strength.to_u32() + 1, (strength.to_f32() + 1.0) * 2.0) } },
+        _ => (),
+    }
+}
+
+/// One tick of all effects of a player.
+pub fn tick(mut g: game.Game, fd: i32) {
+    let .Some(p) = g.players.lookup(fd) else { return }
+    if p.effects.is_empty() { return }
+    if !p.alive() {
+        if g.players.index_of_opt(fd) is .Some(i) { g.players.with_value_mut(i) { mut q => q.effects.clear() } }
+        return
+    }
+    for e in p.effects {
+        let name = KINDS[e.kind.to_u64()].0.clone()
+        let due = every(name, e.strength)
+        if due == 0 || e.left % due == 0 { act(mut g, fd, name, e.strength) }
+        if e.left == 1 || name == "absorption" && p.health.extra <= 0.0 { let _ = take(mut g, fd, .Some(e.kind)) }
+    }
+    if g.players.index_of_opt(fd) is .Some(i) { g.players.with_value_mut(i) { mut q => for k in 0..q.effects.len() { q.effects[k].left -= 1 } } }
+}
+
+/// What eating or drinking an item does besides feeding.
+pub fn taste(mut g: game.Game, fd: i32, s: items.Stack) {
+    if potion_of(s) is .Some(n) {
+        for e in of_potion(n) { let _ = give(mut g, fd, e) }
+        return
+    }
+    let name = (g.items.kind(s).name.strip_prefix("minecraft:") ?? "").clone()
+    let list: Vec<(str, u8, u32)> = match name {
+        "golden_apple" => [("regeneration", 1u8, 100u32), ("absorption", 0, 2_400)],
+        "enchanted_golden_apple" => [("regeneration", 1, 400), ("resistance", 0, 6_000), ("fire_resistance", 0, 6_000), ("absorption", 3, 2_400)],
+        "pufferfish" => [("poison", 1, 1_200), ("hunger", 2, 300), ("nausea", 0, 300)],
+        "spider_eye" => [("poison", 0, 100)],
+        "poisonous_potato" => if g.dice.below(10) < 6 { [("poison", 0, 100)] } else { [] },
+        "chicken" => if g.dice.below(10) < 3 { [("hunger", 0, 600)] } else { [] },
+        "rotten_flesh" => if g.dice.below(10) < 8 { [("hunger", 0, 600)] } else { [] },
+        _ => [],
+    }
+    for one in list { if number(one.0) is .Some(kind) { let _ = give(mut g, fd, Effect { kind, strength: one.1, left: one.2 }) } }
+    if name == "milk_bucket" { let _ = take(mut g, fd, .None) }
+    if name == "honey_bottle" { let _ = take(mut g, fd, number("poison")) }
+}
+
+/// What a monster's bite or arrow brings with it.
+pub fn bite(mut g: game.Game, fd: i32, name: str) {
+    let one: (str, u8, u32) = match name {
+        "cave_spider" => ("poison", 0u8, 140u32),
+        "husk" => ("hunger", 0, 140),
+        "bogged" => ("poison", 0, 100),
+        "stray" => ("slowness", 0, 600),
+        "pufferfish" => ("poison", 0, 120),
+        "wither_skeleton" => ("wither", 0, 200),
+        _ => return,
+    }
+    if number(one.0) is .Some(kind) { let _ = give(mut g, fd, Effect { kind, strength: one.1, left: one.2 }) }
+}
+
+/// The effects as the official game writes them.
+pub fn saved(list: Vec<Effect>) -> nbt.Tag {
+    let out: Vec<nbt.Tag> = []
+    for e in list { out.push(.Group([nbt.field("id", .Text("minecraft:${KINDS[e.kind.to_u64()].0}")), nbt.field("amplifier", .Byte(e.strength)), nbt.field("duration", .Int(e.left.cast_signed())), nbt.field("show_icon", .Byte(1))])) }
+    .List(move out)
+}
+
+pub fn restored(tag: nbt.Tag) -> Vec<Effect> {
+    let out: Vec<Effect> = []
+    for one in tag.list() {
+        let .Some(kind) = number((one.at("id") ?? .Text("")).text()) else { continue }
+        let left = (one.at("duration") ?? .Int(0)).whole() ?? 0
+        if left <= 0 || left > 2_000_000_000 { continue }
+        out.push(Effect { kind, strength: (((one.at("amplifier") ?? .Int(0)).whole() ?? 0) & 255).to_u8(), left: left.to_u32() })
+    }
+    out
+}
+
+/// Whether heat does nothing to a player.
+pub fn cools(p: game.Player, kind: str) -> bool {
+    match kind {
+        "in_fire" | "on_fire" | "lava" | "hot_floor" | "campfire" => level(p, "fire_resistance") > 0,
+        _ => false,
+    }
+}
+
+/// The swirls around a player, as the metadata wants them.
+pub fn swirls(p: game.Player, mut out: std.bytes.Bytes) {
+    wire.put_varint(mut out, p.effects.len().to_u32())
+    for e in p.effects {
+        wire.put_varint(mut out, ENTITY_EFFECT)
+        out.push_u32_be(0xFF00_0000 | KINDS[e.kind.to_u64()].1)
+    }
+}

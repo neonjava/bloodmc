@@ -12,6 +12,8 @@ namespace health
 
 pub struct Health {
     pub points: f32
+    /// Yellow hearts, which are lost first.
+    pub extra: f32
     pub food: u32
     pub saturation: f32
     exhaustion: f32
@@ -29,7 +31,7 @@ pub struct Health {
     lies: Option<u64>
     /// What the client knows.
     told: (f32, u32, f32)
-    told_looks: (u8, i32, u8)
+    told_looks: (u8, i32, u8, u32)
 }
 
 /// Eating or drinking.
@@ -61,12 +63,13 @@ const EVENT_SMOKE: u8 = 60
 const EVENT_DROWNS: u8 = 67
 
 pub fn new() -> Health {
-    Health { points: MOST, food: FULL, saturation: 5.0, exhaustion: 0.0, clock: 0, air: AIR, fire: 0, peak: .None, safe: 0, last: 0.0, lies: .None, told: (0.0, 0, 0.0), told_looks: (0, AIR, 0) }
+    Health { points: MOST, extra: 0.0, food: FULL, saturation: 5.0, exhaustion: 0.0, clock: 0, air: AIR, fire: 0, peak: .None, safe: 0, last: 0.0, lies: .None, told: (0.0, 0, 0.0), told_looks: (0, AIR, 0, 0) }
 }
 
 /// Reads the health of a player's file.
 pub fn read(file: nbt.Tag) -> Health {
     let h = new()
+    h.extra = (file.at("AbsorptionAmount") ?? .Float(0.0)).real_or(0.0).to_f32().clamp(0.0, 2048.0)
     h.points = (file.at("Health") ?? .Float(MOST)).real_or(20.0).to_f32().clamp(0.0, MOST)
     h.food = (file.at("foodLevel") ?? .Int(20)).real_or(20.0).clamp(0.0, 20.0).to_u32()
     h.saturation = (file.at("foodSaturationLevel") ?? .Float(5.0)).real_or(5.0).to_f32().clamp(0.0, 20.0)
@@ -76,13 +79,19 @@ pub fn read(file: nbt.Tag) -> Health {
 }
 
 pub fn Health.write(h: Health, move file: nbt.Tag) -> nbt.Tag {
-    let t = file.put("Health", .Float(h.points)).put("foodLevel", .Int(h.food.to_i32())).put("foodSaturationLevel", .Float(h.saturation))
+    let t = file.put("Health", .Float(h.points)).put("foodLevel", .Int(h.food.to_i32())).put("foodSaturationLevel", .Float(h.saturation)).put("AbsorptionAmount", .Float(h.extra))
     t.put("foodExhaustionLevel", .Float(h.exhaustion)).put("Air", .Short(if h.air < 0 { 0 } else { h.air.to_u16() }))
 }
 
 pub fn Health.tire(mut h: Health, by: f32) {
     h.exhaustion += by
     if h.exhaustion > 40.0 { h.exhaustion = 40.0 }
+}
+
+/// Food without eating.
+pub fn Health.feed(mut h: Health, food: u32, more: f32) {
+    h.food = if h.food + food > FULL { FULL } else { h.food + food }
+    h.saturation = (h.saturation + more).clamp(0.0, h.food.to_f32())
 }
 
 pub fn Health.falls_from(h: Health, y: f64) -> bool { (h.peak ?? y) > y }
@@ -257,7 +266,8 @@ pub fn fell(mut g: game.Game, fd: i32, from: f64) {
     } else if floor == "pointed_dripstone" {
         harm = ((far + 2.5 + 1.0e-6 - SAFE_FALL) * 2.0).floor()
     }
-    if harm <= 0.0 { return }
+    harm -= effects.level(p, "jump_boost").to_f64()
+    if harm <= 0.0 || effects.level(p, "slow_falling") > 0 { return }
     let kind = if floor == "pointed_dripstone" { "stalagmite" } else { "fall" }
     let at = body.Place { x: p.x, y: p.y, z: p.z }
     g.noise(if harm > 4.0 { "minecraft:entity.player.big_fall" } else { "minecraft:entity.player.small_fall" }, at, game.PLAYERS, 1.0, 1.0, fd)
@@ -294,7 +304,8 @@ pub fn hurt(mut g: game.Game, fd: i32, harm: f32, kind: str, words: str) -> bool
 pub fn struck(mut g: game.Game, fd: i32, harm: f32, kind: str, words: str, by: Option<fight.Striker>) -> bool {
     let .Some(i) = g.players.index_of_opt(fd) else { return false }
     let p = g.players.values_view()[i]
-    if !p.alive() || harm <= 0.0 { return false }
+    if !p.alive() || harm <= 0.0 || effects.cools(p, kind) { return false }
+    let shields = effects.level(p, "resistance").to_f32()
     let fresh = p.health.safe == 0
     let counts = if fresh { harm } else { harm - p.health.last }
     if counts <= 0.0 { return false }
@@ -316,12 +327,18 @@ pub fn struck(mut g: game.Game, fd: i32, harm: f32, kind: str, words: str, by: O
             wear(mut g, fd, counts)
         }
     }
+    if kind != "out_of_world" && kind != "generic_kill" { dealt = dealt * (if shields >= 5.0 { 0.0f32 } else { 1.0 - 0.2 * shields }) }
     let dead = false
     g.players.with_value_mut(i) { mut q =>
         q.health.last = harm
         if fresh { q.health.safe = SAFE_TICKS }
         if armor_helps(kind) { q.health.tire(0.1) }
-        q.health.points -= dealt
+        if q.health.extra >= dealt {
+            q.health.extra -= dealt
+        } else {
+            q.health.points -= dealt - q.health.extra
+            q.health.extra = 0.0
+        }
         if q.health.points <= 0.0 {
             q.health.points = 0.0
             dead = true
@@ -453,6 +470,7 @@ pub fn respawn(mut g: game.Game, fd: i32) {
     let .Some(i) = g.players.index_of_opt(fd) else { return }
     g.players.with_value_mut(i) { mut q =>
         q.health = new()
+        q.effects.clear()
         q.x = spawn.x
         q.y = spawn.y
         q.z = spawn.z
@@ -495,11 +513,14 @@ pub fn tell(mut g: game.Game, fd: i32) {
 }
 
 /// How a player looks: burning, sneaking, sprinting, eating.
+/// Invisible or glowing.
+priv fn unseen(p: game.Player) -> u8 { (if effects.level(p, "invisibility") > 0 { 32u8 } else { 0u8 }) | (if effects.level(p, "glowing") > 0 { 64u8 } else { 0u8 }) }
+
 pub fn looks(p: game.Player) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()
     wire.put_varint(mut b, p.entity)
     let flags = (if p.health.fire > 0 { 1u8 } else { 0u8 }) | (if p.sneaks { 2u8 } else { 0u8 }) | (if p.sprints { 8u8 } else { 0u8 })
-    b.push_bytes([0u8, 0u8, flags])
+    b.push_bytes([0u8, 0u8, flags | unseen(p)])
     b.push_bytes([1u8, 1u8])
     wire.put_varint(mut b, (if p.health.air < 0 { 0i32 } else { p.health.air }).to_u32())
     b.push_bytes([6u8, 20u8, if p.nap is .Some(_) { 2u8 } else if p.sneaks { 5u8 } else { 0u8 }])
@@ -509,6 +530,10 @@ pub fn looks(p: game.Player) -> std.bytes.Bytes {
     b.push_bytes([8u8, 0u8, hand])
     b.push_bytes([9u8, 3u8])
     wire.put_f32(mut b, p.health.points)
+    b.push_bytes([10u8, 17u8])
+    effects.swirls(p, mut b)
+    b.push_bytes([17u8, 3u8])
+    wire.put_f32(mut b, p.health.extra)
     // All layers of the skin.
     b.push_bytes([16u8, 0u8, 127u8])
     b.push_byte(255)
@@ -520,7 +545,9 @@ priv fn show_looks(mut g: game.Game, fd: i32) {
     let p = g.players.values_view()[i]
     let hand = if p.eats is .Some(_) || p.draws is .Some(_) { 16u8 } else { 0u8 }
     let flags = (if p.health.fire > 0 { 1u8 } else { 0u8 }) | (if p.sneaks { 2u8 } else { 0u8 }) | (if p.sprints { 8u8 } else { 0u8 }) | (if p.nap is .Some(_) { 4u8 } else { 0u8 }) | hand
-    let now = (flags, p.health.air, p.health.points.to_u8())
+    let around = p.health.extra.to_u32()
+    for e in p.effects { around = around * 41 % 1_000_003 + e.kind + 1 }
+    let now = (flags, p.health.air, p.health.points.to_u8(), around)
     if now == p.health.told_looks { return }
     let b = looks(p)
     let x = p.cx
@@ -594,6 +621,7 @@ priv fn chew(mut g: game.Game, fd: i32) {
     b.push_u32_be(p.entity)
     b.push_byte(EVENT_ATE)
     g.send(fd, ids.PLAY_OUT_ENTITY_EVENT, b)
+    effects.taste(mut g, fd, s)
     if food > 0 {
         let pitch = 0.9 + g.dice.part() * 0.1
         g.noise("minecraft:entity.player.burp", at, game.PLAYERS, 0.5, pitch, -1)
@@ -620,15 +648,18 @@ pub fn tick(mut g: game.Game, fd: i32) {
     }
     g.players.with_value_mut(i) { mut q => if q.health.safe > 0 { q.health.safe -= 1 } }
     chew(mut g, fd)
+    effects.tick(mut g, fd)
     let hits: Vec<(f32, str)> = []
     if p.mode != join.SPECTATOR {
         let a = look(g, p)
         let harmed = hurts(p.mode)
+        let floats = effects.level(p, "levitation") + effects.level(p, "slow_falling") > 0
         let starves = false
+        let breathes = effects.level(p, "water_breathing") + effects.level(p, "conduit_power") > 0
         let flicker = g.dice.below(2).to_i32()
         g.players.with_value_mut(i) { mut q =>
             let h = q.health
-            if a.water || a.web { h.peak = .None }
+            if a.water || a.web || floats { h.peak = .None }
             if a.lava && h.peak is .Some(peak) { h.peak = .Some(q.y + (peak - q.y) / 2.0) }
             if a.water { h.fire = 0 }
             if h.fire > 0 {
@@ -639,7 +670,7 @@ pub fn tick(mut g: game.Game, fd: i32) {
                 h.fire = 0
                 h.air = AIR
             } else {
-                if a.drowns {
+                if a.drowns && !breathes {
                     h.air -= 1
                     if h.air <= -20 {
                         h.air = 0

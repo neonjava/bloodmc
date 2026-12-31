@@ -214,7 +214,15 @@ priv fn run(mut g: game.Game, fd: i32, text: str, words: [str]) fails { Wrong } 
         },
         "give" => {
             need(words, 3)?
-            let item = if words[2].contains(":") { words[2].clone() } else { "minecraft:${words[2]}" }
+            let named = words[2].split("[")[0].clone()
+            let item = if named.contains(":") { named } else { "minecraft:$named" }
+            // Only the potion is read of what stands in the brackets.
+            let brew = 0u16
+            if words[2].contains("potion_contents=") {
+                let inside = words[2].split("potion_contents=")[1].replace("{potion:", "").replace("}", "").replace("]", "").replace("\"", "")
+                let .Some(n) = effects.potion_named(inside) else { fail wrong("argument.item.id.invalid", inside) }
+                brew = n
+            }
             let .Some(id) = g.items.id(item) else { fail wrong("argument.item.id.invalid", item) }
             let count = if words.len() > 3 { std.num.parse_u32(words[3]) catch { _ => fail wrong("parsing.int.invalid", words[3]) } } else { 1 }
             if count == 0 || count > MOST_GIVEN { fail wrong("parsing.int.invalid", words[3]) }
@@ -224,9 +232,9 @@ priv fn run(mut g: game.Game, fd: i32, text: str, words: [str]) fails { Wrong } 
                 while left > 0 {
                     let n = if left > most { most } else { left }
                     left -= n
-                    let s = items.Stack { item: id, count: n.to_u8(), damage: 0 }
+                    let s = items.Stack { item: id, count: n.to_u8(), damage: brew }
                     let over = g.give(one, s)
-                    if over > 0 { things.throw(mut g, one, items.Stack { item: id, count: over, damage: 0 }) }
+                    if over > 0 { things.throw(mut g, one, items.Stack { item: id, count: over, damage: brew }) }
                 }
                 tell.push(("commands.give.success.single", ["$count", "[${item.strip_prefix("minecraft:") ?? item}]", name_of(g, one)]))
             }
@@ -240,6 +248,35 @@ priv fn run(mut g: game.Game, fd: i32, text: str, words: [str]) fails { Wrong } 
                 windows.show(mut g, one)
                 if count == 0 { fail wrong("clear.failed.single", name_of(g, one)) }
                 tell.push(("commands.clear.success.single", ["$count", name_of(g, one)]))
+            }
+        },
+        "effect" => {
+            need(words, 2)?
+            let all = if words.len() > 2 { who(mut g, fd, words[2])? } else { one_of(fd) }
+            if words[1] == "clear" {
+                let kind = if words.len() > 3 { effects.number(words[3]) } else { Option<u32>.None }
+                for one in all {
+                    if !effects.take(mut g, one, kind) { fail wrong("commands.effect.clear.everything.failed", "") }
+                    tell.push(("commands.effect.clear.everything.success.single", [name_of(g, one)]))
+                }
+            } else {
+                need(words, 4)?
+                let .Some(kind) = effects.number(words[3]) else { fail wrong("argument.resource.not_found", words[3]) }
+                let short = effects.KINDS[kind.to_u64()].0.clone()
+                let at_once = short.starts_with("instant_") || short == "saturation"
+                let left = if at_once { 1u32 } else { 600 }
+                if words.len() > 4 {
+                    let n = if words[4] == "infinite" { 1_000_000u32 } else { std.num.parse_u32(words[4]) catch { _ => fail wrong("parsing.int.invalid", words[4]) } }
+                    if n == 0 || n > 1_000_000 { fail wrong("parsing.int.invalid", words[4]) }
+                    left = if at_once { n } else { n * 20 }
+                }
+                let strength = 0u32
+                if words.len() > 5 { strength = std.num.parse_u32(words[5]) catch { _ => fail wrong("parsing.int.invalid", words[5]) } }
+                if strength > 255 { fail wrong("parsing.int.invalid", words[5]) }
+                for one in all {
+                    if !effects.give(mut g, one, effects.Effect { kind, strength: strength.to_u8(), left }) { fail wrong("commands.effect.give.failed", "") }
+                    tell.push(("commands.effect.give.success.single", ["effect.minecraft.$short", name_of(g, one), "${left / 20}"]))
+                }
             }
         },
         "kill" => {
@@ -367,6 +404,7 @@ priv enum Shape {
     Item
     State
     Beast
+    Effect
     Mode
     Text
 }
@@ -400,6 +438,8 @@ priv fn commands() -> Vec<Node> {
     out.push(word("give", [part("targets", .Players, [part("item", .Item, [part("count", .Number { low: 1, high: 6_400 }, [])]).or_end()])]))
     out.push(word("clear", [part("targets", .Players, [])]).or_end())
     out.push(word("kill", [part("targets", .Players, [])]).or_end())
+    let much = part("seconds", .Number { low: 1, high: 1_000_000 }, [part("amplifier", .Number { low: 0, high: 255 }, [])]).or_end()
+    out.push(word("effect", [word("give", [part("targets", .Players, [part("effect", .Effect, [much]).or_end()])]), word("clear", [part("targets", .Players, [part("effect", .Effect, [])]).or_end()]).or_end()]))
     let times: Vec<Node> = []
     for name in ["day", "noon", "night", "midnight"] { times.push(word(name, [])) }
     times.push(part("time", .Number { low: 0, high: 2_147_483_647 }, []))
@@ -441,6 +481,10 @@ priv fn Node.put(n: Node, mut out: std.bytes.Bytes, mut count: u32) -> u32 {
         .Beast => {
             wire.put_varint(mut out, 46)
             wire.put_text(mut out, "minecraft:entity_type")
+        },
+        .Effect => {
+            wire.put_varint(mut out, 46)
+            wire.put_text(mut out, "minecraft:mob_effect")
         },
         .Mode => wire.put_varint(mut out, 42),
         .Text => {

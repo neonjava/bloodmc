@@ -315,17 +315,36 @@ priv fn read_rule(mut rules: Vec<Rule>, mut c: std.json.Cursor) fails { std.json
     }
 }
 
-/// Reads a stack as clients send it. Its components are not kept yet.
+/// Reads a stack as clients send it. Of its components only damage and potions are kept.
 pub fn read_stack(mut r: std.bytes.Reader, count_of_items: u64) -> Stack fails { wire.Malformed } {
     let count = wire.varint(mut r)?
     if count == 0 { return NOTHING }
     let item = wire.varint(mut r)?
     if count > 99 || item.to_u64() >= count_of_items { fail wire.Malformed {} }
-    Stack { item: item.to_u16(), count: count.to_u8(), damage: 0 }
+    let added = wire.varint(mut r)?
+    let removed = wire.varint(mut r)?
+    if added > MOST_PARTS || removed > MOST_PARTS { fail wire.Malformed {} }
+    let damage = 0u16
+    for _ in 0..added {
+        let kind = wire.varint(mut r)?
+        let long = wire.varint(mut r)?
+        let .Some(bytes) = r.take(long.to_u64()) else { fail wire.Malformed {} }
+        let inside = std.bytes.Reader.new(bytes)
+        if kind == DAMAGE { damage = (wire.varint(mut inside)? % effects.BREW.to_u32()).to_u16() }
+        if kind == POTION && wire.byte(mut inside)? == 1 {
+            let n = wire.varint(mut inside)?
+            if n < effects.POTIONS.len.to_u32() { damage = effects.BREW + n.to_u16() }
+        }
+    }
+    for _ in 0..removed { let _ = wire.varint(mut r)? }
+    Stack { item: item.to_u16(), count: count.to_u8(), damage }
 }
 
 /// Number of the damage component.
 const DAMAGE: u32 = 3
+/// Number of the component that says which potion it is.
+const POTION: u32 = 53
+const MOST_PARTS: u32 = 64
 
 /// Writes a stack for a client.
 pub fn Stack.put(s: Stack, mut out: std.bytes.Bytes) {
@@ -334,7 +353,13 @@ pub fn Stack.put(s: Stack, mut out: std.bytes.Bytes) {
     wire.put_varint(mut out, s.item.to_u32())
     wire.put_varint(mut out, if s.damage > 0 { 1 } else { 0 })
     wire.put_varint(mut out, 0)
-    if s.damage > 0 {
+    if effects.potion_of(s) is .Some(n) {
+        wire.put_varint(mut out, POTION)
+        // A known potion, no other colour, no more effects, no other name.
+        out.push_byte(1)
+        wire.put_varint(mut out, n.to_u32())
+        out.push_bytes([0u8, 0u8, 0u8])
+    } else if s.damage > 0 {
         wire.put_varint(mut out, DAMAGE)
         wire.put_varint(mut out, s.damage.to_u32())
     }
@@ -343,7 +368,9 @@ pub fn Stack.put(s: Stack, mut out: std.bytes.Bytes) {
 /// The entry of a stack in a save file.
 pub fn Items.saved(t: Items, s: Stack) -> Vec<nbt.Field> {
     let out: Vec<nbt.Field> = [nbt.field("id", .Text(t.kind(s).name.clone())), nbt.field("count", .Int(s.count.to_i32()))]
-    if s.damage > 0 { out.push(nbt.field("components", .Group([nbt.field("minecraft:damage", .Int(s.damage.to_i32()))]))) }
+    if effects.potion_of(s) is .Some(n) {
+        out.push(nbt.field("components", .Group([nbt.field("minecraft:potion_contents", .Group([nbt.field("potion", .Text("minecraft:${effects.POTIONS[n].0}"))]))])))
+    } else if s.damage > 0 { out.push(nbt.field("components", .Group([nbt.field("minecraft:damage", .Int(s.damage.to_i32()))]))) }
     out
 }
 
@@ -352,6 +379,8 @@ pub fn Items.restored(t: Items, tag: nbt.Tag) -> Stack {
     let .Some(item) = t.id((tag.at("id") ?? .Text("")).text()) else { return NOTHING }
     let count = (tag.at("count") ?? .Int(1)).whole() ?? 0
     if count < 1 || count > 99 { return NOTHING }
+    let brew = ((tag.at("components") ?? .Group([])).at("minecraft:potion_contents") ?? .Group([])).at("potion") ?? .Text("")
+    if effects.potion_named(brew.text()) is .Some(damage) { return Stack { item, count: count.to_u8(), damage } }
     let worn = ((tag.at("components") ?? .Int(0)).at("minecraft:damage") ?? .Int(0)).whole() ?? 0
-    Stack { item, count: count.to_u8(), damage: if worn > 0 && worn < 65_536 { worn.to_u16() } else { 0 } }
+    Stack { item, count: count.to_u8(), damage: if worn > 0 && worn < effects.BREW.to_i64() { worn.to_u16() } else { 0 } }
 }

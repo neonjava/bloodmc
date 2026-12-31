@@ -176,7 +176,7 @@ pub fn put_filled(mut out: std.bytes.Bytes, key: str, names: [str], color: str) 
     out.push_u32_be(names.len().to_u32())
     for name in names {
         out.push_byte(NBT_STRING)
-        let kind = if name.starts_with("entity.minecraft.") { "translate" } else { "text" }
+        let kind = if name.starts_with("entity.minecraft.") || name.starts_with("effect.minecraft.") { "translate" } else { "text" }
         out.push_u16_be(kind.len().to_u16())
         out.push_str(kind)
         out.push_u16_be(name.len().to_u16())
