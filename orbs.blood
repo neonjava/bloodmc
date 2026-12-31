@@ -200,7 +200,8 @@ pub fn tick(mut g: game.Game) {
                 }
                 // One orb at a time.
                 let _ = rested.insert(fd)
-                give(mut g, fd, o.value)
+                let left = mend(mut g, fd, o.value)
+                if left > 0 { give(mut g, fd, left) }
                 continue
             }
         }
@@ -247,4 +248,28 @@ pub fn forget(mut g: game.Game, needed: std.Set<u64>) {
             for fd in o.seen.items_view().to_vec() { g.send(fd, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(o.id)) }
         }
     }
+}
+
+/// Repairs worn things with mending, in the hands or on the body: two for each point. The points
+/// that are left.
+priv fn mend(mut g: game.Game, fd: i32, points: u32) -> u32 {
+    let left = points
+    while left > 0 {
+        let .Some(i) = g.players.index_of_opt(fd) else { return left }
+        let p = g.players.values_view()[i].clone()
+        let worn: Vec<u64> = []
+        for slot in [5u64, 6, 7, 8, 45, game.BAR + p.held] {
+            let s = p.slots[slot]
+            if s.damage > 0 && s.damage < effects.BREW && magic.level(s, "mending") > 0 { worn.push(slot) }
+        }
+        if worn.is_empty() { return left }
+        let slot = worn[g.dice.below(worn.len().to_u32()).to_u64()]
+        let s = p.slots[slot]
+        let heals = if left * 2 < s.damage.to_u32() { left * 2 } else { s.damage.to_u32() }
+        s.damage -= heals.to_u16()
+        g.players.with_value_mut(i) { mut q => q.slots[slot] = s }
+        g.show_slot(fd, slot)
+        left -= (heals + 1) / 2
+    }
+    0
 }

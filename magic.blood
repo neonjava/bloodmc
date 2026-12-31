@@ -3,8 +3,8 @@
 /// Why: better tools, weapons and armor are what players work towards.
 /// Done: up to seven on one item; sharpness, smite, bane of arthropods, knockback, fire aspect,
 /// looting, all protections, feather falling, thorns, efficiency, silk touch, fortune,
-/// unbreaking, power, punch, flame, infinity.
-/// TODO: mending, sweeping edge, respiration, aqua affinity, frost walker, soul speed,
+/// unbreaking, power, punch, flame, infinity, mending.
+/// TODO: sweeping edge, respiration, aqua affinity, frost walker, soul speed,
 /// depth strider, crossbows, tridents, maces, fishing, both curses, anvils.
 /// Sources: minecraft.wiki `Enchanting` and the page of each enchantment.
 namespace magic
