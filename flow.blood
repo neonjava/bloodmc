@@ -325,6 +325,19 @@ pub fn tick(mut g: game.Game) {
     }
 }
 
+/// A glass bottle takes water from a source and leaves it there. False if the slot holds none.
+pub fn bottle(mut g: game.Game, fd: i32, slot: u64) -> bool {
+    let .Some(p) = g.players.lookup(fd) else { return false }
+    if g.items.kind(p.slots[slot]).name != "minecraft:glass_bottle" { return false }
+    let .Some(found) = look(g, p, true) else { return true }
+    if !g.table.has(g.world.block(found.0) ?? return true, blocks.HAS_WATER) { return true }
+    let .Some(item) = g.items.id("minecraft:potion") else { return true }
+    // The first of all potions is plain water.
+    hands.use_up(mut g, fd, slot, items.Stack { item, count: 1, damage: effects.BREW })
+    g.noise("minecraft:item.bottle.fill", body.Place { x: p.x, y: p.y, z: p.z }, 6, 1.0, 1.0, -1)
+    true
+}
+
 /// Uses a bucket. True if the item is one.
 pub fn bucket(mut g: game.Game, fd: i32, slot: u64) -> bool {
     let .Some(p) = g.players.lookup(fd) else { return false }

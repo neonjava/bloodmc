@@ -577,7 +577,7 @@ pub fn use_item(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire
     let s = p.slots[slot]
     if s.is_empty() { return }
     let k = g.items.kind(s)
-    if fight.put_on(mut g, fd, slot) || shots.draw(mut g, fd, slot) || throws.throw(mut g, fd, slot) || shield.raise(mut g, fd, slot) || boats.place(mut g, fd, slot) || flow.bucket(mut g, fd, slot) { return }
+    if fight.put_on(mut g, fd, slot) || shots.draw(mut g, fd, slot) || throws.throw(mut g, fd, slot) || shield.raise(mut g, fd, slot) || boats.place(mut g, fd, slot) || flow.bucket(mut g, fd, slot) || flow.bottle(mut g, fd, slot) { return }
     if k.eats == 0 || k.nutrition > 0 && !k.always && p.health.food >= FULL && p.mode != join.CREATIVE { return }
     let meal = Meal { slot, item: s.item, left: k.eats }
     let .Some(i) = g.players.index_of_opt(fd) else { return }
