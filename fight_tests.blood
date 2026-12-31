@@ -1,0 +1,16 @@
+namespace fight
+
+test "a blow pushes away and up" {
+    let still = body.Place { x: 0.0, y: 0.0, z: 0.0 }
+    let v = pushed(still, body.Place { x: 2.0, y: 0.0, z: 0.0 }, still, true, PUSH)
+    assert v.x == 0.4 && v.y == 0.4 && v.z == 0.0
+    // In the air only to the side.
+    let w = pushed(still, body.Place { x: 0.0, y: 0.0, z: -3.0 }, still, false, PUSH)
+    assert w.y == 0.0 && w.z == -0.4
+}
+
+test "reach is measured to the box" {
+    let eye = body.Place { x: 0.0, y: 1.6, z: 0.0 }
+    assert away(eye, body.Place { x: 3.0, y: 0.0, z: 0.0 }, 0.5, 2.0) == 2.5
+    assert away(eye, body.Place { x: 0.2, y: 1.0, z: 0.0 }, 0.5, 2.0) == 0.0
+}

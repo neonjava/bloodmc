@@ -47,6 +47,7 @@ pub const CONFIGURATION_OUT_SELECT_KNOWN_PACKS: u32 = 15
 
 // play, from the client
 pub const PLAY_IN_ACCEPT_TELEPORTATION: u32 = 0
+pub const PLAY_IN_INTERACT: u32 = 26
 pub const PLAY_IN_ATTACK: u32 = 1
 pub const PLAY_IN_CHAT_COMMAND: u32 = 7
 pub const PLAY_IN_CHAT_COMMAND_SIGNED: u32 = 8

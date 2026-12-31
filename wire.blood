@@ -151,7 +151,8 @@ pub fn unpack(value: u64) -> Block {
     }
 }
 
-/// A translated text with names in it.
+/// A translated text with names in it. A creature's name is a key such as `entity.minecraft.pig`,
+/// and is translated as well.
 pub fn put_filled(mut out: std.bytes.Bytes, key: str, names: [str], color: str) {
     out.push_byte(10)
     if !color.is_empty() {
@@ -170,11 +171,17 @@ pub fn put_filled(mut out: std.bytes.Bytes, key: str, names: [str], color: str) 
     out.push_byte(9)
     out.push_u16_be(4)
     out.push_str("with")
-    out.push_byte(NBT_STRING)
+    // All of a list are of one kind: groups with one entry.
+    out.push_byte(if names.is_empty() { 0 } else { 10 })
     out.push_u32_be(names.len().to_u32())
     for name in names {
+        out.push_byte(NBT_STRING)
+        let kind = if name.starts_with("entity.minecraft.") { "translate" } else { "text" }
+        out.push_u16_be(kind.len().to_u16())
+        out.push_str(kind)
         out.push_u16_be(name.len().to_u16())
         out.push_str(name)
+        out.push_byte(0)
     }
     out.push_byte(0)
 }

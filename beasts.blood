@@ -1,0 +1,1086 @@
+/// Animals and monsters.
+///
+/// Why: they live in the world, walk, eat, fight and drop things.
+/// Done: pigs, cows, sheep, chickens, zombies, husks, spiders: appearing by the official spawn
+/// lists, wandering, fleeing, following food, breeding, growing, wool, milk, eggs, hunting
+/// players, burning in the sun, falling, drowning in lava, drops, saving.
+/// TODO: all other creatures, doors, armor and weapons of monsters, variants by climate,
+/// difficulty, experience, packs that help each other, villages.
+/// Sources: minecraft.wiki `Mob`, `Spawn`, `Breeding` and the page of each creature; the official
+/// data files; RustMC's tests against the official server.
+namespace beasts
+
+pub struct Kind {
+    name: str
+    number: u32
+    half: f64
+    tall: f64
+    health: f32
+    speed: f64
+    /// Hunts players, and how hard it hits.
+    hunts: bool
+    harm: f32
+    /// Burns in the sun.
+    shuns_day: bool
+    climbs: bool
+    glides: bool
+    food: Vec<u16>
+    /// Ticks between two calls, at least.
+    quiet: u32
+}
+
+/// What one biome lets appear: the kind, its weight and how many at once.
+@derive(Copy)
+priv struct Chance {
+    kind: u64
+    weight: u32
+    low: u32
+    high: u32
+}
+
+/// What there is to know about all creatures.
+pub struct Book {
+    pub kinds: Vec<Kind>
+    /// For each biome: animals of new land, and monsters.
+    calm: Vec<Vec<Chance>>
+    wild: Vec<Vec<Chance>>
+}
+
+pub struct Beast {
+    pub id: u32
+    uuid: (u64, u64)
+    kind: u64
+    pub at: body.Place
+    v: body.Place
+    yaw: f32
+    pitch: f32
+    head: f32
+    health: f32
+    safe: u32
+    last: f32
+    age: u32
+    landed: bool
+    peak: f64
+    fire: u32
+    path: Vec<wire.Block>
+    /// How fast it walks its path, and since when it got no further.
+    haste: f64
+    stuck: u32
+    /// The player it hunts, and when it may bite again.
+    prey: Option<i32>
+    bites: u32
+    /// Until when it runs away, and when a player hit it last.
+    flees: u32
+    struck: u32
+    /// A calf while below 0; in love while `love` counts; no love before `rests` is over.
+    grown: i32
+    love: u32
+    rests: u32
+    color: u8
+    shorn: bool
+    egg: u32
+    called: u32
+    looks_at: Option<i32>
+    dying: u32
+    seen: std.Set<i32>
+    /// What was told last: the place, the turn of body and head, and the looks.
+    told: body.Place
+    told_turn: (f32, f32, f32)
+    told_looks: u32
+}
+
+const NAMES: [str; 7] = ["pig", "cow", "sheep", "chicken", "zombie", "husk", "spider"]
+const SHEEP: str = "sheep"
+const COLORS: [str; 16] = ["white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray", "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black"]
+
+const GRAVITY: f64 = 0.08
+const DRAG: f64 = 0.98
+const GRIP: f64 = 0.454
+const JUMP: f64 = 0.42
+const CALF: i32 = -24_000
+const LOVES: u32 = 600
+const RESTS: u32 = 6_000
+const DIES_FOR: u32 = 20
+const TELL_EVERY: u32 = 3
+const SEES: f64 = 35.0
+const MOST_MONSTERS: u64 = 70
+const MOST_ANIMALS: u64 = 10
+/// The chunks for which those numbers count.
+const FULL_VIEW: u64 = 289
+const NEAREST: f64 = 24.0
+const FARTHEST: f64 = 128.0
+
+const EVENT_DIES: u8 = 3
+const EVENT_EATS: u8 = 10
+const EVENT_HEARTS: u8 = 18
+const EVENT_SMOKE: u8 = 60
+
+priv fn kind_of(name: str, r: registry.Registries) -> Kind {
+    let k = Kind { name: name.clone(), number: r.number("minecraft:entity_type", "minecraft:$name") ?? 0, half: 0.45, tall: 0.9, health: 10.0, speed: 0.25, hunts: false, harm: 0.0, shuns_day: false, climbs: false, glides: false, food: [], quiet: 120 }
+    match name {
+        "cow" => {
+            k.tall = 1.4
+            k.speed = 0.2
+        },
+        "sheep" => {
+            k.tall = 1.3
+            k.speed = 0.23
+            k.health = 8.0
+        },
+        "chicken" => {
+            k.half = 0.2
+            k.tall = 0.7
+            k.health = 4.0
+            k.glides = true
+        },
+        "zombie" | "husk" => {
+            k.half = 0.3
+            k.tall = 1.95
+            k.health = 20.0
+            k.speed = 0.23
+            k.hunts = true
+            k.harm = 3.0
+            k.shuns_day = name == "zombie"
+            k.quiet = 80
+        },
+        "spider" => {
+            k.half = 0.7
+            k.health = 16.0
+            k.speed = 0.3
+            k.hunts = true
+            k.harm = 2.0
+            k.climbs = true
+            k.quiet = 80
+        },
+        _ => (),
+    }
+    if !k.hunts { for id in r.tag("minecraft:item", "minecraft:${name}_food") catch { _ => [] } { k.food.push(id.to_u16()) } }
+    k
+}
+
+priv fn part(v: std.json.Value, key: str) -> std.json.Value { v.get(key) catch { _ => .Null } }
+
+priv fn chances(list: std.json.Value) -> Vec<Chance> {
+    let out: Vec<Chance> = []
+    for i in 0..list.len() {
+        let one = list.at(i) catch { _ => .Null }
+        let name = part(one, "type").as_str() ?? ""
+        for k in 0..NAMES.len() {
+            if name != "minecraft:${NAMES[k]}" { continue }
+            let count = part(one, "count")
+            let low = count.as_f64() ?? part(count, "min_inclusive").as_f64() ?? 1.0
+            let high = count.as_f64() ?? part(count, "max_inclusive").as_f64() ?? low
+            out.push(Chance { kind: k, weight: (part(one, "weight").as_f64() ?? 1.0).to_u32(), low: low.to_u32(), high: high.to_u32() })
+        }
+    }
+    out
+}
+
+pub fn load(data: str, r: registry.Registries) -> Book needs { std.sys.Fs } fails { registry.Problem } {
+    let b = Book { kinds: [], calm: [], wild: [] }
+    for name in NAMES { b.kinds.push(kind_of(name, r)) }
+    for name in r.names("minecraft:worldgen/biome") {
+        let file = "$data/generated/data/minecraft/worldgen/biome/${name.strip_prefix("minecraft:") ?? name}.json"
+        let v = std.json.Value.parse_bytes(registry.read(file)?) catch { _ => fail registry.Problem { what: "$file is not JSON" } }
+        let all = part(part(v, "attributes"), "minecraft:gameplay/natural_mob_spawns")
+        if part(all, "argument") is .Object { .. } { all = part(all, "argument") }
+        let groups = part(all, "spawns_by_category")
+        b.calm.push(chances(part(groups, "creature")))
+        b.wild.push(chances(part(groups, "monster")))
+    }
+    b
+}
+
+priv fn low(v: f64) -> i32 { v.floor().to_i32() }
+
+pub fn Beast.half(b: Beast, g: game.Game) -> f64 { g.herd.kinds[b.kind].half * (if b.grown < 0 { 0.5 } else { 1.0 }) }
+
+pub fn Beast.tall(b: Beast, g: game.Game) -> f64 { g.herd.kinds[b.kind].tall * (if b.grown < 0 { 0.5 } else { 1.0 }) }
+
+/// Where a creature with this number is in the list.
+pub fn number(g: game.Game, id: u32) -> Option<u64> {
+    for i in 0..g.beasts.len() { if g.beasts[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The number of a kind by its name.
+pub fn known(g: game.Game, name: str) -> Option<u64> {
+    for i in 0..g.herd.kinds.len() { if g.herd.kinds[i].name == name { return .Some(i) } }
+    .None
+}
+
+priv fn block(b: Beast) -> wire.Block { wire.Block { x: low(b.at.x), y: low(b.at.y + 0.2), z: low(b.at.z) } }
+
+/// A new creature.
+pub fn add(mut g: game.Game, kind: u64, at: body.Place, calf: bool) -> u32 {
+    let id = g.new_entity()
+    let color = 0u8
+    if g.herd.kinds[kind].name == SHEEP {
+        let luck = g.dice.below(100)
+        color = if luck < 5 { 15 } else if luck < 10 { 7 } else if luck < 15 { 8 } else if luck < 18 { 12 } else if g.dice.below(500) == 0 { 6 } else { 0 }
+    }
+    let yaw = g.dice.part() * 360.0
+    let b = Beast {
+        id,
+        uuid: (g.dice.long(), g.dice.long()),
+        kind,
+        at,
+        v: body.Place { x: 0.0, y: 0.0, z: 0.0 },
+        yaw,
+        pitch: 0.0,
+        head: yaw,
+        health: g.herd.kinds[kind].health,
+        safe: 0,
+        last: 0.0,
+        age: 0,
+        landed: false,
+        peak: at.y,
+        fire: 0,
+        path: [],
+        haste: 1.0,
+        stuck: 0,
+        prey: .None,
+        bites: 0,
+        flees: 0,
+        struck: 0,
+        grown: if calf { CALF } else { 0 },
+        love: 0,
+        rests: 0,
+        color,
+        shorn: false,
+        egg: 6_000 + g.dice.below(6_000),
+        called: 0,
+        looks_at: .None,
+        dying: 0,
+        seen: std.Set.new(),
+        told: at,
+        told_turn: (yaw, 0.0, yaw),
+        told_looks: 0,
+    }
+    g.beasts.push(move b)
+    id
+}
+
+priv fn turn(degrees: f32) -> u8 { ((degrees.to_f64() * 256.0 / 360.0).floor().to_i64() & 255).to_u8() }
+
+priv fn Beast.appearance(b: Beast, g: game.Game) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    wire.put_varint(mut out, b.id)
+    out.push_u64_be(b.uuid.0)
+    out.push_u64_be(b.uuid.1)
+    wire.put_varint(mut out, g.herd.kinds[b.kind].number)
+    for v in [b.at.x, b.at.y, b.at.z] { wire.put_f64(mut out, v) }
+    body.put_speed(mut out, b.v)
+    out.push_byte(turn(b.pitch))
+    out.push_byte(turn(b.yaw))
+    out.push_byte(turn(b.head))
+    wire.put_varint(mut out, 0)
+    out
+}
+
+/// What of its looks can change, in one number.
+priv fn Beast.state(b: Beast) -> u32 {
+    let n = (b.health * 4.0).to_u32() << 8 | b.color.to_u32()
+    if b.fire > 0 { n = n | 16 }
+    if b.grown < 0 { n = n | 32 }
+    if b.shorn { n = n | 64 }
+    if b.prey is .Some(_) { n = n | 128 }
+    n
+}
+
+priv fn Beast.looks(b: Beast, g: game.Game) -> std.bytes.Bytes {
+    let k = g.herd.kinds[b.kind]
+    let out = std.bytes.Bytes.new()
+    wire.put_varint(mut out, b.id)
+    out.push_bytes([0u8, 0u8, if b.fire > 0 { 1u8 } else { 0u8 }])
+    out.push_bytes([9u8, 3u8])
+    wire.put_f32(mut out, b.health)
+    if k.hunts { out.push_bytes([15u8, 0u8, if b.prey is .Some(_) { 4u8 } else { 0u8 }]) }
+    // Spiders have no young.
+    if !k.climbs { out.push_bytes([16u8, 8u8, if b.grown < 0 { 1u8 } else { 0u8 }]) }
+    if k.name == SHEEP { out.push_bytes([18u8, 0u8, b.color | (if b.shorn { 16u8 } else { 0u8 })]) }
+    out.push_byte(255)
+    out
+}
+
+priv fn Beast.tell(b: Beast, mut g: game.Game, id: u32, what: [u8]) { for fd in b.seen.items_view() { g.send(fd, id, what) } }
+
+priv fn Beast.event(b: Beast, mut g: game.Game, what: u8) {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(b.id)
+    out.push_byte(what)
+    b.tell(mut g, ids.PLAY_OUT_ENTITY_EVENT, out)
+}
+
+priv fn Beast.cry(b: Beast, mut g: game.Game, what: str) {
+    let k = g.herd.kinds[b.kind]
+    let name = k.name.clone()
+    let slider = if k.hunts { 5u32 } else { 6u32 }
+    let volume = if name == "cow" { 0.4f32 } else { 1.0f32 }
+    let pitch = (g.dice.part() - g.dice.part()) * 0.2 + (if b.grown < 0 { 1.5f32 } else { 1.0f32 })
+    g.noise("minecraft:entity.$name.$what", b.at, slider, volume, pitch, -1)
+}
+
+/// Hurts the creature at a place of the list. True if it counted.
+pub fn hurt(mut g: game.Game, i: u64, harm: f32, kind: str, by: Option<fight.Striker>) -> bool {
+    let b = g.beasts[i].clone()
+    if b.dying > 0 || harm <= 0.0 { return false }
+    let fresh = b.safe == 0
+    let counts = if fresh { harm } else { harm - b.last }
+    if counts <= 0.0 { return false }
+    b.last = harm
+    b.health -= counts
+    if fresh {
+        b.safe = 10
+        let out = std.bytes.Bytes.new()
+        wire.put_varint(mut out, b.id)
+        wire.put_varint(mut out, g.harms.lookup("minecraft:$kind") ?? 0)
+        let from = if by is .Some(who) { who.entity + 1 } else { 0u32 }
+        wire.put_varint(mut out, from)
+        wire.put_varint(mut out, from)
+        out.push_byte(0)
+        b.tell(mut g, ids.PLAY_OUT_DAMAGE_EVENT, out)
+        if by is .Some(who) {
+            b.v = fight.pushed(b.v, b.at, who.at, b.landed, fight.PUSH)
+            b.landed = false
+            b.struck = b.age + 100
+            let m = std.bytes.Bytes.new()
+            wire.put_varint(mut m, b.id)
+            body.put_speed(mut m, b.v)
+            b.tell(mut g, ids.PLAY_OUT_SET_ENTITY_MOTION, m)
+            if g.herd.kinds[b.kind].hunts {
+                for fd in g.players.keys() { if g.players.get_view(fd) is .Some(p) { if p.entity == who.entity && health.hurts(p.mode) { b.prey = .Some(fd) } } }
+            }
+        }
+        if !g.herd.kinds[b.kind].hunts {
+            b.flees = b.age + 100
+            b.path.clear()
+            b.love = 0
+        }
+    }
+    if b.health <= 0.0 {
+        b.health = 0.0
+        b.dying = 1
+        b.path.clear()
+        b.cry(mut g, "death")
+        b.event(mut g, EVENT_DIES)
+        drop(mut g, b)
+    } else if fresh {
+        b.cry(mut g, "hurt")
+    }
+    g.beasts[i] = move b
+    true
+}
+
+/// Pushes a creature away from a place.
+pub fn push(mut g: game.Game, id: u32, from: body.Place, force: f64) {
+    let .Some(i) = number(g, id) else { return }
+    let b = g.beasts[i].clone()
+    b.v = fight.pushed(b.v, b.at, from, b.landed, force)
+    let m = std.bytes.Bytes.new()
+    wire.put_varint(mut m, b.id)
+    body.put_speed(mut m, b.v)
+    b.tell(mut g, ids.PLAY_OUT_SET_ENTITY_MOTION, m)
+    g.beasts[i] = move b
+}
+
+priv fn drop(mut g: game.Game, b: Beast) {
+    if b.grown < 0 { return }
+    let name = g.herd.kinds[b.kind].name.clone()
+    let facts = "${if b.fire > 0 { "burns" } else { "" }} ${if b.struck > b.age { "slain" } else { "" }}"
+    let mid = body.Place { x: b.at.x, y: b.at.y + 0.3, z: b.at.z }
+    for one in g.loot.beast(name, facts, mut g.dice) {
+        // The colour of wool is known here only.
+        if g.items.kinds[one.0.to_u64()].name.ends_with("_wool") { continue }
+        things.scatter(mut g, mid, items.Stack { item: one.0, count: one.1.to_u8(), damage: 0 })
+    }
+    if name == SHEEP && !b.shorn { if g.items.id("minecraft:${COLORS[b.color.to_u64()]}_wool") is .Some(item) { things.scatter(mut g, mid, items.Stack { item, count: 1, damage: 0 }) } }
+}
+
+/// Shows it to those whose view it entered.
+priv fn Beast.show(mut b: Beast, mut g: game.Game) {
+    let place = world.key(low(b.at.x) >> 4, low(b.at.z) >> 4)
+    for fd in g.players.keys() {
+        let sees = match g.players.get_view(fd) {
+            .Some(p) => p.sees(place),
+            .None => false,
+        }
+        if sees && b.seen.insert(fd) {
+            g.send(fd, ids.PLAY_OUT_ADD_ENTITY, b.appearance(g))
+            g.send(fd, ids.PLAY_OUT_SET_ENTITY_DATA, b.looks(g))
+        } else if !sees && b.seen.remove(fd) {
+            g.send(fd, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(b.id))
+        }
+    }
+    for fd in b.seen.items_view().to_vec() { if !g.players.contains(fd) { let _ = b.seen.remove(fd) } }
+}
+
+/// Tells how it moved and looks.
+priv fn Beast.news(mut b: Beast, mut g: game.Game) {
+    let now = b.state()
+    if now != b.told_looks {
+        b.told_looks = now
+        b.tell(mut g, ids.PLAY_OUT_SET_ENTITY_DATA, b.looks(g))
+    }
+    if (b.age + b.id) % TELL_EVERY != 0 { return }
+    let far = (b.at.x - b.told.x).abs() + (b.at.y - b.told.y).abs() + (b.at.z - b.told.z).abs()
+    if far > 0.002 || (b.told_turn.0 - b.yaw).abs() > 1.0 || (b.told_turn.1 - b.pitch).abs() > 1.0 {
+        let out = std.bytes.Bytes.new()
+        wire.put_varint(mut out, b.id)
+        wire.put_varint(mut out, 0)
+        for v in [b.at.x, b.at.y, b.at.z] { wire.put_f64(mut out, v) }
+        wire.put_f32(mut out, b.yaw)
+        wire.put_f32(mut out, b.pitch)
+        wire.put_bool(mut out, b.landed)
+        b.tell(mut g, ids.PLAY_OUT_ENTITY_POSITION_SYNC, out)
+        b.told = b.at
+    }
+    if (b.told_turn.2 - b.head).abs() > 1.0 {
+        let out = std.bytes.Bytes.new()
+        wire.put_varint(mut out, b.id)
+        out.push_byte(turn(b.head))
+        b.tell(mut g, ids.PLAY_OUT_ROTATE_HEAD, out)
+    }
+    b.told_turn = (b.yaw, b.pitch, b.head)
+}
+
+/// Whether nothing solid is between two places.
+pub fn sees(g: game.Game, from: body.Place, to: body.Place) -> bool {
+    let dx = to.x - from.x
+    let dy = to.y - from.y
+    let dz = to.z - from.z
+    let steps = ((dx * dx + dy * dy + dz * dz).sqrt() * 3.0).ceil()
+    for i in 1..steps.to_u64() {
+        let part = i.to_f64() / steps
+        let state = g.world.block(wire.Block { x: low(from.x + dx * part), y: low(from.y + dy * part), z: low(from.z + dz * part) }) ?? return false
+        if g.table.has(state, blocks.OPAQUE) { return false }
+    }
+    true
+}
+
+priv fn away(a: body.Place, b: body.Place) -> f64 { ((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z)).sqrt() }
+
+priv fn place_of(p: game.Player) -> body.Place { body.Place { x: p.x, y: p.y, z: p.z } }
+
+/// The nearest player within some blocks that `fits`.
+priv fn nearest(g: game.Game, at: body.Place, within: f64, fits: game.Player -> bool) -> Option<i32> {
+    let best = within
+    let out = Option<i32>.None
+    for fd in g.players.keys() {
+        let .Some(p) = g.players.get_view(fd) else { continue }
+        if !p.alive() || p.mode == join.SPECTATOR { continue }
+        let far = away(at, place_of(p))
+        if far < best && fits(p) {
+            best = far
+            out = .Some(fd)
+        }
+    }
+    out
+}
+
+priv fn Beast.walk_to(mut b: Beast, g: game.Game, to: wire.Block, haste: f64) {
+    let tall = b.tall(g).ceil().to_i32()
+    b.path = paths.find(g, block(b), to, tall)
+    b.haste = haste
+    b.stuck = 0
+}
+
+/// Walks to some place around, if there is one to stand on.
+priv fn Beast.roam(mut b: Beast, mut g: game.Game, wide: u32, haste: f64) {
+    let here = block(b)
+    let tall = b.tall(g).ceil().to_i32()
+    for _ in 0..10 {
+        let x = here.x + g.dice.below(wide * 2 + 1).to_i32() - wide.to_i32()
+        let z = here.z + g.dice.below(wide * 2 + 1).to_i32() - wide.to_i32()
+        let y = here.y + g.dice.below(9).to_i32() - 4
+        for down in 0i32..5 {
+            let state = g.world.block(wire.Block { x, y: y - down, z }) ?? blocks.AIR
+            if g.table.has(state, blocks.HAS_WATER) || !paths.stands(g, x, y - down, z, tall) { continue }
+            b.walk_to(g, wire.Block { x, y: y - down, z }, haste)
+            return
+        }
+    }
+}
+
+/// Is it day, so that the sun burns and spiders are calm?
+pub fn is_day(g: game.Game) -> bool {
+    let now = g.time % 24_000
+    now < 12_542 || now > 23_460
+}
+
+/// Whether the sky is right above a place.
+priv fn is_open(g: game.Game, at: wire.Block) -> bool {
+    for y in at.y..chunk.MAX_Y { if g.table.opacity(g.world.block(wire.Block { x: at.x, y, z: at.z }) ?? blocks.AIR) > 0 { return false } }
+    true
+}
+
+/// What it does of its own will.
+priv fn Beast.think(mut b: Beast, mut g: game.Game) {
+    let k = g.herd.kinds[b.kind]
+    let eyes = body.Place { x: b.at.x, y: b.at.y + b.tall(g) * 0.85, z: b.at.z }
+    if k.hunts {
+        b.hunt(mut g, eyes)
+        if b.prey is .Some(_) { return }
+    } else if b.flees > b.age {
+        if b.path.is_empty() { b.roam(mut g, 5, if k.name == "cow" { 2.0 } else { 1.4 }) }
+        return
+    } else {
+        let food = k.food.clone()
+        if b.love > 0 && b.mate(mut g) { return }
+        let holds = nearest(g, b.at, 10.0) { p => food.contains(p.hand().item) && !p.hand().is_empty() || food.contains(p.slots[game.SLOTS - 1].item) && !p.slots[game.SLOTS - 1].is_empty() }
+        if holds is .Some(fd) {
+            let .Some(p) = g.players.get_view(fd) else { return }
+            let to = place_of(p)
+            b.face(body.Place { x: p.x, y: p.y + 1.62, z: p.z }, eyes)
+            if away(b.at, to) < 2.5 {
+                b.path.clear()
+            } else if b.age % 10 == 0 || b.path.is_empty() {
+                b.walk_to(g, wire.Block { x: low(to.x), y: low(to.y + 0.2), z: low(to.z) }, 1.2)
+            }
+            return
+        }
+        if b.grown < 0 && b.age % 20 == 0 {
+            // The young stay with the grown.
+            for other in g.beasts.clone() {
+                if other.kind != b.kind || other.grown < 0 || other.id == b.id { continue }
+                let far = away(b.at, other.at)
+                if far > 3.0 && far < 16.0 {
+                    b.walk_to(g, block(other), 1.1)
+                    return
+                }
+            }
+        }
+    }
+    if k.name == SHEEP && b.landed && g.dice.below(if b.grown < 0 { 50 } else { 1_000 }) == 0 { b.graze(mut g) }
+    if b.path.is_empty() && g.dice.below(120) == 0 { b.roam(mut g, 10, 1.0) }
+    if b.looks_at is .Some(fd) {
+        let there = match g.players.get_view(fd) {
+            .Some(p) => Option.Some(body.Place { x: p.x, y: p.y + 1.62, z: p.z }),
+            .None => Option<body.Place>.None,
+        }
+        if there is .Some(eye) && g.dice.below(60) != 0 && away(eye, b.at) < 8.0 { b.face(eye, eyes) } else { b.looks_at = .None }
+    } else if g.dice.below(50) == 0 {
+        b.looks_at = nearest(g, b.at, 6.0) { _ => true }
+        if b.looks_at is .None && b.path.is_empty() { b.head = b.yaw + (g.dice.part() - 0.5) * 100.0 }
+    }
+}
+
+/// Turns the head towards a place.
+priv fn Beast.face(mut b: Beast, to: body.Place, eyes: body.Place) {
+    let dx = to.x - eyes.x
+    let dz = to.z - eyes.z
+    b.head = (std.f64.atan2(-dx, dz) * 180.0 / std.f64.PI).to_f32()
+    b.pitch = (-std.f64.atan2(to.y - eyes.y, (dx * dx + dz * dz).sqrt()) * 180.0 / std.f64.PI).to_f32()
+    // The body follows a head that is turned far.
+    let off = b.head - b.yaw
+    while off > 180.0 { off -= 360.0 }
+    while off < -180.0 { off += 360.0 }
+    if off > 75.0 { b.yaw = b.head - 75.0 }
+    if off < -75.0 { b.yaw = b.head + 75.0 }
+}
+
+/// A sheep eats the grass it stands on.
+priv fn Beast.graze(mut b: Beast, mut g: game.Game) {
+    let here = block(b)
+    let under = face.step(here, face.DOWN)
+    let inside = support.short(g.table, g.world.block(here) ?? blocks.AIR)
+    if inside == "short_grass" {
+        g.change(here, blocks.AIR)
+    } else if support.short(g.table, g.world.block(under) ?? blocks.AIR) == "grass_block" {
+        g.change(under, g.table.id("minecraft:dirt") ?? blocks.AIR)
+    } else {
+        return
+    }
+    b.event(mut g, EVENT_EATS)
+    b.path.clear()
+    b.shorn = false
+    if b.grown < 0 { b.grown = if b.grown > -1_200 { 0 } else { b.grown + 1_200 } }
+}
+
+/// Two in love find each other. False if there is nobody.
+priv fn Beast.mate(mut b: Beast, mut g: game.Game) -> bool {
+    let best = 8.0f64
+    let who = Option<Beast>.None
+    for other in g.beasts {
+        if other.kind != b.kind || other.id == b.id || other.love == 0 || other.dying > 0 { continue }
+        let far = away(b.at, other.at)
+        if far < best {
+            best = far
+            who = .Some(other.clone())
+        }
+    }
+    let .Some(other) = who else { return false }
+    if best > 1.5 {
+        if b.age % 10 == 0 || b.path.is_empty() { b.walk_to(g, block(other), 1.0) }
+        return true
+    }
+    b.path.clear()
+    // They need a while together; the one with the lower number has the calf.
+    if b.love > LOVES - 60 || other.love > LOVES - 60 || b.id > other.id { return true }
+    let calf = add(mut g, b.kind, b.at, true)
+    if number(g, calf) is .Some(i) { g.beasts[i].color = if g.dice.coin() { b.color } else { other.color } }
+    if number(g, other.id) is .Some(i) {
+        g.beasts[i].love = 0
+        g.beasts[i].rests = RESTS
+    }
+    b.love = 0
+    b.rests = RESTS
+    b.event(mut g, EVENT_HEARTS)
+    true
+}
+
+/// Looks for a player, runs after them and bites.
+priv fn Beast.hunt(mut b: Beast, mut g: game.Game, eyes: body.Place) {
+    let k = g.herd.kinds[b.kind]
+    if b.bites > 0 { b.bites -= 1 }
+    if b.prey is .Some(fd) {
+        let keeps = match g.players.get_view(fd) {
+            .Some(p) => p.alive() && health.hurts(p.mode) && away(b.at, place_of(p)) < SEES + 5.0,
+            .None => false,
+        }
+        if !keeps { b.prey = .None }
+    }
+    if b.prey is .None {
+        if (b.age + b.id) % 10 != 0 || k.climbs && is_day(g) && is_open(g, block(b)) { return }
+        let within = if k.climbs { 16.0 } else { SEES }
+        let found = nearest(g, b.at, within) { p => health.hurts(p.mode) && sees(g, eyes, body.Place { x: p.x, y: p.y + 1.62, z: p.z }) }
+        if found is .None { return }
+        b.prey = found
+        b.path.clear()
+    }
+    let .Some(fd) = b.prey else { return }
+    let .Some(p) = g.players.get_view(fd) else { return }
+    let to = place_of(p)
+    let entity = p.entity
+    b.face(body.Place { x: p.x, y: p.y + 1.62, z: p.z }, eyes)
+    let far = away(b.at, to)
+    if b.path.is_empty() || (b.age + b.id) % (if far > 16.0 { 20 } else { 8 }) == 0 { b.walk_to(g, wire.Block { x: low(to.x), y: low(to.y + 0.2), z: low(to.z) }, 1.0) }
+    // Spiders leap at what is near.
+    if k.climbs && b.landed && far > 2.0 && far < 4.0 && g.dice.below(5) == 0 {
+        b.v = body.Place { x: b.v.x * 0.2 + (to.x - b.at.x) / far * 0.4, y: 0.4, z: b.v.z * 0.2 + (to.z - b.at.z) / far * 0.4 }
+        b.landed = false
+    }
+    let wide = b.half(g) + 0.83 + 0.3
+    if b.bites == 0 && (b.at.x - to.x).abs() < wide && (b.at.z - to.z).abs() < wide && to.y < b.at.y + b.tall(g) && to.y + 1.8 > b.at.y && sees(g, eyes, body.Place { x: to.x, y: to.y + 1.0, z: to.z }) {
+        b.bites = 20
+        b.tell(mut g, ids.PLAY_OUT_SWING_ANIMATION, fight.swinging(b.id))
+        let harm = k.harm
+        let me = fight.Striker { entity: b.id, name: "entity.minecraft.${k.name}", at: b.at }
+        let _ = health.struck(mut g, fd, harm, "mob_attack", "death.attack.mob", .Some(me))
+        let _ = entity
+    }
+}
+
+/// One step along the path, and falling.
+priv fn Beast.move_on(mut b: Beast, mut g: game.Game) {
+    let k = g.herd.kinds[b.kind]
+    let half = b.half(g)
+    let tall = b.tall(g)
+    let here = g.world.block(block(b)) ?? blocks.AIR
+    let wet = g.table.has(here, blocks.HAS_WATER)
+    let lava = g.table.has(here, blocks.HAS_LAVA)
+    let x = 0.0f64
+    let z = 0.0f64
+    let jumps = false
+    if !b.path.is_empty() && b.dying == 0 {
+        let next = b.path[0]
+        let dx = next.x.to_f64() + 0.5 - b.at.x
+        let dz = next.z.to_f64() + 0.5 - b.at.z
+        let far = (dx * dx + dz * dz).sqrt()
+        let up = next.y.to_f64() - b.at.y
+        if far < (if half > 0.4 { half } else { 0.4 }) && up.abs() < 1.1 {
+            let rest: Vec<wire.Block> = []
+            for i in 1..b.path.len() { rest.push(b.path[i]) }
+            b.path = move rest
+            b.stuck = 0
+        } else {
+            let speed = k.speed * b.haste * (if b.grown < 0 && k.hunts { 1.5 } else { 1.0 })
+            let pace = speed * speed / GRIP
+            x = dx / far * pace
+            z = dz / far * pace
+            jumps = up > 0.4 && far < 1.4
+            let want = (std.f64.atan2(-dx, dz) * 180.0 / std.f64.PI).to_f32()
+            let off = want - b.yaw
+            while off > 180.0 { off -= 360.0 }
+            while off < -180.0 { off += 360.0 }
+            b.yaw += if off > 30.0 { 30.0 } else if off < -30.0 { -30.0 } else { off }
+            if b.prey is .None && b.looks_at is .None {
+                b.head = b.yaw
+                b.pitch = 0.0
+            }
+            b.stuck += 1
+            if b.stuck > 60 { b.path.clear() }
+        }
+    }
+    let hold = if b.landed { GRIP } else { 0.09 }
+    b.v.x = b.v.x * (1.0 - hold) + x * hold
+    b.v.z = b.v.z * (1.0 - hold) + z * hold
+    if wet || lava {
+        b.v.x = b.v.x * 0.8 + x * 0.1
+        b.v.z = b.v.z * 0.8 + z * 0.1
+        b.v.y = b.v.y * 0.8 + 0.025
+        if g.world.block(face.step(block(b), face.UP)) is .Some(over) { if g.table.has(over, blocks.LIQUID) { b.v.y += 0.02 } else if x != 0.0 || z != 0.0 { b.v.y += 0.015 } }
+        b.peak = b.at.y
+    } else if jumps && b.landed {
+        b.v.y = JUMP
+    } else {
+        b.v.y = (b.v.y - GRAVITY) * DRAG
+        if k.glides && b.v.y < 0.0 { b.v.y *= 0.6 }
+    }
+    let m = body.go(g.table, g.world, b.at, half, tall, b.v)
+    if m.hit_wall {
+        if k.climbs && (x != 0.0 || z != 0.0) {
+            b.v.y = 0.2
+        } else if wet {
+            b.v.y = 0.3
+        } else if b.landed && (x != 0.0 || z != 0.0) {
+            b.v.y = JUMP
+        }
+    }
+    b.at = m.at
+    if b.at.y > b.peak { b.peak = b.at.y }
+    if m.landed {
+        let fell = b.peak - b.at.y - 3.0
+        b.peak = b.at.y
+        if !m.hit_wall || b.v.y < 0.0 { b.v.y = 0.0 }
+        if fell > 0.0 && !k.glides && !k.climbs { b.wounds(mut g, (fell + 0.000_001).floor().to_f32(), "fall") }
+    }
+    if m.hit_head { b.v.y = 0.0 }
+    b.landed = m.landed
+}
+
+/// Is hurt while it is out of the list.
+priv fn Beast.wounds(mut b: Beast, mut g: game.Game, harm: f32, kind: str) {
+    if harm <= 0.0 { return }
+    g.beasts.push(b.clone())
+    let i = g.beasts.len() - 1
+    let _ = hurt(mut g, i, harm, kind, .None)
+    b = g.beasts.pop() ?? return
+}
+
+/// Fire, lava, sun and thin air.
+priv fn Beast.suffer(mut b: Beast, mut g: game.Game) {
+    let at = block(b)
+    let here = g.world.block(at) ?? blocks.AIR
+    if g.table.has(here, blocks.HAS_WATER) { b.fire = 0 }
+    if g.table.has(here, blocks.HAS_LAVA) {
+        b.fire = 300
+        b.wounds(mut g, 4.0, "lava")
+    }
+    let name = support.short(g.table, here)
+    if name == "fire" || name == "soul_fire" {
+        if b.fire < 160 { b.fire = 160 }
+        b.wounds(mut g, 1.0, "in_fire")
+    }
+    if g.herd.kinds[b.kind].shuns_day && b.age % 20 == 0 && b.grown >= 0 && is_day(g) && !g.table.has(here, blocks.HAS_WATER) && is_open(g, face.step(at, face.UP)) { b.fire = 160 }
+    if b.fire > 0 {
+        if b.fire % 20 == 0 { b.wounds(mut g, 1.0, "on_fire") }
+        b.fire -= 1
+    }
+    if b.at.y < -128.0 { b.wounds(mut g, 4.0, "out_of_world") }
+}
+
+/// One tick for all.
+pub fn tick(mut g: game.Game) {
+    let list = g.beasts.clone()
+    // The list stays whole for those who look for others; new ones come after it.
+    let count = list.len()
+    for i in 0..count {
+        let b = g.beasts[i].clone()
+        b.show(mut g)
+        if b.dying > 0 {
+            b.dying += 1
+            b.move_on(mut g)
+            b.news(mut g)
+            if b.dying > DIES_FOR {
+                b.event(mut g, EVENT_SMOKE)
+                b.tell(mut g, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(b.id))
+                b.id = 0
+            }
+        } else if g.world.block(wire.Block { x: low(b.at.x), y: 0, z: low(b.at.z) }) is .Some(_) {
+            b.age += 1
+            if b.safe > 0 { b.safe -= 1 }
+            if b.grown < 0 { b.grown += 1 }
+            if b.love > 0 {
+                b.love -= 1
+                if b.love % 10 == 0 { b.event(mut g, EVENT_HEARTS) }
+            }
+            if b.rests > 0 { b.rests -= 1 }
+            let k = g.herd.kinds[b.kind]
+            let quiet = k.quiet
+            let lays = k.glides && b.grown >= 0
+            let hunts = k.hunts
+            if g.dice.below(1_000) < (if b.age > b.called + quiet { b.age - b.called - quiet } else { 0 }) {
+                b.called = b.age
+                b.cry(mut g, "ambient")
+            }
+            if lays {
+                b.egg -= 1
+                if b.egg == 0 {
+                    b.egg = 6_000 + g.dice.below(6_000)
+                    b.cry(mut g, "egg")
+                    if g.items.id("minecraft:egg") is .Some(item) { things.scatter(mut g, b.at, items.Stack { item, count: 1, damage: 0 }) }
+                }
+            }
+            b.think(mut g)
+            b.move_on(mut g)
+            b.suffer(mut g)
+            b.news(mut g)
+            if hunts && b.leaves(mut g) {
+                b.tell(mut g, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(b.id))
+                b.id = 0
+            }
+        }
+        g.beasts[i] = move b
+    }
+    let kept: Vec<Beast> = []
+    for b in g.beasts { if b.id != 0 { kept.push(b.clone()) } }
+    g.beasts = move kept
+    settle(mut g)
+    appear(mut g)
+}
+
+/// Whether a monster vanishes because nobody is near.
+priv fn Beast.leaves(b: Beast, mut g: game.Game) -> bool {
+    let far = 1.0e9f64
+    for p in g.players.values_view() { if away(b.at, place_of(p)) < far { far = away(b.at, place_of(p)) } }
+    far > FARTHEST || far > 32.0 && b.age > 600 && g.dice.below(800) == 0
+}
+
+priv fn draw(list: [Chance], mut r: rng.Rng) -> Option<Chance> {
+    let sum = 0u32
+    for c in list { sum += c.weight }
+    if sum == 0 { return .None }
+    let at = r.below(sum)
+    for c in list {
+        if at < c.weight { return .Some(c) }
+        at -= c.weight
+    }
+    .None
+}
+
+/// Animals of land that was just made.
+priv fn settle(mut g: game.Game) {
+    for place in g.world.born() {
+        for tag in g.world.mobs(place.0, place.1) { restore(mut g, tag) }
+        if !place.2 { continue }
+        // The same land gets the same animals, so land without any need not be saved.
+        let dice = rng.of_seed(rng.growth_seed(g.info.seed, place.0, place.1))
+        let some = false
+        let x = place.0 * 16
+        let z = place.1 * 16
+        let biome = g.world.biome(wire.Block { x: x + 8, y: 70, z: z + 8 }).to_u64()
+        for _ in 0..4 {
+            if dice.below(10) != 0 { break }
+            let .Some(c) = draw(g.herd.calm[biome], mut dice) else { break }
+            let cx = x + dice.below(16).to_i32()
+            let cz = z + dice.below(16).to_i32()
+            for _ in 0..c.low + dice.below(c.high - c.low + 1) {
+                for _ in 0..4 {
+                    let bx = cx + dice.below(5).to_i32() - dice.below(5).to_i32()
+                    let bz = cz + dice.below(5).to_i32() - dice.below(5).to_i32()
+                    let .Some(by) = top(g, bx, bz) else { continue }
+                    if support.short(g.table, g.world.block(wire.Block { x: bx, y: by - 1, z: bz }) ?? blocks.AIR) != "grass_block" { continue }
+                    if !paths.stands(g, bx, by, bz, 2) { continue }
+                    let calf = dice.below(20) == 0
+                    some = true
+                    let _ = add(mut g, c.kind, body.Place { x: bx.to_f64() + 0.5, y: by.to_f64(), z: bz.to_f64() + 0.5 }, calf)
+                    break
+                }
+            }
+        }
+        if some { g.world.touch(place.0, place.1) }
+    }
+}
+
+/// The block above the highest one that something can stand on.
+priv fn top(g: game.Game, x: i32, z: i32) -> Option<i32> {
+    let y = chunk.MAX_Y - 1
+    while y > chunk.MIN_Y {
+        let state = g.world.block(wire.Block { x, y, z }) ?? return .None
+        if g.table.has(state, blocks.MOTION_NO_LEAVES) { return .Some(y + 1) }
+        y -= 1
+    }
+    .None
+}
+
+/// The light of lamps and of the sky at a place, looked for around it.
+pub fn light_at(g: game.Game, at: wire.Block) -> (u8, u8) {
+    let known: std.Set<u64> = std.Set.new()
+    let edge: Vec<wire.Block> = [at]
+    let lamp = 0u8
+    let sky = 0u8
+    let _ = known.insert(wire.pack(at))
+    for far in 0..15u8 {
+        let next: Vec<wire.Block> = []
+        for one in edge {
+            let state = g.world.block(one) ?? blocks.AIR
+            let glow = g.table.glow(state)
+            if glow > far && glow - far > lamp { lamp = glow - far }
+            if g.table.opacity(state) >= 15 && far > 0 { continue }
+            if sky == 0 && is_open(g, one) { sky = 15 - far }
+            for side in 0..6u32 {
+                let to = face.step(one, side)
+                if chunk.in_height(to.y) && known.insert(wire.pack(to)) { next.push(to) }
+            }
+        }
+        edge = move next
+        // A lamp further away cannot be brighter here.
+        if lamp > 14 - far && sky > 0 { break }
+    }
+    (lamp, sky)
+}
+
+/// Monsters come where it is dark.
+priv fn appear(mut g: game.Game) {
+    let monsters = 0u64
+    for b in g.beasts { if g.herd.kinds[b.kind].hunts { monsters += 1 } }
+    let near: std.Set<u64> = std.Set.new()
+    for p in g.players.values_view() {
+        if p.mode == join.SPECTATOR { continue }
+        for dz in -8i32..9 { for dx in -8i32..9 { let _ = near.insert(world.key(p.cx + dx, p.cz + dz)) } }
+    }
+    let most = MOST_MONSTERS * near.len() / FULL_VIEW
+    let looks = 0u32
+    for k in near.items_view().to_vec() {
+        if monsters >= most || looks > 3 { return }
+        let x = world.x_of(k) * 16 + g.dice.below(16).to_i32()
+        let z = world.z_of(k) * 16 + g.dice.below(16).to_i32()
+        let .Some(high) = top(g, x, z) else { continue }
+        let y = chunk.MIN_Y + g.dice.below((high - chunk.MIN_Y + 2).to_u32()).to_i32()
+        if g.table.has(g.world.block(wire.Block { x, y, z }) ?? continue, blocks.OPAQUE) { continue }
+        let .Some(c) = draw(g.herd.wild[g.world.biome(wire.Block { x, y, z }).to_u64()], mut g.dice) else { continue }
+        let bx = x
+        let bz = z
+        for _ in 0..c.low + g.dice.below(c.high - c.low + 1) {
+            bx += g.dice.below(6).to_i32() - g.dice.below(6).to_i32()
+            bz += g.dice.below(6).to_i32() - g.dice.below(6).to_i32()
+            let at = body.Place { x: bx.to_f64() + 0.5, y: y.to_f64(), z: bz.to_f64() + 0.5 }
+            let close = nearest(g, at, NEAREST) { _ => true }
+            if close is .Some(_) || !paths.stands(g, bx, y, bz, 2) { continue }
+            let half = g.herd.kinds[c.kind].half
+            let tall = g.herd.kinds[c.kind].tall
+            if g.table.has(g.world.block(wire.Block { x: bx, y, z: bz }) ?? blocks.AIR, blocks.HAS_WATER) || !body.free(g.table, g.world, at, half, tall) { continue }
+            looks += 1
+            let (lamp, sky) = light_at(g, wire.Block { x: bx, y, z: bz })
+            let dimmed = if is_day(g) { sky } else if sky > 11 { sky - 11 } else { 0 }
+            if lamp > 0 || sky.to_u32() > g.dice.below(32) || dimmed.to_u32() > g.dice.below(8) { continue }
+            let calf = !g.herd.kinds[c.kind].climbs && g.dice.below(20) == 0
+            let id = add(mut g, c.kind, at, calf)
+            // A small zombie never grows up.
+            if calf { if number(g, id) is .Some(i) { g.beasts[i].grown = std.i32.MIN + 1 } }
+            monsters += 1
+        }
+    }
+}
+
+/// A player uses an item on a creature.
+pub fn interact(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.Malformed } {
+    let id = wire.varint(mut r)?
+    let hand = wire.varint(mut r)?
+    if hand > 1 { fail wire.Malformed {} }
+    let .Some(p) = g.players.lookup(fd) else { return }
+    let .Some(i) = number(g, id) else { return }
+    let b = g.beasts[i].clone()
+    if b.dying > 0 || p.mode == join.SPECTATOR || away(place_of(p), b.at) > 6.0 { return }
+    let slot = if hand == 0 { game.BAR + p.held } else { game.SLOTS - 1 }
+    let s = p.slots[slot]
+    if s.is_empty() { return }
+    let k = g.herd.kinds[b.kind]
+    let used = g.items.kind(s).name.clone()
+    if k.food.contains(s.item) {
+        if b.grown < 0 {
+            // A tenth of what is left.
+            b.grown = b.grown - b.grown / 10
+        } else if b.love == 0 && b.rests == 0 {
+            b.love = LOVES
+            b.event(mut g, EVENT_HEARTS)
+        } else {
+            return
+        }
+        hands.use_up(mut g, fd, slot, items.NOTHING)
+    } else if k.name == "cow" && used == "minecraft:bucket" && b.grown >= 0 {
+        b.cry(mut g, "milk")
+        if g.items.id("minecraft:milk_bucket") is .Some(item) { hands.use_up(mut g, fd, slot, items.Stack { item, count: 1, damage: 0 }) }
+    } else if k.name == SHEEP && used == "minecraft:shears" && b.grown >= 0 && !b.shorn {
+        b.shorn = true
+        b.cry(mut g, "shear")
+        if g.items.id("minecraft:${COLORS[b.color.to_u64()]}_wool") is .Some(item) {
+            for _ in 0..1 + g.dice.below(3) { things.scatter(mut g, body.Place { x: b.at.x, y: b.at.y + 1.0, z: b.at.z }, items.Stack { item, count: 1, damage: 0 }) }
+        }
+        if hand == 0 { hands.wear(mut g, fd, s, 1) }
+    }
+    fight.swing(mut g, fd)
+    if number(g, id) is .Some(n) { g.beasts[n] = move b }
+}
+
+/// A creature as the official game writes it into its files.
+priv fn Beast.saved(b: Beast, g: game.Game) -> nbt.Tag {
+    let k = g.herd.kinds[b.kind]
+    let uuid: Vec<u32> = [(b.uuid.0 >> 32).to_u32(), (b.uuid.0 & 4_294_967_295).to_u32(), (b.uuid.1 >> 32).to_u32(), (b.uuid.1 & 4_294_967_295).to_u32()]
+    let out: Vec<nbt.Field> = [
+        nbt.field("id", .Text("minecraft:${k.name}")),
+        nbt.field("UUID", .Ints(move uuid)),
+        nbt.field("Pos", .List([.Double(b.at.x), .Double(b.at.y), .Double(b.at.z)])),
+        nbt.field("Motion", .List([.Double(b.v.x), .Double(b.v.y), .Double(b.v.z)])),
+        nbt.field("Rotation", .List([.Float(b.yaw), .Float(b.pitch)])),
+        nbt.field("Health", .Float(b.health)),
+        nbt.field("Fire", .Short(b.fire.to_u16())),
+    ]
+    if k.hunts {
+        out.push(nbt.field("IsBaby", .Byte(if b.grown < 0 { 1 } else { 0 })))
+    } else {
+        out.push(nbt.field("Age", .Int(if b.grown < 0 { b.grown } else { b.rests.to_i32() })))
+        out.push(nbt.field("InLove", .Int(b.love.to_i32())))
+    }
+    if k.name == SHEEP {
+        out.push(nbt.field("Color", .Byte(b.color)))
+        out.push(nbt.field("Sheared", .Byte(if b.shorn { 1 } else { 0 })))
+    }
+    if k.glides { out.push(nbt.field("EggLayTime", .Int(b.egg.to_i32()))) }
+    .Group(move out)
+}
+
+priv fn whole(tag: nbt.Tag, name: str) -> i64 { (tag.at(name) ?? .Int(0)).whole() ?? 0 }
+
+priv fn restore(mut g: game.Game, tag: nbt.Tag) {
+    let name = (tag.at("id") ?? .Text("")).text()
+    let .Some(kind) = known(g, name.strip_prefix("minecraft:") ?? "") else { return }
+    let at = (tag.at("Pos") ?? .List([])).list()
+    if at.len() != 3 { return }
+    let place = body.Place { x: at[0].real_or(0.0), y: at[1].real_or(0.0), z: at[2].real_or(0.0) }
+    let id = add(mut g, kind, place, false)
+    let .Some(i) = number(g, id) else { return }
+    let b = g.beasts[i].clone()
+    b.health = (tag.at("Health") ?? .Float(1.0)).real_or(1.0).to_f32()
+    let age = whole(tag, "Age")
+    b.grown = if whole(tag, "IsBaby") != 0 { std.i32.MIN + 1 } else if age < 0 && age > -100_000 { age.to_i32() } else { 0 }
+    b.rests = if age > 0 && age < 100_000 { age.to_u32() } else { 0 }
+    b.color = (whole(tag, "Color") & 15).to_u8()
+    b.shorn = whole(tag, "Sheared") != 0
+    let turned = (tag.at("Rotation") ?? .List([])).list()
+    if turned.len() == 2 { b.yaw = turned[0].real_or(0.0).to_f32() }
+    g.beasts[i] = move b
+}
+
+/// Gives all creatures to their chunks for saving. Those outside of `needed` leave the game.
+pub fn keep(mut g: game.Game, needed: Option<std.Set<u64>>) {
+    let by: Map<u64, Vec<nbt.Tag>> = Map.new()
+    let left: Vec<Beast> = []
+    for b in g.beasts {
+        let k = world.key(low(b.at.x) >> 4, low(b.at.z) >> 4)
+        let stays = match needed {
+            .Some(set) => set.contains(k),
+            .None => true,
+        }
+        if stays { left.push(b.clone()) }
+        if b.dying > 0 || !stays && g.herd.kinds[b.kind].hunts { continue }
+        if by.index_of_opt(k) is .Some(i) {
+            by.with_value_mut(i) { mut v => v.push(b.saved(g)) }
+        } else {
+            by.insert(k, [b.saved(g)])
+        }
+    }
+    g.beasts = move left
+    g.world.keep_mobs(by, needed)
+}

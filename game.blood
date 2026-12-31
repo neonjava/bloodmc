@@ -86,6 +86,9 @@ pub struct Player {
     pub flies: bool
     /// Whether the player may use all commands.
     pub steers: bool
+    /// The tick of the last blow, and what others see in the hands and as armor.
+    pub struck_at: u64
+    pub shown: Vec<items.Stack>
     pub dig: Option<hands.Dig>
     /// Their file as it was, for the tags that are not known here.
     file: nbt.Tag
@@ -95,6 +98,9 @@ pub struct Player {
 pub fn Player.sees(p: Player, place: u64) -> bool { p.sent.contains(place) }
 
 pub fn Player.alive(p: Player) -> bool { p.health.points > 0.0 }
+
+/// Whether the player is on the way down.
+pub fn Player.falls(p: Player) -> bool { p.health.falls_from(p.y) }
 
 /// The item in the hand.
 pub fn Player.hand(p: Player) -> items.Stack { p.slots[BAR + p.held] }
@@ -113,6 +119,9 @@ pub struct Game {
     pub items: items.Items
     pub loot: loot.Loot
     pub book: recipes.Book
+    /// The kinds of creatures, and those that live.
+    pub herd: beasts.Book
+    pub beasts: Vec<beasts.Beast>
     sounds: Map<str, u32>
     /// The numbers of the kinds of damage.
     pub harms: Map<str, u32>
@@ -203,7 +212,7 @@ pub fn Game.save_players(mut g: Game) {
     }
 }
 
-pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.Table, move kinds: items.Items, move drops: loot.Loot, move book: recipes.Book, move sounds: Map<str, u32>, move harms: Map<str, u32>, move lines: Map<str, u32>, move ops: Vec<str>, item_type: u32, seed: i64) -> Game {
+pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.Table, move kinds: items.Items, move drops: loot.Loot, move herd: beasts.Book, move book: recipes.Book, move sounds: Map<str, u32>, move harms: Map<str, u32>, move lines: Map<str, u32>, move ops: Vec<str>, item_type: u32, seed: i64) -> Game {
     Game {
         conns: Map.new(),
         players: Map.new(),
@@ -217,6 +226,8 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         table: table.clone(),
         loot: move drops,
         book: move book,
+        herd: move herd,
+        beasts: [],
         sounds: move sounds,
         harms: move harms,
         lines: move lines,
@@ -342,6 +353,8 @@ pub fn Game.join(mut g: Game, fd: i32, move file: Option<nbt.Tag>) {
         sprints: false,
         flies: false,
         steers,
+        struck_at: g.tick,
+        shown: [],
         dig: .None,
         file: .Group([]),
     }
@@ -439,6 +452,9 @@ pub fn Game.packet(mut g: Game, fd: i32, packet: framing.Packet) fails { wire.Ma
         ids.PLAY_IN_CONTAINER_CLOSE => windows.closed(mut g, fd, mut r)?,
         ids.PLAY_IN_CHAT => talk.chat(mut g, fd, mut r)?,
         ids.PLAY_IN_CHAT_COMMAND | ids.PLAY_IN_CHAT_COMMAND_SIGNED => talk.command(mut g, fd, mut r)?,
+        ids.PLAY_IN_ATTACK => fight.attack(mut g, fd, mut r)?,
+        ids.PLAY_IN_INTERACT => beasts.interact(mut g, fd, mut r)?,
+        ids.PLAY_IN_PUNCH => fight.swing(mut g, fd),
         ids.PLAY_IN_USE_ITEM => health.use_item(mut g, fd, mut r)?,
         ids.PLAY_IN_CLIENT_COMMAND => { if wire.varint(mut r)? == 0 { health.respawn(mut g, fd) } },
         ids.PLAY_IN_PLAYER_COMMAND => {
@@ -635,6 +651,7 @@ pub fn Game.meet(mut g: Game, fd: i32) {
         let there = g.appearance(o)
         g.send(fd, ids.PLAY_OUT_ADD_ENTITY, there)
         g.send(fd, ids.PLAY_OUT_SET_ENTITY_DATA, health.looks(o))
+        g.send(fd, ids.PLAY_OUT_SET_EQUIPMENT, fight.wears(o))
     }
 }
 
@@ -828,11 +845,13 @@ pub fn Game.step(mut g: Game) {
         g.ask_alive(fd)
         health.tick(mut g, fd)
         hands.tick(mut g, fd)
+        fight.tick(mut g, fd)
         g.show_move(fd)
         g.stream(fd)
     }
     windows.tick(mut g)
     things.tick(mut g)
+    beasts.tick(mut g)
     if g.tick % TIME_TICKS == 0 {
         let now = join.clock(g.info, g.tick, g.time)
         g.tell(ids.PLAY_OUT_SET_TIME, now, -1)
@@ -850,5 +869,6 @@ priv fn Game.forget(mut g: Game) {
             for dx in -far..far + 1 { needed.insert(world.key(p.cx + dx, p.cz + dz)) }
         }
     }
+    beasts.keep(mut g, .Some(needed.clone()))
     g.world.forget(needed)
 }

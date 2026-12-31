@@ -1,0 +1,206 @@
+/// Blows of players, and what others see in their hands.
+///
+/// Why: a blow counts by the weapon, by how long the player waited, and by how they move.
+/// Done: waiting between blows, critical hits, sprinting, sweeping swords, pushing back, tool
+/// wear, sounds; swinging arms, held items and armor are shown to others.
+/// TODO: shields, maces, spears, tridents, enchantments.
+/// Sources: minecraft.wiki `Damage` and `Attack cooldown`; RustMC's tests against the official
+/// server.
+namespace fight
+
+/// Who or what strikes.
+pub struct Striker {
+    pub entity: u32
+    pub name: str
+    pub at: body.Place
+}
+
+const REACH: f64 = 3.0
+const CREATIVE_REACH: f64 = 5.0
+/// How much further than its reach a player may strike, for a slow connection.
+const LATE: f64 = 1.0
+const EYES: f64 = 1.62
+pub const PUSH: f64 = 0.4
+const RAM: f64 = 0.5
+const STRONG: f32 = 0.9
+/// The slots others see, in the order of the protocol: hands, feet, legs, chest, head.
+const SHOWN: [u64; 6] = [0, 45, 8, 7, 6, 5]
+
+/// The speed of something that was pushed away from `from`.
+pub fn pushed(v: body.Place, at: body.Place, from: body.Place, landed: bool, force: f64) -> body.Place {
+    let x = at.x - from.x
+    let z = at.z - from.z
+    let far = (x * x + z * z).sqrt()
+    if far < 0.0001 { far = 0.0001 }
+    let up = v.y
+    if landed {
+        up = v.y * 0.5 + force
+        if up > 0.4 { up = 0.4 }
+    }
+    body.Place { x: v.x * 0.5 + x / far * force, y: up, z: v.z * 0.5 + z / far * force }
+}
+
+/// How far a place is from a box.
+pub fn away(from: body.Place, at: body.Place, half: f64, tall: f64) -> f64 {
+    let dx = (from.x - at.x).abs() - half
+    let dz = (from.z - at.z).abs() - half
+    let dy = if from.y > at.y + tall { from.y - at.y - tall } else if from.y < at.y { at.y - from.y } else { 0.0 }
+    if dx < 0.0 { dx = 0.0 }
+    if dz < 0.0 { dz = 0.0 }
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+/// The packet of a blow at somebody.
+pub fn attack(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.Malformed } {
+    let struck = wire.varint(mut r)?
+    let .Some(p) = g.players.lookup(fd) else { return }
+    if p.mode == join.SPECTATOR { return }
+    let eye = body.Place { x: p.x, y: p.y + EYES, z: p.z }
+    let reach = (if p.mode == join.CREATIVE { CREATIVE_REACH } else { REACH }) + LATE
+    let held = p.hand()
+    let hurts = 1.0f64
+    let speed = 4.0f64
+    if !held.is_empty() {
+        hurts = g.items.kind(held).damage
+        speed = g.items.kind(held).speed
+    }
+    if speed < 0.1 { speed = 0.1 }
+    let charge = (((g.tick - p.struck_at).to_f64() + 0.5) * speed / 20.0).to_f32()
+    if charge > 1.0 { charge = 1.0 }
+    let strong = charge > STRONG
+    let falls = !p.ground && p.falls()
+    let critical = strong && falls && !p.sprints
+    let rams = strong && p.sprints
+    let harm = hurts.to_f32() * (0.2 + charge * charge * 0.8) * (if critical { 1.5f32 } else { 1.0f32 })
+    let me = Striker { entity: p.entity, name: p.name.clone(), at: body.Place { x: p.x, y: p.y, z: p.z } }
+    let sword = !held.is_empty() && g.items.kind(held).name.ends_with("_sword")
+    let there = body.Place { x: 0.0, y: 0.0, z: 0.0 }
+    let landed = false
+    if beasts.number(g, struck) is .Some(i) {
+        let b = g.beasts[i]
+        there = b.at
+        if away(eye, b.at, b.half(g), b.tall(g)) > reach { return }
+        let now = g.tick
+        if g.players.index_of_opt(fd) is .Some(k) { g.players.with_value_mut(k) { mut q => q.struck_at = now } }
+        landed = beasts.hurt(mut g, i, harm, "player_attack", .Some(me.clone()))
+        if landed && rams { beasts.push(mut g, struck, ahead(p, me.at), RAM) }
+    } else {
+        let foe = Option<i32>.None
+        for other in g.players.keys() { if other != fd && g.players.get_view(other) is .Some(o) { if o.entity == struck { foe = .Some(other) } } }
+        let .Some(other) = foe else { return }
+        let .Some(o) = g.players.lookup(other) else { return }
+        there = body.Place { x: o.x, y: o.y, z: o.z }
+        if away(eye, there, 0.3, 1.8) > reach { return }
+        let now = g.tick
+        if g.players.index_of_opt(fd) is .Some(k) { g.players.with_value_mut(k) { mut q => q.struck_at = now } }
+        landed = health.hurts(o.mode) && health.struck(mut g, other, harm, "player_attack", "death.attack.player", .Some(me.clone()))
+    }
+    let sound = if !landed { "nodamage" } else if rams { "knockback" } else if critical { "crit" } else if strong && sword && p.ground { "sweep" } else if strong { "strong" } else { "weak" }
+    g.noise("minecraft:entity.player.attack.$sound", me.at, game.PLAYERS, 1.0, 1.0, -1)
+    if !landed { return }
+    if critical {
+        let b = std.bytes.Bytes.new()
+        wire.put_varint(mut b, struck)
+        // Stars of a critical hit.
+        b.push_byte(1)
+        g.tell_near(there.x.floor().to_i32() >> 4, there.z.floor().to_i32() >> 4, ids.PLAY_OUT_ANIMATE, b, -1)
+    }
+    if sound == "sweep" {
+        // Those beside the struck one get a little of it.
+        for b in g.beasts.clone() {
+            if b.id == struck || (b.at.x - there.x).abs() > 1.5 || (b.at.z - there.z).abs() > 1.5 || (b.at.y - there.y).abs() > 1.0 { continue }
+            if beasts.number(g, b.id) is .Some(i) { let _ = beasts.hurt(mut g, i, charge, "player_attack", .Some(me.clone())) }
+        }
+    }
+    let .Some(k) = g.players.index_of_opt(fd) else { return }
+    g.players.with_value_mut(k) { mut q =>
+        if health.hurts(q.mode) { q.health.tire(0.1) }
+        if rams { q.sprints = false }
+    }
+    if !held.is_empty() { hands.wear(mut g, fd, held, g.items.kind(held).blunts) }
+}
+
+/// A place behind a player, from which a ram pushes.
+priv fn ahead(p: game.Player, at: body.Place) -> body.Place {
+    let yaw = p.yaw.to_f64() * std.f64.PI / 180.0
+    body.Place { x: at.x + yaw.sin() * 100.0, y: at.y, z: at.z - yaw.cos() * 100.0 }
+}
+
+/// A player swings an arm.
+pub fn swing(mut g: game.Game, fd: i32) {
+    let .Some(p) = g.players.get_view(fd) else { return }
+    let x = p.cx
+    let z = p.cz
+    g.tell_near(x, z, ids.PLAY_OUT_SWING_ANIMATION, swinging(p.entity), fd)
+}
+
+pub fn swinging(entity: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    wire.put_varint(mut b, entity)
+    // The main hand, in the common way, for six ticks.
+    wire.put_varint(mut b, 0)
+    wire.put_varint(mut b, 1)
+    wire.put_varint(mut b, 6)
+    b
+}
+
+priv fn seen_items(p: game.Player) -> Vec<items.Stack> {
+    let out: Vec<items.Stack> = []
+    for slot in SHOWN { out.push(if slot == 0 { p.hand() } else { p.slots[slot] }) }
+    out
+}
+
+/// What a player wears and holds.
+pub fn wears(p: game.Player) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    wire.put_varint(mut b, p.entity)
+    let all = seen_items(p)
+    for i in 0..all.len() {
+        // All but the last are marked.
+        b.push_byte(i.to_u8() | (if i + 1 < all.len() { 128u8 } else { 0u8 }))
+        all[i].put(mut b)
+    }
+    b
+}
+
+/// Shows others what changed in a player's hands and armor.
+pub fn tick(mut g: game.Game, fd: i32) {
+    let .Some(i) = g.players.index_of_opt(fd) else { return }
+    let p = g.players.values_view()[i]
+    let now = seen_items(p)
+    if now == p.shown { return }
+    let b = wears(p)
+    let x = p.cx
+    let z = p.cz
+    // Another weapon has to be raised first.
+    let other = p.shown.is_empty() || now[0].item != p.shown[0].item || now[0].is_empty() != p.shown[0].is_empty()
+    let tick = g.tick
+    g.players.with_value_mut(i) { mut q =>
+        q.shown = now.clone()
+        if other { q.struck_at = tick }
+    }
+    g.tell_near(x, z, ids.PLAY_OUT_SET_EQUIPMENT, b, fd)
+}
+
+/// Puts armor from the hand on.
+pub fn put_on(mut g: game.Game, fd: i32, slot: u64) -> bool {
+    let .Some(i) = g.players.index_of_opt(fd) else { return false }
+    let p = g.players.values_view()[i]
+    let s = p.slots[slot]
+    if s.is_empty() { return false }
+    let worn = g.items.kind(s).worn.to_u64()
+    if worn == 0 || worn == game.SLOTS - 1 || p.slots[worn] == s { return false }
+    let at = body.Place { x: p.x, y: p.y, z: p.z }
+    let old = p.slots[worn]
+    let sound = g.items.kind(s).wears.clone()
+    // Several, such as heads, leave the rest in the hand.
+    if s.count > 1 && !old.is_empty() { return false }
+    g.players.with_value_mut(i) { mut q =>
+        q.slots[worn] = items.Stack { item: s.item, count: 1, damage: s.damage }
+        q.slots[slot] = if s.count > 1 { items.Stack { item: s.item, count: s.count - 1, damage: s.damage } } else { old }
+    }
+    g.show_slot(fd, worn)
+    g.show_slot(fd, slot)
+    g.noise(sound, at, game.PLAYERS, 1.0, 1.0, fd)
+    true
+}

@@ -272,6 +272,18 @@ priv fn run(mut g: game.Game, fd: i32, text: str, words: [str]) fails { Wrong } 
                 tell.push(("commands.time.set", ["${g.time}"]))
             }
         },
+        "summon" => {
+            need(words, 2)?
+            let name = words[1].strip_prefix("minecraft:") ?? words[1]
+            let .Some(kind) = beasts.known(g, name) else { fail wrong("commands.summon.failed", "") }
+            let at = body.Place { x: p.x, y: p.y, z: p.z }
+            if words.len() > 4 {
+                at = body.Place { x: along(words[2], p.x, true)?, y: along(words[3], p.y, false)?, z: along(words[4], p.z, true)? }
+                if !chunk.in_height(at.y.floor().to_i32()) || at.x.abs() > 3.0e7 || at.z.abs() > 3.0e7 { fail wrong("commands.summon.invalidPosition", "") }
+            }
+            let _ = beasts.add(mut g, kind, at, false)
+            tell.push(("commands.summon.success", ["entity.minecraft.${g.herd.kinds[kind].name}"]))
+        },
         "setblock" => {
             need(words, 5)?
             let at = place_of(p, words, 1)?
@@ -350,6 +362,7 @@ priv enum Shape {
     Rest
     Item
     State
+    Beast
     Mode
     Text
 }
@@ -388,6 +401,7 @@ priv fn commands() -> Vec<Node> {
     times.push(part("time", .Number { low: 0, high: 2_147_483_647 }, []))
     let add: Vec<Node> = [part("time", .Number { low: 0, high: 2_147_483_647 }, [])]
     out.push(word("time", [word("set", move times), word("add", move add), word("query", [word("daytime", []), word("gametime", [])])]))
+    out.push(word("summon", [part("entity", .Beast, [part("pos", .Place, [])]).or_end()]))
     out.push(word("setblock", [part("pos", .Place, [part("block", .State, [])])]))
     out.push(word("fill", [part("from", .Place, [part("to", .Place, [part("block", .State, [])])])]))
     out
@@ -420,6 +434,10 @@ priv fn Node.put(n: Node, mut out: std.bytes.Bytes, mut count: u32) -> u32 {
         .Rest => wire.put_varint(mut out, 20),
         .Item => wire.put_varint(mut out, 14),
         .State => wire.put_varint(mut out, 12),
+        .Beast => {
+            wire.put_varint(mut out, 46)
+            wire.put_text(mut out, "minecraft:entity_type")
+        },
         .Mode => wire.put_varint(mut out, 42),
         .Text => {
             wire.put_varint(mut out, 5)

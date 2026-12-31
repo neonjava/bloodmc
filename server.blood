@@ -224,6 +224,7 @@ priv fn write_level(s: Server) needs { std.sys.Fs, std.sys.Stdio } {
 /// Saves everything before the end and waits until it is done.
 priv fn save_all(mut s: Server, jobs: std.sync.Channel<workers.Job>, done: std.sync.Channel<workers.Done>) needs { std.sys.Fs, std.sys.Stdio } {
     s.g.save_players()
+    beasts.keep(mut s.g, .None)
     write_files(mut s)
     write_level(s)
     while s.g.world.save() {
@@ -241,6 +242,7 @@ priv fn tick(mut s: Server, mut poll: std.sys.Poller, jobs: std.sync.Channel<wor
     s.g.step()
     if s.ticks % SAVE_TICKS == 0 {
         s.g.save_players()
+        beasts.keep(mut s.g, .None)
         let _ = s.g.world.save()
         write_level(s)
     }

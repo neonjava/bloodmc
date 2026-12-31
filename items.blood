@@ -51,6 +51,9 @@ pub struct Kind {
     pub drinks: bool
     pub sound: str
     pub rest: str
+    /// The sound of putting it on, and its wear for a blow.
+    pub wears: str
+    pub blunts: u16
 }
 
 pub struct Items {
@@ -177,6 +180,8 @@ pub fn parse(name: str, text: [u8]) -> Kind fails { std.json.Bad, std.Malformed 
         drinks: false,
         sound: "minecraft:entity.generic.eat",
         rest: "",
+        wears: "minecraft:item.armor.equip_generic",
+        blunts: 0,
     }
     let parts = std.json.Cursor.new(text).field("components")?
     while parts.next_field()? is .Some(part) {
@@ -192,6 +197,13 @@ pub fn parse(name: str, text: [u8]) -> Kind fails { std.json.Bad, std.Malformed 
                         "saturation" => { k.saturation = f.value.as_f64()?.to_f32() },
                         _ => (),
                     }
+                }
+            },
+            "minecraft:weapon" => {
+                let weapon = part.value
+                k.blunts = 1
+                while weapon.next_field()? is .Some(f) {
+                    if std.bytes.to_str(f.key_raw)? == "item_damage_per_attack" { k.blunts = f.value.as_u64()?.to_u16() }
                 }
             },
             "minecraft:consumable" => {
@@ -215,7 +227,9 @@ pub fn parse(name: str, text: [u8]) -> Kind fails { std.json.Bad, std.Malformed 
             "minecraft:equippable" => {
                 let worn = part.value
                 while worn.next_field()? is .Some(f) {
-                    if std.bytes.to_str(f.key_raw)? != "slot" { continue }
+                    let key = std.bytes.to_str(f.key_raw)?
+                    if key == "equip_sound" { k.wears = f.value.as_str()? }
+                    if key != "slot" { continue }
                     k.worn = match f.value.as_str()? {
                         "head" => 5,
                         "chest" => 6,

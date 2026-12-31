@@ -34,9 +34,11 @@ pub struct World {
     /// Work for the threads that was not handed out yet.
     pub jobs: Vec<workers.Job>
     burning: Vec<wire.Block>
+    /// Chunks whose creatures the game does not have yet, and whether they were just made.
+    new: Vec<(i32, i32, bool)>
 }
 
-pub fn World.new() -> World { World { chunks: Map.new(), making: std.Set.new(), jobs: [], burning: [] } }
+pub fn World.new() -> World { World { chunks: Map.new(), making: std.Set.new(), jobs: [], burning: [], new: [] } }
 
 /// One number for a chunk's place.
 pub fn key(x: i32, z: i32) -> u64 { x.cast_unsigned().to_u64() << 32 | z.cast_unsigned().to_u64() }
@@ -89,6 +91,7 @@ pub fn World.take(mut w: World, move done: workers.Done, t: blocks.Table) {
                 w.burning.push(wire.Block { x: ((tag.at("x") ?? .Int(0)).whole() ?? 0).to_i32(), y: ((tag.at("y") ?? .Int(0)).whole() ?? 0).to_i32(), z: ((tag.at("z") ?? .Int(0)).whole() ?? 0).to_i32() })
             }
             let _ = w.making.remove(k)
+            w.new.push((x, z, fresh))
             w.chunks.insert(k, Loaded { one: move one, shade: move shade, version: 0, packet: std.bytes.Bytes.new(), dressing: false, edits: 0, saved: 0, saving: false, broken, spill: move spill, fresh, poured: 0 })
             for dz in -1i32..2 {
                 for dx in -1i32..2 {
@@ -180,6 +183,56 @@ priv fn is_at(tag: nbt.Tag, at: wire.Block) -> bool {
     x == .Some(at.x.to_i64()) && y == .Some(at.y.to_i64()) && z == .Some(at.z.to_i64())
 }
 
+/// The chunks that came since the last question, and whether they were just made.
+pub fn World.born(mut w: World) -> Vec<(i32, i32, bool)> {
+    let out = w.new.clone()
+    w.new.clear()
+    out
+}
+
+/// Hands the creatures of a chunk to the game, once.
+pub fn World.mobs(mut w: World, x: i32, z: i32) -> Vec<nbt.Tag> {
+    let .Some(i) = w.chunks.index_of_opt(key(x, z)) else { return [] }
+    if w.chunks.values_view()[i].one.live { return [] }
+    let out = w.chunks.values_view()[i].one.mobs.clone()
+    w.chunks.with_value_mut(i) { mut v => v.one.live = true }
+    out
+}
+
+/// Gives the creatures back to their chunks. Chunks outside of `needed` keep them for good.
+pub fn World.keep_mobs(mut w: World, by: Map<u64, Vec<nbt.Tag>>, needed: Option<std.Set<u64>>) {
+    for k in w.chunks.keys() {
+        let .Some(i) = w.chunks.index_of_opt(k) else { continue }
+        if !w.chunks.values_view()[i].one.live { continue }
+        let stays = match needed {
+            .Some(set) => set.contains(k),
+            .None => true,
+        }
+        // Those that stay are written with the next save.
+        if needed is .Some(_) && stays { continue }
+        let now = by.lookup(k) ?? []
+        w.chunks.with_value_mut(i) { mut v =>
+            v.one.live = stays
+            if !now.is_empty() || !v.one.mobs.is_empty() {
+                v.one.mobs = now.clone()
+                v.edits = v.edits.wrapping_add(1)
+            }
+        }
+    }
+}
+
+/// Has a chunk saved although no block of it changed.
+pub fn World.touch(mut w: World, x: i32, z: i32) {
+    let .Some(i) = w.chunks.index_of_opt(key(x, z)) else { return }
+    w.chunks.with_value_mut(i) { mut v => v.edits = v.edits.wrapping_add(1) }
+}
+
+pub fn World.biome(w: World, at: wire.Block) -> u8 {
+    let .Some(c) = w.chunks.get_view(key(at.x >> 4, at.z >> 4)) else { return 0 }
+    let row = ((if at.y < chunk.MIN_Y { chunk.MIN_Y } else if at.y >= chunk.MAX_Y { chunk.MAX_Y - 1 } else { at.y }) - chunk.MIN_Y) >> 2
+    c.one.biomes[(row * 16 + ((at.z & 15) >> 2) * 4 + ((at.x & 15) >> 2)).to_u64()]
+}
+
 /// What a block keeps inside.
 pub fn World.tag(w: World, at: wire.Block) -> Option<nbt.Tag> {
     let .Some(c) = w.chunks.get_view(key(at.x >> 4, at.z >> 4)) else { return .None }
@@ -240,8 +293,11 @@ pub fn World.save(mut w: World) -> bool {
 /// Forgets the chunks that `needed` does not ask for. Changed ones are saved before.
 pub fn World.forget(mut w: World, needed: std.Set<u64>) {
     for k in w.chunks.keys() {
-        if needed.contains(k) { continue }
         let .Some(i) = w.chunks.index_of_opt(k) else { continue }
+        if needed.contains(k) {
+            if !w.chunks.values_view()[i].one.live { w.new.push((x_of(k), z_of(k), false)) }
+            continue
+        }
         if !w.save_one(i) { let _ = w.chunks.remove(k) }
     }
 }

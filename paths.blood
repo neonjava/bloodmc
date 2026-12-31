@@ -1,0 +1,123 @@
+/// Finding a way on foot.
+///
+/// Why: creatures walk around walls, up single blocks and not into lava.
+/// Done: a search over the blocks to stand on, with steps to the side, one up and three down.
+/// TODO: doors, climbing, swimming under water, flying, wide creatures in narrow places.
+/// Sources: the A* search is textbook knowledge; what creatures avoid is from minecraft.wiki `Mob AI`.
+namespace paths
+
+/// Most places that one search looks at.
+const MOST: u64 = 260
+const DEEPEST: i32 = 3
+const WET: i32 = 40
+
+priv struct Node {
+    at: wire.Block
+    from: u64
+    cost: i32
+    guess: i32
+    done: bool
+}
+
+/// Whether a creature's body fits into a block.
+priv fn open(g: game.Game, x: i32, y: i32, z: i32) -> bool {
+    let state = g.world.block(wire.Block { x, y, z }) ?? return !chunk.in_height(y)
+    if state == blocks.AIR { return true }
+    if body.height(g.table, state) > 0.0 || g.table.has(state, blocks.HAS_LAVA) { return false }
+    match support.short(g.table, state) {
+        "fire" | "soul_fire" | "sweet_berry_bush" | "wither_rose" | "cobweb" | "powder_snow" => false,
+        _ => true,
+    }
+}
+
+priv fn wet(g: game.Game, x: i32, y: i32, z: i32) -> bool { g.table.has(g.world.block(wire.Block { x, y, z }) ?? blocks.AIR, blocks.HAS_WATER) }
+
+/// Whether something can stand with its feet in this block.
+pub fn stands(g: game.Game, x: i32, y: i32, z: i32, tall: i32) -> bool {
+    for up in 0i32..tall { if !open(g, x, y + up, z) { return false } }
+    if wet(g, x, y, z) { return !wet(g, x, y + 1, z) }
+    let state = g.world.block(wire.Block { x, y: y - 1, z }) ?? return false
+    let high = body.height(g.table, state)
+    if high <= 0.0 || high > 1.0 { return false }
+    match support.short(g.table, state) {
+        "magma_block" | "cactus" | "campfire" | "soul_campfire" => false,
+        _ => true,
+    }
+}
+
+priv fn guess(a: wire.Block, b: wire.Block) -> i32 {
+    let dx = (a.x - b.x).abs()
+    let dz = (a.z - b.z).abs()
+    let less = if dx < dz { dx } else { dz }
+    let more = if dx < dz { dz } else { dx }
+    more * 10 + less * 4 + (a.y - b.y).abs() * 10
+}
+
+/// The places to walk through from one place to another, or as near to it as it goes.
+pub fn find(g: game.Game, from: wire.Block, to: wire.Block, tall: i32) -> Vec<wire.Block> {
+    let nodes: Vec<Node> = [Node { at: from, from: 0, cost: 0, guess: guess(from, to), done: false }]
+    let known: Map<u64, u64> = Map.new()
+    known.insert(wire.pack(from), 0)
+    let best = 0u64
+    for _ in 0..MOST {
+        let at = nodes.len()
+        for i in 0..nodes.len() {
+            if nodes[i].done { continue }
+            if at == nodes.len() || nodes[i].cost + nodes[i].guess < nodes[at].cost + nodes[at].guess { at = i }
+        }
+        if at == nodes.len() { break }
+        nodes[at].done = true
+        let here = nodes[at].at
+        let cost = nodes[at].cost
+        if nodes[at].guess < nodes[best].guess { best = at }
+        if nodes[at].guess < 10 { break }
+        for way in 0..8u64 {
+            let dx = [1i32, -1i32, 0i32, 0i32, 1i32, 1i32, -1i32, -1i32][way]
+            let dz = [0i32, 0i32, 1i32, -1i32, 1i32, -1i32, 1i32, -1i32][way]
+            let slant = way > 3
+            // Around a corner only where both sides are free.
+            if slant && !(stands(g, here.x + dx, here.y, here.z, tall) && stands(g, here.x, here.y, here.z + dz, tall)) { continue }
+            let x = here.x + dx
+            let z = here.z + dz
+            let y = here.y
+            let found = stands(g, x, y, z, tall)
+            if !found && !slant {
+                if stands(g, x, y + 1, z, tall) && open(g, here.x, here.y + tall, here.z) {
+                    y += 1
+                    found = true
+                } else {
+                    for down in 1i32..DEEPEST + 1 {
+                        if found || !open(g, x, here.y - down + 1, z) { break }
+                        if stands(g, x, here.y - down, z, tall) {
+                            y = here.y - down
+                            found = true
+                        }
+                    }
+                }
+            }
+            if !found { continue }
+            let next = wire.Block { x, y, z }
+            let k = wire.pack(next)
+            let price = cost + (if slant { 14i32 } else { 10i32 }) + (if wet(g, x, y, z) { WET } else { 0i32 })
+            if known.lookup(k) is .Some(old) {
+                if nodes[old].cost > price {
+                    nodes[old].cost = price
+                    nodes[old].from = at
+                    nodes[old].done = false
+                }
+            } else {
+                known.insert(k, nodes.len())
+                nodes.push(Node { at: next, from: at, cost: price, guess: guess(next, to), done: false })
+            }
+        }
+    }
+    let back: Vec<wire.Block> = []
+    let at = best
+    while at != 0 {
+        back.push(nodes[at].at)
+        at = nodes[at].from
+    }
+    let out: Vec<wire.Block> = []
+    for i in 0..back.len() { out.push(back[back.len() - 1 - i]) }
+    out
+}

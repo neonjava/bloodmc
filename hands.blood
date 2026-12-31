@@ -129,13 +129,14 @@ priv fn finish(mut g: game.Game, fd: i32, at: wire.Block) {
         }
     }
     g.settle(changed)
-    if p.mode != join.CREATIVE && g.table.hardness(state) > 0.0 { wear(mut g, fd, tool) }
+    if p.mode != join.CREATIVE && g.table.hardness(state) > 0.0 { wear(mut g, fd, tool, if tool.is_empty() { 0 } else { g.items.kind(tool).wear }) }
 }
 
 /// A tool in the hand takes damage from a block, and breaks in the end.
-priv fn wear(mut g: game.Game, fd: i32, tool: items.Stack) {
-    if tool.is_empty() || g.items.kind(tool).max_damage == 0 || g.items.kind(tool).wear == 0 { return }
-    let damage = tool.damage + g.items.kind(tool).wear
+pub fn wear(mut g: game.Game, fd: i32, tool: items.Stack, by: u16) {
+    if tool.is_empty() || g.items.kind(tool).max_damage == 0 || by == 0 { return }
+    if g.players.get_view(fd) is .Some(p) { if p.mode == join.CREATIVE { return } }
+    let damage = tool.damage + by
     let broken = damage >= g.items.kind(tool).max_damage
     let .Some(i) = g.players.index_of_opt(fd) else { return }
     let slot = game.BAR + g.players.values_view()[i].held
@@ -345,4 +346,19 @@ pub fn creative_slot(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails {
     let .Some(i) = g.players.index_of_opt(fd) else { return }
     if g.players.values_view()[i].mode != join.CREATIVE || slot.to_u64() >= game.SLOTS { return }
     g.players.with_value_mut(i) { mut p => p.slots[slot.to_u64()] = stack }
+}
+
+/// Takes one item from a slot; `rest` is what remains of it.
+pub fn use_up(mut g: game.Game, fd: i32, slot: u64, rest: items.Stack) {
+    let .Some(i) = g.players.index_of_opt(fd) else { return }
+    let p = g.players.values_view()[i]
+    let s = p.slots[slot]
+    if s.is_empty() { return }
+    if p.mode != join.CREATIVE {
+        let now = if s.count == 1 { rest } else { items.Stack { item: s.item, count: s.count - 1, damage: s.damage } }
+        g.players.with_value_mut(i) { mut q => q.slots[slot] = now }
+        g.show_slot(fd, slot)
+        if s.count == 1 { return }
+    }
+    if !rest.is_empty() && g.give(fd, rest) > 0 { things.throw(mut g, fd, rest) }
 }

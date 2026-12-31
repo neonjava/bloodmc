@@ -39,12 +39,12 @@ priv fn damaged(path: str, what: str) -> Trouble { Trouble { what: "$path is dam
 
 /// Makes the folders of a world.
 pub fn prepare(root: str) needs { std.sys.Fs } fails { Trouble } {
-    for dir in ["dimensions/minecraft/overworld/region", "players/data", "bloodmc"] {
+    for dir in ["dimensions/minecraft/overworld/region", "dimensions/minecraft/overworld/entities", "players/data", "bloodmc"] {
         std.sys.Fs.make_dir_all("$root/$dir") catch { e => fail trouble(root, e) }
     }
 }
 
-priv fn region_path(root: str, x: i32, z: i32) -> str { "$root/dimensions/minecraft/overworld/region/r.${x >> 5}.${z >> 5}.mca" }
+priv fn region_path(root: str, kind: str, x: i32, z: i32) -> str { "$root/dimensions/minecraft/overworld/$kind/r.${x >> 5}.${z >> 5}.mca" }
 
 /// The place of a chunk in the tables of its region.
 priv fn slot(x: i32, z: i32) -> u64 { ((z & 31) * 32 + (x & 31)).to_u64() * 4 }
@@ -84,8 +84,8 @@ priv fn open(path: str, writes: bool) -> std.os.Fd needs { std.sys.Fs } fails { 
     }
 }
 
-priv fn read_tag(root: str, x: i32, z: i32) -> Option<nbt.Tag> needs { std.sys.Fs } fails { Trouble } {
-    let path = region_path(root, x, z)
+priv fn read_tag(root: str, kind: str, x: i32, z: i32) -> Option<nbt.Tag> needs { std.sys.Fs } fails { Trouble } {
+    let path = region_path(root, kind, x, z)
     if !(std.sys.Fs.exists(path) catch { e => fail trouble(path, e) }) { return .None }
     let fd = open(path, false)?
     let raw = try read_raw(fd, path, x, z)
@@ -140,8 +140,8 @@ priv fn write_raw(fd: std.os.Fd, path: str, x: i32, z: i32, packed: Vec<u8>) nee
     let _ = std.sys.Fs.write_at(fd, slot(x, z), entry)?
 }
 
-priv fn write_tag(root: str, x: i32, z: i32, tag: nbt.Tag) needs { std.sys.Fs } fails { Trouble } {
-    let path = region_path(root, x, z)
+priv fn write_tag(root: str, kind: str, x: i32, z: i32, tag: nbt.Tag) needs { std.sys.Fs } fails { Trouble } {
+    let path = region_path(root, kind, x, z)
     let packed = std.compress.deflate.deflate_zlib_level(nbt.write(tag), LEVEL)
     let fd = open(path, true)?
     // The file is closed whatever happens.
@@ -251,7 +251,7 @@ const BLOCK_BITS: u64 = 4
 
 /// A saved chunk, if there is a finished one.
 pub fn load(root: str, x: i32, z: i32, t: blocks.Table, biomes: Vec<str>) -> Option<chunk.Chunk> needs { std.sys.Fs } fails { Trouble } {
-    let .Some(tag) = read_tag(root, x, z)? else { return .None }
+    let .Some(tag) = read_tag(root, "region", x, z)? else { return .None }
     let status = (tag.at("Status") ?? .Text("")).text()
     if status != "minecraft:full" && status != "full" { return .None }
     let c = chunk.Chunk.empty(x, z)
@@ -275,15 +275,16 @@ pub fn load(root: str, x: i32, z: i32, t: blocks.Table, biomes: Vec<str>) -> Opt
                 for k in 0..chunk.SECTION_BIOMES { c.biomes[i.to_u64() * chunk.SECTION_BIOMES + k] = found[k].to_u8() }
             }
         }
-    } catch { nbt.Damaged { what } => fail damaged(region_path(root, x, z), what) }
+    } catch { nbt.Damaged { what } => fail damaged(region_path(root, "region", x, z), what) }
     c.tags = (tag.at("block_entities") ?? .List([])).list()
+    if read_tag(root, "entities", x, z)? is .Some(mobs) { c.mobs = (mobs.at("Entities") ?? .List([])).list() }
     c.compact()
     .Some(move c)
 }
 
 /// Saves a chunk; what else the file says about it stays.
 pub fn store(root: str, c: chunk.Chunk, t: blocks.Table, biomes: Vec<str>) needs { std.sys.Fs } fails { Trouble } {
-    let tag = read_tag(root, c.x, c.z)? ?? .Group([])
+    let tag = read_tag(root, "region", c.x, c.z)? ?? .Group([])
     let sections: Vec<nbt.Tag> = []
     for i in 0..chunk.SECTIONS {
         let cells = if c.sections[i].cells.is_empty() { Vec.filled<u16>(1, c.sections[i].all) } else { c.sections[i].cells.clone() }
@@ -304,7 +305,10 @@ pub fn store(root: str, c: chunk.Chunk, t: blocks.Table, biomes: Vec<str>) needs
     tag = tag.put("isLightOn", .Byte(0))
     tag = tag.put("block_entities", .List(c.tags.clone()))
     tag = tag.put("sections", .List(move sections))
-    write_tag(root, c.x, c.z, tag)?
+    write_tag(root, "region", c.x, c.z, tag)?
+    if c.mobs.is_empty() && read_tag(root, "entities", c.x, c.z)? is .None { return }
+    let place: Vec<u32> = [c.x.cast_unsigned(), c.z.cast_unsigned()]
+    write_tag(root, "entities", c.x, c.z, .Group([nbt.field("DataVersion", .Int(DATA_VERSION)), nbt.field("Position", .Ints(move place)), nbt.field("Entities", .List(c.mobs.clone()))]))?
 }
 
 /// Reads a small packed file. None if there is none.

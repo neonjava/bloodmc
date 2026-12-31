@@ -10,6 +10,9 @@ namespace loot
 /// A condition.
 priv enum When {
     Never
+    /// A creature that burns, or that a player killed.
+    Burns
+    Slain
     Always
     Chance { part: f32 }
     Tool { items: Vec<u16> }
@@ -29,6 +32,8 @@ priv enum Many {
 priv enum Change {
     Set { many: Many, add: bool }
     Limit { low: i32, high: i32 }
+    /// Becomes what a furnace makes of it.
+    Smelt { when: Vec<When>, to: Option<u16> }
 }
 
 priv struct Entry {
@@ -49,7 +54,10 @@ priv struct Pool {
 
 pub struct Table { pools: Vec<Pool> }
 
-pub struct Loot { of_block: Map<str, Table> }
+pub struct Loot {
+    of_block: Map<str, Table>
+    of_beast: Map<str, Table>
+}
 
 pub const EMPTY: str = ""
 
@@ -113,12 +121,19 @@ priv fn when(v: std.json.Value, r: registry.Registries) -> When {
     if v.as_str() is .Some(name) {
         return match name {
             "minecraft:tool/can_shear" => .Tool(items_of(.Str("minecraft:shears"), r)),
+            "minecraft:killed_by_player" => .Slain,
             // There are no enchantments yet.
             _ => .Never,
         }
     }
     match part(v, "type").as_str() ?? "" {
-        "minecraft:survives_explosion" | "minecraft:entity_properties" => .Always,
+        "minecraft:killed_by_player" => .Slain,
+        "minecraft:random_chance_with_enchanted_bonus" => .Chance((part(v, "unenchanted_chance").as_f64() ?? 0.0).to_f32()),
+        "minecraft:entity_properties" => {
+            let what = part(v, "predicate")
+            if !part(what, "minecraft:vehicle").is_null() || part(v, "entity").as_str() == .Some("direct_attacker") { .Never } else if !part(what, "minecraft:flags").is_null() { .Burns } else { .Always }
+        },
+        "minecraft:survives_explosion" => .Always,
         "minecraft:random_chance" => .Chance((part(v, "chance").as_f64() ?? 0.0).to_f32()),
         "minecraft:table_bonus" => .Chance(((part(v, "chances").at(0) catch { _ => .Null }).as_f64() ?? 0.0).to_f32()),
         "minecraft:match_tool" => .Tool(items_of(part(part(v, "predicate"), "items"), r)),
@@ -139,11 +154,12 @@ priv fn when(v: std.json.Value, r: registry.Registries) -> When {
     }
 }
 
-priv fn changes(v: std.json.Value) -> Vec<Change> {
+priv fn changes(v: std.json.Value, name: str, r: registry.Registries) -> Vec<Change> {
     let out: Vec<Change> = []
     for one in list_of(v) {
         match part(one, "type").as_str() ?? "" {
             "minecraft:set_count" => out.push(.Set { many: many(part(one, "count")), add: part(one, "add").as_bool() ?? false }),
+            "minecraft:furnace_smelt" => out.push(.Smelt { when: conditions(part(one, "condition"), r), to: cooked(name, r) }),
             "minecraft:apply_bonus" => {
                 if part(one, "formula").as_str() == .Some("minecraft:binomial_with_bonus_count") {
                     let p = part(one, "parameters")
@@ -160,6 +176,13 @@ priv fn changes(v: std.json.Value) -> Vec<Change> {
     out
 }
 
+/// The cooked kind of raw food.
+priv fn cooked(name: str, r: registry.Registries) -> Option<u16> {
+    let to = if name == "minecraft:potato" { "minecraft:baked_potato" } else { "minecraft:cooked_${name.strip_prefix("minecraft:") ?? ""}" }
+    let .Some(id) = r.number("minecraft:item", to) else { return .None }
+    .Some(id.to_u16())
+}
+
 priv fn entry(v: std.json.Value, r: registry.Registries) -> Entry {
     let kind = part(v, "type").as_str() ?? ""
     let either: Vec<Entry> = []
@@ -172,7 +195,7 @@ priv fn entry(v: std.json.Value, r: registry.Registries) -> Entry {
             .None => .None,
         },
         either: move either,
-        changes: changes(part(v, "modifier")),
+        changes: changes(part(v, "modifier"), part(v, "name").as_str() ?? "", r),
         weight: (part(v, "weight").as_f64() ?? 1.0).to_u32(),
     }
 }
@@ -189,13 +212,19 @@ pub fn parse(v: std.json.Value, r: registry.Registries) -> Table {
 
 /// Reads the tables of all blocks.
 pub fn load(data: str, r: registry.Registries) -> Loot needs { std.sys.Fs } fails { registry.Problem } {
-    let l = Loot { of_block: Map.new() }
+    let l = Loot { of_block: Map.new(), of_beast: Map.new() }
     for name in r.names("minecraft:block") {
         let short = name.strip_prefix("minecraft:") ?? ""
         // Blocks that never drop anything have no table.
         let text = registry.read("$data/generated/data/minecraft/loot_table/blocks/$short.json") catch { _ => continue }
         let file = std.json.Value.parse_bytes(text) catch { _ => fail registry.Problem { what: "the drops of $short are not JSON" } }
         l.of_block.insert(name.clone(), parse(file, r))
+    }
+    for name in r.names("minecraft:entity_type") {
+        let short = name.strip_prefix("minecraft:") ?? ""
+        let text = registry.read("$data/generated/data/minecraft/loot_table/entities/$short.json") catch { _ => continue }
+        let file = std.json.Value.parse_bytes(text) catch { _ => fail registry.Problem { what: "the drops of $short are not JSON" } }
+        l.of_beast.insert(short.clone(), parse(file, r))
     }
     l
 }
@@ -204,6 +233,14 @@ pub fn load(data: str, r: registry.Registries) -> Loot needs { std.sys.Fs } fail
 pub fn Loot.block(l: Loot, block: str, name: str, tool: items.Stack, mut r: rng.Rng) -> Vec<(u16, u32)> {
     match l.of_block.get_view_str(block) {
         .Some(t) => t.draw(name, tool, mut r),
+        .None => [],
+    }
+}
+
+/// What a creature drops. `facts` holds `burns` and `slain` if it does and was.
+pub fn Loot.beast(l: Loot, name: str, facts: str, mut r: rng.Rng) -> Vec<(u16, u32)> {
+    match l.of_beast.get_view_str(name) {
+        .Some(t) => t.draw(facts, items.NOTHING, mut r),
         .None => [],
     }
 }
@@ -237,13 +274,15 @@ priv fn give(e: Entry, name: str, tool: items.Stack, mut r: rng.Rng, mut out: Ve
     }
     let .Some(item) = e.item else { return e.either.is_empty() }
     let count = 1i32
+    let made = item
     for c in e.changes {
         match c {
+            .Smelt { when, to } => { if to is .Some(other) && holds(when, name, tool, mut r) { made = other } },
             .Set { many, add } => { count = if add { count + roll(many, mut r) } else { roll(many, mut r) } },
             .Limit { low, high } => { count = if count < low { low } else if count > high { high } else { count } },
         }
     }
-    if count > 0 { out.push((item, count.to_u32())) }
+    if count > 0 { out.push((made, count.to_u32())) }
     true
 }
 
@@ -258,6 +297,8 @@ priv fn passes(w: When, name: str, tool: items.Stack, mut r: rng.Rng) -> bool {
     match w {
         .Never => false,
         .Always => true,
+        .Burns => name.contains("burns"),
+        .Slain => name.contains("slain"),
         .Chance(part) => r.part() < part,
         .Tool(list) => !tool.is_empty() && list.contains(tool.item),
         .Block(state) => {

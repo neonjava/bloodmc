@@ -49,13 +49,16 @@ pub struct Chunk {
     pub biomes: Vec<u8>
     /// What blocks keep inside, as in the files.
     pub tags: Vec<nbt.Tag>
+    /// The creatures in it while it is not in the game, and whether the game has them.
+    pub mobs: Vec<nbt.Tag>
+    pub live: bool
 }
 
 /// A chunk without blocks.
 pub fn Chunk.empty(x: i32, z: i32) -> Chunk {
     let sections: Vec<Section> = []
     for _ in 0..SECTIONS { sections.push(Section { all: blocks.AIR, cells: [] }) }
-    Chunk { x, z, sections: move sections, biomes: Vec.filled<u8>(SECTIONS * SECTION_BIOMES, 0), tags: [] }
+    Chunk { x, z, sections: move sections, biomes: Vec.filled<u8>(SECTIONS * SECTION_BIOMES, 0), tags: [], mobs: [], live: false }
 }
 
 /// Where a block is in its section. `x` and `z` may be of the whole world.

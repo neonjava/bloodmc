@@ -93,9 +93,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Poll
         let sounds: Map<str, u32> = Map.new()
         for name in registries.names("minecraft:sound_event") { if registries.number("minecraft:sound_event", name) is .Some(id) { sounds.insert(name.clone(), id) } }
         let harms: Map<str, u32> = Map.new()
-        for name in registries.names("minecraft:damage_type") { if registries.number("minecraft:damage_type", name) is .Some(id) { harms.insert(name.clone(), id) } }
+        for name in registries.names("minecraft:damage_type") { harms.insert(name.clone(), registries.id("minecraft:damage_type", name)?) }
         let lines: Map<str, u32> = Map.new()
-        for name in registries.names("minecraft:chat_type") { if registries.number("minecraft:chat_type", name) is .Some(id) { lines.insert(name.clone(), id) } }
+        for name in registries.names("minecraft:chat_type") { lines.insert(name.clone(), registries.id("minecraft:chat_type", name)?) }
+        let herd = beasts.load(o.data, registries)?
         let drops = loot.load(o.data, registries)?
         saves.prepare(o.world)?
         let level = saves.level(o.world, o.seed)?
@@ -107,7 +108,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Poll
         let s = server.Server.new(
             server.Settings { port: o.port.to_u16(), motd: o.motd.clone(), max_players: o.players, threshold: .Some(DEFAULT_THRESHOLD), root: o.world.clone() },
             move registries,
-            game.Game.new(move info, o.mode, player_type, known.table, move kinds, move drops, move book, move sounds, move harms, move lines, o.ops.clone(), item_type, level.seed.wrapping_add(level.age.to_i64())),
+            game.Game.new(move info, o.mode, player_type, known.table, move kinds, move drops, move herd, move book, move sounds, move harms, move lines, o.ops.clone(), item_type, level.seed.wrapping_add(level.age.to_i64())),
         )
         s.set_clock(level.age, level.time)
         std.sys.Stdio.eprintln("Done (listening on port ${o.port})")
