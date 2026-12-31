@@ -25,6 +25,9 @@ pub struct Arrow {
     item: u16
     /// Who may take it: nobody, everybody, or players in creative mode.
     pickup: u8
+    /// It sets on fire, and pushes further.
+    flames: bool
+    punch: u32
     seen: std.Set<i32>
 }
 
@@ -49,7 +52,7 @@ const FULL_DRAW: f64 = 20.0
 pub fn shoot(mut g: game.Game, who: fight.Striker, from: body.Place, v: body.Place, harm: f64, critical: bool, item: u16, pickup: u8) {
     let id = g.new_entity()
     let turned = angles(v)
-    let a = Arrow { id, uuid: (g.dice.long(), g.dice.long()), at: from, v, yaw: turned.0, pitch: turned.1, harm, critical, stuck: false, age: 0, who: who.clone(), left: false, item, pickup, seen: std.Set.new() }
+    let a = Arrow { id, uuid: (g.dice.long(), g.dice.long()), at: from, v, yaw: turned.0, pitch: turned.1, harm, critical, stuck: false, age: 0, who: who.clone(), left: false, item, pickup, flames: false, punch: 0, seen: std.Set.new() }
     g.arrows.push(move a)
 }
 
@@ -230,6 +233,11 @@ priv fn Arrow.fly(mut a: Arrow, mut g: game.Game) -> bool {
             },
             .Nobody => false,
         }
+        if hurts && met.0 is .Beast(id) {
+            if a.flames { beasts.kindle(mut g, id, 100) }
+            let flat = (a.v.x * a.v.x + a.v.z * a.v.z).sqrt()
+            if a.punch > 0 && flat > 0.0 { beasts.push(mut g, id, body.Place { x: a.at.x - a.v.x / flat, y: a.at.y, z: a.at.z - a.v.z / flat }, 0.6 * a.punch.to_f64()) }
+        }
         if hurts {
             g.noise("minecraft:entity.arrow.hit", a.at, game.PLAYERS, 1.0, 1.2 / (g.dice.part() * 0.2 + 0.9), -1)
             return false
@@ -287,7 +295,7 @@ priv fn Arrow.rest(mut a: Arrow, mut g: game.Game) -> bool {
         let entity = p.entity
         let creative = p.mode == join.CREATIVE
         if a.pickup == CREATIVE && !creative { continue }
-        if a.pickup == EVERYBODY && g.give(fd, items.Stack { item: a.item, count: 1, damage: 0 }) > 0 { continue }
+        if a.pickup == EVERYBODY && g.give(fd, items.Stack { item: a.item, count: 1, damage: 0, magic: 0 }) > 0 { continue }
         let b = std.bytes.Bytes.new()
         wire.put_varint(mut b, a.id)
         wire.put_varint(mut b, entity)
@@ -347,6 +355,7 @@ pub fn let_go(mut g: game.Game, fd: i32) {
     if force < 0.1 || bow.is_empty() || g.items.kind(bow).name != "minecraft:bow" || !p.alive() { return }
     let from = arrows_of(g, p)
     let creative = p.mode == join.CREATIVE
+    let endless = magic.level(bow, "infinity") > 0
     if from is .None && !creative { return }
     let .Some(item) = g.items.id("minecraft:arrow") else { return }
     let yaw = p.yaw.to_f64() * std.f64.PI / 180.0
@@ -356,10 +365,16 @@ pub fn let_go(mut g: game.Game, fd: i32) {
     v.y = (v.y + SPREAD * chance(mut g)) * SPEED * force
     v.z = (v.z + SPREAD * chance(mut g)) * SPEED * force
     let me = fight.Striker { entity: p.entity, name: p.name.clone(), at: body.Place { x: p.x, y: p.y, z: p.z } }
-    shoot(mut g, me, body.Place { x: p.x, y: p.y + EYES - 0.1, z: p.z }, v, HARM, force >= 1.0, item, if creative { CREATIVE } else { EVERYBODY })
+    let power = magic.level(bow, "power")
+    shoot(mut g, me, body.Place { x: p.x, y: p.y + EYES - 0.1, z: p.z }, v, HARM + (if power > 0 { 0.5 + 0.5 * power.to_f64() } else { 0.0 }), force >= 1.0, item, if creative || endless { CREATIVE } else { EVERYBODY })
+    if g.arrows.len() > 0 {
+        let last = g.arrows.len() - 1
+        g.arrows[last].flames = magic.level(bow, "flame") > 0
+        g.arrows[last].punch = magic.level(bow, "punch")
+    }
     g.noise("minecraft:entity.arrow.shoot", me.at, game.PLAYERS, 1.0, 1.0 / (g.dice.part() * 0.4 + 1.2) + force.to_f32() * 0.5, -1)
     if creative { return }
-    if from is .Some(slot) { hands.use_up(mut g, fd, slot, items.NOTHING) }
+    if from is .Some(slot) && !endless { hands.use_up(mut g, fd, slot, items.NOTHING) }
     if drawn.0 == game.BAR + p.held { hands.wear(mut g, fd, bow, 1) }
 }
 

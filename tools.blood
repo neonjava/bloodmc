@@ -53,7 +53,7 @@ pub fn use_on(mut g: game.Game, fd: i32, p: game.Player, hand: u32, at: wire.Blo
 }
 
 priv fn drop(mut g: game.Game, at: wire.Block, name: str, count: u8) {
-    if g.items.id("minecraft:$name") is .Some(item) { things.pop(mut g, at, items.Stack { item, count, damage: 0 }) }
+    if g.items.id("minecraft:$name") is .Some(item) { things.pop(mut g, at, items.Stack { item, count, damage: 0, magic: 0 }) }
 }
 
 priv fn sparkle(mut g: game.Game, at: wire.Block) {

@@ -320,7 +320,7 @@ priv fn throw(mut g: game.Game, at: wire.Block, state: u16, name: str) {
     g.noise(sound, middle(at), 4, 1.0, if full.is_empty() { 1.2 } else { 1.0 }, -1)
     if full.is_empty() { return }
     let i = full[g.dice.below(full.len().to_u32()).to_u64()]
-    let one = items.Stack { item: slots[i].item, count: 1, damage: slots[i].damage }
+    let one = items.Stack { item: slots[i].item, count: 1, damage: slots[i].damage, magic: slots[i].magic }
     let side = face.named(g.table.value(state, "facing")) ?? face.NORTH
     if name == "dropper" && hoppers.pass(mut g, face.step(at, side), side, one) is .Some(done) {
         if !done { return }
@@ -331,7 +331,7 @@ priv fn throw(mut g: game.Game, at: wire.Block, state: u16, name: str) {
         let pace = g.dice.real() * 0.1 + 0.2
         things.toss(mut g, one, to, body.Place { x: out.x.to_f64() * pace, y: 0.2, z: out.z.to_f64() * pace })
     }
-    slots[i] = if slots[i].count == 1 { items.NOTHING } else { items.Stack { item: one.item, count: slots[i].count - 1, damage: one.damage } }
+    slots[i] = if slots[i].count == 1 { items.NOTHING } else { items.Stack { item: one.item, count: slots[i].count - 1, damage: one.damage, magic: one.magic } }
     windows.keep(mut g, at, slots)
     windows.refresh(mut g, at)
 }

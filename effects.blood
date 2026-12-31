@@ -135,7 +135,7 @@ priv fn pace(mut g: game.Game, fd: i32) {
     let .Some(p) = g.players.get_view(fd) else { return }
     let b = std.bytes.Bytes.new()
     wire.put_varint(mut b, p.entity)
-    wire.put_varint(mut b, 2)
+    wire.put_varint(mut b, 3)
     let walk: Vec<(str, f64)> = []
     if p.sprints { walk.push(("minecraft:sprinting", 0.3)) }
     if level(p, "speed") > 0 { walk.push(("minecraft:effect.speed", 0.2 * level(p, "speed").to_f64())) }
@@ -156,10 +156,24 @@ priv fn pace(mut g: game.Game, fd: i32) {
             b.push_byte(2)
         }
     }
+    let digs = magic.digs(p.hand())
+    wire.put_varint(mut b, MINING_EFFICIENCY)
+    wire.put_f64(mut b, digs)
+    wire.put_varint(mut b, 0)
     g.send(fd, ids.PLAY_OUT_UPDATE_ATTRIBUTES, b)
 }
 
 const MOVEMENT_SPEED: u32 = 26
+const MINING_EFFICIENCY: u32 = 24
+
+/// Tells a player how fast the tool in the hand digs, when that has changed.
+pub fn feel_tool(mut g: game.Game, fd: i32) {
+    let .Some(i) = g.players.index_of_opt(fd) else { return }
+    let digs = magic.digs(g.players.values_view()[i].hand())
+    if digs == g.players.values_view()[i].digs { return }
+    g.players.with_value_mut(i) { mut q => q.digs = digs }
+    pace(mut g, fd)
+}
 const ATTACK_SPEED: u32 = 5
 
 /// Gives a player an effect. A weaker or shorter one changes nothing.

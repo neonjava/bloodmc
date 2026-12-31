@@ -93,6 +93,8 @@ pub struct Player {
     pub home: Option<wire.Block>
     /// How many ticks they have not slept.
     pub awake: u32
+    /// How fast the client was told that its tool digs.
+    pub digs: f64
     pub nap: Option<sleep.Nap>
     pub flies: bool
     /// Whether the player may use all commands.
@@ -166,6 +168,8 @@ pub struct Game {
     pub hoppers: Map<u64, u64>
     /// Blocks that changed, for redstone, and when a part of it acts.
     pub sparks: Vec<wire.Block>
+    /// The looting of the blow that is dealt now.
+    pub looting: u32
     pub clicks: Map<u64, u64>
     /// Who writes on which sign.
     pub writers: Map<u64, i32>
@@ -302,6 +306,7 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         cages: Map.new(),
         hoppers: Map.new(),
         sparks: [],
+        looting: 0,
         clicks: Map.new(),
         writers: Map.new(),
         lying: [],
@@ -426,6 +431,7 @@ pub fn Game.join(mut g: Game, fd: i32, move file: Option<nbt.Tag>) {
         effects: [],
         home: .None,
         awake: 0,
+        digs: 0.0,
         nap: .None,
         eats: .None,
         sprints: false,
@@ -811,7 +817,7 @@ pub fn Game.give(mut g: Game, fd: i32, stack: items.Stack) -> u8 {
         left -= some
     }
     for c in changed {
-        g.players.with_value_mut(i) { mut q => q.slots[c.0] = items.Stack { item: stack.item, count: c.1, damage: stack.damage } }
+        g.players.with_value_mut(i) { mut q => q.slots[c.0] = items.Stack { item: stack.item, count: c.1, damage: stack.damage, magic: stack.magic } }
         g.show_slot(fd, c.0)
     }
     left
@@ -823,7 +829,7 @@ pub fn Game.harvest(mut g: Game, at: wire.Block, except: i32, tool: items.Stack)
     let name = g.table.name(state)
     let block = g.table.block_name(state)
     g.shatter(at, except)
-    for one in g.loot.block(block, name, tool, mut g.dice) { things.pop(mut g, at, items.Stack { item: one.0, count: one.1.to_u8(), damage: 0 }) }
+    for one in g.loot.block(block, name, tool, mut g.dice) { things.pop(mut g, at, items.Stack { item: one.0, count: one.1.to_u8(), damage: 0, magic: 0 }) }
 }
 
 /// Breaks a block, with what others see and hear of it. `except` breaks it themself and knows.
@@ -969,6 +975,7 @@ pub fn Game.step(mut g: Game) {
     phantom.tick(mut g)
     hard.soothe(mut g)
     cages.tick(mut g)
+    for fd in g.players.keys() { effects.feel_tool(mut g, fd) }
     spark.tick(mut g)
     hoppers.tick(mut g)
     orbs.tick(mut g)

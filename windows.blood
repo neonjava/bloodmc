@@ -54,7 +54,7 @@ const MOST_CHANGED: u32 = 128
 const MOST_PARTS: u32 = 256
 
 priv fn some(s: items.Stack, count: u8) -> items.Stack {
-    if count == 0 { items.NOTHING } else { items.Stack { item: s.item, count, damage: s.damage } }
+    if count == 0 { items.NOTHING } else { items.Stack { item: s.item, count, damage: s.damage, magic: s.magic } }
 }
 
 priv fn Pane.most(p: Pane, t: items.Items, slot: u64, s: items.Stack) -> u8 {
@@ -287,7 +287,7 @@ priv fn Pane.use_up(mut p: Pane, g: game.Game) {
         if there.is_empty() { continue }
         p.slots[i] = some(there, there.count - 1)
         if recipes.remains(g.items, there.item) is .Some(rest) {
-            let left = items.Stack { item: rest, count: 1, damage: 0 }
+            let left = items.Stack { item: rest, count: 1, damage: 0, magic: 0 }
             if p.slots[i].is_empty() {
                 p.slots[i] = left
             } else {
@@ -856,7 +856,7 @@ priv fn burn(mut g: game.Game, at: wire.Block) -> bool {
         if ticks > 0 {
             let rest = recipes.remains(g.items, slots[1].item)
             slots[1] = some(slots[1], slots[1].count - 1)
-            if slots[1].is_empty() && rest is .Some(item) { slots[1] = items.Stack { item, count: 1, damage: 0 } }
+            if slots[1].is_empty() && rest is .Some(item) { slots[1] = items.Stack { item, count: 1, damage: 0, magic: 0 } }
             o.lit = ticks
             o.lit_total = ticks
         }

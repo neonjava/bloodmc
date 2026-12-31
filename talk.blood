@@ -223,6 +223,12 @@ priv fn run(mut g: game.Game, fd: i32, text: str, words: [str]) fails { Wrong } 
                 let .Some(n) = effects.potion_named(inside) else { fail wrong("argument.item.id.invalid", inside) }
                 brew = n
             }
+            let charm = 0u64
+            if words[2].contains("enchantments=") {
+                let inside = words[2].split("enchantments={")[1].split("}")[0].clone()
+                let .Some(all) = magic.read(inside) else { fail wrong("argument.item.id.invalid", inside) }
+                charm = all
+            }
             let .Some(id) = g.items.id(item) else { fail wrong("argument.item.id.invalid", item) }
             let count = if words.len() > 3 { std.num.parse_u32(words[3]) catch { _ => fail wrong("parsing.int.invalid", words[3]) } } else { 1 }
             if count == 0 || count > MOST_GIVEN { fail wrong("parsing.int.invalid", words[3]) }
@@ -232,9 +238,9 @@ priv fn run(mut g: game.Game, fd: i32, text: str, words: [str]) fails { Wrong } 
                 while left > 0 {
                     let n = if left > most { most } else { left }
                     left -= n
-                    let s = items.Stack { item: id, count: n.to_u8(), damage: brew }
+                    let s = items.Stack { item: id, count: n.to_u8(), damage: brew, magic: charm }
                     let over = g.give(one, s)
-                    if over > 0 { things.throw(mut g, one, items.Stack { item: id, count: over, damage: brew }) }
+                    if over > 0 { things.throw(mut g, one, items.Stack { item: id, count: over, damage: brew, magic: charm }) }
                 }
                 tell.push(("commands.give.success.single", ["$count", "[${item.strip_prefix("minecraft:") ?? item}]", name_of(g, one)]))
             }

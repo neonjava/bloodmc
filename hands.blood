@@ -91,6 +91,7 @@ priv fn work(g: game.Game, p: game.Player, state: u16) -> f32 {
     if hard == 0.0 { return 1.0 }
     let (speed, right) = g.items.digs(p.hand(), state, g.table)
     let eyes = wire.Block { x: p.x.floor().to_i32(), y: (p.y + EYES).floor().to_i32(), z: p.z.floor().to_i32() }
+    if right && speed > 1.0 { speed += magic.digs(p.hand()).to_f32() }
     if g.table.has(g.world.block(eyes) ?? blocks.AIR, blocks.HAS_WATER) { speed = speed / HINDERED }
     if !p.ground { speed = speed / HINDERED }
     speed = speed * (1.0 + 0.2 * effects.level(p, "haste").to_f32())
@@ -122,7 +123,7 @@ priv fn finish(mut g: game.Game, fd: i32, at: wire.Block) {
     if p.mode == join.SURVIVAL { if g.players.index_of_opt(fd) is .Some(i) { g.players.with_value_mut(i) { mut q => q.health.tire(0.005) } } }
     let tool = p.hand()
     let drops = p.mode != join.CREATIVE && g.items.digs(tool, state, g.table).1
-    if drops {
+    if drops && magic.level(tool, "silk_touch") == 0 {
         let points = orbs.of_block(mut g, support.short(g.table, state))
         orbs.spill(mut g, body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 }, points)
     }
@@ -142,12 +143,12 @@ priv fn finish(mut g: game.Game, fd: i32, at: wire.Block) {
 pub fn wear(mut g: game.Game, fd: i32, tool: items.Stack, by: u16) {
     if tool.is_empty() || g.items.kind(tool).max_damage == 0 || by == 0 { return }
     if g.players.get_view(fd) is .Some(p) { if p.mode == join.CREATIVE { return } }
-    let damage = tool.damage + by
+    let damage = tool.damage + magic.worn_by(tool, by, false, mut g.dice)
     let broken = damage >= g.items.kind(tool).max_damage
     let .Some(i) = g.players.index_of_opt(fd) else { return }
     let slot = game.BAR + g.players.values_view()[i].held
     let entity = g.players.values_view()[i].entity
-    g.players.with_value_mut(i) { mut p => p.slots[slot] = if broken { items.NOTHING } else { items.Stack { item: tool.item, count: tool.count, damage } } }
+    g.players.with_value_mut(i) { mut p => p.slots[slot] = if broken { items.NOTHING } else { items.Stack { item: tool.item, count: tool.count, damage, magic: tool.magic } } }
     g.show_slot(fd, slot)
     if broken {
         let b = std.bytes.Bytes.new()
@@ -165,8 +166,8 @@ priv fn drop(mut g: game.Game, fd: i32, all: bool) {
     if stack.is_empty() || p.mode == join.SPECTATOR { return }
     let slot = game.BAR + p.held
     let count = if all { stack.count } else { 1u8 }
-    g.players.with_value_mut(i) { mut q => q.slots[slot] = if count == stack.count { items.NOTHING } else { items.Stack { item: stack.item, count: stack.count - count, damage: stack.damage } } }
-    things.throw(mut g, fd, items.Stack { item: stack.item, count, damage: stack.damage })
+    g.players.with_value_mut(i) { mut q => q.slots[slot] = if count == stack.count { items.NOTHING } else { items.Stack { item: stack.item, count: stack.count - count, damage: stack.damage, magic: stack.magic } } }
+    things.throw(mut g, fd, items.Stack { item: stack.item, count, damage: stack.damage, magic: stack.magic })
 }
 
 /// Swaps what is in the two hands.
@@ -334,7 +335,7 @@ priv fn put_down(mut g: game.Game, fd: i32, p: game.Player, hand: u32, c: place.
     if p.mode != join.CREATIVE {
         let .Some(i) = g.players.index_of_opt(fd) else { return }
         g.players.with_value_mut(i) { mut q =>
-            q.slots[slot] = if stack.count == 1 { items.NOTHING } else { items.Stack { item: stack.item, count: stack.count - 1, damage: stack.damage } }
+            q.slots[slot] = if stack.count == 1 { items.NOTHING } else { items.Stack { item: stack.item, count: stack.count - 1, damage: stack.damage, magic: stack.magic } }
         }
         g.show_slot(fd, slot)
     }
@@ -366,7 +367,7 @@ pub fn use_up(mut g: game.Game, fd: i32, slot: u64, rest: items.Stack) {
     let s = p.slots[slot]
     if s.is_empty() { return }
     if p.mode != join.CREATIVE {
-        let now = if s.count == 1 { rest } else { items.Stack { item: s.item, count: s.count - 1, damage: s.damage } }
+        let now = if s.count == 1 { rest } else { items.Stack { item: s.item, count: s.count - 1, damage: s.damage, magic: s.magic } }
         g.players.with_value_mut(i) { mut q => q.slots[slot] = now }
         g.show_slot(fd, slot)
         if s.count == 1 { return }

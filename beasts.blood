@@ -587,7 +587,7 @@ pub fn push(mut g: game.Game, id: u32, from: body.Place, force: f64) {
 }
 
 priv fn drop(mut g: game.Game, b: Beast) {
-    if b.saddle { if g.items.id("minecraft:saddle") is .Some(item) { things.scatter(mut g, b.at, items.Stack { item, count: 1, damage: 0 }) } }
+    if b.saddle { if g.items.id("minecraft:saddle") is .Some(item) { things.scatter(mut g, b.at, items.Stack { item, count: 1, damage: 0, magic: 0 }) } }
     if b.struck > b.age { for s in gear.left(g.items, b.gear, mut g.dice) { things.scatter(mut g, b.at, s) } }
     if b.grown < 0 { return }
     let name = g.herd.kinds[b.kind].name.clone()
@@ -598,12 +598,12 @@ priv fn drop(mut g: game.Game, b: Beast) {
         let points = if k.gait == .Hops { b.size.to_u32() } else if k.name.contains("guardian") { 10 } else if k.hunts { 5 } else if k.group == roster.AMBIENT { 0 } else { 1 + g.dice.below(3) }
         orbs.spill(mut g, b.at, points)
     }
-    for one in g.loot.beast(name, facts, mut g.dice) {
+    for one in g.loot.beast(name, facts, g.looting, mut g.dice) {
         // The colour of wool is known here only.
         if g.items.kinds[one.0.to_u64()].name.ends_with("_wool") { continue }
-        things.scatter(mut g, mid, items.Stack { item: one.0, count: one.1.to_u8(), damage: 0 })
+        things.scatter(mut g, mid, items.Stack { item: one.0, count: one.1.to_u8(), damage: 0, magic: 0 })
     }
-    if name == SHEEP && !b.shorn { if g.items.id("minecraft:${COLORS[b.color.to_u64()]}_wool") is .Some(item) { things.scatter(mut g, mid, items.Stack { item, count: 1, damage: 0 }) } }
+    if name == SHEEP && !b.shorn { if g.items.id("minecraft:${COLORS[b.color.to_u64()]}_wool") is .Some(item) { things.scatter(mut g, mid, items.Stack { item, count: 1, damage: 0, magic: 0 }) } }
 }
 
 /// Shows it to those whose view it entered.
@@ -633,7 +633,7 @@ priv fn Beast.harness(b: Beast, g: game.Game) -> std.bytes.Bytes {
     wire.put_varint(mut out, b.id)
     // The slot for saddles.
     out.push_byte(7)
-    items.Stack { item: g.items.id("minecraft:saddle") ?? 0, count: 1, damage: 0 }.put(mut out)
+    items.Stack { item: g.items.id("minecraft:saddle") ?? 0, count: 1, damage: 0, magic: 0 }.put(mut out)
     out
 }
 
@@ -975,7 +975,7 @@ priv fn Beast.brew(mut b: Beast, mut g: game.Game, fd: i32, far: f64, eyes: body
     let way = body.Place { x, y: to.y + 0.52 - b.at.y + flat * 0.2, z }
     let me = fight.Striker { entity: b.id, name: "entity.minecraft.witch", at: b.at }
     g.noise("minecraft:entity.witch.throw", b.at, game.HOSTILE, 1.0, voice, -1)
-    throws.launch(mut g, me, .None, .Bottle((brew - effects.BREW).to_u64()), items.Stack { item, count: 1, damage: brew }, body.Place { x: eyes.x, y: eyes.y - 0.1, z: eyes.z }, way, if flat < 2.0 { 0.45 } else { 0.75 }, 8.0)
+    throws.launch(mut g, me, .None, .Bottle((brew - effects.BREW).to_u64()), items.Stack { item, count: 1, damage: brew, magic: 0 }, body.Place { x: eyes.x, y: eyes.y - 0.1, z: eyes.z }, way, if flat < 2.0 { 0.45 } else { 0.75 }, 8.0)
     true
 }
 
@@ -1278,7 +1278,7 @@ pub fn tick(mut g: game.Game) {
                 if b.egg == 0 {
                     b.egg = 6_000 + g.dice.below(6_000)
                     b.cry(mut g, "egg")
-                    if g.items.id("minecraft:egg") is .Some(item) { things.scatter(mut g, b.at, items.Stack { item, count: 1, damage: 0 }) }
+                    if g.items.id("minecraft:egg") is .Some(item) { things.scatter(mut g, b.at, items.Stack { item, count: 1, damage: 0, magic: 0 }) }
                 }
             }
             b.think(mut g)
@@ -1500,12 +1500,12 @@ pub fn interact(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire
         hands.use_up(mut g, fd, slot, items.NOTHING)
     } else if (k.name == "cow" || k.name == "mooshroom" || k.name == "goat") && used == "minecraft:bucket" && b.grown >= 0 {
         b.cry(mut g, "milk")
-        if g.items.id("minecraft:milk_bucket") is .Some(item) { hands.use_up(mut g, fd, slot, items.Stack { item, count: 1, damage: 0 }) }
+        if g.items.id("minecraft:milk_bucket") is .Some(item) { hands.use_up(mut g, fd, slot, items.Stack { item, count: 1, damage: 0, magic: 0 }) }
     } else if k.name == SHEEP && used == "minecraft:shears" && b.grown >= 0 && !b.shorn {
         b.shorn = true
         b.cry(mut g, "shear")
         if g.items.id("minecraft:${COLORS[b.color.to_u64()]}_wool") is .Some(item) {
-            for _ in 0..1 + g.dice.below(3) { things.scatter(mut g, body.Place { x: b.at.x, y: b.at.y + 1.0, z: b.at.z }, items.Stack { item, count: 1, damage: 0 }) }
+            for _ in 0..1 + g.dice.below(3) { things.scatter(mut g, body.Place { x: b.at.x, y: b.at.y + 1.0, z: b.at.z }, items.Stack { item, count: 1, damage: 0, magic: 0 }) }
         }
         if hand == 0 { hands.wear(mut g, fd, s, 1) }
     }
@@ -1648,4 +1648,10 @@ priv fn store(mut by: Map<u64, Vec<nbt.Tag>>, at: body.Place, tag: nbt.Tag) {
     } else {
         by.insert(k, [tag.clone()])
     }
+}
+
+/// Sets a creature on fire.
+pub fn kindle(mut g: game.Game, id: u32, ticks: u32) {
+    let .Some(i) = number(g, id) else { return }
+    if g.beasts[i].fire < ticks { g.beasts[i].fire = ticks }
 }

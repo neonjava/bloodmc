@@ -1,9 +1,9 @@
 namespace recipes
 
-priv fn of(item: u16) -> items.Stack { items.Stack { item, count: 1, damage: 0 } }
+priv fn of(item: u16) -> items.Stack { items.Stack { item, count: 1, damage: 0, magic: 0 } }
 
 test "a pattern fits anywhere in the grid and mirrored" {
-    let made = items.Stack { item: 9, count: 2, damage: 0 }
+    let made = items.Stack { item: 9, count: 2, damage: 0, magic: 0 }
     let b = Book { shaped: [Shaped { wide: 2, high: 1, parts: [[1u16], [2u16]], result: made }], loose: [], smelting: [], smoking: [], blasting: [], brews: [] }
     let no = items.NOTHING
     let plain: Vec<items.Stack> = [no, no, no, no, of(1), of(2), no, no, no]

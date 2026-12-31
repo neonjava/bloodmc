@@ -15,6 +15,9 @@ priv enum When {
     Slain
     Always
     Chance { part: f32 }
+    /// Its part by the level of fortune, or that of looting.
+    Lucky { parts: Vec<f32>, loots: bool }
+    Silk
     Tool { items: Vec<u16> }
     Block { state: Vec<(str, str)> }
     Any { of: Vec<When> }
@@ -31,6 +34,12 @@ priv enum Many {
 /// Changes how many there are.
 priv enum Change {
     Set { many: Many, add: bool }
+    /// More by fortune: as from ores, evenly up to some for each level, or by more tries.
+    Ore
+    Evenly { each: u32 }
+    Tried { extra: u32, part: f32 }
+    /// More by looting.
+    Looted { many: Many, limit: u32 }
     Limit { low: i32, high: i32 }
     /// Becomes what a furnace makes of it.
     Smelt { when: Vec<When>, to: Option<u16> }
@@ -123,20 +132,29 @@ priv fn when(v: std.json.Value, r: registry.Registries) -> When {
         return match name {
             "minecraft:tool/can_shear" => .Tool(items_of(.Str("minecraft:shears"), r)),
             "minecraft:killed_by_player" => .Slain,
-            // There are no enchantments yet.
+            "minecraft:tool/can_silk_touch" => .Silk,
             _ => .Never,
         }
     }
     match part(v, "type").as_str() ?? "" {
         "minecraft:killed_by_player" => .Slain,
-        "minecraft:random_chance_with_enchanted_bonus" => .Chance((part(v, "unenchanted_chance").as_f64() ?? 0.0).to_f32()),
+        "minecraft:random_chance_with_enchanted_bonus" => {
+            let parts: Vec<f32> = [(part(v, "unenchanted_chance").as_f64() ?? 0.0).to_f32()]
+            let more = part(v, "enchanted_chance")
+            for n in 0..3u32 { parts.push(((part(more, "base").as_f64() ?? 0.0) + (part(more, "per_level_above_first").as_f64() ?? 0.0) * n.to_f64()).to_f32()) }
+            .Lucky { parts: move parts, loots: true }
+        },
         "minecraft:entity_properties" => {
             let what = part(v, "predicate")
             if !part(what, "minecraft:vehicle").is_null() || part(v, "entity").as_str() == .Some("direct_attacker") { .Never } else if !part(what, "minecraft:flags").is_null() { .Burns } else { .Always }
         },
         "minecraft:survives_explosion" => .Always,
         "minecraft:random_chance" => .Chance((part(v, "chance").as_f64() ?? 0.0).to_f32()),
-        "minecraft:table_bonus" => .Chance(((part(v, "chances").at(0) catch { _ => .Null }).as_f64() ?? 0.0).to_f32()),
+        "minecraft:table_bonus" => {
+            let parts: Vec<f32> = []
+            for one in list_of(part(v, "chances")) { parts.push((one.as_f64() ?? 0.0).to_f32()) }
+            .Lucky { parts: move parts, loots: false }
+        },
         "minecraft:match_tool" => .Tool(items_of(part(part(v, "predicate"), "items"), r)),
         "minecraft:match_block" => {
             let state = part(v, "state")
@@ -162,10 +180,15 @@ priv fn changes(v: std.json.Value, name: str, r: registry.Registries) -> Vec<Cha
             "minecraft:set_count" => out.push(.Set { many: many(part(one, "count")), add: part(one, "add").as_bool() ?? false }),
             "minecraft:furnace_smelt" => out.push(.Smelt { when: conditions(part(one, "condition"), r), to: cooked(name, r) }),
             "minecraft:apply_bonus" => {
-                if part(one, "formula").as_str() == .Some("minecraft:binomial_with_bonus_count") {
-                    let p = part(one, "parameters")
-                    out.push(.Set { many: .Tries { n: (part(p, "extra").as_f64() ?? 0.0).to_u32(), part: (part(p, "probability").as_f64() ?? 0.0).to_f32() }, add: true })
+                let p = part(one, "parameters")
+                match part(one, "formula").as_str() ?? "" {
+                    "minecraft:ore_drops" => out.push(.Ore),
+                    "minecraft:uniform_bonus_count" => out.push(.Evenly { each: (part(p, "bonusMultiplier").as_f64() ?? 1.0).to_u32() }),
+                    _ => out.push(.Tried { extra: (part(p, "extra").as_f64() ?? 0.0).to_u32(), part: (part(p, "probability").as_f64() ?? 0.0).to_f32() }),
                 }
+            },
+            "minecraft:enchanted_count_increase" => {
+                if part(one, "enchantment").as_str() == .Some("minecraft:looting") { out.push(.Looted { many: many(part(one, "count")), limit: (part(one, "limit").as_f64() ?? 0.0).to_u32() }) }
             },
             "minecraft:limit_count" => {
                 let limit = part(one, "limit")
@@ -254,9 +277,11 @@ pub fn Loot.chest(l: Loot, name: str, mut r: rng.Rng) -> Vec<(u16, u32)> {
 }
 
 /// What a creature drops. `facts` holds `burns` and `slain` if it does and was.
-pub fn Loot.beast(l: Loot, name: str, facts: str, mut r: rng.Rng) -> Vec<(u16, u32)> {
+pub fn Loot.beast(l: Loot, name: str, facts: str, looting: u32, mut r: rng.Rng) -> Vec<(u16, u32)> {
+    // A thing that only stands for the looting of the blow.
+    let with = if looting == 0 { items.NOTHING } else { items.Stack { item: 0, count: 1, damage: 0, magic: magic.with(0, magic.number("looting") ?? 0, looting) } }
     match l.of_beast.get_view_str(name) {
-        .Some(t) => t.draw(facts, items.NOTHING, mut r),
+        .Some(t) => t.draw(facts, with, mut r),
         .None => [],
     }
 }
@@ -295,6 +320,27 @@ priv fn give(e: Entry, name: str, tool: items.Stack, mut r: rng.Rng, mut out: Ve
         match c {
             .Smelt { when, to } => { if to is .Some(other) && holds(when, name, tool, mut r) { made = other } },
             .Set { many, add } => { count = if add { count + roll(many, mut r) } else { roll(many, mut r) } },
+            .Ore => {
+                let n = magic.level(tool, "fortune")
+                if n > 0 {
+                    let more = r.below(n + 2)
+                    if more > 1 { count = count * more.to_i32() }
+                }
+            },
+            .Evenly { each } => { count += r.below(each * magic.level(tool, "fortune") + 1).to_i32() },
+            .Tried { extra, part } => { for _ in 0..extra + magic.level(tool, "fortune") { if r.part() < part { count += 1 } } },
+            .Looted { many, limit } => {
+                let n = magic.level(tool, "looting").to_f32()
+                if n > 0.0 {
+                    let each = match many {
+                        .Fixed(k) => k,
+                        .Even { low, high } => low + (high - low) * r.part(),
+                        .Tries { n: k, part } => k.to_f32() * part,
+                    }
+                    count += (n * each + 0.5).floor().to_i32()
+                    if limit > 0 && count > limit.to_i32() { count = limit.to_i32() }
+                }
+            },
             .Limit { low, high } => { count = if count < low { low } else if count > high { high } else { count } },
         }
     }
@@ -316,6 +362,12 @@ priv fn passes(w: When, name: str, tool: items.Stack, mut r: rng.Rng) -> bool {
         .Burns => name.contains("burns"),
         .Slain => name.contains("slain"),
         .Chance(part) => r.part() < part,
+        .Silk => magic.level(tool, "silk_touch") > 0,
+        .Lucky { parts, loots } => {
+            let n = magic.level(tool, if loots { "looting" } else { "fortune" }).to_u64()
+            if parts.is_empty() { return false }
+            r.part() < parts[if n < parts.len() { n } else { parts.len() - 1 }]
+        },
         .Tool(list) => !tool.is_empty() && list.contains(tool.item),
         .Block(state) => {
             for pair in state {

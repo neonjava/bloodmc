@@ -75,7 +75,7 @@ pub fn chosen(kinds: items.Items, name: str, bow: bool, time: i64, level: u8, mu
 
 priv fn one(kinds: items.Items, name: str) -> items.Stack {
     let .Some(item) = kinds.id("minecraft:$name") else { return items.NOTHING }
-    items.Stack { item, count: 1, damage: 0 }
+    items.Stack { item, count: 1, damage: 0, magic: 0 }
 }
 
 pub fn is_empty(has: [items.Stack]) -> bool {
@@ -127,7 +127,7 @@ pub fn left(kinds: items.Items, has: [items.Stack], mut r: rng.Rng) -> Vec<items
         let most = kinds.kind(s).max_damage.to_u32()
         let worn = if most == 0 { 0u32 } else { most - r.below(r.below(most) + 1) }
         if most > 0 && worn >= most { worn = most - 1 }
-        out.push(items.Stack { item: s.item, count: s.count, damage: worn.to_u16() })
+        out.push(items.Stack { item: s.item, count: s.count, damage: worn.to_u16(), magic: s.magic })
     }
     out
 }

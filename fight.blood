@@ -75,6 +75,8 @@ pub fn attack(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.M
     let critical = strong && falls && !p.sprints
     let rams = strong && p.sprints
     let harm = hurts.to_f32() * (0.2 + charge * charge * 0.8) * (if critical { 1.5f32 } else { 1.0f32 })
+    // What enchantments add grows with the charge.
+    let extra = 0.0f32
     let me = Striker { entity: p.entity, name: p.name.clone(), at: body.Place { x: p.x, y: p.y, z: p.z } }
     let sword = !held.is_empty() && g.items.kind(held).name.ends_with("_sword")
     let there = body.Place { x: 0.0, y: 0.0, z: 0.0 }
@@ -85,8 +87,13 @@ pub fn attack(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.M
         if away(eye, b.at, b.half(g), b.tall(g)) > reach { return }
         let now = g.tick
         if g.players.index_of_opt(fd) is .Some(k) { g.players.with_value_mut(k) { mut q => q.struck_at = now } }
-        landed = beasts.hurt(mut g, i, harm, "player_attack", .Some(me.clone()))
-        if landed && rams { beasts.push(mut g, struck, ahead(p, me.at), RAM) }
+        extra = magic.sharper(held, g.herd.kinds[b.kind].name).to_f32() * charge
+        g.looting = magic.level(held, "looting")
+        landed = beasts.hurt(mut g, i, harm + extra, "player_attack", .Some(me.clone()))
+        g.looting = 0
+        let far = magic.level(held, "knockback").to_f64() + (if rams { 1.0 } else { 0.0 })
+        if landed && far > 0.0 { beasts.push(mut g, struck, ahead(p, me.at), RAM * far) }
+        if landed && magic.level(held, "fire_aspect") > 0 { beasts.kindle(mut g, struck, magic.level(held, "fire_aspect") * 80) }
     } else if boats.strike(mut g, struck, harm, p.mode == join.CREATIVE, eye) {
         return
     } else {
@@ -98,7 +105,7 @@ pub fn attack(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.M
         if away(eye, there, 0.3, 1.8) > reach { return }
         let now = g.tick
         if g.players.index_of_opt(fd) is .Some(k) { g.players.with_value_mut(k) { mut q => q.struck_at = now } }
-        landed = health.hurts(o.mode) && health.struck(mut g, other, harm, "player_attack", "death.attack.player", .Some(me.clone()))
+        landed = health.hurts(o.mode) && health.struck(mut g, other, harm + magic.sharper(held, "player").to_f32() * charge, "player_attack", "death.attack.player", .Some(me.clone()))
     }
     let sound = if !landed { "nodamage" } else if rams { "knockback" } else if critical { "crit" } else if strong && sword && p.ground { "sweep" } else if strong { "strong" } else { "weak" }
     g.noise("minecraft:entity.player.attack.$sound", me.at, game.PLAYERS, 1.0, 1.0, -1)
@@ -202,8 +209,8 @@ pub fn put_on(mut g: game.Game, fd: i32, slot: u64) -> bool {
     // Several, such as heads, leave the rest in the hand.
     if s.count > 1 && !old.is_empty() { return false }
     g.players.with_value_mut(i) { mut q =>
-        q.slots[worn] = items.Stack { item: s.item, count: 1, damage: s.damage }
-        q.slots[slot] = if s.count > 1 { items.Stack { item: s.item, count: s.count - 1, damage: s.damage } } else { old }
+        q.slots[worn] = items.Stack { item: s.item, count: 1, damage: s.damage, magic: s.magic }
+        q.slots[slot] = if s.count > 1 { items.Stack { item: s.item, count: s.count - 1, damage: s.damage, magic: s.magic } } else { old }
     }
     g.show_slot(fd, worn)
     g.show_slot(fd, slot)

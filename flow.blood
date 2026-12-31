@@ -237,7 +237,7 @@ priv fn put(mut g: game.Game, at: wire.Block, f: Fluid) {
         if f.lava {
             event(mut g, at, FIZZ)
         } else {
-            for one in g.loot.block(g.table.block_name(state), g.table.name(state), items.NOTHING, mut g.dice) { things.pop(mut g, at, items.Stack { item: one.0, count: one.1.to_u8(), damage: 0 }) }
+            for one in g.loot.block(g.table.block_name(state), g.table.name(state), items.NOTHING, mut g.dice) { things.pop(mut g, at, items.Stack { item: one.0, count: one.1.to_u8(), damage: 0, magic: 0 }) }
         }
     }
     g.change(at, f.state(g.table))
@@ -369,7 +369,7 @@ pub fn bottle(mut g: game.Game, fd: i32, slot: u64) -> bool {
     if !g.table.has(g.world.block(found.0) ?? return true, blocks.HAS_WATER) { return true }
     let .Some(item) = g.items.id("minecraft:potion") else { return true }
     // The first of all potions is plain water.
-    hands.use_up(mut g, fd, slot, items.Stack { item, count: 1, damage: effects.BREW })
+    hands.use_up(mut g, fd, slot, items.Stack { item, count: 1, damage: effects.BREW, magic: 0 })
     g.noise("minecraft:item.bottle.fill", body.Place { x: p.x, y: p.y, z: p.z }, 6, 1.0, 1.0, -1)
     true
 }
@@ -398,7 +398,7 @@ pub fn bucket(mut g: game.Game, fd: i32, slot: u64) -> bool {
         if p.mode == join.CREATIVE {
             for s in p.slots { if s.item == item && !s.is_empty() { return true } }
         }
-        hands.use_up(mut g, fd, slot, items.Stack { item, count: 1, damage: 0 })
+        hands.use_up(mut g, fd, slot, items.Stack { item, count: 1, damage: 0, magic: 0 })
         return true
     }
     let to = spot
@@ -413,7 +413,7 @@ pub fn bucket(mut g: game.Game, fd: i32, slot: u64) -> bool {
         return true
     }
     g.noise("minecraft:item.bucket.empty${if lava { "_lava" } else { "" }}", middle, 4, 1.0, 1.0, fd)
-    if p.mode != join.CREATIVE { hands.use_up(mut g, fd, slot, items.Stack { item: g.items.id("minecraft:bucket") ?? 0, count: 1, damage: 0 }) }
+    if p.mode != join.CREATIVE { hands.use_up(mut g, fd, slot, items.Stack { item: g.items.id("minecraft:bucket") ?? 0, count: 1, damage: 0, magic: 0 }) }
     true
 }
 

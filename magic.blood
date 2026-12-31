@@ -1,0 +1,132 @@
+/// Enchantments: which ones an item has, and how much they do.
+///
+/// Why: better tools, weapons and armor are what players work towards.
+/// Done: up to seven on one item; sharpness, smite, bane of arthropods, knockback, fire aspect,
+/// looting, all protections, feather falling, thorns, efficiency, silk touch, fortune,
+/// unbreaking, power, punch, flame, infinity.
+/// TODO: mending, sweeping edge, respiration, aqua affinity, frost walker, soul speed,
+/// depth strider, crossbows, tridents, maces, fishing, both curses, anvils.
+/// Sources: minecraft.wiki `Enchanting` and the page of each enchantment.
+namespace magic
+
+/// In the order of the official registry, by which clients know them.
+pub const NAMES: [str; 43] = [
+    "aqua_affinity", "bane_of_arthropods", "binding_curse", "blast_protection", "breach",
+    "channeling", "density", "depth_strider", "efficiency", "feather_falling", "fire_aspect",
+    "fire_protection", "flame", "fortune", "frost_walker", "impaling", "infinity", "knockback",
+    "looting", "loyalty", "luck_of_the_sea", "lunge", "lure", "mending", "multishot", "piercing",
+    "power", "projectile_protection", "protection", "punch", "quick_charge", "respiration",
+    "riptide", "sharpness", "silk_touch", "smite", "soul_speed", "sweeping_edge", "swift_sneak",
+    "thorns", "unbreaking", "vanishing_curse", "wind_burst",
+]
+
+/// Each takes nine bits: its number plus one, and its level.
+const BITS: u64 = 9
+pub const MOST: u64 = 7
+const HIGHEST: u32 = 7
+
+pub fn number(name: str) -> Option<u32> {
+    let short = name.strip_prefix("minecraft:") ?? name
+    for i in 0..NAMES.len { if NAMES[i] == short { return .Some(i.to_u32()) } }
+    .None
+}
+
+/// All that an item has: number and level.
+pub fn all(magic: u64) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    let left = magic
+    while left > 0 {
+        out.push((((left & 511) >> 3).to_u32() - 1, (left & 7).to_u32()))
+        left = left >> BITS
+    }
+    out
+}
+
+pub fn level(s: items.Stack, name: str) -> u32 {
+    if s.count == 0 || s.magic == 0 { return 0 }
+    for one in all(s.magic) { if NAMES[one.0.to_u64()] == name { return one.1 } }
+    0
+}
+
+/// With one more, or another level of one. They stay in order, so that equal items are equal.
+pub fn with(magic: u64, kind: u32, level: u32) -> u64 {
+    if kind.to_u64() >= NAMES.len || level == 0 { return magic }
+    let list: Vec<(u32, u32)> = []
+    let put = false
+    for one in all(magic) {
+        if !put && one.0 >= kind {
+            list.push((kind, level))
+            put = true
+        }
+        if one.0 != kind { list.push(one) }
+    }
+    if !put { list.push((kind, level)) }
+    if list.len() > MOST { return magic }
+    let out = 0u64
+    let i = list.len()
+    while i > 0 {
+        i -= 1
+        let high = if list[i].1 > HIGHEST { HIGHEST } else { list[i].1 }
+        out = out << BITS | (list[i].0 + 1).to_u64() << 3 | high.to_u64()
+    }
+    out
+}
+
+/// How much more a weapon hurts something.
+pub fn sharper(s: items.Stack, foe: str) -> f64 {
+    let sharp = level(s, "sharpness")
+    let more = if sharp > 0 { 0.5 + 0.5 * sharp.to_f64() } else { 0.0 }
+    match foe {
+        "zombie" | "husk" | "drowned" | "skeleton" | "stray" | "bogged" | "parched" | "wither_skeleton" | "phantom" | "zombie_horse" | "skeleton_horse" | "zombified_piglin" | "zombie_villager" | "zoglin" | "wither" | "camel_husk" | "zombie_nautilus" => more += 2.5 * level(s, "smite").to_f64(),
+        "spider" | "cave_spider" | "silverfish" | "endermite" | "bee" => more += 2.5 * level(s, "bane_of_arthropods").to_f64(),
+        _ => (),
+    }
+    more
+}
+
+/// What is left of some damage behind enchanted armor.
+pub fn shielded(worn: [items.Stack], harm: f32, kind: str) -> f32 {
+    if kind == "out_of_world" || kind == "generic_kill" || kind == "starve" { return harm }
+    let points = 0u32
+    for s in worn {
+        points += level(s, "protection")
+        match kind {
+            "in_fire" | "on_fire" | "lava" | "hot_floor" | "campfire" | "fireball" => points += 2 * level(s, "fire_protection"),
+            "explosion" | "player_explosion" => points += 2 * level(s, "blast_protection"),
+            "arrow" | "mob_projectile" | "thrown" => points += 2 * level(s, "projectile_protection"),
+            "fall" | "stalagmite" | "ender_pearl" => points += 3 * level(s, "feather_falling"),
+            _ => (),
+        }
+    }
+    if points > 20 { points = 20 }
+    harm * (1.0 - points.to_f32() / 25.0)
+}
+
+/// The wear that is left with unbreaking.
+pub fn worn_by(s: items.Stack, by: u16, armor: bool, mut r: rng.Rng) -> u16 {
+    let level = level(s, "unbreaking")
+    if level == 0 { return by }
+    let out = 0u16
+    for _ in 0..by {
+        if armor && r.part() < 0.6 || r.below(level + 1) == 0 { out += 1 }
+    }
+    out
+}
+
+/// How much faster the right tool digs.
+pub fn digs(s: items.Stack) -> f64 {
+    let n = level(s, "efficiency").to_f64()
+    if n > 0.0 { n * n + 1.0 } else { 0.0 }
+}
+
+/// `sharpness:5,unbreaking:3` as it stands in a command. Nothing if a name is not known.
+pub fn read(text: str) -> Option<u64> {
+    let out = 0u64
+    for part in text.replace("minecraft:", "").replace("\"", "").replace(" ", "").split(",") {
+        let both = part.split(":")
+        if both.len() != 2 { return .None }
+        let .Some(kind) = number(both[0]) else { return .None }
+        out = with(out, kind, std.num.parse_u32(both[1]) ?? 1)
+    }
+    .Some(out)
+}

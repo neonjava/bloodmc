@@ -311,7 +311,7 @@ pub fn struck(mut g: game.Game, fd: i32, full: f32, kind: str, words: str, by: O
     if by is .Some(who) { if kind == "explosion" || beasts.number(g, who.entity) is .Some(_) { harm = hard.scaled(g.hard, full) } }
     if by is .Some(who) { if shield.stops(mut g, fd, harm, kind, who) { return false } }
     let .Some(i) = g.players.index_of_opt(fd) else { return false }
-    let p = g.players.values_view()[i]
+    let p = g.players.values_view()[i].clone()
     if !p.alive() || harm <= 0.0 || effects.cools(p, kind) { return false }
     let shields = effects.level(p, "resistance").to_f32()
     let fresh = p.health.safe == 0
@@ -335,6 +335,7 @@ pub fn struck(mut g: game.Game, fd: i32, full: f32, kind: str, words: str, by: O
             wear(mut g, fd, counts)
         }
     }
+    dealt = magic.shielded(p.slots[5..9], dealt, kind)
     if kind != "out_of_world" && kind != "generic_kill" { dealt = dealt * (if shields >= 5.0 { 0.0f32 } else { 1.0 - 0.2 * shields }) }
     let dead = false
     g.players.with_value_mut(i) { mut q =>
@@ -386,6 +387,14 @@ pub fn struck(mut g: game.Game, fd: i32, full: f32, kind: str, words: str, by: O
         wire.put_f32(mut shake, (std.f64.atan2(who.at.z - at.z, who.at.x - at.x) * 180.0 / std.f64.PI).to_f32() - yaw)
         g.send(fd, ids.PLAY_OUT_HURT_ANIMATION, shake)
     }
+    if fresh && by is .Some(who) && kind != "thorns" {
+        for slot in 5..9u64 {
+            let sharp = magic.level(p.slots[slot], "thorns")
+            if sharp == 0 || g.dice.below(100) >= sharp * 15 { continue }
+            let back = (1 + g.dice.below(5)).to_f32()
+            if beasts.number(g, who.entity) is .Some(k) { let _ = beasts.hurt(mut g, k, back, "thorns", .None) }
+        }
+    }
     if dead { die(mut g, fd, words, by) }
     tell(mut g, fd)
     true
@@ -399,7 +408,7 @@ priv fn wear(mut g: game.Game, fd: i32, harm: f32) {
         let s = p.slots[slot]
         let most = g.items.kinds[s.item.to_u64()].max_damage
         if s.is_empty() || most == 0 || p.mode == join.CREATIVE { continue }
-        s.damage += by
+        s.damage += magic.worn_by(s, by, true, mut g.dice)
         if s.damage >= most { s = items.NOTHING }
         if g.players.index_of_opt(fd) is .Some(i) { g.players.with_value_mut(i) { mut q => q.slots[slot] = s } }
         g.show_slot(fd, slot)
@@ -635,8 +644,8 @@ priv fn chew(mut g: game.Game, fd: i32) {
         g.noise("minecraft:entity.player.burp", at, game.PLAYERS, 0.5, pitch, -1)
     }
     if p.mode != join.CREATIVE {
-        let empty = if g.items.id(rest) is .Some(item) { items.Stack { item, count: 1, damage: 0 } } else { items.NOTHING }
-        let now = if s.count == 1 { empty } else { items.Stack { item: s.item, count: s.count - 1, damage: s.damage } }
+        let empty = if g.items.id(rest) is .Some(item) { items.Stack { item, count: 1, damage: 0, magic: 0 } } else { items.NOTHING }
+        let now = if s.count == 1 { empty } else { items.Stack { item: s.item, count: s.count - 1, damage: s.damage, magic: s.magic } }
         g.players.with_value_mut(i) { mut q => q.slots[m.slot] = now }
         g.show_slot(fd, m.slot)
         if s.count > 1 && !empty.is_empty() && g.give(fd, empty) > 0 { things.throw(mut g, fd, empty) }
