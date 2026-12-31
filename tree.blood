@@ -1,0 +1,901 @@
+/// Trees: trunks, crowns and what hangs on them.
+///
+/// Why: each kind of tree has a trunk and a crown shape, both named in the data files, and the
+/// order of the random draws decides where every leaf is.
+/// Done: straight, fancy, forking, giant, jungle, dark oak and cherry trunks; the crowns that go
+/// with them; fallen trees; bee nests, vines, cocoa, leaf litter and podzol.
+/// TODO: mangroves with their roots, bending azaleas, poplars, pale moss, creaking hearts,
+/// shelf mushrooms and what hangs from leaves.
+/// Sources: minecraft.wiki `Tree`; the official data files; RustMC, which was compared with the
+/// official server.
+namespace tree
+
+enum Trunk {
+    Straight
+    Fancy
+    Forking
+    Giant
+    Jungle
+    DarkOak
+    Cherry { branches: growth.Number, length: growth.Number, low: i32, high: i32, end: growth.Number }
+}
+
+enum Crown {
+    Blob
+    Fancy
+    Bush
+    Spruce
+    Pine
+    MegaPine
+    Acacia
+    DarkOak
+    Jungle
+    Spread { tries: i32 }
+    Cherry { bottom: f32, corner: f32, hang: f32, longer: f32 }
+}
+
+enum Extra {
+    Nest { chance: f32, state: u16 }
+    LeafVines { chance: f32, vine: u16 }
+    TrunkVines { vine: u16 }
+    Cocoa { chance: f32, state: u16 }
+    Litter { tries: i32, radius: i32, height: i32, states: Vec<(u16, u32)> }
+    Podzol { state: u16 }
+    /// On top of a fallen log.
+    OnLogs { chance: f32, states: Vec<(u16, u32)> }
+    Nothing
+}
+
+/// How much room a tree needs: `lower` around the first `limit` rows, then `upper`.
+priv struct Room {
+    limit: i32
+    lower: i32
+    upper: i32
+    /// Lets a tree be cut short, but not below this.
+    least: Option<i32>
+}
+
+pub struct Tree {
+    log: Vec<(u16, u32)>
+    leaf: Vec<(u16, u32)>
+    vines_block: bool
+    trunk: Trunk
+    base: i32
+    more_a: u32
+    more_b: u32
+    crown: Crown
+    radius: growth.Number
+    offset: growth.Number
+    high: growth.Number
+    room: Room
+    extras: Vec<Extra>
+    vine: u16
+    dirt: u16
+}
+
+/// A trunk that lies, with its stump.
+pub struct Fallen {
+    log: Vec<(u16, u32)>
+    length: growth.Number
+    extras: Vec<Extra>
+}
+
+/// Where a crown goes. `wide` on trunks of two by two.
+@derive(Copy)
+priv struct Bough {
+    at: wire.Block
+    radius: i32
+    wide: bool
+}
+
+/// A tree that is growing.
+priv struct Made {
+    logs: Vec<wire.Block>
+    leaves: Vec<(wire.Block, u16)>
+}
+
+/// The sides in the order in which they are drawn: north, east, south, west.
+const SIDE_X: [i32; 4] = [0, 1, 0, -1]
+const SIDE_Z: [i32; 4] = [-1, 0, 1, 0]
+const SIDE_NAMES: [str; 4] = ["north", "east", "south", "west"]
+const QUAD_X: [i32; 4] = [0, 1, 1, 0]
+const QUAD_Z: [i32; 4] = [0, 0, 1, 1]
+
+const PI: f32 = 3.141_592_7
+
+/// Leaves this far from every log die.
+const DECAY: i32 = 7
+
+priv fn over(at: wire.Block, x: i32, y: i32, z: i32) -> wire.Block { wire.Block { x: at.x + x, y: at.y + y, z: at.z + z } }
+
+priv fn far(a: wire.Block, b: wire.Block) -> i32 { (a.x - b.x).abs() + (a.y - b.y).abs() + (a.z - b.z).abs() }
+
+priv fn chance(v: std.json.Value, key: str) -> f32 { (growth.view_or(v, key).as_f64() ?? 0.0).to_f32() }
+
+priv fn extras(v: std.json.Value, key: str, t: blocks.Table) -> Vec<Extra> {
+    let out: Vec<Extra> = []
+    let list = growth.view_or(v, key)
+    for i in 0..list.len() {
+        let one = list.at(i) catch { _ => .Null }
+        out.push(match growth.view_or(one, "type").as_str() ?? "" {
+            "minecraft:beehive" => .Nest { chance: chance(one, "probability"), state: t.with(t.id("minecraft:bee_nest") ?? 0, "facing", "south") },
+            "minecraft:leave_vine" => .LeafVines { chance: chance(one, "probability"), vine: t.id("minecraft:vine") ?? 0 },
+            "minecraft:trunk_vine" => .TrunkVines { vine: t.id("minecraft:vine") ?? 0 },
+            "minecraft:cocoa" => .Cocoa { chance: chance(one, "probability"), state: t.id("minecraft:cocoa") ?? 0 },
+            "minecraft:alter_ground" => .Podzol { state: t.id("minecraft:podzol") ?? 0 },
+            "minecraft:attached_to_logs" => .OnLogs { chance: chance(one, "probability"), states: growth.states(growth.view_or(one, "block_provider"), t) },
+            "minecraft:place_on_ground" => .Litter {
+                tries: growth.whole(one, "tries", 128),
+                radius: growth.whole(one, "radius", 2),
+                height: growth.whole(one, "height", 1),
+                states: growth.states(growth.view_or(one, "block_state_provider"), t),
+            },
+            _ => .Nothing,
+        })
+    }
+    out
+}
+
+pub fn parse_fallen(v: std.json.Value, t: blocks.Table) -> Fallen {
+    Fallen { log: growth.states(growth.view_or(v, "trunk_provider"), t), length: growth.number(growth.view_or(v, "log_length")), extras: extras(v, "log_decorators", t) }
+}
+
+pub fn parse(v: std.json.Value, t: blocks.Table) -> Tree fails { registry.Problem } {
+    let trunk = density.part(v, "trunk_placer")?
+    let top = density.part(v, "foliage_placer")?
+    let size = density.part(v, "minimum_size")?
+    let crown: Crown = match density.text(top, "type")? {
+        "minecraft:fancy_foliage_placer" => .Fancy,
+        "minecraft:bush_foliage_placer" => .Bush,
+        "minecraft:spruce_foliage_placer" => .Spruce,
+        "minecraft:pine_foliage_placer" => .Pine,
+        "minecraft:mega_pine_foliage_placer" => .MegaPine,
+        "minecraft:acacia_foliage_placer" => .Acacia,
+        "minecraft:dark_oak_foliage_placer" => .DarkOak,
+        "minecraft:jungle_foliage_placer" => .Jungle,
+        "minecraft:random_spread_foliage_placer" => .Spread { tries: growth.whole(top, "leaf_placement_attempts", 0) },
+        "minecraft:cherry_foliage_placer" => .Cherry {
+            bottom: chance(top, "wide_bottom_layer_hole_chance"),
+            corner: chance(top, "corner_hole_chance"),
+            hang: chance(top, "hanging_leaves_chance"),
+            longer: chance(top, "hanging_leaves_extension_chance"),
+        },
+        _ => .Blob,
+    }
+    let key = match crown {
+        .Spruce => "trunk_height",
+        .MegaPine => "crown_height",
+        .Spread { .. } => "foliage_height",
+        _ => "height",
+    }
+    let start = growth.view_or(trunk, "branch_start_offset_from_top")
+    let kind: Trunk = match density.text(trunk, "type")? {
+        "minecraft:fancy_trunk_placer" => .Fancy,
+        "minecraft:forking_trunk_placer" => .Forking,
+        "minecraft:giant_trunk_placer" => .Giant,
+        "minecraft:mega_jungle_trunk_placer" => .Jungle,
+        "minecraft:dark_oak_trunk_placer" => .DarkOak,
+        "minecraft:cherry_trunk_placer" => .Cherry {
+            branches: growth.number(growth.view_or(trunk, "branch_count")),
+            length: growth.number(growth.view_or(trunk, "branch_horizontal_length")),
+            low: growth.whole(start, "min_inclusive", -4),
+            high: growth.whole(start, "max_inclusive", -3),
+            end: growth.number(growth.view_or(trunk, "branch_end_offset_from_top")),
+        },
+        _ => .Straight,
+    }
+    let clipped = growth.view_or(size, "min_clipped_height")
+    Tree {
+        log: growth.states(density.part(v, "trunk_provider")?, t),
+        leaf: growth.states(density.part(v, "foliage_provider")?, t),
+        vines_block: !(growth.view_or(v, "ignore_vines").as_bool() ?? false),
+        trunk: move kind,
+        base: growth.whole(trunk, "base_height", 4),
+        more_a: growth.whole(trunk, "height_rand_a", 0).to_u32(),
+        more_b: growth.whole(trunk, "height_rand_b", 0).to_u32(),
+        crown: move crown,
+        radius: growth.number(growth.view_or(top, "radius")),
+        offset: growth.number(growth.view_or(top, "offset")),
+        high: growth.number(growth.view_or(top, key)),
+        room: Room {
+            limit: growth.whole(size, "limit", 1),
+            lower: growth.whole(size, "lower_size", 0),
+            upper: growth.whole(size, "upper_size", 1),
+            least: if clipped.is_null() { .None } else { .Some(growth.whole(size, "min_clipped_height", 0)) },
+        },
+        extras: extras(v, "decorators", t),
+        vine: t.block(t.need("minecraft:vine")?),
+        dirt: t.need("minecraft:dirt")?,
+    }
+}
+
+/// Whether a trunk can go through a block.
+priv fn passes(s: growth.Site, t: blocks.Table, at: wire.Block) -> bool {
+    let there = s.look(at)
+    t.has(there, blocks.IS_AIR) || t.is(there, "replaceable_by_trees") || t.is(there, "logs")
+}
+
+priv fn takes(s: growth.Site, t: blocks.Table, at: wire.Block) -> bool {
+    let there = s.look(at)
+    t.has(there, blocks.IS_AIR) || t.is(there, "replaceable_by_trees")
+}
+
+priv fn Tree.put_log(k: Tree, mut s: growth.Site, mut m: Made, t: blocks.Table, at: wire.Block, axis: str, mut r: rng.Rng) -> bool {
+    if !takes(s, t, at) || !chunk.in_height(at.y) { return false }
+    s.put(at, t.with(growth.pick(k.log, mut r), "axis", axis))
+    m.logs.push(at)
+    true
+}
+
+priv fn Tree.put_leaf(k: Tree, s: growth.Site, mut m: Made, t: blocks.Table, at: wire.Block, mut r: rng.Rng) -> bool {
+    if !takes(s, t, at) || !chunk.in_height(at.y) { return false }
+    let state = growth.pick(k.leaf, mut r)
+    if t.has(s.look(at), blocks.HAS_WATER) { state = t.with(state, "waterlogged", "true") }
+    m.leaves.push((at, state))
+    true
+}
+
+/// Dirt below a trunk.
+priv fn Tree.soil(k: Tree, mut s: growth.Site, mut m: Made, t: blocks.Table, trunk: wire.Block) {
+    let at = over(trunk, 0, -1, 0)
+    if t.is(s.look(at), "cannot_replace_below_tree_trunk") { return }
+    s.put(at, k.dirt)
+    m.logs.push(at)
+}
+
+/// Grows a tree at a place, if it has room there.
+pub fn Tree.grow(k: Tree, mut s: growth.Site, t: blocks.Table, at: wire.Block, mut r: rng.Rng) {
+    if k.log.is_empty() || k.leaf.is_empty() { return }
+    let height = k.base + r.below(k.more_a + 1).to_i32() + r.below(k.more_b + 1).to_i32()
+    let tall = match k.crown {
+        .Spruce => {
+            let bare = growth.draw(k.high, mut r)
+            if height - bare > 4 { height - bare } else { 4 }
+        },
+        .Acacia => 0,
+        .DarkOak => 4,
+        _ => growth.draw(k.high, mut r),
+    }
+    let radius = growth.draw(k.radius, mut r)
+    if k.crown is .Pine {
+        let trunk = height - tall + 1
+        radius += r.below(if trunk < 1 { 1 } else { trunk.to_u32() }).to_i32()
+    }
+    if at.y <= chunk.MIN_Y || at.y + height >= chunk.MAX_Y { return }
+    let free = k.space(s, t, height, at)
+    if free < height {
+        let .Some(least) = k.room.least else { return }
+        if free < least { return }
+    }
+    let m = Made { logs: [], leaves: [] }
+    let boughs = k.wood(mut s, mut m, t, free, at, mut r)
+    for bough in boughs { k.green(mut s, mut m, t, bough, tall, radius, mut r) }
+    if m.logs.is_empty() && m.leaves.is_empty() { return }
+    m.logs.sort_by_key { a => upwards(a) }
+    m.leaves.sort_by_key { a => upwards(a.0) }
+    let last = Option<wire.Block>.None
+    let once: Vec<(wire.Block, u16)> = []
+    for leaf in m.leaves {
+        if last == .Some(leaf.0) { continue }
+        last = .Some(leaf.0)
+        once.push(leaf)
+    }
+    m.leaves = once
+    for leaf in m.leaves {
+        let near = DECAY
+        for log in m.logs {
+            let d = far(log, leaf.0)
+            if d < near { near = d }
+        }
+        if near < 1 { near = 1 }
+        s.put(leaf.0, t.with(leaf.1, "distance", "$near"))
+    }
+    for extra in k.extras { hang(mut s, m, t, extra, mut r) }
+}
+
+/// Orders places from the lowest up. Equal places have equal numbers.
+priv fn upwards(at: wire.Block) -> i64 { (at.y.to_i64() * 0x1_0000_0000 + at.z.to_i64()) * 0x4000 + at.x.to_i64() % 0x2000 }
+
+/// The height up to which a tree has room.
+priv fn Tree.space(k: Tree, s: growth.Site, t: blocks.Table, height: i32, at: wire.Block) -> i32 {
+    for up in 0..height + 2 {
+        let size = if up < k.room.limit { k.room.lower } else { k.room.upper }
+        for dx in -size..size + 1 {
+            for dz in -size..size + 1 {
+                let here = over(at, dx, up, dz)
+                if !passes(s, t, here) || k.vines_block && t.block(s.look(here)) == k.vine { return up - 2 }
+            }
+        }
+    }
+    height
+}
+
+priv fn Tree.wood(k: Tree, mut s: growth.Site, mut m: Made, t: blocks.Table, height: i32, at: wire.Block, mut r: rng.Rng) -> Vec<Bough> {
+    match k.trunk {
+        .Straight => {
+            k.soil(mut s, mut m, t, at)
+            for up in 0..height { let _ = k.put_log(mut s, mut m, t, over(at, 0, up, 0), "y", mut r) }
+            [Bough { at: over(at, 0, height, 0), radius: 0, wide: false }]
+        },
+        .Fancy => k.fancy(mut s, mut m, t, height, at, mut r),
+        .Forking => k.forking(mut s, mut m, t, height, at, mut r),
+        .Giant => {
+            k.giant(mut s, mut m, t, height, at, mut r)
+            [Bough { at: over(at, 0, height, 0), radius: 0, wide: true }]
+        },
+        .Jungle => {
+            k.giant(mut s, mut m, t, height, at, mut r)
+            let out: Vec<Bough> = [Bough { at: over(at, 0, height, 0), radius: 0, wide: true }]
+            let up = height - 2 - r.below(4).to_i32()
+            while up > height / 2 {
+                let angle = r.part() * PI * 2.0
+                let x = 0i32
+                let z = 0i32
+                for step in 0i32..5 {
+                    x = (1.5f32 + angle.cos() * step.to_f32()).to_i32()
+                    z = (1.5f32 + angle.sin() * step.to_f32()).to_i32()
+                    let _ = k.put_log(mut s, mut m, t, over(at, x, up - 3 + step / 2, z), "y", mut r)
+                }
+                out.push(Bough { at: over(at, x, up, z), radius: -2, wide: false })
+                up -= 2 + r.below(4).to_i32()
+            }
+            out
+        },
+        .DarkOak => k.dark_oak(mut s, mut m, t, height, at, mut r),
+        .Cherry { branches, length, low, high, end } => {
+            k.soil(mut s, mut m, t, at)
+            let first = height - 1 + low + r.below((high - low + 1).to_u32()).to_i32()
+            let second = height - 1 + low + r.below((high - low).to_u32()).to_i32()
+            if first < 0 { first = 0 }
+            if second < 0 { second = 0 }
+            if second >= first { second += 1 }
+            let count = growth.draw(branches, mut r)
+            let trunk = if count >= 3 { height } else if count == 2 && second > first { second + 1 } else { first + 1 }
+            for up in 0..trunk { let _ = k.put_log(mut s, mut m, t, over(at, 0, up, 0), "y", mut r) }
+            let out: Vec<Bough> = []
+            if count >= 3 { out.push(Bough { at: over(at, 0, trunk, 0), radius: 0, wide: false }) }
+            let side = r.below(4).to_u64()
+            out.push(k.branch(mut s, mut m, t, at, height, side, first, first < trunk - 1, length, end, mut r))
+            if count >= 2 { out.push(k.branch(mut s, mut m, t, at, height, (side + 2) % 4, second, second < trunk - 1, length, end, mut r)) }
+            out
+        },
+    }
+}
+
+/// A branch of a cherry tree: sideways, then up to its end.
+priv fn Tree.branch(k: Tree, mut s: growth.Site, mut m: Made, t: blocks.Table, trunk: wire.Block, height: i32, side: u64, start: i32, goes_on: bool, length: growth.Number, end: growth.Number, mut r: rng.Rng) -> Bough {
+    let top = height - 1 + growth.draw(end, mut r)
+    let long = goes_on || top < start
+    let out = growth.draw(length, mut r) + (if long { 1 } else { 0 })
+    let x = SIDE_X[side]
+    let z = SIDE_Z[side]
+    let axis = if x != 0 { "x" } else { "z" }
+    let goal = over(trunk, x * out, top, z * out)
+    let at = over(trunk, 0, start, 0)
+    for _ in 0..(if long { 2i32 } else { 1i32 }) {
+        at = over(at, x, 0, z)
+        let _ = k.put_log(mut s, mut m, t, at, axis, mut r)
+    }
+    let rise = if goal.y > at.y { 1i32 } else { -1i32 }
+    loop {
+        let left = far(at, goal)
+        if left == 0 { return Bough { at: over(goal, 0, 1, 0), radius: 0, wide: false } }
+        if r.part() < (goal.y - at.y).abs().to_f32() / left.to_f32() {
+            at = over(at, 0, rise, 0)
+            let _ = k.put_log(mut s, mut m, t, at, "y", mut r)
+        } else {
+            at = over(at, x, 0, z)
+            let _ = k.put_log(mut s, mut m, t, at, axis, mut r)
+        }
+    }
+}
+
+/// A trunk of two by two; one corner is a block higher.
+priv fn Tree.giant(k: Tree, mut s: growth.Site, mut m: Made, t: blocks.Table, height: i32, at: wire.Block, mut r: rng.Rng) {
+    for q in 0..4u64 { k.soil(mut s, mut m, t, over(at, QUAD_X[q], 0, QUAD_Z[q])) }
+    for up in 0..height {
+        for q in 0..4u64 {
+            if q == 0 || up < height - 1 { let _ = k.put_log(mut s, mut m, t, over(at, QUAD_X[q], up, QUAD_Z[q]), "y", mut r) }
+        }
+    }
+}
+
+priv fn Tree.forking(k: Tree, mut s: growth.Site, mut m: Made, t: blocks.Table, height: i32, at: wire.Block, mut r: rng.Rng) -> Vec<Bough> {
+    k.soil(mut s, mut m, t, at)
+    let out: Vec<Bough> = []
+    let lean = r.below(4).to_u64()
+    let bend = height - r.below(4).to_i32() - 1
+    let steps = 3 - r.below(3).to_i32()
+    let here = at
+    let top = Option<i32>.None
+    for up in 0..height {
+        if up >= bend && steps > 0 {
+            here = over(here, SIDE_X[lean], 0, SIDE_Z[lean])
+            steps -= 1
+        }
+        if k.put_log(mut s, mut m, t, over(here, 0, up, 0), "y", mut r) { top = .Some(up + 1) }
+    }
+    if top is .Some(y) { out.push(Bough { at: over(here, 0, y, 0), radius: 1, wide: false }) }
+    let other = r.below(4).to_u64()
+    if other == lean { return out }
+    let up = bend - r.below(2).to_i32() - 1
+    steps = 1 + r.below(3).to_i32()
+    here = at
+    top = .None
+    while up < height && steps > 0 {
+        if up >= 1 {
+            here = over(here, SIDE_X[other], 0, SIDE_Z[other])
+            if k.put_log(mut s, mut m, t, over(here, 0, up, 0), "y", mut r) { top = .Some(up + 1) }
+        }
+        up += 1
+        steps -= 1
+    }
+    if top is .Some(y) { out.push(Bough { at: over(here, 0, y, 0), radius: 0, wide: false }) }
+    out
+}
+
+priv fn Tree.dark_oak(k: Tree, mut s: growth.Site, mut m: Made, t: blocks.Table, height: i32, at: wire.Block, mut r: rng.Rng) -> Vec<Bough> {
+    for q in 0..4u64 { k.soil(mut s, mut m, t, over(at, QUAD_X[q], 0, QUAD_Z[q])) }
+    let lean = r.below(4).to_u64()
+    let bend = height - r.below(4).to_i32()
+    let steps = 2 - r.below(3).to_i32()
+    let here = at
+    for up in 0..height {
+        if up >= bend && steps > 0 {
+            here = over(here, SIDE_X[lean], 0, SIDE_Z[lean])
+            steps -= 1
+        }
+        let corner = over(here, 0, up, 0)
+        let there = s.look(corner)
+        if !t.has(there, blocks.IS_AIR) && !t.is(there, "leaves") { continue }
+        for q in 0..4u64 { let _ = k.put_log(mut s, mut m, t, over(corner, QUAD_X[q], 0, QUAD_Z[q]), "y", mut r) }
+    }
+    let top = height - 1
+    let out: Vec<Bough> = [Bough { at: over(here, 0, top, 0), radius: 0, wide: true }]
+    for dx in -1i32..3 {
+        for dz in -1i32..3 {
+            let outside = dx < 0 || dx > 1 || dz < 0 || dz > 1
+            if !outside || r.below(3) > 0 { continue }
+            let length = r.below(3).to_i32() + 2
+            for down in 0..length { let _ = k.put_log(mut s, mut m, t, over(at, dx, top - down - 1, dz), "y", mut r) }
+            out.push(Bough { at: over(here, dx, top, dz), radius: 0, wide: false })
+        }
+    }
+    out
+}
+
+/// How far a fancy oak's boughs reach at a height, or none below its crown.
+priv fn reach(height: i32, up: i32) -> Option<f32> {
+    if up.to_f32() < height.to_f32() * 0.3 { return .None }
+    let half = height.to_f32() / 2.0
+    let off = half - up.to_f32()
+    if off == 0.0 { return .Some(half * 0.5) }
+    if off.abs() >= half { return .Some(0.0) }
+    .Some((half * half - off * off).sqrt() * 0.5)
+}
+
+/// The blocks between two places.
+priv fn line(from: wire.Block, to: wire.Block) -> Vec<wire.Block> {
+    let dx = to.x - from.x
+    let dy = to.y - from.y
+    let dz = to.z - from.z
+    let steps = dx.abs()
+    if dy.abs() > steps { steps = dy.abs() }
+    if dz.abs() > steps { steps = dz.abs() }
+    let whole = (if steps < 1 { 1 } else { steps }).to_f32()
+    let out: Vec<wire.Block> = []
+    for i in 0..steps + 1 {
+        let n = i.to_f32()
+        let x = (0.5f32 + n * (dx.to_f32() / whole)).floor().to_i32()
+        let y = (0.5f32 + n * (dy.to_f32() / whole)).floor().to_i32()
+        let z = (0.5f32 + n * (dz.to_f32() / whole)).floor().to_i32()
+        out.push(over(from, x, y, z))
+    }
+    out
+}
+
+priv fn open(s: growth.Site, t: blocks.Table, from: wire.Block, to: wire.Block) -> bool {
+    if from == to { return true }
+    for at in line(from, to) {
+        if !passes(s, t, at) { return false }
+    }
+    true
+}
+
+priv fn Tree.limb(k: Tree, mut s: growth.Site, mut m: Made, t: blocks.Table, from: wire.Block, to: wire.Block, mut r: rng.Rng) {
+    for at in line(from, to) {
+        let dx = (at.x - from.x).abs()
+        let dz = (at.z - from.z).abs()
+        let axis = if dx == 0 && dz == 0 { "y" } else if dx >= dz { "x" } else { "z" }
+        let _ = k.put_log(mut s, mut m, t, at, axis, mut r)
+    }
+}
+
+/// A big oak: a trunk with boughs that end in balls of leaves.
+priv fn Tree.fancy(k: Tree, mut s: growth.Site, mut m: Made, t: blocks.Table, tall: i32, at: wire.Block, mut r: rng.Rng) -> Vec<Bough> {
+    let height = tall + 2
+    let trunk = (height.to_f64() * 0.618).floor().to_i32()
+    k.soil(mut s, mut m, t, at)
+    let trunk_top = at.y + trunk
+    let highest = height - 5
+    let ends: Vec<(wire.Block, i32)> = [(over(at, 0, highest, 0), trunk_top)]
+    let up = highest
+    while up >= 0 {
+        if reach(height, up) is .Some(radius) {
+            let out = radius.to_f64() * (r.part().to_f64() + 0.328)
+            let angle = (r.part() * 2.0 * PI).to_f64()
+            let end = over(at, (out * angle.sin() + 0.5).floor().to_i32(), up - 1, (out * angle.cos() + 0.5).floor().to_i32())
+            if open(s, t, end, over(end, 0, 5, 0)) {
+                let dx = (at.x - end.x).to_f64()
+                let dz = (at.z - end.z).to_f64()
+                let start = (end.y.to_f64() - (dx * dx + dz * dz).sqrt() * 0.381).to_i32()
+                if start > trunk_top { start = trunk_top }
+                if open(s, t, wire.Block { x: at.x, y: start, z: at.z }, end) { ends.push((end, start)) }
+            }
+        }
+        up -= 1
+    }
+    k.limb(mut s, mut m, t, at, wire.Block { x: at.x, y: trunk_top, z: at.z }, mut r)
+    let out: Vec<Bough> = []
+    for one in ends {
+        if (one.1 - at.y).to_f64() < height.to_f64() * 0.2 { continue }
+        let start = wire.Block { x: at.x, y: one.1, z: at.z }
+        if start != one.0 { k.limb(mut s, mut m, t, start, one.0, mut r) }
+        out.push(Bough { at: one.0, radius: 0, wide: false })
+    }
+    out
+}
+
+/// Which leaves of a row are left out.
+priv enum Skip {
+    None
+    Corners
+    /// Corners stay empty by chance, or always.
+    SomeCorners { always: bool }
+    Ball
+    Round
+    Cross
+    /// The far corners of a wide row.
+    Tips
+    /// Where both parts together are above this.
+    Sum { most: i32 }
+    Cherry { row: i32, bottom: f32, corner: f32 }
+}
+
+/// Puts one row of leaves around a bough.
+priv fn Tree.row(k: Tree, s: growth.Site, mut m: Made, t: blocks.Table, bough: Bough, range: i32, up: i32, skip: Skip, mut r: rng.Rng) {
+    let wide = if bough.wide { 1i32 } else { 0i32 }
+    for dx in -range..range + wide + 1 {
+        for dz in -range..range + wide + 1 {
+            let x = if (dx - wide).abs() < dx.abs() { (dx - wide).abs() } else { dx.abs() }
+            let z = if (dz - wide).abs() < dz.abs() { (dz - wide).abs() } else { dz.abs() }
+            let corner = x == range && z == range
+            let out = match skip {
+                .None => false,
+                .Corners => corner && range > 0,
+                .SomeCorners { always } => corner && (r.below(2) == 0 || always),
+                .Ball => {
+                    let a = x.to_f32() + 0.5
+                    let b = z.to_f32() + 0.5
+                    a * a + b * b > (range * range).to_f32()
+                },
+                .Round => x + z >= 7 || x * x + z * z > range * range,
+                .Cross => (x > 1 || z > 1) && x != 0 && z != 0,
+                .Tips => (dx == -range || dx >= range) && (dz == -range || dz >= range),
+                .Sum { most } => x + z > most,
+                .Cherry { row, bottom, corner: hole } => {
+                    if row == -1 && (x == range || z == range) && r.part() < bottom {
+                        true
+                    } else if range > 2 {
+                        corner || x + z > range * 2 - 2 && r.part() < hole
+                    } else {
+                        corner && r.part() < hole
+                    }
+                },
+            }
+            if !out { let _ = k.put_leaf(s, mut m, t, over(bough.at, dx, up, dz), mut r) }
+        }
+    }
+}
+
+priv fn Tree.green(k: Tree, mut s: growth.Site, mut m: Made, t: blocks.Table, bough: Bough, tall: i32, radius: i32, mut r: rng.Rng) {
+    let offset = growth.draw(k.offset, mut r)
+    let here = radius + bough.radius
+    let up = offset
+    match k.crown {
+        .Blob => {
+            while up >= offset - tall {
+                let range = here - 1 - up / 2
+                k.row(s, mut m, t, bough, if range < 0 { 0 } else { range }, up, .SomeCorners { always: up == 0 }, mut r)
+                up -= 1
+            }
+        },
+        .Fancy => {
+            while up >= offset - tall {
+                let inner = up != offset && up != offset - tall
+                k.row(s, mut m, t, bough, if inner { radius + 1 } else { radius }, up, .Ball, mut r)
+                up -= 1
+            }
+        },
+        .Bush => {
+            while up >= offset - tall {
+                k.row(s, mut m, t, bough, here - 1 - up, up, .SomeCorners { always: false }, mut r)
+                up -= 1
+            }
+        },
+        .Spruce => {
+            let range = r.below(2).to_i32()
+            let limit = 1i32
+            let again = 0i32
+            while up >= -tall {
+                k.row(s, mut m, t, bough, range, up, .Corners, mut r)
+                if range >= limit {
+                    range = again
+                    again = 1
+                    limit = if limit + 1 < here { limit + 1 } else { here }
+                } else {
+                    range += 1
+                }
+                up -= 1
+            }
+        },
+        .Pine => {
+            let range = 0i32
+            while up >= offset - tall {
+                k.row(s, mut m, t, bough, range, up, .Corners, mut r)
+                if range >= 1 && up == offset - tall + 1 {
+                    range -= 1
+                } else if range < here {
+                    range += 1
+                }
+                up -= 1
+            }
+        },
+        .MegaPine => {
+            let before = 0i32
+            for row in offset - tall..offset + 1 {
+                let spread = ((-row).to_f32() / (if tall < 1 { 1 } else { tall }).to_f32() * 3.5).floor().to_i32()
+                let range = here + spread
+                let drawn = if row < 0 && range == before && (bough.at.y + row) & 1 == 0 { range + 1 } else { range }
+                k.row(s, mut m, t, bough, drawn, row, .Round, mut r)
+                before = range
+            }
+        },
+        .Acacia => {
+            k.row(s, mut m, t, bough, here, offset - 1, .Corners, mut r)
+            k.row(s, mut m, t, bough, here - 1, offset, .Cross, mut r)
+        },
+        .DarkOak => {
+            if !bough.wide {
+                k.row(s, mut m, t, bough, radius + 2, offset - 1, .Corners, mut r)
+                k.row(s, mut m, t, bough, radius + 1, offset, .None, mut r)
+                return
+            }
+            k.row(s, mut m, t, bough, radius + 2, offset - 1, .None, mut r)
+            k.row(s, mut m, t, bough, radius + 3, offset, .Tips, mut r)
+            k.row(s, mut m, t, bough, radius + 2, offset + 1, .Sum { most: (radius + 2) * 2 - 2 }, mut r)
+            if r.coin() { k.row(s, mut m, t, bough, radius, offset + 2, .None, mut r) }
+        },
+        .Jungle => {
+            let rows = if bough.wide { tall } else { 1 + r.below(2).to_i32() }
+            while up >= offset - rows {
+                k.row(s, mut m, t, bough, here + 1 - up, up, .Round, mut r)
+                up -= 1
+            }
+        },
+        .Spread { tries } => {
+            let a = (if radius < 1 { 1 } else { radius }).to_u32()
+            let b = (if tall < 1 { 1 } else { tall }).to_u32()
+            for _ in 0..tries {
+                let dx = r.below(a).to_i32() - r.below(a).to_i32()
+                let dy = r.below(b).to_i32() - r.below(b).to_i32()
+                let dz = r.below(a).to_i32() - r.below(a).to_i32()
+                let _ = k.put_leaf(s, mut m, t, over(bough.at, dx, dy, dz), mut r)
+            }
+        },
+        .Cherry { bottom, corner, hang, longer } => {
+            let mid = Bough { at: over(bough.at, 0, offset, 0), radius: 0, wide: bough.wide }
+            let range = here - 1
+            k.row(s, mut m, t, mid, range - 2, tall - 3, .Cherry { row: tall - 3, bottom, corner }, mut r)
+            k.row(s, mut m, t, mid, range - 1, tall - 4, .Cherry { row: tall - 4, bottom, corner }, mut r)
+            up = tall - 5
+            while up >= 0 {
+                k.row(s, mut m, t, mid, range, up, .Cherry { row: up, bottom, corner }, mut r)
+                up -= 1
+            }
+            k.fringe(s, mut m, t, mid, range, -1, bottom, corner, hang, longer, mut r)
+            k.fringe(s, mut m, t, mid, range - 1, -2, bottom, corner, hang, longer, mut r)
+        },
+    }
+}
+
+/// The lowest rows of a cherry crown, from whose edge leaves hang.
+priv fn Tree.fringe(k: Tree, s: growth.Site, mut m: Made, t: blocks.Table, mid: Bough, range: i32, up: i32, bottom: f32, corner: f32, hang: f32, longer: f32, mut r: rng.Rng) {
+    let first = m.leaves.len()
+    k.row(s, mut m, t, mid, range, up, .Cherry { row: up, bottom, corner }, mut r)
+    let last = m.leaves.len()
+    let trunk = over(mid.at, 0, -1, 0)
+    for side in 0..4u64 {
+        let out = (side + 1) % 4
+        for along in -range..range + 1 {
+            let edge = over(mid.at, SIDE_X[out] * range + SIDE_X[side] * along, up, SIDE_Z[out] * range + SIDE_Z[side] * along)
+            let there = false
+            for i in first..last { if m.leaves[i].0 == edge { there = true } }
+            if !there { continue }
+            let below = over(edge, 0, -1, 0)
+            if far(below, trunk) >= DECAY || r.part() > hang || !k.put_leaf(s, mut m, t, below, mut r) { continue }
+            let lower = over(below, 0, -1, 0)
+            if far(lower, trunk) < DECAY && r.part() <= longer { let _ = k.put_leaf(s, mut m, t, lower, mut r) }
+        }
+    }
+}
+
+priv fn shuffle(mut list: Vec<wire.Block>, mut r: rng.Rng) {
+    let end = list.len()
+    while end > 1 {
+        end -= 1
+        list.swap(end, r.below(end.to_u32() + 1).to_u64())
+    }
+}
+
+priv fn airy(s: growth.Site, t: blocks.Table, at: wire.Block) -> bool { t.has(s.look(at), blocks.IS_AIR) }
+
+/// Adds one of the extras to a grown tree.
+priv fn hang(mut s: growth.Site, m: Made, t: blocks.Table, extra: Extra, mut r: rng.Rng) {
+    if m.logs.is_empty() { return }
+    let first = m.logs[0]
+    match extra {
+        .Nest { chance, state } => {
+            if r.part() >= chance { return }
+            let y = first.y + 1
+            if m.leaves.is_empty() {
+                y += r.below(3).to_i32()
+            } else if m.leaves[0].0.y - 1 > y {
+                y = m.leaves[0].0.y - 1
+            }
+            let places: Vec<wire.Block> = []
+            for log in m.logs {
+                if log.y != y { continue }
+                for side in 1..4u64 { places.push(over(log, SIDE_X[side], 0, SIDE_Z[side])) }
+            }
+            shuffle(mut places, mut r)
+            for at in places {
+                if airy(s, t, at) && airy(s, t, over(at, 0, 0, 1)) {
+                    s.put(at, state)
+                    return
+                }
+            }
+        },
+        .LeafVines { chance, vine } => {
+            for leaf in m.leaves {
+                for side in 0..4u64 {
+                    let at = over(leaf.0, SIDE_X[side], 0, SIDE_Z[side])
+                    if r.part() >= chance || !airy(s, t, at) { continue }
+                    let state = t.with(vine, SIDE_NAMES[(side + 2) % 4], "true")
+                    for down in 0i32..5 {
+                        let here = over(at, 0, -down, 0)
+                        if !airy(s, t, here) { break }
+                        s.put(here, state)
+                    }
+                }
+            }
+        },
+        .TrunkVines { vine } => {
+            for log in m.logs {
+                for side in 0..4u64 {
+                    let at = over(log, SIDE_X[side], 0, SIDE_Z[side])
+                    if r.below(3) > 0 && airy(s, t, at) { s.put(at, t.with(vine, SIDE_NAMES[(side + 2) % 4], "true")) }
+                }
+            }
+        },
+        .Cocoa { chance, state } => {
+            if r.part() >= chance { return }
+            for log in m.logs {
+                if log.y >= first.y + 3 { break }
+                for side in 0..4u64 {
+                    if r.part() > 0.25 { continue }
+                    let at = over(log, SIDE_X[side], 0, SIDE_Z[side])
+                    if !airy(s, t, at) { continue }
+                    let age = r.below(3)
+                    s.put(at, t.with(t.with(state, "facing", SIDE_NAMES[(side + 2) % 4]), "age", "$age"))
+                }
+            }
+        },
+        .Litter { tries, radius, height, states } => {
+            let low = first
+            let high = first
+            for log in m.logs {
+                if log.y != first.y { break }
+                if log.x < low.x { low.x = log.x }
+                if log.z < low.z { low.z = log.z }
+                if log.x > high.x { high.x = log.x }
+                if log.z > high.z { high.z = log.z }
+            }
+            for _ in 0..tries {
+                let x = low.x - radius + r.below((high.x - low.x + 2 * radius + 1).to_u32()).to_i32()
+                let y = low.y - height + r.below((2 * height + 1).to_u32()).to_i32()
+                let z = low.z - radius + r.below((high.z - low.z + 2 * radius + 1).to_u32()).to_i32()
+                let ground = wire.Block { x, y, z }
+                let above = over(ground, 0, 1, 0)
+                if !airy(s, t, above) || !t.has(s.look(ground), blocks.SOLID) || t.is(s.look(ground), "leaves") { continue }
+                if s.covered(t, above) { continue }
+                s.put(above, growth.pick(states, mut r))
+            }
+        },
+        .Podzol { state } => {
+            for log in m.logs {
+                if log.y != first.y { break }
+                patch(mut s, t, over(log, -1, 0, -1), state)
+                patch(mut s, t, over(log, 2, 0, -1), state)
+                patch(mut s, t, over(log, -1, 0, 2), state)
+                patch(mut s, t, over(log, 2, 0, 2), state)
+                for _ in 0..5 {
+                    let cell = r.below(64).to_i32()
+                    let x = cell % 8
+                    let z = cell / 8
+                    if x == 0 || x == 7 || z == 0 || z == 7 { patch(mut s, t, over(log, x - 3, 0, z - 3), state) }
+                }
+            }
+        },
+        .OnLogs { chance, states } => {
+            let logs = m.logs.clone()
+            shuffle(mut logs, mut r)
+            for log in logs {
+                let _ = r.below(1)
+                let at = over(log, 0, 1, 0)
+                if r.part() <= chance && airy(s, t, at) { s.put(at, growth.pick(states, mut r)) }
+            }
+        },
+        .Nothing => (),
+    }
+}
+
+/// A round patch of ground under a big spruce.
+priv fn patch(mut s: growth.Site, t: blocks.Table, at: wire.Block, state: u16) {
+    for dx in -2i32..3 {
+        for dz in -2i32..3 {
+            if dx.abs() == 2 && dz.abs() == 2 { continue }
+            let up = 2i32
+            while up >= -3 {
+                let here = over(at, dx, up, dz)
+                if t.is(s.look(here), "beneath_tree_podzol_replaceable") {
+                    s.put(here, state)
+                    break
+                }
+                if up < 0 && !airy(s, t, here) { break }
+                up -= 1
+            }
+        }
+    }
+}
+
+/// Lays a trunk down beside its stump.
+pub fn Fallen.lie(f: Fallen, mut s: growth.Site, t: blocks.Table, at: wire.Block, mut r: rng.Rng) {
+    if f.log.is_empty() || at.y <= chunk.MIN_Y || at.y + 1 >= chunk.MAX_Y || !takes(s, t, at) { return }
+    s.put(at, growth.pick(f.log, mut r))
+    let side = r.below(4).to_u64()
+    let x = SIDE_X[side]
+    let z = SIDE_Z[side]
+    let length = growth.draw(f.length, mut r) - 2
+    let gap = 2 + r.below(2).to_i32()
+    let start = over(at, x * gap, 1, z * gap)
+    for _ in 0..6 {
+        if takes(s, t, start) && t.has(s.look(over(start, 0, -1, 0)), blocks.SOLID) { break }
+        start = over(start, 0, -1, 0)
+    }
+    let open = 0i32
+    for i in 0..length {
+        let here = over(start, x * i, 0, z * i)
+        if !takes(s, t, here) { return }
+        open = if t.has(s.look(over(here, 0, -1, 0)), blocks.SOLID) { 0 } else { open + 1 }
+        if open > 2 { return }
+    }
+    let m = Made { logs: [], leaves: [] }
+    for i in 0..length {
+        let here = over(start, x * i, 0, z * i)
+        s.put(here, t.with(growth.pick(f.log, mut r), "axis", if x != 0 { "x" } else { "z" }))
+        m.logs.push(here)
+    }
+    m.logs.sort_by_key { a => upwards(a) }
+    for extra in f.extras { hang(mut s, m, t, extra, mut r) }
+}

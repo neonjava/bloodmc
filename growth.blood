@@ -9,7 +9,7 @@
 namespace growth
 
 /// A whole number that is chosen anew each time.
-priv enum Number {
+pub enum Number {
     Fixed { n: i32 }
     Even { low: i32, high: i32 }
     /// More often small.
@@ -37,14 +37,6 @@ priv enum Step {
     Unknown
 }
 
-enum Crown {
-    Blob
-    Spruce
-    Pine
-    Flat
-    Wide
-}
-
 priv struct Ore {
     rule: Rule
     state: u16
@@ -64,7 +56,8 @@ priv enum Kind {
     Plant { states: Vec<(u16, u32)> }
     Column { states: Vec<(u16, u32)>, height: Number }
     Disk { state: u16, radius: Number, half: i32, onto: Vec<u16> }
-    Tree { log: u16, leaves: u16, base: i32, more_a: u32, more_b: u32, thick: bool, crown: Crown, radius: Number, high: Number, offset: Number }
+    Tree { of: tree.Tree }
+    Fallen { of: tree.Fallen }
     /// Tries the parts with their chances, else the last.
     Choice { parts: Vec<(f32, u32)>, last: u32 }
     OneOf { parts: Vec<u32> }
@@ -74,7 +67,6 @@ priv enum Kind {
 priv struct Placed {
     steps: Vec<Step>
     kind: Kind
-    forks: rng.Forks
 }
 
 pub struct Growth {
@@ -82,7 +74,9 @@ pub struct Growth {
     names: Map<str, u32>
     /// For each biome the features of each step.
     of_biome: Vec<Vec<Vec<u32>>>
-    dirt: u16
+    /// The features of each step in the order in which they are placed.
+    order: Vec<Vec<u32>>
+    seed: i64
     dir: str
 }
 
@@ -92,6 +86,8 @@ enum Onto {
     Air
     Stone
     Deep
+    /// Either of them.
+    Rock
 }
 
 /// A block for a neighbouring chunk.
@@ -105,14 +101,11 @@ pub struct Spill {
 }
 
 
-/// Chance of a corner of a crown to stay empty: one in two.
-const CORNER: u32 = 2
-
 priv fn bad(what: str) -> registry.Problem { registry.Problem { what: "the files about plants and ores: $what" } }
 
-priv fn view_or(v: std.json.Value, key: str) -> std.json.Value { v.get(key) catch { _ => .Null } }
+pub fn view_or(v: std.json.Value, key: str) -> std.json.Value { v.get(key) catch { _ => .Null } }
 
-priv fn whole(v: std.json.Value, key: str, other: i32) -> i32 {
+pub fn whole(v: std.json.Value, key: str, other: i32) -> i32 {
     match v.get_view(key) {
         .Some(n) => (n.as_f64() ?? other.to_f64()).to_i32(),
         .None => other,
@@ -126,7 +119,7 @@ priv fn row(v: std.json.Value) -> i32 {
     chunk.MAX_Y - 1 - whole(v, "below_top", 0)
 }
 
-priv fn number(v: std.json.Value) -> Number {
+pub fn number(v: std.json.Value) -> Number {
     if v.as_f64() is .Some(n) { return .Fixed(n.to_i32()) }
     if v.is_null() { return .Fixed(0) }
     let kind = (view_or(v, "type").as_str() ?? "").strip_prefix("minecraft:") ?? ""
@@ -155,15 +148,15 @@ priv fn number(v: std.json.Value) -> Number {
     }
 }
 
-priv fn draw(n: Number, mut r: rng.Rng) -> i32 {
+pub fn draw(n: Number, mut r: rng.Rng) -> i32 {
     match n {
         .Fixed(n) => n,
-        .Even { low, high } => if high <= low { low } else { low + r.below((high - low + 1).to_u32()).to_i32() },
-        .Low { low, high } => if high <= low { low } else { low + r.below(r.below((high - low + 1).to_u32()) + 1).to_i32() },
+        .Even { low, high } => if high < low { low } else { low + r.below((high - low + 1).to_u32()).to_i32() },
+        .Low { low, high } => if high < low { low } else { low + r.below(r.below((high - low + 1).to_u32()) + 1).to_i32() },
         .Middle { low, high, flat } => {
             let wide = high - low
-            if wide <= 0 { return low }
-            if flat >= wide { return low + r.below((wide + 1).to_u32()).to_i32() }
+            if wide < 0 { return low }
+            if wide == 0 || flat >= wide { return low + r.below((wide + 1).to_u32()).to_i32() }
             let part = (wide - flat) / 2
             low + r.below((wide - part + 1).to_u32()).to_i32() + r.below((part + 1).to_u32()).to_i32()
         },
@@ -197,7 +190,7 @@ priv fn state_of(v: std.json.Value, t: blocks.Table) -> Option<u16> {
 }
 
 /// The states that something is made of, with their weights.
-priv fn states(v: std.json.Value, t: blocks.Table) -> Vec<(u16, u32)> {
+pub fn states(v: std.json.Value, t: blocks.Table) -> Vec<(u16, u32)> {
     if state_of(v, t) is .Some(one) { return [(one, 1)] }
     let out: Vec<(u16, u32)> = []
     for key in ["entries", "states", "source", "fallback", "default_state"] {
@@ -214,7 +207,8 @@ priv fn states(v: std.json.Value, t: blocks.Table) -> Vec<(u16, u32)> {
     out
 }
 
-priv fn pick(list: Vec<(u16, u32)>, mut r: rng.Rng) -> u16 {
+pub fn pick(list: Vec<(u16, u32)>, mut r: rng.Rng) -> u16 {
+    if list.len() == 1 { return list[0].0 }
     let sum = 0u32
     for one in list { sum += one.1 }
     if sum == 0 { return blocks.AIR }
@@ -265,8 +259,8 @@ priv fn fits(rule: Rule, t: blocks.Table, state: u16, y: i32) -> bool {
 }
 
 /// Reads what every biome grows.
-pub fn load(dir: str, forks: rng.Forks, t: blocks.Table, r: registry.Registries) -> Growth needs { std.sys.Fs } fails { registry.Problem } {
-    let g = Growth { placed: [], names: Map.new(), of_biome: [], dirt: t.need("minecraft:dirt")?, dir: dir.clone() }
+pub fn load(dir: str, seed: i64, order: Vec<u8>, t: blocks.Table, r: registry.Registries) -> Growth needs { std.sys.Fs } fails { registry.Problem } {
+    let g = Growth { placed: [], names: Map.new(), of_biome: [], order: [], seed, dir: dir.clone() }
     for biome in r.names("minecraft:worldgen/biome") {
         let list = view_or(density.json(dir, "biome", biome)?, "features")
         let steps: Vec<Vec<u32>> = []
@@ -275,31 +269,81 @@ pub fn load(dir: str, forks: rng.Forks, t: blocks.Table, r: registry.Registries)
             let here: Vec<u32> = []
             for k in 0..step.len() {
                 let name = (step.at(k) catch { _ => .Null }).as_str() ?? continue
-                here.push(g.named(name, forks, t)?)
+                here.push(g.named(name, t)?)
             }
             steps.push(move here)
         }
         g.of_biome.push(move steps)
     }
+    g.sort(order)
     g
 }
 
-priv fn Growth.push(mut g: Growth, move steps: Vec<Step>, move kind: Kind, forks: rng.Forks) -> u32 {
-    g.placed.push(Placed { steps: move steps, kind: move kind, forks })
+/// Finds the order of the features of each step. Every biome's own order holds; `order` names the
+/// biomes in the order in which they are looked at.
+priv fn Growth.sort(mut g: Growth, order: Vec<u8>) {
+    // A feature in a step is a node: the step above, then the number by first appearance.
+    let numbers: Map<u32, u64> = Map.new()
+    let ids: Vec<u32> = []
+    let after: Map<u64, Vec<u64>> = Map.new()
+    let width = 0u64
+    for b in order {
+        let before = Option<u64>.None
+        let steps = g.of_biome[b.to_u64()]
+        if steps.len() > width { width = steps.len() }
+        for step in 0..steps.len() {
+            for id in steps[step] {
+                if !numbers.contains(id) {
+                    numbers.insert(id, ids.len())
+                    ids.push(id)
+                }
+                let node = step << 32 | (numbers.lookup(id) ?? 0)
+                if !after.contains(node) { after.insert(node, []) }
+                if before is .Some(last) {
+                    if after.index_of_opt(last) is .Some(i) { after.with_value_mut(i) { mut v => if !v.contains(node) { v.push(node) } } }
+                }
+                before = .Some(node)
+            }
+        }
+    }
+    let nodes = after.keys()
+    nodes.sort()
+    for i in 0..after.len() { after.with_value_mut(i) { mut v => v.sort() } }
+    let seen: std.Set<u64> = std.Set.new()
+    let done: Vec<u64> = []
+    for node in nodes { visit(node, after, mut seen, mut done) }
+    for _ in 0..width { g.order.push([]) }
+    let i = done.len()
+    while i > 0 {
+        i -= 1
+        g.order[done[i] >> 32].push(ids[done[i] & 0xFFFF_FFFF])
+    }
+}
+
+/// Adds a node behind all that come after it.
+priv fn visit(node: u64, after: Map<u64, Vec<u64>>, mut seen: std.Set<u64>, mut done: Vec<u64>) {
+    if !seen.insert(node) { return }
+    if after.get_view(node) is .Some(next) {
+        for one in next { visit(one, after, mut seen, mut done) }
+    }
+    done.push(node)
+}
+
+priv fn Growth.push(mut g: Growth, move steps: Vec<Step>, move kind: Kind) -> u32 {
+    g.placed.push(Placed { steps: move steps, kind: move kind })
     g.placed.len().to_u32() - 1
 }
 
-priv fn Growth.named(mut g: Growth, name: str, forks: rng.Forks, t: blocks.Table) -> u32 needs { std.sys.Fs } fails { registry.Problem } {
+priv fn Growth.named(mut g: Growth, name: str, t: blocks.Table) -> u32 needs { std.sys.Fs } fails { registry.Problem } {
     if g.names.lookup_str(name) is .Some(known) { return known }
-    let id = g.place(density.json(g.dir, "placed_feature", name)?, name, forks, t)?
+    let id = g.place(density.json(g.dir, "placed_feature", name)?, name, t)?
     g.names.insert(name.clone(), id)
     id
 }
 
 /// A feature with the steps that say where it goes. A text names one in a file.
-priv fn Growth.place(mut g: Growth, v: std.json.Value, name: str, forks: rng.Forks, t: blocks.Table) -> u32 needs { std.sys.Fs } fails { registry.Problem } {
-    if v.as_str() is .Some(plain) { return g.named(plain, forks, t)? }
-    let own = forks.named(name)
+priv fn Growth.place(mut g: Growth, v: std.json.Value, name: str, t: blocks.Table) -> u32 needs { std.sys.Fs } fails { registry.Problem } {
+    if v.as_str() is .Some(plain) { return g.named(plain, t)? }
     let steps: Vec<Step> = []
     let list = view_or(v, "placement")
     for i in 0..list.len() {
@@ -320,8 +364,8 @@ priv fn Growth.place(mut g: Growth, v: std.json.Value, name: str, forks: rng.For
     let inner = view_or(v, "feature")
     let file = if inner.is_null() { v.clone() } else { inner.clone() }
     if inner.as_str() is .Some(plain) { file = density.json(g.dir, "feature", plain)? }
-    let kind = g.feature(file, name, forks, t)?
-    g.push(move steps, move kind, own.forks())
+    let kind = g.feature(file, name, t)?
+    g.push(move steps, move kind)
 }
 
 /// What a filter asks of a place.
@@ -343,7 +387,7 @@ priv fn asks(v: std.json.Value, t: blocks.Table) -> Step {
     }
 }
 
-priv fn Growth.feature(mut g: Growth, v: std.json.Value, name: str, forks: rng.Forks, t: blocks.Table) -> Kind needs { std.sys.Fs } fails { registry.Problem } {
+priv fn Growth.feature(mut g: Growth, v: std.json.Value, name: str, t: blocks.Table) -> Kind needs { std.sys.Fs } fails { registry.Problem } {
     let kind = density.text(v, "type")?
     match kind {
         "minecraft:ore" => {
@@ -377,66 +421,60 @@ priv fn Growth.feature(mut g: Growth, v: std.json.Value, name: str, forks: rng.F
             let list = density.part(v, "features")?
             for i in 0..list.len() {
                 let one = list.at(i) catch { _ => .Null }
-                parts.push((density.real(one, "chance")?.to_f32(), g.place(density.part(one, "feature")?, "$name $i", forks, t)?))
+                parts.push((density.real(one, "chance")?.to_f32(), g.place(density.part(one, "feature")?, "$name $i", t)?))
             }
-            .Choice { parts: move parts, last: g.place(density.part(v, "default")?, "$name last", forks, t)? }
+            .Choice { parts: move parts, last: g.place(density.part(v, "default")?, "$name last", t)? }
         },
         "minecraft:simple_random_selector" => {
             let parts: Vec<u32> = []
             let list = density.part(v, "features")?
-            for i in 0..list.len() { parts.push(g.place(list.at(i) catch { _ => .Null }, "$name $i", forks, t)?) }
+            for i in 0..list.len() { parts.push(g.place(list.at(i) catch { _ => .Null }, "$name $i", t)?) }
             .OneOf(move parts)
         },
-        "minecraft:tree" => {
-            let trunk = density.part(v, "trunk_placer")?
-            let top = density.part(v, "foliage_placer")?
-            let wood = states(density.part(v, "trunk_provider")?, t)
-            let green = states(density.part(v, "foliage_provider")?, t)
-            if wood.is_empty() || green.is_empty() { return .Nothing }
-            let shape = density.text(top, "type")?
-            let crown: Crown = match shape {
-                "minecraft:spruce_foliage_placer" => .Spruce,
-                "minecraft:pine_foliage_placer" => .Pine,
-                "minecraft:mega_pine_foliage_placer" => .Spruce,
-                "minecraft:acacia_foliage_placer" => .Flat,
-                "minecraft:blob_foliage_placer" | "minecraft:bush_foliage_placer" => .Blob,
-                _ => .Wide,
-            }
-            let of = density.text(trunk, "type")?
-            let thick = of == "minecraft:giant_trunk_placer" || of == "minecraft:mega_jungle_trunk_placer" || of == "minecraft:dark_oak_trunk_placer"
-            let high = view_or(top, if shape == "minecraft:mega_pine_foliage_placer" { "crown_height" } else if shape == "minecraft:spruce_foliage_placer" { "trunk_height" } else { "height" })
-            .Tree {
-                log: wood[0].0,
-                leaves: green[0].0,
-                base: whole(trunk, "base_height", 4),
-                more_a: whole(trunk, "height_rand_a", 0).to_u32(),
-                more_b: whole(trunk, "height_rand_b", 0).to_u32(),
-                thick,
-                crown,
-                radius: number(view_or(top, "radius")),
-                high: number(high),
-                offset: number(view_or(top, "offset")),
-            }
-        },
+        "minecraft:tree" => .Tree { of: tree.parse(v, t)? },
+        "minecraft:fallen_tree" => .Fallen { of: tree.parse_fallen(v, t) },
         _ => .Nothing,
     }
 }
 
 /// A chunk that is being decorated.
-priv struct Site {
+pub struct Site {
     c: chunk.Chunk
     spill: Vec<Spill>
+    /// The first row above the ground of each column, before anything grew.
+    floor: Vec<i32>
 }
 
 priv fn Site.inside(s: Site, x: i32, z: i32) -> bool { x >> 4 == s.c.x && z >> 4 == s.c.z }
 
-/// Puts a block where there is air or a small plant, here or in the next chunk.
-priv fn Site.grow(mut s: Site, t: blocks.Table, x: i32, y: i32, z: i32, state: u16) {
-    if s.inside(x, z) {
-        if t.has(s.c.get(x, y, z), blocks.REPLACEABLE) && !t.has(s.c.get(x, y, z), blocks.LIQUID) { s.c.set(x, y, z, state) }
-    } else if (x >> 4) - s.c.x >= -1 && (x >> 4) - s.c.x <= 1 && (z >> 4) - s.c.z >= -1 && (z >> 4) - s.c.z <= 1 {
-        s.spill.push(Spill { x, y, z, state, onto: .Air })
+/// The block at a place. What is outside the chunk counts as air.
+pub fn Site.look(s: Site, at: wire.Block) -> u16 { if s.inside(at.x, at.z) { s.c.get(at.x, at.y, at.z) } else { blocks.AIR } }
+
+/// Puts a block here, or hands it to the next chunk, which takes it where it has air or plants.
+pub fn Site.put(mut s: Site, at: wire.Block, state: u16) {
+    if !chunk.in_height(at.y) { return }
+    if s.inside(at.x, at.z) {
+        s.c.set(at.x, at.y, at.z, state)
+    } else if s.beside(at.x, at.z) {
+        s.spill.push(Spill { x: at.x, y: at.y, z: at.z, state, onto: .Air })
     }
+}
+
+/// Whether a place is in one of the eight chunks around.
+priv fn Site.beside(s: Site, x: i32, z: i32) -> bool {
+    let dx = (x >> 4) - s.c.x
+    let dz = (z >> 4) - s.c.z
+    dx >= -1 && dx <= 1 && dz >= -1 && dz <= 1
+}
+
+/// Whether something other than leaves is above a place.
+pub fn Site.covered(s: Site, t: blocks.Table, at: wire.Block) -> bool {
+    if !s.inside(at.x, at.z) { return false }
+    for y in at.y..at.y + 24 {
+        let there = s.c.get(at.x, y, at.z)
+        if (t.has(there, blocks.SOLID) || t.has(there, blocks.LIQUID)) && !t.is(there, "leaves") { return true }
+    }
+    false
 }
 
 /// The first free row above the ground, or above the water.
@@ -472,19 +510,25 @@ pub fn Growth.decorate(g: Growth, move c: chunk.Chunk, t: blocks.Table) -> (chun
     let biomes: std.Set<u8> = std.Set.new()
     for b in c.biomes { let _ = biomes.insert(b) }
     let present = biomes.items_view().to_vec()
-    let s = Site { c: move c, spill: [] }
-    let steps = 0u64
-    for b in present { if g.of_biome[b.to_u64()].len() > steps { steps = g.of_biome[b.to_u64()].len() } }
-    for step in 0..steps {
-        let done: std.Set<u32> = std.Set.new()
-        for b in present {
-            if step >= g.of_biome[b.to_u64()].len() { continue }
-            for id in g.of_biome[b.to_u64()][step] {
-                if !done.insert(id) { continue }
-                let r = g.placed[id.to_u64()].forks.at(s.c.x, 0, s.c.z)
-                let start = wire.Block { x: s.c.x * 16, y: chunk.MIN_Y, z: s.c.z * 16 }
-                g.run(mut s, t, id, id, 0, start, mut r, step)
+    let s = Site { c: move c, spill: [], floor: [] }
+    for z in 0i32..16 {
+        for x in 0i32..16 {
+            let y = s.top(t, x, z, true)
+            s.floor.push(y)
+        }
+    }
+    let seed = rng.growth_seed(g.seed, s.c.x * 16, s.c.z * 16)
+    let start = wire.Block { x: s.c.x * 16, y: chunk.MIN_Y, z: s.c.z * 16 }
+    for step in 0..g.order.len() {
+        for place in 0..g.order[step].len() {
+            let id = g.order[step][place]
+            let here = false
+            for b in present {
+                if step < g.of_biome[b.to_u64()].len() && g.of_biome[b.to_u64()][step].contains(id) { here = true }
             }
+            if !here { continue }
+            let r = rng.of_feature(seed, place.to_u32(), step.to_u32())
+            g.run(mut s, t, id, id, 0, start, mut r, step)
         }
     }
     (s.c.clone(), s.spill.clone())
@@ -578,96 +622,26 @@ priv fn Growth.run(g: Growth, mut s: Site, t: blocks.Table, id: u32, root: u32, 
             let which = parts[r.below(parts.len().to_u32()).to_u64()]
             g.run(mut s, t, which, root, 0, at, mut r, step)
         },
-        .Tree { log, leaves, base, more_a, more_b, thick, crown, radius, high, offset } => {
-            if !s.inside(at.x, at.z) || !t.is(s.c.get(at.x, at.y - 1, at.z), "supports_vegetation") { return }
-            let height = base + r.below(more_a + 1).to_i32() + r.below(more_b + 1).to_i32()
-            for up in 0..height + 1 {
-                let there = s.c.get(at.x, at.y + up, at.z)
-                if !t.has(there, blocks.REPLACEABLE) || t.has(there, blocks.LIQUID) { return }
-            }
-            s.c.set(at.x, at.y - 1, at.z, g.dirt)
-            let wide = if thick { 1i32 } else { 0i32 }
-            crown_of(mut s, t, wire.Block { x: at.x, y: at.y + height, z: at.z }, height, leaves, crown, wide, draw(radius, mut r), draw(high, mut r), draw(offset, mut r), mut r)
-            for dz in 0..wide + 1 {
-                for dx in 0..wide + 1 {
-                    for up in 0..height {
-                        let x = at.x + dx
-                        let z = at.z + dz
-                        if s.inside(x, z) && t.is(s.c.get(x, at.y + up, z), "leaves") {
-                            s.c.set(x, at.y + up, z, log)
-                        } else {
-                            s.grow(t, x, at.y + up, z, log)
-                        }
-                    }
-                }
-            }
-        },
+        .Tree { of } => { if s.inside(at.x, at.z) { of.grow(mut s, t, at, mut r) } },
+        .Fallen { of } => { if s.inside(at.x, at.z) { of.lie(mut s, t, at, mut r) } },
         .Nothing => (),
     }
 }
 
-/// One row of leaves. `wide` is 1 for trunks of two by two.
-priv fn row_of(mut s: Site, t: blocks.Table, at: wire.Block, y: i32, far: i32, wide: i32, leaves: u16, corners: u32, mut r: rng.Rng) {
-    if far < 0 { return }
-    for dz in -far..far + 1 + wide {
-        for dx in -far..far + 1 + wide {
-            let ex = if dx > wide { dx - wide } else { dx.abs() }
-            let ez = if dz > wide { dz - wide } else { dz.abs() }
-            let corner = far > 0 && ex == far && ez == far
-            if corner && (corners == 0 || r.below(corners) == 0) { continue }
-            s.grow(t, at.x + dx, y, at.z + dz, leaves)
+const PI: f64 = 3.141_592_653_589_793
+
+/// Whether the box around a vein reaches down to the ground.
+priv fn Site.near_ground(s: Site, t: blocks.Table, at: wire.Block, size: u32) -> bool {
+    let half = (size.to_f32() / 8.0).ceil().to_i32()
+    let more = ((size.to_f32() / 16.0 * 2.0 + 1.0) / 2.0).ceil().to_i32()
+    let low = at.y - 2 - more
+    for x in at.x - half - more..at.x + half + more + 1 {
+        for z in at.z - half - more..at.z + half + more + 1 {
+            if s.inside(x, z) && low <= s.floor[((z & 15) * 16 + (x & 15)).to_u64()] { return true }
         }
     }
+    false
 }
-
-/// The leaves of a tree whose trunk ends below `at`.
-priv fn crown_of(mut s: Site, t: blocks.Table, at: wire.Block, height: i32, leaves: u16, crown: Crown, wide: i32, radius: i32, high: i32, offset: i32, mut r: rng.Rng) {
-    match crown {
-        .Blob => {
-            for down in 0..high + 1 {
-                let far = radius - 1 + down / 2
-                row_of(mut s, t, at, at.y + offset - down, far, wide, leaves, if down == 0 { 0 } else { CORNER }, mut r)
-            }
-        },
-        .Spruce => {
-            let bare = if wide > 0 { height - high } else { high }
-            let far = r.below(2).to_i32()
-            let most = 1i32
-            let least = 0i32
-            let limit = if radius < 2 { 3i32 } else { radius }
-            let y = at.y + offset
-            while y >= at.y - height + bare {
-                row_of(mut s, t, at, y, far, wide, leaves, 0, mut r)
-                if far >= most {
-                    far = least
-                    least = 1
-                    if most < limit { most += 1 }
-                } else {
-                    far += 1
-                }
-                y -= 1
-            }
-        },
-        .Pine => {
-            for down in 0..high + 1 {
-                let far = if down == 0 { 0i32 } else if down == high { 1i32 } else if down == 1 { 1i32 } else { radius + 1 }
-                row_of(mut s, t, at, at.y + offset - down, far, wide, leaves, 0, mut r)
-            }
-        },
-        .Flat => {
-            row_of(mut s, t, at, at.y + offset, radius - 1, wide, leaves, 1_000, mut r)
-            row_of(mut s, t, at, at.y + offset - 1, radius + 1, wide, leaves, 0, mut r)
-        },
-        .Wide => {
-            for down in -1i32..4 {
-                let far = if down == -1 { 1i32 } else if down == 0 || down == 3 { 2i32 } else { 3i32 }
-                row_of(mut s, t, at, at.y - down - 1, far, wide, leaves, if down < 1 { 0 } else { CORNER }, mut r)
-            }
-        },
-    }
-}
-
-const PI: f64 = 3.141_592_653_589_793
 
 /// Whether air is beside a block.
 priv fn bare(s: Site, t: blocks.Table, at: wire.Block) -> bool {
@@ -688,13 +662,36 @@ priv fn vein(mut s: Site, t: blocks.Table, at: wire.Block, size: u32, hidden: f3
     let z1 = at.z.to_f64() - angle.cos() * half
     let y0 = (at.y + r.below(3).to_i32() - 2).to_f64()
     let y1 = (at.y + r.below(3).to_i32() - 2).to_f64()
-    let seen: std.Set<u64> = std.Set.new()
+    if !s.near_ground(t, at, size) { return }
+    // The balls: x, y, z and radius.
+    let balls: Vec<(f64, f64, f64, f64)> = []
     for i in 0..size {
-        let along = i.to_f64() / size.to_f64()
-        let x = x0 + along * (x1 - x0)
-        let y = y0 + along * (y1 - y0)
-        let z = z0 + along * (z1 - z0)
-        let far = (((PI * along).sin() + 1.0) * r.real() * size.to_f64() / 16.0 + 1.0) / 2.0
+        let along = i.to_f32() / size.to_f32()
+        let part = r.real() * size.to_f64() / 16.0
+        let far = (((PI.to_f32() * along).sin() + 1.0).to_f64() * part + 1.0) / 2.0
+        let n = along.to_f64()
+        balls.push((x0 + n * (x1 - x0), y0 + n * (y1 - y0), z0 + n * (z1 - z0), far))
+    }
+    // A ball inside another one is left out.
+    for a in 0..balls.len() {
+        for b in a + 1..balls.len() {
+            if balls[a].3 <= 0.0 { break }
+            if balls[b].3 <= 0.0 { continue }
+            let dr = balls[a].3 - balls[b].3
+            let dx = balls[a].0 - balls[b].0
+            let dy = balls[a].1 - balls[b].1
+            let dz = balls[a].2 - balls[b].2
+            if dr * dr <= dx * dx + dy * dy + dz * dz { continue }
+            if dr > 0.0 { balls[b].3 = -1.0 } else { balls[a].3 = -1.0 }
+        }
+    }
+    let seen: std.Set<u64> = std.Set.new()
+    for ball in balls {
+        let x = ball.0
+        let y = ball.1
+        let z = ball.2
+        let far = ball.3
+        if far < 0.0 { continue }
         for bx in (x - far).floor().to_i32()..(x + far).floor().to_i32() + 1 {
             let dx = (bx.to_f64() + 0.5 - x) / far
             if dx * dx >= 1.0 { continue }
@@ -710,14 +707,14 @@ priv fn vein(mut s: Site, t: blocks.Table, at: wire.Block, size: u32, hidden: f3
                         let there = s.c.get(bx, by, bz)
                         for ore in targets {
                             if !fits(ore.rule, t, there, by) { continue }
-                            if hidden > 0.0 && (hidden >= 1.0 || r.part() < hidden) && bare(s, t, place) { break }
+                            if hidden > 0.0 && (hidden >= 1.0 || r.part() < hidden) && bare(s, t, place) { continue }
                             s.c.set(bx, by, bz, ore.state)
                             break
                         }
-                    } else if (bx >> 4) - s.c.x >= -1 && (bx >> 4) - s.c.x <= 1 && (bz >> 4) - s.c.z >= -1 && (bz >> 4) - s.c.z <= 1 {
+                    } else if s.beside(bx, bz) {
                         // The host is not known here: one block for stone, one for deep slate.
                         for k in 0..targets.len() {
-                            if k < 2 { s.spill.push(Spill { x: bx, y: by, z: bz, state: targets[k].state, onto: if targets.len() > 1 && k == 1 { .Deep } else { .Stone } }) }
+                            if k < 2 { s.spill.push(Spill { x: bx, y: by, z: bz, state: targets[k].state, onto: if targets.len() == 1 { .Rock } else if k == 1 { .Deep } else { .Stone } }) }
                         }
                     }
                 }
@@ -733,5 +730,6 @@ pub fn fits_in(c: chunk.Chunk, one: Spill, t: blocks.Table) -> bool {
         .Air => t.has(there, blocks.REPLACEABLE) && !t.has(there, blocks.LIQUID),
         .Stone => t.is(there, "stone_ore_replaceables"),
         .Deep => t.is(there, "deepslate_ore_replaceables"),
+        .Rock => t.is(there, "base_stone_overworld"),
     }
 }

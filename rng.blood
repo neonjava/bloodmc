@@ -16,6 +16,8 @@ const DOUBLE_STEP: f64 = 0.000_000_000_000_000_111_022_302_462_515_65
 pub struct Rng {
     lo: u64
     hi: u64
+    /// Draws the way the official game does for all that grows: one long for up to 32 bits.
+    split: bool
 }
 
 /// Makes a generator for each name or place.
@@ -33,7 +35,7 @@ priv fn mix(value: u64) -> u64 {
 }
 
 pub fn of_state(lo: u64, hi: u64) -> Rng {
-    if lo == 0 && hi == 0 { Rng { lo: GOLDEN, hi: SILVER } } else { Rng { lo, hi } }
+    if lo == 0 && hi == 0 { Rng { lo: GOLDEN, hi: SILVER, split: false } } else { Rng { lo, hi, split: false } }
 }
 
 pub fn of_seed(seed: i64) -> Rng {
@@ -53,6 +55,7 @@ pub fn Rng.long(mut r: Rng) -> u64 {
 
 /// A number from 0 up to and without `bound`.
 pub fn Rng.below(mut r: Rng, bound: u32) -> u32 {
+    if r.split { return r.below_split(bound) }
     let n = bound.to_u64()
     let product = (r.long() & 0xFFFF_FFFF) * n
     let rest = product & 0xFFFF_FFFF
@@ -66,11 +69,25 @@ pub fn Rng.below(mut r: Rng, bound: u32) -> u32 {
     (product >> 32).to_u32()
 }
 
-pub fn Rng.real(mut r: Rng) -> f64 { (r.long() >> 11).to_f64() * DOUBLE_STEP }
+priv fn Rng.below_split(mut r: Rng, bound: u32) -> u32 {
+    if bound & bound - 1 == 0 { return (bound.to_u64() * (r.long() >> 33) >> 31).to_u32() }
+    let n = bound.to_u64()
+    // Numbers above the last whole run of `bound` would come too often.
+    let last = 0x8000_0000 / n * n
+    let drawn = r.long() >> 33
+    while drawn >= last { drawn = r.long() >> 33 }
+    (drawn % n).to_u32()
+}
+
+pub fn Rng.real(mut r: Rng) -> f64 {
+    if !r.split { return (r.long() >> 11).to_f64() * DOUBLE_STEP }
+    let high = r.long() >> 38 << 27
+    (high + (r.long() >> 37)).to_f64() * DOUBLE_STEP
+}
 
 pub fn Rng.part(mut r: Rng) -> f32 { (r.long() >> 40).to_f32() * FLOAT_STEP }
 
-pub fn Rng.coin(mut r: Rng) -> bool { r.long() & 1 != 0 }
+pub fn Rng.coin(mut r: Rng) -> bool { if r.split { r.long() >> 63 != 0 } else { r.long() & 1 != 0 } }
 
 pub fn Rng.forks(mut r: Rng) -> Forks {
     let lo = r.long()
@@ -94,4 +111,25 @@ pub fn Forks.at(f: Forks, x: i32, y: i32, z: i32) -> Rng {
     let s = a ^ b ^ y.to_i64()
     let mixed = s.wrapping_mul(s).wrapping_mul(42_317_861).wrapping_add(s.wrapping_mul(11))
     of_state((mixed >> 16).cast_unsigned() ^ f.lo, f.hi)
+}
+
+/// The seed of all that grows in the chunk whose corner is at x and z.
+pub fn growth_seed(world: i64, x: i32, z: i32) -> i64 {
+    let r = of_seed(world)
+    let a = r.wide() | 1
+    let b = r.wide() | 1
+    x.to_i64().wrapping_mul(a).wrapping_add(z.to_i64().wrapping_mul(b)) ^ world
+}
+
+/// Two draws of 32 bits; the lower one counts as a number with a sign.
+priv fn Rng.wide(mut r: Rng) -> i64 {
+    let high = r.long() >> 32
+    let low = (r.long() >> 32).to_u32().cast_signed().to_i64()
+    (high << 32).cast_signed().wrapping_add(low)
+}
+
+/// The numbers for one feature of a chunk, by its place in the order of its step.
+pub fn of_feature(seed: i64, place: u32, step: u32) -> Rng {
+    let r = of_seed(seed.wrapping_add(place.to_i64()).wrapping_add(step.to_i64() * 10_000))
+    Rng { lo: r.lo, hi: r.hi, split: true }
 }

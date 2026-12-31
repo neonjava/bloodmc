@@ -63,6 +63,13 @@ fn far(v: i64, from: i64, to: i64) -> i64 {
 
 fn quantized(v: f32) -> i64 { (v * PARTS).to_i64() }
 
+/// The biomes in the order in which the table names them first.
+pub fn Climate.order(c: Climate) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in c.biomes { if !out.contains(b) { out.push(b) } }
+    out
+}
+
 /// Weighs all entries for a column. `at` is warmth, wetness, distance from the sea, erosion and
 /// weirdness.
 pub fn Climate.column(c: Climate, at: [f32; 5]) -> Column {

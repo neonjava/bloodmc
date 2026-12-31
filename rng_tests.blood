@@ -1,0 +1,20 @@
+namespace rng_tests
+
+test "draws stay below their bound" {
+    let r = rng.of_seed(42)
+    let f = rng.of_feature(7, 3, 6)
+    for bound in 1u32..40 {
+        assert r.below(bound) < bound
+        assert f.below(bound) < bound
+        assert f.real() < 1.0
+        assert r.part() < 1.0
+    }
+}
+
+test "the same seed gives the same numbers" {
+    let a = rng.of_seed(-5)
+    let b = rng.of_seed(-5)
+    assert a.long() == b.long()
+    assert rng.growth_seed(9, 16, 32) == rng.growth_seed(9, 16, 32)
+    assert rng.growth_seed(9, 16, 32) != rng.growth_seed(9, 32, 16)
+}

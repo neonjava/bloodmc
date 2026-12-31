@@ -89,7 +89,7 @@ pub fn Land.new(data: str, seed: i64, flat: bool, t: blocks.Table, r: registry.R
         let warmth = density.real(density.json(dir, "biome", name)?, "temperature")?
         cold.push(warmth < FREEZES)
     }
-    l.growth = .Some(growth.load(dir, net.forks, t, r)?)
+    l.growth = .Some(growth.load(dir, seed, table.order(), t, r)?)
     l.hills = .Some(Hills { net: move net, rules: move rules, climate: move table, ground, depth, guess, places: move places, cold: move cold })
     l.start = l.find_start(t)
     l
