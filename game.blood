@@ -83,6 +83,10 @@ pub struct Player {
     pub health: health.Health
     pub eats: Option<health.Meal>
     pub sprints: bool
+    pub xp: orbs.Points
+    /// The bed they come back to, and the one they sleep in.
+    pub home: Option<wire.Block>
+    pub nap: Option<sleep.Nap>
     pub flies: bool
     /// Whether the player may use all commands.
     pub steers: bool
@@ -128,6 +132,7 @@ pub struct Game {
     /// Blocks in the air, and what flows and falls soon.
     pub fallers: Vec<sand.Faller>
     pub charges: Vec<tnt.Charge>
+    pub orbs: Vec<orbs.Orb>
     /// What each block state does as time passes, and the chunks in which it does.
     pub ways: Vec<growing.Way>
     pub living: Vec<u64>
@@ -174,6 +179,12 @@ priv fn Game.file_of(g: Game, p: Player) -> nbt.Tag {
     t = t.put("Dimension", .Text("minecraft:overworld"))
     t = t.put("playerGameType", .Int(p.mode.to_i32()))
     t = t.put("SelectedItemSlot", .Int(p.held.to_i32()))
+    t = t.put("XpLevel", .Int(p.xp.level.cast_signed()))
+    t = t.put("XpP", .Float(p.xp.progress))
+    t = t.put("XpTotal", .Int(p.xp.total.cast_signed()))
+    if p.home is .Some(bed) {
+        t = t.put("respawn", .Group([nbt.field("pos", .Ints([bed.x.cast_unsigned(), bed.y.cast_unsigned(), bed.z.cast_unsigned()])), nbt.field("yaw", .Float(p.yaw)), nbt.field("pitch", .Float(0.0)), nbt.field("dimension", .Text("minecraft:overworld"))]))
+    }
     t = t.put("Inventory", .List(move carried))
     t.put("equipment", .Group(move worn))
 }
@@ -208,6 +219,11 @@ priv fn restore(mut p: Player, kinds: items.Items, move file: nbt.Tag) {
         if worn.at(pair.1) is .Some(entry) { p.slots[pair.0] = kinds.restored(entry) }
     }
     p.health = health.read(file)
+    p.xp = orbs.Points { level: ((file.at("XpLevel") ?? .Int(0)).whole() ?? 0).to_i32().cast_unsigned(), progress: (file.at("XpP") ?? .Float(0.0)).real_or(0.0).to_f32(), total: ((file.at("XpTotal") ?? .Int(0)).whole() ?? 0).to_i32().cast_unsigned() }
+    if p.xp.level > 1_000_000 || p.xp.progress < 0.0 || p.xp.progress >= 1.0 { p.xp = orbs.none() }
+    if (file.at("respawn") ?? .Group([])).at("pos") is .Some(there) {
+        if there is .Ints(v) { if v.len() == 3 { p.home = .Some(wire.Block { x: v[0].cast_signed(), y: v[1].cast_signed(), z: v[2].cast_signed() }) } }
+    }
     p.cx = chunk_of(p.x)
     p.cz = chunk_of(p.z)
     p.file = move file
@@ -241,6 +257,7 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         arrows: [],
         fallers: [],
         charges: [],
+        orbs: [],
         ways: growing.ways(table),
         living: [],
         waits: flow.none(),
@@ -365,6 +382,9 @@ pub fn Game.join(mut g: Game, fd: i32, move file: Option<nbt.Tag>) {
         bench: Vec.filled<items.Stack>(10, items.NOTHING),
         drag: windows.no_drag(),
         health: health.new(),
+        xp: orbs.none(),
+        home: .None,
+        nap: .None,
         eats: .None,
         sprints: false,
         flies: false,
@@ -395,6 +415,7 @@ pub fn Game.join(mut g: Game, fd: i32, move file: Option<nbt.Tag>) {
     g.place(fd)
     g.recentre(fd)
     g.show_all_slots(fd)
+    orbs.tell(mut g, fd)
 }
 
 /// Puts the player where the server has them; the client has to confirm.
@@ -409,6 +430,7 @@ pub fn Game.place(mut g: Game, fd: i32) {
 /// A client is gone.
 pub fn Game.leave(mut g: Game, fd: i32) {
     windows.leave(mut g, fd)
+    sleep.wake(mut g, fd)
     let .Some(p) = g.players.remove(fd) else { return }
     g.tell(ids.PLAY_OUT_SYSTEM_CHAT, talk.line("multiplayer.player.left", [p.name.clone()], "yellow"), fd)
     let file = g.file_of(p)
@@ -477,6 +499,7 @@ pub fn Game.packet(mut g: Game, fd: i32, packet: framing.Packet) fails { wire.Ma
         ids.PLAY_IN_PLAYER_COMMAND => {
             let _ = wire.varint(mut r)?
             let what = wire.varint(mut r)?
+            if what == 0 { sleep.wake(mut g, fd) }
             let .Some(i) = g.players.index_of_opt(fd) else { return }
             g.players.with_value_mut(i) { mut p => if what == 1 || what == 2 { p.sprints = what == 1 && (p.health.food > 6 || p.mode == join.CREATIVE) } }
         },
@@ -525,7 +548,7 @@ priv fn Game.walk(mut g: Game, fd: i32, id: u32, mut r: std.bytes.Reader) fails 
     }
     let flags = wire.byte(mut r)?
     wire.finish(r)?
-    if p.teleport is .Some(_) {
+    if p.teleport is .Some(_) || p.nap is .Some(_) {
         g.players.insert(fd, move p)
         return
     }
@@ -875,6 +898,8 @@ pub fn Game.step(mut g: Game) {
     sand.tick(mut g)
     tnt.tick(mut g)
     growing.tick(mut g)
+    orbs.tick(mut g)
+    sleep.tick(mut g)
     if g.tick % TIME_TICKS == 0 {
         let now = join.clock(g.info, g.tick, g.time)
         g.tell(ids.PLAY_OUT_SET_TIME, now, -1)

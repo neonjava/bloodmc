@@ -1,0 +1,22 @@
+namespace orbs
+
+test "points become levels as in the official game" {
+    let p = none()
+    // 7 points make the first level, 9 more the second.
+    assert !p.add(7)
+    assert p.level == 1
+    assert p.progress < 0.001
+    let _ = p.add(9)
+    assert p.level == 2
+    assert p.total == 16
+}
+
+test "the fifth level rings, and high levels need more" {
+    let p = none()
+    assert p.add(60)
+    assert p.level >= 5
+    assert needed(15) == 37
+    assert needed(16) == 42
+    assert needed(30) == 112
+    assert needed(31) == 121
+}

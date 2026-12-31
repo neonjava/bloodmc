@@ -1,0 +1,195 @@
+/// Beds: sleeping through the night and coming back beside one's bed.
+///
+/// Why: a bed is a player's home, and the night ends when all sleep.
+/// Done: lying down and its refusals, the way back after death, waking in the morning.
+/// TODO: beds that blow up outside the Overworld, cats' gifts, phantoms for the sleepless.
+/// Sources: minecraft.wiki `Bed`; RustMC.
+namespace sleep
+
+pub struct Nap {
+    /// The head of the bed.
+    pub bed: wire.Block
+    pub ticks: u32
+}
+
+const DARK_FROM: u64 = 12_523
+const DARK_TO: u64 = 23_477
+const DAY: u64 = 24_000
+const DEEP: u32 = 100
+const LYING: f64 = 0.6875
+
+/// The head and the foot of the bed at a place.
+priv fn halves(g: game.Game, at: wire.Block) -> Option<(wire.Block, wire.Block)> {
+    let state = g.world.block(at) ?? return .None
+    if !g.table.is(state, "beds") { return .None }
+    let facing = face.named(g.table.value(state, "facing")) ?? return .None
+    let head = g.table.value(state, "part") == "head"
+    let other = face.step(at, if head { face.opposite(facing) } else { facing })
+    if g.table.block(g.world.block(other) ?? return .None) != g.table.block(state) { return .None }
+    .Some(if head { (at, other) } else { (other, at) })
+}
+
+priv fn is_dark(g: game.Game) -> bool {
+    let now = g.time % DAY
+    now >= DARK_FROM && now <= DARK_TO
+}
+
+priv fn near(p: game.Player, at: wire.Block) -> bool {
+    (p.x - at.x.to_f64() - 0.5).abs() <= 3.0 && (p.y - at.y.to_f64()).abs() <= 2.0 && (p.z - at.z.to_f64() - 0.5).abs() <= 3.0
+}
+
+priv fn above_bar(mut g: game.Game, fd: i32, key: str, parts: [str]) {
+    let b = std.bytes.Bytes.new()
+    wire.put_filled(mut b, key, parts, "")
+    b.push_byte(1)
+    g.send(fd, ids.PLAY_OUT_SYSTEM_CHAT, b)
+}
+
+/// A click on a block. False if it is no bed.
+pub fn use_bed(mut g: game.Game, fd: i32, at: wire.Block) -> bool {
+    let .Some(bed) = halves(g, at) else { return false }
+    let .Some(p) = g.players.lookup(fd) else { return true }
+    if p.nap is .Some(_) { return true }
+    if g.table.value(g.world.block(bed.0) ?? blocks.AIR, "occupied") == "true" {
+        above_bar(mut g, fd, "block.minecraft.bed.occupied", [])
+        return true
+    }
+    if !near(p, bed.0) && !near(p, bed.1) {
+        above_bar(mut g, fd, "block.minecraft.bed.too_far_away", [])
+        return true
+    }
+    for half in [bed.0, bed.1] {
+        if support.is_full(g.table, g.world.block(face.step(half, face.UP)) ?? blocks.AIR) {
+            above_bar(mut g, fd, "block.minecraft.bed.obstructed", [])
+            return true
+        }
+    }
+    if p.home != .Some(bed.0) {
+        if g.players.index_of_opt(fd) is .Some(i) { g.players.with_value_mut(i) { mut q => q.home = .Some(bed.0) } }
+        g.send(fd, ids.PLAY_OUT_SYSTEM_CHAT, talk.line("block.minecraft.set_spawn", [], ""))
+    }
+    if !is_dark(g) {
+        above_bar(mut g, fd, "block.minecraft.bed.no_sleep", [])
+        return true
+    }
+    if p.mode != join.CREATIVE {
+        for b in g.beasts {
+            if !g.herd.kinds[b.kind].hunts || b.is_dying() { continue }
+            if (b.at.x - bed.0.x.to_f64() - 0.5).abs() < 8.0 && (b.at.z - bed.0.z.to_f64() - 0.5).abs() < 8.0 && (b.at.y - bed.0.y.to_f64()).abs() < 5.0 {
+                above_bar(mut g, fd, "block.minecraft.bed.not_safe", [])
+                return true
+            }
+        }
+    }
+    if g.players.index_of_opt(fd) is .Some(i) {
+        g.players.with_value_mut(i) { mut q =>
+            q.nap = .Some(Nap { bed: bed.0, ticks: 0 })
+            q.x = bed.0.x.to_f64() + 0.5
+            q.y = bed.0.y.to_f64() + LYING
+            q.z = bed.0.z.to_f64() + 0.5
+            q.pitch = 0.0
+            q.sprints = false
+            q.moved = true
+            q.health.peak = .None
+        }
+    }
+    occupy(mut g, bed.0, true)
+    g.place(fd)
+    count(mut g)
+    true
+}
+
+priv fn occupy(mut g: game.Game, at: wire.Block, by: bool) {
+    let .Some(bed) = halves(g, at) else { return }
+    for half in [bed.0, bed.1] {
+        let state = g.world.block(half) ?? continue
+        g.change(half, g.table.with(state, "occupied", if by { "true" } else { "false" }))
+    }
+}
+
+/// Tells everybody how many sleep.
+priv fn count(mut g: game.Game) {
+    let all = 0u32
+    let asleep = 0u32
+    for p in g.players.values_view() {
+        if p.mode == join.SPECTATOR { continue }
+        all += 1
+        if p.nap is .Some(_) { asleep += 1 }
+    }
+    for fd in g.players.keys() {
+        if asleep >= all { above_bar(mut g, fd, "sleep.skipping_night", []) } else { above_bar(mut g, fd, "sleep.players_sleeping", ["$asleep", "$all"]) }
+    }
+}
+
+/// A place beside a bed where a player can stand.
+priv fn beside(g: game.Game, at: wire.Block) -> Option<body.Place> {
+    let .Some(bed) = halves(g, at) else { return .None }
+    for y in [0i32, -1, 1] {
+        for half in [bed.0, bed.1] {
+            for side in face.SIDES {
+                let to = face.step(half, side)
+                if to == bed.0 || to == bed.1 { continue }
+                let stand = wire.Block { x: to.x, y: to.y + y, z: to.z }
+                if paths.stands(g, stand.x, stand.y, stand.z, 2) { return .Some(body.Place { x: to.x.to_f64() + 0.5, y: stand.y.to_f64(), z: to.z.to_f64() + 0.5 }) }
+            }
+        }
+    }
+    .Some(body.Place { x: bed.0.x.to_f64() + 0.5, y: bed.0.y.to_f64() + 0.6, z: bed.0.z.to_f64() + 0.5 })
+}
+
+/// Where a player comes back to life: beside their bed. Nothing if it is gone; the chunk of the
+/// bed must be loaded to know.
+pub fn way_home(g: game.Game, p: game.Player) -> Option<body.Place> { beside(g, p.home ?? return .None) }
+
+/// Gets a player out of bed.
+pub fn wake(mut g: game.Game, fd: i32) {
+    let .Some(i) = g.players.index_of_opt(fd) else { return }
+    let p = g.players.values_view()[i]
+    let .Some(nap) = p.nap else { return }
+    let entity = p.entity
+    let bed = nap.bed
+    let to = beside(g, bed)
+    g.players.with_value_mut(i) { mut q =>
+        q.nap = .None
+        q.moved = true
+        if to is .Some(at) {
+            q.x = at.x
+            q.y = at.y
+            q.z = at.z
+        }
+    }
+    let b = std.bytes.Bytes.new()
+    wire.put_varint(mut b, entity)
+    b.push_byte(0)
+    g.tell_near(bed.x >> 4, bed.z >> 4, ids.PLAY_OUT_ANIMATE, b, -1)
+    occupy(mut g, bed, false)
+    g.place(fd)
+}
+
+pub fn tick(mut g: game.Game) {
+    let all = 0u32
+    let deep = 0u32
+    let nappers: Vec<i32> = []
+    for i in 0..g.players.len() {
+        let p = g.players.values_view()[i]
+        if p.mode != join.SPECTATOR { all += 1 }
+        if p.nap is .None { continue }
+        if p.nap is .Some(nap) { if nap.ticks >= DEEP { deep += 1 } }
+        nappers.push(g.players.keys()[i])
+        g.players.with_value_mut(i) { mut q => if q.nap is .Some(nap) { q.nap = .Some(Nap { bed: nap.bed, ticks: nap.ticks + 1 }) } }
+    }
+    if nappers.is_empty() { return }
+    if deep >= all {
+        g.time = (g.time / DAY + 1) * DAY
+        let now = join.clock(g.info, g.tick, g.time)
+        g.tell(ids.PLAY_OUT_SET_TIME, now, -1)
+        for fd in nappers { wake(mut g, fd) }
+        return
+    }
+    let dark = is_dark(g)
+    for fd in nappers {
+        let .Some(p) = g.players.get_view(fd) else { continue }
+        let .Some(nap) = p.nap else { continue }
+        if !dark || !p.alive() || halves(g, nap.bed) is .None { wake(mut g, fd) }
+    }
+}

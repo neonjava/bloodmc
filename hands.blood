@@ -120,6 +120,10 @@ priv fn finish(mut g: game.Game, fd: i32, at: wire.Block) {
     if p.mode == join.SURVIVAL { if g.players.index_of_opt(fd) is .Some(i) { g.players.with_value_mut(i) { mut q => q.health.tire(0.005) } } }
     let tool = p.hand()
     let drops = p.mode != join.CREATIVE && g.items.digs(tool, state, g.table).1
+    if drops {
+        let points = orbs.of_block(mut g, support.short(g.table, state))
+        orbs.spill(mut g, body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 }, points)
+    }
     if drops { g.harvest(at, fd, tool) } else { g.shatter(at, fd) }
     let changed: Vec<wire.Block> = [at]
     if other is .Some(half) && g.world.block(half) is .Some(there) {
@@ -299,7 +303,7 @@ pub fn use_on(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.M
     for c in [cx, cy, cz] { near = near && c >= -CLICK_ROOM && c <= 1.0 + CLICK_ROOM }
     if near && reaches(p, at) && p.mode != join.SPECTATOR {
         let state = g.world.block(at) ?? blocks.AIR
-        let used = !(p.sneaks && !p.hand().is_empty()) && hand == 0 && (open(mut g, at, state) || tools.by_hand(mut g, fd, p, at, state) || windows.open(mut g, fd, at, state))
+        let used = !(p.sneaks && !p.hand().is_empty()) && hand == 0 && (open(mut g, at, state) || tools.by_hand(mut g, fd, p, at, state) || sleep.use_bed(mut g, fd, at) || windows.open(mut g, fd, at, state))
         if !used { used = tools.use_on(mut g, fd, p, hand, at, side) }
         if !used { put_down(mut g, fd, p, hand, place.Click { at, side, cx, cy, cz, yaw: p.yaw, pitch: p.pitch, sneaks: p.sneaks }) }
     }

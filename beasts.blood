@@ -58,6 +58,7 @@ pub struct Book {
     pub arrow: u32
     pub faller: u32
     pub charge: u32
+    pub orb: u32
     /// The names of the coats of cats.
     cats: Vec<str>
     pub burst: u32
@@ -181,7 +182,7 @@ priv fn chances(list: std.json.Value) -> Vec<Chance> {
 }
 
 pub fn load(data: str, r: registry.Registries) -> Book needs { std.sys.Fs } fails { registry.Problem } {
-    let b = Book { cats: r.names("minecraft:cat_variant"), kinds: [], wild: [], arrow: r.number("minecraft:entity_type", "minecraft:arrow") ?? 0, faller: r.number("minecraft:entity_type", "minecraft:falling_block") ?? 0, charge: r.number("minecraft:entity_type", "minecraft:tnt") ?? 0, burst: r.number("minecraft:particle_type", "minecraft:explosion_emitter") ?? 0, poof: r.number("minecraft:particle_type", "minecraft:poof") ?? 0, smoke: r.number("minecraft:particle_type", "minecraft:smoke") ?? 0 }
+    let b = Book { cats: r.names("minecraft:cat_variant"), kinds: [], wild: [], arrow: r.number("minecraft:entity_type", "minecraft:arrow") ?? 0, faller: r.number("minecraft:entity_type", "minecraft:falling_block") ?? 0, charge: r.number("minecraft:entity_type", "minecraft:tnt") ?? 0, orb: r.number("minecraft:entity_type", "minecraft:experience_orb") ?? 0, burst: r.number("minecraft:particle_type", "minecraft:explosion_emitter") ?? 0, poof: r.number("minecraft:particle_type", "minecraft:poof") ?? 0, smoke: r.number("minecraft:particle_type", "minecraft:smoke") ?? 0 }
     for row in 0..roster.ALL.len { b.kinds.push(kind_of(row, r)) }
     for name in r.names("minecraft:worldgen/biome") {
         let file = "$data/generated/data/minecraft/worldgen/biome/${name.strip_prefix("minecraft:") ?? name}.json"
@@ -521,6 +522,11 @@ priv fn drop(mut g: game.Game, b: Beast) {
     let name = g.herd.kinds[b.kind].name.clone()
     let facts = "${if b.fire > 0 { "burns" } else { "" }} ${if b.struck > b.age { "slain" } else { "" }}"
     let mid = body.Place { x: b.at.x, y: b.at.y + 0.3, z: b.at.z }
+    if b.struck > b.age {
+        let k = g.herd.kinds[b.kind]
+        let points = if k.gait == .Hops { b.size.to_u32() } else if k.name.contains("guardian") { 10 } else if k.hunts { 5 } else if k.group == roster.AMBIENT { 0 } else { 1 + g.dice.below(3) }
+        orbs.spill(mut g, b.at, points)
+    }
     for one in g.loot.beast(name, facts, mut g.dice) {
         // The colour of wool is known here only.
         if g.items.kinds[one.0.to_u64()].name.ends_with("_wool") { continue }
@@ -783,6 +789,8 @@ priv fn Beast.mate(mut b: Beast, mut g: game.Game) -> bool {
     b.love = 0
     b.rests = RESTS
     b.event(mut g, EVENT_HEARTS)
+    let points = 1 + g.dice.below(7)
+    orbs.spill(mut g, b.at, points)
     true
 }
 

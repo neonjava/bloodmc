@@ -3,7 +3,7 @@
 /// Why: a client says where it clicked, and the server decides what moves.
 /// Done: all kinds of clicks, dragging, crafting, chests of one and two blocks, barrels, and
 /// furnaces that burn and smelt; contents are kept in the chunk files.
-/// TODO: experience from furnaces, other windows, the recipe book, custom names.
+/// TODO: other windows, the recipe book, custom names.
 /// Sources: minecraft.wiki `Inventory`, `Smelting` and `Java Edition protocol`; RustMC's tests
 /// against the official server.
 namespace windows
@@ -543,9 +543,26 @@ pub fn click(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.Ma
             .None => w.slots[slot] == before[slot],
         }
     }
+    let taken = before.len() > 2 && p.open is .Oven { .. } && !before[2].is_empty()
+    if taken && (w.slots[2].is_empty() || w.slots[2].count < before[2].count) { reward(mut g, fd, before[2].item, before[2].count - w.slots[2].count) }
     put_back(mut g, fd, w)
     if !right { show(mut g, fd) }
     for s in w.thrown { things.throw(mut g, fd, s) }
+}
+
+/// The points for what a furnace made.
+priv fn reward(mut g: game.Game, fd: i32, item: u16, count: u8) {
+    let each = 0.0f32
+    for list in [g.book.smelting.clone(), g.book.smoking.clone(), g.book.blasting.clone()] {
+        for c in list { if c.result.item == item && each == 0.0 { each = c.experience } }
+    }
+    let sum = each * count.to_f32()
+    let points = sum.floor()
+    let left = sum - points
+    let more = if g.dice.part() < left { 1u32 } else { 0u32 }
+    let .Some(p) = g.players.get_view(fd) else { return }
+    let at = body.Place { x: p.x, y: p.y + 0.5, z: p.z }
+    orbs.spill(mut g, at, points.to_u32() + more)
 }
 
 /// The client closed its window.

@@ -1,0 +1,213 @@
+/// Experience: the orbs that lie around, and the points of players.
+///
+/// Why: monsters, ores, breeding and furnaces give points; they fly to players as orbs.
+/// Done: orbs that fall, fly to the nearest player and are taken, levels, loss at death.
+/// TODO: orbs that join, saving of orbs, bottles, mending, enchanting.
+/// Sources: minecraft.wiki `Experience`, `Experience Orb`; RustMC.
+namespace orbs
+
+@derive(Copy)
+pub struct Points {
+    pub level: u32
+    /// How far it is to the next level, from 0 to 1.
+    pub progress: f32
+    pub total: u32
+}
+
+pub struct Orb {
+    id: u32
+    uuid: (u64, u64)
+    at: body.Place
+    v: body.Place
+    value: u32
+    age: u32
+    lies: bool
+    seen: std.Set<i32>
+}
+
+const LASTS: u32 = 6_000
+const PULLS_FROM: f64 = 8.0
+const GRAVITY: f64 = 0.03
+const SPLITS: [u32; 11] = [2477, 1237, 617, 307, 149, 73, 37, 17, 7, 3, 1]
+
+pub fn none() -> Points { Points { level: 0, progress: 0.0, total: 0 } }
+
+/// Points from one level to the next.
+pub fn needed(level: u32) -> u32 { if level >= 31 { 9 * level - 158 } else if level >= 16 { 5 * level - 38 } else { 2 * level + 7 } }
+
+/// Adds points. True if a level that can be divided by five was reached.
+pub fn Points.add(mut p: Points, points: u32) -> bool {
+    p.total = p.total.saturating_add(points)
+    p.progress += points.to_f32() / needed(p.level).to_f32()
+    let rings = false
+    while p.progress >= 1.0 {
+        p.progress = (p.progress - 1.0) * needed(p.level).to_f32()
+        p.level += 1
+        p.progress /= needed(p.level).to_f32()
+        rings = rings || p.level % 5 == 0
+    }
+    rings
+}
+
+pub fn tell(mut g: game.Game, fd: i32) {
+    let .Some(p) = g.players.get_view(fd) else { return }
+    let b = std.bytes.Bytes.new()
+    wire.put_f32(mut b, p.xp.progress)
+    wire.put_varint(mut b, p.xp.level)
+    wire.put_varint(mut b, p.xp.total)
+    g.send(fd, ids.PLAY_OUT_SET_EXPERIENCE, b)
+}
+
+/// Gives points to a player.
+pub fn give(mut g: game.Game, fd: i32, points: u32) {
+    let .Some(i) = g.players.index_of_opt(fd) else { return }
+    let rings = false
+    g.players.with_value_mut(i) { mut q => rings = q.xp.add(points) }
+    let p = g.players.values_view()[i]
+    let at = body.Place { x: p.x, y: p.y, z: p.z }
+    let level = p.xp.level
+    tell(mut g, fd)
+    if rings { g.noise("minecraft:entity.player.levelup", at, game.PLAYERS, (if level > 30 { 1.0f32 } else { level.to_f32() / 30.0 }) * 0.75, 1.0, -1) }
+}
+
+/// Lets points appear at a place.
+pub fn spill(mut g: game.Game, at: body.Place, points: u32) {
+    let left = points
+    while left > 0 {
+        let value = 1u32
+        for one in SPLITS {
+            if left >= one {
+                value = one
+                break
+            }
+        }
+        left -= value
+        let id = g.new_entity()
+        let v = body.Place { x: (g.dice.real() * 0.2 - 0.1) * 2.0, y: g.dice.real() * 0.4, z: (g.dice.real() * 0.2 - 0.1) * 2.0 }
+        g.orbs.push(Orb { id, uuid: (g.dice.long(), g.dice.long()), at, v, value, age: 0, lies: false, seen: std.Set.new() })
+    }
+}
+
+/// The points in a block that was dug with the right tool.
+pub fn of_block(mut g: game.Game, name: str) -> u32 {
+    let pair: (u32, u32) = match name {
+        "coal_ore" | "deepslate_coal_ore" => (0u32, 2u32),
+        "diamond_ore" | "deepslate_diamond_ore" | "emerald_ore" | "deepslate_emerald_ore" => (3, 7),
+        "lapis_ore" | "deepslate_lapis_ore" | "nether_quartz_ore" => (2, 5),
+        "redstone_ore" | "deepslate_redstone_ore" => (1, 5),
+        "nether_gold_ore" => (0, 1),
+        "spawner" => (15, 43),
+        "sculk" => (1, 1),
+        "sculk_sensor" | "sculk_shrieker" | "sculk_catalyst" | "calibrated_sculk_sensor" => (5, 5),
+        _ => return 0,
+    }
+    pair.0 + g.dice.below(pair.1 - pair.0 + 1)
+}
+
+priv fn Orb.show(mut o: Orb, mut g: game.Game) {
+    let place = world.key(o.at.x.floor().to_i32() >> 4, o.at.z.floor().to_i32() >> 4)
+    for fd in g.players.keys() {
+        let sees = match g.players.get_view(fd) {
+            .Some(p) => p.sees(place),
+            .None => false,
+        }
+        if sees && o.seen.insert(fd) {
+            let b = std.bytes.Bytes.new()
+            wire.put_varint(mut b, o.id)
+            b.push_u64_be(o.uuid.0)
+            b.push_u64_be(o.uuid.1)
+            wire.put_varint(mut b, g.herd.orb)
+            for v in [o.at.x, o.at.y, o.at.z] { wire.put_f64(mut b, v) }
+            body.put_speed(mut b, o.v)
+            b.push_bytes([0u8, 0u8, 0u8, 0u8])
+            g.send(fd, ids.PLAY_OUT_ADD_ENTITY, b)
+            let more = std.bytes.Bytes.new()
+            wire.put_varint(mut more, o.id)
+            more.push_bytes([8u8, 1u8])
+            wire.put_varint(mut more, o.value)
+            more.push_byte(255)
+            g.send(fd, ids.PLAY_OUT_SET_ENTITY_DATA, more)
+        } else if !sees && o.seen.remove(fd) {
+            g.send(fd, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(o.id))
+        }
+    }
+}
+
+priv fn Orb.tell(o: Orb, mut g: game.Game) {
+    let b = std.bytes.Bytes.new()
+    wire.put_varint(mut b, o.id)
+    wire.put_varint(mut b, 0)
+    for v in [o.at.x, o.at.y, o.at.z] { wire.put_f64(mut b, v) }
+    b.push_u64_be(0)
+    wire.put_bool(mut b, o.lies)
+    let m = std.bytes.Bytes.new()
+    wire.put_varint(mut m, o.id)
+    body.put_speed(mut m, o.v)
+    for fd in o.seen.items_view() {
+        g.send(fd, ids.PLAY_OUT_ENTITY_POSITION_SYNC, b)
+        g.send(fd, ids.PLAY_OUT_SET_ENTITY_MOTION, m)
+    }
+}
+
+pub fn tick(mut g: game.Game) {
+    if g.orbs.is_empty() { return }
+    let list = g.orbs.clone()
+    g.orbs.clear()
+    let rested: std.Set<i32> = std.Set.new()
+    for one in list {
+        let o = one.clone()
+        o.show(mut g)
+        o.age += 1
+        let best = PULLS_FROM
+        let near = Option<i32>.None
+        let to = o.at
+        for fd in g.players.keys() {
+            let .Some(p) = g.players.get_view(fd) else { continue }
+            if !p.alive() || p.mode == join.SPECTATOR { continue }
+            let mid = body.Place { x: p.x, y: p.y + 0.81, z: p.z }
+            let far = beasts.away(o.at, mid)
+            if far < best {
+                best = far
+                near = .Some(fd)
+                to = mid
+            }
+        }
+        let here = g.world.block(wire.Block { x: o.at.x.floor().to_i32(), y: (o.at.y + 0.2).floor().to_i32(), z: o.at.z.floor().to_i32() }) ?? blocks.AIR
+        if g.table.has(here, blocks.HAS_WATER) {
+            o.v = body.Place { x: o.v.x * 0.99, y: if o.v.y + 0.0005 > 0.06 { 0.06 } else { o.v.y + 0.0005 }, z: o.v.z * 0.99 }
+        } else { o.v.y -= GRAVITY }
+        if near is .Some(_) && best > 0.01 {
+            let pull = (1.0 - best / PULLS_FROM) * (1.0 - best / PULLS_FROM) * 0.1 / best
+            o.v = body.Place { x: o.v.x + (to.x - o.at.x) * pull, y: o.v.y + (to.y - o.at.y) * pull, z: o.v.z + (to.z - o.at.z) * pull }
+        }
+        let fell = o.v.y
+        let m = body.go(g.table, g.world, o.at, 0.25, 0.5, o.v)
+        o.at = m.at
+        o.lies = m.landed
+        let keeps = if m.landed { 0.588f64 } else { 0.98 }
+        o.v = body.Place { x: o.v.x * keeps, y: if m.landed { -fell * 0.4 } else { fell * 0.98 }, z: o.v.z * keeps }
+        if o.age % (if near is .Some(_) { 10 } else { 20 }) == 0 { o.tell(mut g) }
+        if near is .Some(fd) && o.age > 2 && !rested.contains(fd) && g.tick % 2 == 0 {
+            let .Some(p) = g.players.get_view(fd) else { continue }
+            if (p.x - o.at.x).abs() < 1.55 && (p.z - o.at.z).abs() < 1.55 && o.at.y < p.y + 2.3 && o.at.y + 0.5 > p.y - 0.5 {
+                let b = std.bytes.Bytes.new()
+                wire.put_varint(mut b, o.id)
+                wire.put_varint(mut b, p.entity)
+                wire.put_varint(mut b, 1)
+                for other in o.seen.items_view() {
+                    g.send(other, ids.PLAY_OUT_TAKE_ITEM_ENTITY, b)
+                    g.send(other, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(o.id))
+                }
+                // One orb at a time.
+                let _ = rested.insert(fd)
+                give(mut g, fd, o.value)
+                continue
+            }
+        }
+        if o.age > LASTS || o.at.y < chunk.MIN_Y.to_f64() - 64.0 || g.table.has(here, blocks.HAS_LAVA) {
+            for fd in o.seen.items_view() { g.send(fd, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(o.id)) }
+            continue
+        }
+        g.orbs.push(move o)
+    }
+}

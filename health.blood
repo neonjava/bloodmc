@@ -4,7 +4,7 @@
 /// Done: falls and what softens them, drowning, lava, fire, cactus, bushes, magma, campfires,
 /// suffocating, the void, hunger, healing, starving, armor, eating and drinking, death messages,
 /// dropping everything, respawning.
-/// TODO: effects such as poison, freezing, beds as a home, experience, enchantments, difficulty
+/// TODO: effects such as poison, freezing, enchantments, difficulty
 /// other than normal, game rules.
 /// Sources: minecraft.wiki `Damage`, `Hunger`, `Armor` and `Java Edition protocol`; RustMC's tests
 /// against the official server.
@@ -403,10 +403,20 @@ priv fn die(mut g: game.Game, fd: i32, words: str, by: Option<fight.Striker>) {
     wire.put_filled(mut kill, words, names, "")
     g.send(fd, ids.PLAY_OUT_PLAYER_COMBAT_KILL, kill)
     g.tell(ids.PLAY_OUT_SYSTEM_CHAT, talk.line(words, names, ""), -1)
+    let lost = if p_level(g, fd) * 7 > 100 { 100 } else { p_level(g, fd) * 7 }
+    orbs.spill(mut g, at, lost)
+    if g.players.index_of_opt(fd) is .Some(k) { g.players.with_value_mut(k) { mut q => q.xp = orbs.none() } }
     for s in all { if !s.is_empty() { things.scatter(mut g, at, s) } }
     if g.players.index_of_opt(fd) is .Some(k) { g.players.with_value_mut(k) { mut q => q.slots = Vec.filled<items.Stack>(game.SLOTS, items.NOTHING) } }
     windows.show(mut g, fd)
     event(mut g, entity, at, EVENT_DIES, -1)
+}
+
+priv fn p_level(g: game.Game, fd: i32) -> u32 {
+    match g.players.get_view(fd) {
+        .Some(p) => p.xp.level,
+        .None => 0,
+    }
 }
 
 priv fn event(mut g: game.Game, entity: u32, at: body.Place, what: u8, except: i32) {
@@ -432,13 +442,20 @@ pub fn respawn(mut g: game.Game, fd: i32) {
     let .Some(p) = g.players.lookup(fd) else { return }
     if p.alive() { return }
     bury(mut g, fd)
-    let spawn = g.info.spawn
+    let spawn = body.Place { x: g.info.spawn.x.to_f64() + 0.5, y: g.info.spawn.y.to_f64(), z: g.info.spawn.z.to_f64() + 0.5 }
+    if p.home is .Some(bed) {
+        if sleep.way_home(g, p) is .Some(to) { spawn = to } else if g.world.block(bed) is .Some(_) {
+            // The bed is gone.
+            if g.players.index_of_opt(fd) is .Some(i) { g.players.with_value_mut(i) { mut q => q.home = .None } }
+            g.send(fd, ids.PLAY_OUT_GAME_EVENT, join.event(0, 0.0))
+        } else { spawn = body.Place { x: bed.x.to_f64() + 0.5, y: bed.y.to_f64() + 0.6, z: bed.z.to_f64() + 0.5 } }
+    }
     let .Some(i) = g.players.index_of_opt(fd) else { return }
     g.players.with_value_mut(i) { mut q =>
         q.health = new()
-        q.x = spawn.x.to_f64() + 0.5
-        q.y = spawn.y.to_f64()
-        q.z = spawn.z.to_f64() + 0.5
+        q.x = spawn.x
+        q.y = spawn.y
+        q.z = spawn.z
         q.sent = std.Set.new()
         q.queue.clear()
         q.sprints = false
@@ -456,6 +473,7 @@ pub fn respawn(mut g: game.Game, fd: i32) {
     g.send(fd, ids.PLAY_OUT_GAME_EVENT, join.event(join.WAIT_FOR_CHUNKS, 0.0))
     g.recentre(fd)
     windows.show(mut g, fd)
+    orbs.tell(mut g, fd)
     // The client forgot everybody, and everybody saw the body vanish.
     g.meet(fd)
     tell(mut g, fd)
@@ -484,7 +502,9 @@ pub fn looks(p: game.Player) -> std.bytes.Bytes {
     b.push_bytes([0u8, 0u8, flags])
     b.push_bytes([1u8, 1u8])
     wire.put_varint(mut b, (if p.health.air < 0 { 0i32 } else { p.health.air }).to_u32())
-    b.push_bytes([6u8, 20u8, if p.sneaks { 5u8 } else { 0u8 }])
+    b.push_bytes([6u8, 20u8, if p.nap is .Some(_) { 2u8 } else if p.sneaks { 5u8 } else { 0u8 }])
+    b.push_bytes([14u8, 11u8, if p.nap is .Some(_) { 1u8 } else { 0u8 }])
+    if p.nap is .Some(nap) { b.push_u64_be(wire.pack(nap.bed)) }
     let hand = if p.eats is .Some(m) { if m.slot == game.SLOTS - 1 { 3u8 } else { 1u8 } } else if p.draws is .Some(d) { if d.0 == game.SLOTS - 1 { 3u8 } else { 1u8 } } else { 0u8 }
     b.push_bytes([8u8, 0u8, hand])
     b.push_bytes([9u8, 3u8])
@@ -499,7 +519,7 @@ priv fn show_looks(mut g: game.Game, fd: i32) {
     let .Some(i) = g.players.index_of_opt(fd) else { return }
     let p = g.players.values_view()[i]
     let hand = if p.eats is .Some(_) || p.draws is .Some(_) { 16u8 } else { 0u8 }
-    let flags = (if p.health.fire > 0 { 1u8 } else { 0u8 }) | (if p.sneaks { 2u8 } else { 0u8 }) | (if p.sprints { 8u8 } else { 0u8 }) | hand
+    let flags = (if p.health.fire > 0 { 1u8 } else { 0u8 }) | (if p.sneaks { 2u8 } else { 0u8 }) | (if p.sprints { 8u8 } else { 0u8 }) | (if p.nap is .Some(_) { 4u8 } else { 0u8 }) | hand
     let now = (flags, p.health.air, p.health.points.to_u8())
     if now == p.health.told_looks { return }
     let b = looks(p)
