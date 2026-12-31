@@ -133,3 +133,42 @@ pub fn of_feature(seed: i64, place: u32, step: u32) -> Rng {
     let r = of_seed(seed.wrapping_add(place.to_i64()).wrapping_add(step.to_i64() * 10_000))
     Rng { lo: r.lo, hi: r.hi, split: true }
 }
+
+/// The older generator, which caves are still made with.
+@derive(Copy)
+pub struct Old { state: u64 }
+
+const OLD_STEP: u64 = 0x5_DEEC_E66D
+const OLD_BITS: u64 = 0xFFFF_FFFF_FFFF
+
+pub fn old(seed: i64) -> Old { Old { state: (seed.cast_unsigned() ^ OLD_STEP) & OLD_BITS } }
+
+/// The numbers for what is larger than a chunk and begins in it.
+pub fn of_large(seed: i64, x: i32, z: i32) -> Old {
+    let r = old(seed)
+    let a = r.long()
+    let b = r.long()
+    old(x.to_i64().wrapping_mul(a) ^ z.to_i64().wrapping_mul(b) ^ seed)
+}
+
+priv fn Old.bits(mut r: Old, count: u64) -> u32 {
+    r.state = r.state.wrapping_mul(OLD_STEP).wrapping_add(11) & OLD_BITS
+    (r.state >> (48 - count)).to_u32()
+}
+
+/// A number from 0 up to and without `bound`.
+pub fn Old.below(mut r: Old, bound: u32) -> u32 {
+    if bound == 0 { return 0 }
+    if bound & bound - 1 == 0 { return (bound.to_u64() * r.bits(31).to_u64() >> 31).to_u32() }
+    let last = 0x8000_0000 / bound * bound
+    let drawn = r.bits(31)
+    while drawn >= last { drawn = r.bits(31) }
+    drawn % bound
+}
+
+pub fn Old.long(mut r: Old) -> i64 {
+    let high = r.bits(32).cast_signed().to_i64() << 32
+    high.wrapping_add(r.bits(32).cast_signed().to_i64())
+}
+
+pub fn Old.part(mut r: Old) -> f32 { r.bits(24).to_f32() * FLOAT_STEP }

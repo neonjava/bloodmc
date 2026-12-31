@@ -4,7 +4,7 @@
 /// needs is known beforehand and never changes.
 /// Done: hills, seas, mountains, noise caves and biomes from a seed by the official formulas; the
 /// ground by the official rules; snow and ice in cold biomes; the classic flat world.
-/// TODO: water and lava in closed caves, carved caves and ravines, ores, plants, structures.
+/// TODO: structures, large hidden things of ores.
 /// Sources: minecraft.wiki `World generation` and `Superflat`; RustMC's tests against the
 /// official server.
 namespace land
@@ -33,6 +33,7 @@ priv struct Hills {
     ground: u32
     depth: u32
     guess: u32
+    caves: caves.Caves
     /// The five other numbers that choose a biome.
     places: Vec<u32>
     /// By biome: whether it snows.
@@ -83,6 +84,7 @@ pub fn Land.new(data: str, seed: i64, flat: bool, t: blocks.Table, r: registry.R
     let places: Vec<u32> = []
     for key in ["temperature", "vegetation", "continents", "erosion", "ridges"] { places.push(net.build(density.part(router, key)?)?) }
     let rules = surface.load(mut net, t, r)?
+    let holes = caves.load(mut net, dir, seed)?
     let table = climate.parse(registry.read("$data/generated/reports/biome_parameters/minecraft/overworld.json")?, r)?
     let cold: Vec<bool> = []
     for name in r.names("minecraft:worldgen/biome") {
@@ -90,18 +92,19 @@ pub fn Land.new(data: str, seed: i64, flat: bool, t: blocks.Table, r: registry.R
         cold.push(warmth < FREEZES)
     }
     l.growth = .Some(growth.load(dir, seed, table.order(), t, r)?)
-    l.hills = .Some(Hills { net: move net, rules: move rules, climate: move table, ground, depth, guess, places: move places, cold: move cold })
+    l.hills = .Some(Hills { net: move net, rules: move rules, climate: move table, caves: move holes, ground, depth, guess, places: move places, cold: move cold })
     l.start = l.find_start(t)
     l
 }
 
 /// The nearest column to the middle that is not under water.
 priv fn Land.find_start(l: Land, t: blocks.Table) -> wire.Block {
+    let m = caves.Memory.new()
     for ring in 0..SPAWN_SEARCH {
         for side in 0..(if ring == 0 { 1i32 } else { 4i32 }) {
             let x = if side == 0 { ring } else if side == 1 { -ring } else { 0 }
             let z = if side == 2 { ring } else if side == 3 { -ring } else { 0 }
-            let c = l.make(x, z, t)
+            let c = l.make(x, z, t, mut m)
             let y = chunk.MAX_Y - 1
             while y >= SEA && !t.has(c.get(8, y, 8), blocks.SOLID) { y -= 1 }
             if t.has(c.get(8, y, 8), blocks.SOLID) { return wire.Block { x: x * 16 + 8, y: y + 1, z: z * 16 + 8 } }
@@ -110,10 +113,10 @@ priv fn Land.find_start(l: Land, t: blocks.Table) -> wire.Block {
     wire.Block { x: 8, y: SEA + 1, z: 8 }
 }
 
-pub fn Land.make(l: Land, x: i32, z: i32, t: blocks.Table) -> chunk.Chunk {
+pub fn Land.make(l: Land, x: i32, z: i32, t: blocks.Table, mut m: caves.Memory) -> chunk.Chunk {
     let c = chunk.Chunk.empty(x, z)
     if l.hills is .Some(h) {
-        l.shape(h, mut c, t)
+        l.shape(h, mut c, t, mut m)
         return c
     }
     c.fill_rows(chunk.MIN_Y, DIRT_FROM, l.bedrock)
@@ -124,8 +127,8 @@ pub fn Land.make(l: Land, x: i32, z: i32, t: blocks.Table) -> chunk.Chunk {
 }
 
 /// A chunk with all that grows in it, and what reaches into the ones beside it.
-pub fn Land.grown(l: Land, x: i32, z: i32, t: blocks.Table) -> (chunk.Chunk, Vec<growth.Spill>) {
-    let c = l.make(x, z, t)
+pub fn Land.grown(l: Land, x: i32, z: i32, t: blocks.Table, mut m: caves.Memory) -> (chunk.Chunk, Vec<growth.Spill>) {
+    let c = l.make(x, z, t, mut m)
     match l.growth {
         .Some(g) => g.decorate(move c, t),
         .None => (c, []),
@@ -136,7 +139,7 @@ pub fn Land.grown(l: Land, x: i32, z: i32, t: blocks.Table) -> (chunk.Chunk, Vec
 pub fn Land.spawn(l: Land) -> wire.Block { l.start }
 
 /// Makes a chunk by the formulas. The blocks are held by column first, from the bottom up.
-priv fn Land.shape(l: Land, h: Hills, mut c: chunk.Chunk, t: blocks.Table) {
+priv fn Land.shape(l: Land, h: Hills, mut c: chunk.Chunk, t: blocks.Table, mut m: caves.Memory) {
     let corners = density.corners(h.net, c.x, c.z)
     let g = density.full(h.net, c.x, c.z, mut corners)
     let all: Vec<u32> = Vec.with_capacity(g.y.len())
@@ -144,20 +147,30 @@ priv fn Land.shape(l: Land, h: Hills, mut c: chunk.Chunk, t: blocks.Table) {
     let solid = h.net.work(mut g, h.ground, all)
     let high = chunk.HEIGHT
     let raw: Vec<u16> = Vec.with_capacity(solid.len())
-    for v in solid { raw.push(if v > 0.0 { l.stone } else { blocks.AIR }) }
+    let cut = h.caves.cut(c.x, c.z)
+    let pools = h.caves.waters.pools(h.net, mut m, c.x, c.z)
+    for i in 0..solid.len() {
+        let v = solid[i]
+        if !cut.is_empty() && cut[i] { v = 0.0 }
+        if solid[i] > 0.0 && v > 0.0 {
+            raw.push(l.stone)
+            continue
+        }
+        let col = (i / high).to_i32()
+        raw.push(match h.caves.waters.fill(h.net, mut pools, mut m, c.x * 16 + (col & 15), (i % high).to_i32() + chunk.MIN_Y, c.z * 16 + (col >> 4), v) {
+            .Stone => l.stone,
+            .Air => blocks.AIR,
+            .Water => l.water,
+            .Lava => l.lava,
+        })
+    }
 
-    // Seas reach down from the sky to the first ground. Where the land lies high, caves are dry.
+    // The highest ground of each column.
     let tops: Vec<i32> = []
     for col in 0..chunk.LAYER {
         let row = high
-        while row > 0 && raw[col * high + row - 1] == blocks.AIR {
-            row -= 1
-            if row.to_i32() + chunk.MIN_Y < SEA { raw[col * high + row] = l.water }
-        }
+        while row > 0 && raw[col * high + row - 1] != l.stone { row -= 1 }
         tops.push(row.to_i32() + chunk.MIN_Y - 1)
-        for low in 0..(LAVA - chunk.MIN_Y).to_u64() {
-            if raw[col * high + low] == blocks.AIR { raw[col * high + low] = l.lava }
-        }
     }
 
     // Biomes, for cubes of four blocks. The grid of corners has the same columns, and one more.

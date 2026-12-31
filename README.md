@@ -32,7 +32,7 @@ server.
 | Chat and commands | works: chat, `/me /say /msg /list /help /seed /gamemode /tp /give /clear /kill /time /setblock /fill /summon`, for players named with `--op`; not yet: signed chat, other commands, the console |
 | Fighting | works: waiting between blows, critical hits, sprinting, sweeping swords, pushing back, tool wear; held items, armor and arm swings are shown to others; bows and arrows; not yet: shields, maces, tridents |
 | Animals and monsters | partly: pigs, cows, sheep, chickens, zombies, husks, spiders, skeletons and creepers appear by the official spawn lists, find their way, flee, follow food, breed, grow, give wool, milk and eggs, hunt players, shoot, blow up, burn in the sun and drop the official items; not yet: all others |
-| Land like the official server's | partly: hills, seas, noise caves, biomes, ground, ores, trees and plants from a seed; in 64 chunks compared with the official server with the same seed 98.5 % of all blocks and 99.99 % of biomes were the same; not yet: carved caves, water in caves, geodes, dungeons, sea plants, structures |
+| Land like the official server's | partly: hills, seas, caves of all kinds, ravines, underground water and lava, biomes, ground, ores, trees and plants from a seed; in 64 chunks compared with the official server with the same seed 99.2 % of all blocks and 99.99 % of biomes were the same; not yet: dripstone, geodes, dungeons, sea plants, structures |
 | Bedrock Edition | not started |
 
 ## Build and run

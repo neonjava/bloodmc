@@ -338,6 +338,19 @@ priv fn grid(n: Net, x0: i32, z0: i32, side: u64, step: i32, rows: u64, high: i3
     g
 }
 
+/// A grid of one column that can be moved, for single places.
+pub fn spot(n: Net) -> Grid { grid(n, 0, 0, 1, 1, 0, 1) }
+
+/// The value of a function at one place.
+pub fn Net.at(n: Net, mut g: Grid, id: u32, x: i32, y: i32, z: i32) -> f32 {
+    if g.xs[0] != x || g.zs[0] != z {
+        g.xs[0] = x
+        g.zs[0] = z
+        for i in 0..g.flats.len() { if !g.flats[i].is_empty() { g.flats[i].clear() } }
+    }
+    n.one(mut g, id, 0, y)
+}
+
 fn low(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
 
 fn high(a: f32, b: f32) -> f32 { if a > b { a } else { b } }

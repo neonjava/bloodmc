@@ -1,0 +1,571 @@
+/// Carved caves, ravines, and the water and lava in them.
+///
+/// Why: worms of random steps cut tunnels through finished land; each part of the underground has
+/// its own water level, with walls of stone where two levels meet.
+/// Done: the carvers of the official files; water levels, barriers, lava pockets.
+/// TODO: the Nether.
+/// Sources: minecraft.wiki `Cave` and `Aquifer`; the official data files; RustMC's tests against
+/// the official server.
+namespace caves
+
+/// A number drawn from a range.
+priv enum Real {
+    Fixed(f32)
+    Even { low: f32, high: f32 }
+    /// Likelier in the middle.
+    Hill { low: f32, high: f32, flat: f32 }
+}
+
+priv struct Cave {
+    chance: f32
+    /// The rows between which it begins.
+    low: i32
+    high: i32
+    most: u32
+    thick: Real
+    weird: bool
+    room: Real
+    wide: Real
+    tall: Real
+    start: Real
+    floor: Real
+}
+
+priv struct Ravine {
+    chance: f32
+    low: i32
+    high: i32
+    tilt: Real
+    far: Real
+    thick: Real
+    smooth: u32
+    wide: Real
+    normal: f32
+    middle: f32
+    stretch: Real
+}
+
+priv enum Carver {
+    Worm(Cave)
+    Cleft(Ravine)
+}
+
+/// The functions for water levels.
+pub struct Waters {
+    barrier: u32
+    dry: u32
+    floods: u32
+    spread: u32
+    lava: u32
+    surface: u32
+    forks: rng.Forks
+}
+
+pub struct Caves {
+    carvers: Vec<Carver>
+    seed: i64
+    pub waters: Waters
+}
+
+const LONGEST: u32 = 112
+const AROUND: i32 = 8
+/// The rows that may be carved.
+const LOWEST: i32 = -63
+const HIGHEST: i32 = 312
+
+const PI: f32 = 3.141_592_7
+const TURN: f32 = 6.283_185_5
+const QUARTER: f32 = 1.570_796_4
+
+priv fn sin(v: f32) -> f32 { v.to_f64().sin().to_f32() }
+
+priv fn cos(v: f32) -> f32 { v.to_f64().cos().to_f32() }
+
+priv fn real_of(v: std.json.Value, key: str, otherwise: f32) -> Real {
+    let one = v.get(key) catch { _ => return .Fixed(otherwise) }
+    if one.as_f64() is .Some(n) { return .Fixed(n.to_f32()) }
+    let of = fn_of(one, "min_inclusive")
+    match (one.get("type") catch { _ => .Null }).as_str() ?? "" {
+        "minecraft:uniform" => .Even { low: of, high: fn_of(one, "max_exclusive") },
+        "minecraft:trapezoid" => .Hill { low: fn_of(one, "min"), high: fn_of(one, "max"), flat: fn_of(one, "plateau") },
+        _ => .Fixed(otherwise),
+    }
+}
+
+priv fn fn_of(v: std.json.Value, key: str) -> f32 { ((v.get(key) catch { _ => .Null }).as_f64() ?? 0.0).to_f32() }
+
+priv fn Real.draw(v: Real, mut r: rng.Old) -> f32 {
+    match v {
+        .Fixed(n) => n,
+        .Even { low, high } => r.part() * (high - low) + low,
+        .Hill { low, high, flat } => {
+            let range = high - low
+            let from = (range - flat) / 2.0
+            let one = r.part() * (range - from)
+            low + one + r.part() * from
+        },
+    }
+}
+
+priv fn row_of(v: std.json.Value, key: str) -> i32 {
+    let one = v.get(key) catch { _ => return 0 }
+    if one.get_view("above_bottom") is .Some(_) { return chunk.MIN_Y + fn_of(one, "above_bottom").to_i32() }
+    fn_of(one, "absolute").to_i32()
+}
+
+pub fn load(mut net: density.Net, dir: str, seed: i64) -> Caves needs { std.sys.Fs } fails { registry.Problem } {
+    let carvers: Vec<Carver> = []
+    for name in ["cave", "cave_extra_underground", "canyon"] {
+        let v = density.json(dir, "carver", name)?
+        let y = density.part(v, "y")?
+        let chance = density.real(v, "probability")?.to_f32()
+        let low = row_of(y, "min_inclusive")
+        let high = row_of(y, "max_inclusive")
+        if name == "canyon" {
+            let s = density.part(v, "shape")?
+            carvers.push(.Cleft(Ravine { chance, low, high, tilt: real_of(v, "vertical_rotation", 0.0), far: real_of(s, "distance_factor", 1.0), thick: real_of(s, "thickness", 0.0), smooth: fn_of(s, "width_smoothness").to_u32(), wide: real_of(s, "horizontal_radius_factor", 1.0), normal: fn_of(s, "vertical_radius_default_factor"), middle: fn_of(s, "vertical_radius_center_factor"), stretch: real_of(s, "y_scale", 1.0) }))
+        } else {
+            carvers.push(.Worm(Cave { chance, low, high, most: fn_of(density.part(v, "count")?, "max_inclusive").to_u32(), thick: real_of(v, "thickness", 0.0), weird: true, room: real_of(v, "room_vertical_radius_multiplier", 1.0), wide: real_of(v, "horizontal_radius_multiplier", 1.0), tall: real_of(v, "vertical_radius_multiplier", 1.0), start: real_of(v, "start_vertical_radius_multiplier", 1.0), floor: real_of(v, "floor_level", -1.0) }))
+        }
+    }
+    let w = density.part(density.json(dir, "noise_settings", "overworld")?, "aquifers")?
+    let own = net.forks.named("minecraft:aquifer")
+    let waters = Waters {
+        barrier: net.build(density.part(w, "barrier")?)?,
+        dry: net.build(density.part(w, "exclusion")?)?,
+        floods: net.build(density.part(w, "fluid_level_floodedness")?)?,
+        spread: net.build(density.part(w, "fluid_level_spread")?)?,
+        lava: net.build(density.part(w, "lava")?)?,
+        surface: net.build(density.part(w, "surface_level")?)?,
+        forks: own.forks(),
+    }
+    Caves { carvers: move carvers, seed, waters }
+}
+
+/// What is cut out of one chunk: a mark for each block, by column first.
+priv struct Cut {
+    x: i32
+    z: i32
+    marks: Vec<bool>
+    any: bool
+}
+
+/// Which blocks near the edge of a hole stay.
+priv enum Keeps {
+    Floor(f64)
+    Walls(Vec<f32>)
+}
+
+priv struct Hole {
+    x: f64
+    y: f64
+    z: f64
+    wide: f64
+    tall: f64
+}
+
+priv fn larger(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+
+priv fn smaller(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+
+priv fn low(v: f64) -> i32 { v.floor().to_i32() }
+
+priv fn Cut.hole(mut c: Cut, h: Hole, keeps: Keeps) {
+    let most = 16.0 + h.wide * 2.0
+    let x0 = c.x << 4
+    let z0 = c.z << 4
+    if (h.x - (x0 + 8).to_f64()).abs() > most || (h.z - (z0 + 8).to_f64()).abs() > most { return }
+    let bottom = larger(low(h.y - h.tall) - 1, LOWEST)
+    let top = smaller(low(h.y + h.tall) + 1, HIGHEST)
+    for x in larger(low(h.x - h.wide) - x0 - 1, 0)..smaller(low(h.x + h.wide) - x0, 15) + 1 {
+        let dx = ((x0 + x).to_f64() + 0.5 - h.x) / h.wide
+        for z in larger(low(h.z - h.wide) - z0 - 1, 0)..smaller(low(h.z + h.wide) - z0, 15) + 1 {
+            let dz = ((z0 + z).to_f64() + 0.5 - h.z) / h.wide
+            let flat = dx * dx + dz * dz
+            if flat >= 1.0 { continue }
+            let col = ((z << 4) + x).to_u64() * chunk.HEIGHT
+            let y = top
+            while y > bottom {
+                let dy = (y.to_f64() - 0.5 - h.y) / h.tall
+                let stays = match keeps {
+                    .Floor(floor) => dy <= floor || flat + dy * dy >= 1.0,
+                    .Walls(widths) => flat * widths[(y - chunk.MIN_Y - 1).to_u64()].to_f64() + dy * dy / 6.0 >= 1.0,
+                }
+                if !stays {
+                    c.marks[col + (y - chunk.MIN_Y).to_u64()] = true
+                    c.any = true
+                }
+                y -= 1
+            }
+        }
+    }
+}
+
+/// Whether a worm can still come to this chunk.
+priv fn Cut.nears(c: Cut, x: f64, z: f64, left: i32, thick: f32) -> bool {
+    let dx = x - ((c.x << 4) + 8).to_f64()
+    let dz = z - ((c.z << 4) + 8).to_f64()
+    let more = left.to_f64()
+    let reach = (thick + 18.0).to_f64()
+    dx * dx + dz * dz - more * more <= reach * reach
+}
+
+/// Where a worm is and how it goes on.
+priv struct Worm {
+    x: f64
+    y: f64
+    z: f64
+    yaw: f32
+    pitch: f32
+    thick: f32
+    step: i32
+    far: i32
+    stretch: f64
+}
+
+priv fn Cut.worm(mut c: Cut, move w: Worm, mut r: rng.Old, wide: f64, tall: f64, keeps: Keeps) {
+    let fork = r.below((w.far / 2).cast_unsigned()).cast_signed() + w.far / 4
+    let steep = r.below(6) == 0
+    let turn_up = 0.0f32
+    let turn_side = 0.0f32
+    while w.step < w.far {
+        let size = 1.5 + (sin(PI * w.step.to_f32() / w.far.to_f32()) * w.thick).to_f64()
+        let high = size * w.stretch
+        let flat = cos(w.pitch)
+        w.x += (cos(w.yaw) * flat).to_f64()
+        w.y += sin(w.pitch).to_f64()
+        w.z += (sin(w.yaw) * flat).to_f64()
+        w.pitch *= if steep { 0.92 } else { 0.7 }
+        w.pitch += turn_up * 0.1
+        w.yaw += turn_side * 0.1
+        turn_up *= 0.9
+        turn_side *= 0.75
+        turn_up += shake(mut r) * 2.0
+        turn_side += shake(mut r) * 4.0
+        if w.step == fork && w.thick > 1.0 {
+            for side in [-1.0f32, 1.0f32] {
+                let seed = r.long()
+                let thick = r.part() * 0.5 + 0.5
+                let own = rng.old(seed)
+                c.worm(Worm { x: w.x, y: w.y, z: w.z, yaw: w.yaw + side * QUARTER, pitch: w.pitch / 3.0, thick, step: w.step, far: w.far, stretch: 1.0 }, mut own, wide, tall, keeps)
+            }
+            return
+        }
+        if r.below(4) != 0 {
+            if !c.nears(w.x, w.z, w.far - w.step, w.thick) { return }
+            c.hole(Hole { x: w.x, y: w.y, z: w.z, wide: size * wide, tall: high * tall }, keeps)
+        }
+        w.step += 1
+    }
+}
+
+priv fn shake(mut r: rng.Old) -> f32 {
+    let a = r.part()
+    let b = r.part()
+    (a - b) * r.part()
+}
+
+priv fn Cut.cave(mut c: Cut, v: Cave, mut r: rng.Old, x0: i32, z0: i32) {
+    // Few in most places: three draws, each below the last.
+    let span = r.below(v.most + 1)
+    let once = r.below(span + 1)
+    for _ in 0..r.below(once + 1) {
+        let x = (x0 + r.below(16).cast_signed()).to_f64()
+        let y = (r.below((v.high - v.low + 1).cast_unsigned()).cast_signed() + v.low).to_f64()
+        let z = (z0 + r.below(16).cast_signed()).to_f64()
+        let wide = v.wide.draw(mut r).to_f64()
+        let tall = v.tall.draw(mut r).to_f64()
+        let stretch = v.start.draw(mut r).to_f64()
+        let keeps = Keeps.Floor(v.floor.draw(mut r).to_f64())
+        let worms = 1u32
+        if r.below(4) == 0 {
+            let scale = v.room.draw(mut r).to_f64()
+            let size = 1.5 + (1.0 + r.part() * 6.0).to_f64()
+            c.hole(Hole { x: x + 1.0, y, z, wide: size, tall: size * scale }, keeps)
+            worms += r.below(4)
+        }
+        for _ in 0..worms {
+            let yaw = r.part() * TURN
+            let pitch = (r.part() - 0.5) / 4.0
+            let thick = v.thick.draw(mut r)
+            if v.weird && r.below(10) == 0 {
+                let a = r.part()
+                thick *= a * r.part() * 3.0 + 1.0
+            }
+            let far = (LONGEST - r.below(LONGEST / 4)).cast_signed()
+            let own = rng.old(r.long())
+            c.worm(Worm { x, y, z, yaw, pitch, thick, step: 0, far, stretch }, mut own, wide, tall, keeps)
+        }
+    }
+}
+
+priv fn Cut.ravine(mut c: Cut, v: Ravine, mut from: rng.Old, x0: i32, z0: i32) {
+    let x = (x0 + from.below(16).cast_signed()).to_f64()
+    let y = (from.below((v.high - v.low + 1).cast_unsigned()).cast_signed() + v.low).to_f64()
+    let z = (z0 + from.below(16).cast_signed()).to_f64()
+    let yaw = from.part() * TURN
+    let pitch = v.tilt.draw(mut from)
+    let stretch = v.stretch.draw(mut from).to_f64()
+    let thick = v.thick.draw(mut from)
+    let far = (LONGEST.to_f32() * v.far.draw(mut from)).to_i32()
+    let r = rng.old(from.long())
+    let widths: Vec<f32> = Vec.with_capacity(chunk.HEIGHT)
+    let width = 1.0f32
+    for i in 0..chunk.HEIGHT {
+        if i == 0 || r.below(v.smooth) == 0 {
+            let a = r.part()
+            width = 1.0 + a * r.part()
+        }
+        widths.push(width * width)
+    }
+    let keeps = Keeps.Walls(move widths)
+    let turn_up = 0.0f32
+    let turn_side = 0.0f32
+    for step in 0..far {
+        let wide = 1.5 + (sin(step.to_f32() * PI / far.to_f32()) * thick).to_f64()
+        let tall = wide * stretch
+        wide *= v.wide.draw(mut r).to_f64()
+        let middle = 1.0 - (0.5 - step.to_f32() / far.to_f32()).abs() * 2.0
+        tall = (v.normal + v.middle * middle).to_f64() * tall * (r.part() * 0.25 + 0.75).to_f64()
+        let flat = cos(pitch)
+        x += (cos(yaw) * flat).to_f64()
+        y += sin(pitch).to_f64()
+        z += (sin(yaw) * flat).to_f64()
+        pitch *= 0.7
+        pitch += turn_up * 0.05
+        yaw += turn_side * 0.05
+        turn_up *= 0.8
+        turn_side *= 0.5
+        turn_up += shake(mut r) * 2.0
+        turn_side += shake(mut r) * 4.0
+        if r.below(4) != 0 {
+            if !c.nears(x, z, far - step, thick) { return }
+            c.hole(Hole { x, y, z, wide, tall }, keeps)
+        }
+    }
+}
+
+/// The blocks that caves and ravines cut out of a chunk, by column first. Empty if there are none.
+pub fn Caves.cut(v: Caves, x: i32, z: i32) -> Vec<bool> {
+    let c = Cut { x, z, marks: Vec.filled<bool>(chunk.LAYER * chunk.HEIGHT, false), any: false }
+    for dx in -AROUND..AROUND + 1 {
+        for dz in -AROUND..AROUND + 1 {
+            for i in 0..v.carvers.len() {
+                let r = rng.of_large(v.seed.wrapping_add(i.to_i64()), x + dx, z + dz)
+                let x0 = (x + dx) << 4
+                let z0 = (z + dz) << 4
+                match v.carvers[i] {
+                    .Worm(cave) => { if r.part() <= cave.chance { c.cave(cave, mut r, x0, z0) } },
+                    .Cleft(ravine) => { if r.part() <= ravine.chance { c.ravine(ravine, mut r, x0, z0) } },
+                }
+            }
+        }
+    }
+    if c.any { c.marks } else { [] }
+}
+
+/// A water level: below it is water or lava, above it air.
+@derive(Copy, Eq)
+priv struct Level {
+    at: i32
+    lava: bool
+}
+
+const SEA: i32 = 63
+const DEEP: i32 = -54
+const NEVER: i32 = -32_512
+
+/// What a thread remembers of the land it made: the height of the ground by columns.
+pub struct Memory { tops: Map<u64, i32> }
+
+/// Most columns to remember.
+const REMEMBERS: u64 = 60_000
+
+pub fn Memory.new() -> Memory { Memory { tops: Map.new() } }
+
+/// The water of one chunk.
+pub struct Pools {
+    spot: density.Grid
+    noise: density.Grid
+    /// By cell: its middle, and its level once it is known.
+    middles: Map<u64, (i32, i32, i32)>
+    levels: Map<u64, Level>
+    /// Above this there are no closed caves.
+    above: i32
+}
+
+/// What fills a hole.
+@derive(Copy, Eq)
+pub enum Fill {
+    Stone
+    Air
+    Water
+    Lava
+}
+
+priv fn everywhere(y: i32) -> Level { if y < DEEP { Level { at: DEEP, lava: true } } else { Level { at: SEA, lava: false } } }
+
+priv fn Level.fill(l: Level, y: i32) -> Fill { if y >= l.at { .Air } else if l.lava { .Lava } else { .Water } }
+
+priv fn Waters.top(w: Waters, net: density.Net, mut p: Pools, mut m: Memory, x: i32, z: i32) -> i32 {
+    let qx = x >> 2 << 2
+    let qz = z >> 2 << 2
+    let k = world.key(qx, qz)
+    if m.tops.lookup(k) is .Some(y) { return y }
+    let y = net.at(mut p.spot, w.surface, qx, 0, qz).floor().to_i32()
+    if m.tops.len() > REMEMBERS { m.tops = Map.new() }
+    m.tops.insert(k, y)
+    y
+}
+
+pub fn Waters.pools(w: Waters, net: density.Net, mut m: Memory, x: i32, z: i32) -> Pools {
+    let p = Pools { spot: density.spot(net), noise: density.spot(net), middles: Map.new(), levels: Map.new(), above: 0 }
+    let most = -1_000i32
+    for dz in -4i32..7 {
+        for dx in -4i32..7 {
+            let y = w.top(net, mut p, mut m, x * 16 + dx * 4, z * 16 + dz * 4)
+            if y > most { most = y }
+        }
+    }
+    p.above = (down(most + 20, 12) + 1) * 12 + 10
+    p
+}
+
+/// Divides and rounds down, also below 0.
+priv fn down(a: i32, b: i32) -> i32 { if a >= 0 { a / b } else { -((b - 1 - a) / b) } }
+
+priv fn cell_key(x: i32, y: i32, z: i32) -> u64 { (x & 0x3F_FFFF).cast_unsigned().to_u64() << 42 | (z & 0x3F_FFFF).cast_unsigned().to_u64() << 20 | (y + 100).cast_unsigned().to_u64() }
+
+priv fn Waters.middle(w: Waters, mut p: Pools, x: i32, y: i32, z: i32) -> (i32, i32, i32) {
+    let k = cell_key(x, y, z)
+    if p.middles.lookup(k) is .Some(m) { return m }
+    let r = w.forks.at(x, y, z)
+    let a = x * 16 + r.below(10).cast_signed()
+    let b = y * 12 + r.below(9).cast_signed()
+    let c = z * 16 + r.below(10).cast_signed()
+    p.middles.insert(k, (a, b, c))
+    (a, b, c)
+}
+
+const SAMPLES: [(i32, i32); 13] = [(0, 0), (-2, -1), (-1, -1), (0, -1), (1, -1), (-3, 0), (-2, 0), (-1, 0), (1, 0), (-2, 1), (-1, 1), (0, 1), (1, 1)]
+
+priv fn Waters.level(w: Waters, net: density.Net, mut p: Pools, mut m: Memory, cx: i32, cy: i32, cz: i32) -> Level {
+    let k = cell_key(cx, cy, cz)
+    if p.levels.lookup(k) is .Some(l) { return l }
+    let (x, y, z) = w.middle(mut p, cx, cy, cz)
+    let l = w.level_of(net, mut p, mut m, x, y, z)
+    p.levels.insert(k, l)
+    l
+}
+
+priv fn Waters.level_of(w: Waters, net: density.Net, mut p: Pools, mut m: Memory, x: i32, y: i32, z: i32) -> Level {
+    let usual = everywhere(y)
+    let lowest = std.i32.MAX
+    let under_sea = false
+    for i in 0..13u64 {
+        let s = SAMPLES[i]
+        let ground = w.top(net, mut p, mut m, x + s.0 * 16, z + s.1 * 16)
+        let near = ground + 8
+        if i == 0 && y - 12 > near { return usual }
+        let pokes = y + 12 > near
+        if pokes || i == 0 {
+            let there = everywhere(near)
+            if there.fill(near) != .Air {
+                if i == 0 { under_sea = true }
+                if pokes { return there }
+            }
+        }
+        if ground < lowest { lowest = ground }
+    }
+    let at = NEVER
+    if net.at(mut p.spot, w.dry, x, y, z) <= 0.0 {
+        let deep = (lowest + 8 - y).to_f64()
+        let share = if !under_sea || deep > 64.0 { 0.0 } else if deep < 0.0 { 1.0 } else { 1.0 - deep / 64.0 }
+        let wet = net.at(mut p.noise, w.floods, x, y, z).to_f64()
+        if wet > 1.0 { wet = 1.0 }
+        if wet < -1.0 { wet = -1.0 }
+        // The deeper under a sea, the less of it reaches down.
+        if wet - (-0.3 + (share - 1.0) / -1.0 * 1.1) > 0.0 {
+            at = usual.at
+        } else if wet - (-0.8 + (share - 1.0) / -1.0 * 1.2) > 0.0 {
+            let row = down(y, 40)
+            let more = net.at(mut p.noise, w.spread, x >> 4, row, z >> 4) * 10.0
+            at = row * 40 + 20 + (more.to_f64() / 3.0).floor().to_i32() * 3
+            if lowest < at { at = lowest }
+        }
+    }
+    let lava = usual.lava
+    if at <= -10 && at != NEVER && !lava { lava = net.at(mut p.noise, w.lava, x >> 6, down(y, 40), z >> 6).abs() > 0.3 }
+    Level { at, lava }
+}
+
+priv fn alike(a: i32, b: i32) -> f64 { 1.0 - (b - a).to_f64() / 25.0 }
+
+/// How much stone stands between two levels. `noise` is worked out once for each block.
+priv fn Waters.wall(w: Waters, net: density.Net, mut p: Pools, x: i32, y: i32, z: i32, mut noise: Option<f64>, a: Level, b: Level) -> f64 {
+    let one = a.fill(y)
+    let two = b.fill(y)
+    if one == .Lava && two == .Water || one == .Water && two == .Lava { return 2.0 }
+    let gap = (a.at - b.at).abs()
+    if gap == 0 { return 0.0 }
+    let over = y.to_f64() + 0.5 - 0.5 * (a.at + b.at).to_f64()
+    let edge = gap.to_f64() / 2.0 - over.abs()
+    let slope = if over > 0.0 {
+        if edge > 0.0 { edge / 1.5 } else { edge / 2.5 }
+    } else {
+        let deep = 3.0 + edge
+        if deep > 0.0 { deep / 3.0 } else { deep / 10.0 }
+    }
+    let more = 0.0f64
+    if slope >= -2.0 && slope <= 2.0 {
+        if noise is .None { noise = .Some(net.at(mut p.noise, w.barrier, x, y, z).to_f64()) }
+        more = noise ?? 0.0
+    }
+    2.0 * (more + slope)
+}
+
+/// What is in a hole at a place. `solid` is how solid the land is there, at most 0.
+pub fn Waters.fill(w: Waters, net: density.Net, mut p: Pools, mut m: Memory, x: i32, y: i32, z: i32, solid: f32) -> Fill {
+    let usual = everywhere(y)
+    if y > p.above { return usual.fill(y) }
+    if usual.fill(y) == .Lava { return .Lava }
+    let gx = (x - 5) >> 4
+    let gy = down(y + 1, 12)
+    let gz = (z - 5) >> 4
+    // The three nearest middles of cells.
+    let near: [(i32, i32, i32, i32); 3] = [(0, 0, 0, std.i32.MAX), (0, 0, 0, std.i32.MAX), (0, 0, 0, std.i32.MAX)]
+    for dx in 0i32..2 {
+        for dy in -1i32..2 {
+            for dz in 0i32..2 {
+                let c = w.middle(mut p, gx + dx, gy + dy, gz + dz)
+                let far = (c.0 - x) * (c.0 - x) + (c.1 - y) * (c.1 - y) + (c.2 - z) * (c.2 - z)
+                let one = (gx + dx, gy + dy, gz + dz, far)
+                if near[0].3 >= far {
+                    near[2] = near[1]
+                    near[1] = near[0]
+                    near[0] = one
+                } else if near[1].3 >= far {
+                    near[2] = near[1]
+                    near[1] = one
+                } else if near[2].3 >= far {
+                    near[2] = one
+                }
+            }
+        }
+    }
+    let first = w.level(net, mut p, mut m, near[0].0, near[0].1, near[0].2)
+    let fill = first.fill(y)
+    let ab = alike(near[0].3, near[1].3)
+    if ab <= 0.0 { return fill }
+    if fill == .Water && everywhere(y - 1).fill(y - 1) == .Lava { return .Water }
+    let base = solid.to_f64()
+    let noise = Option<f64>.None
+    let second = w.level(net, mut p, mut m, near[1].0, near[1].1, near[1].2)
+    if base + ab * w.wall(net, mut p, x, y, z, mut noise, first, second) > 0.0 { return .Stone }
+    let third = w.level(net, mut p, mut m, near[2].0, near[2].1, near[2].2)
+    let ac = alike(near[0].3, near[2].3)
+    if ac > 0.0 { if base + ab * ac * w.wall(net, mut p, x, y, z, mut noise, first, third) > 0.0 { return .Stone } }
+    let bc = alike(near[1].3, near[2].3)
+    if bc > 0.0 { if base + ab * bc * w.wall(net, mut p, x, y, z, mut noise, second, third) > 0.0 { return .Stone } }
+    fill
+}

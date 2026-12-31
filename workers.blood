@@ -40,6 +40,7 @@ pub struct Known {
 /// Does jobs until there are no more to come.
 pub fn work(k: Known, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>) needs { std.sys.Fs, std.sys.Stdio } {
     let scratch = chunk.Scratch.new(k.table.count(), k.biomes)
+    let memory = caves.Memory.new()
     loop {
         let job = jobs.recv() catch { _ => break }
         let result: Done = match move job {
@@ -52,7 +53,7 @@ pub fn work(k: Known, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>)
                 } }
                 let fresh = old.is_none()
                 // A chunk that was read needs this too: the ones beside it may be made anew.
-                let (made, spill) = k.land.grown(x, z, k.table)
+                let (made, spill) = k.land.grown(x, z, k.table, mut memory)
                 let one = move old ?? made
                 let shade = light.Shade.of(one, k.table)
                 .Made { one: move one, shade: move shade, spill: move spill, fresh, broken }
