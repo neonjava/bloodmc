@@ -1,0 +1,66 @@
+# BloodMC
+
+> [!CAUTION]
+> ## Written by AI. Not verified by any human.
+> **All code and text in this repository was written by an AI (Claude).**
+> **No human has reviewed, tested or verified any of it.**
+> This is an **experimental project** and **no release is planned**.
+> Do not run it on the open internet, and do not use it for a world you care about.
+
+BloodMC is a Minecraft: Java Edition **26.3** (protocol 777) server written in
+[Blood](https://github.com/anomalyco/blood). It is a rewrite of
+[RustMC](https://github.com/RustMC/RustMC), which serves as its reference.
+The aim is to find out how far a game server can go in a language this young.
+
+## What works
+
+Nothing playable yet. This table changes with the code; a row says "works" only
+after a program that speaks the Minecraft protocol has tried it on a running
+server.
+
+| Part | State |
+| --- | --- |
+| Server list (status and ping) | not started |
+| Login and joining (offline mode) | not started |
+| Online mode (encryption, account check) | not started |
+| World a player can walk in | not started |
+| Breaking and placing blocks | not started |
+| Saving the world | not started |
+| Items, crafting, containers | not started |
+| Animals, monsters, fighting | not started |
+| Land like the official server's | not started |
+| Bedrock Edition | not started |
+
+## Build and run
+
+You need Linux on x86-64, Clang 16 or newer, and Blood **0.0.28**. Blood is
+pre-alpha and changes without backward compatibility, so other versions may
+not build this.
+
+```sh
+blood test
+blood build bloodmc.main -o bloodmc-server
+./bloodmc-server
+```
+
+## Known limits of the language
+
+- Blood is pre-alpha, and its makers advise against production use.
+- Its cryptography is unaudited, and it lacks two things that joining with a
+  Minecraft account needs: RSA decryption and AES-128-CFB8. Until that is
+  solved with an established C library, only offline mode is possible.
+
+## Where the facts come from
+
+The behaviour follows RustMC, whose facts come from the protocol pages of
+[minecraft.wiki](https://minecraft.wiki), the official server's own data files
+and watching the official server run. This repository holds no Mojang code and
+no Mojang data files.
+
+## Credits and licence
+
+Made by neonjava with Claude. Derived from RustMC and, like it, under the
+[Apache License 2.0](LICENSE).
+
+BloodMC is not an official Minecraft product. It is not approved by or
+associated with Mojang or Microsoft.

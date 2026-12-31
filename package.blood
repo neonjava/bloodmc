@@ -1,0 +1,5 @@
+Package {
+    name: "bloodmc"
+    version: "0.1.0"
+    entry: "bloodmc.main"
+}
