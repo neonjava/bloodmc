@@ -135,7 +135,7 @@ priv fn pace(mut g: game.Game, fd: i32) {
     let .Some(p) = g.players.get_view(fd) else { return }
     let b = std.bytes.Bytes.new()
     wire.put_varint(mut b, p.entity)
-    wire.put_varint(mut b, 3)
+    wire.put_varint(mut b, 6)
     let walk: Vec<(str, f64)> = []
     if p.sprints { walk.push(("minecraft:sprinting", 0.3)) }
     if level(p, "speed") > 0 { walk.push(("minecraft:effect.speed", 0.2 * level(p, "speed").to_f64())) }
@@ -160,16 +160,33 @@ priv fn pace(mut g: game.Game, fd: i32) {
     wire.put_varint(mut b, MINING_EFFICIENCY)
     wire.put_f64(mut b, digs)
     wire.put_varint(mut b, 0)
+    // Depth strider, aqua affinity and swift sneak: the client moves and digs by them.
+    let gains = [
+        (WATER_MOVEMENT, magic.level(p.slots[8], "depth_strider").to_f64() / 3.0),
+        (WET_MINING, if magic.level(p.slots[5], "aqua_affinity") > 0 { 1.0 } else { 0.2 }),
+        (SNEAKING, 0.3 + 0.15 * magic.level(p.slots[7], "swift_sneak").to_f64()),
+    ]
+    for one in gains {
+        wire.put_varint(mut b, one.0)
+        wire.put_f64(mut b, one.1)
+        wire.put_varint(mut b, 0)
+    }
     g.send(fd, ids.PLAY_OUT_UPDATE_ATTRIBUTES, b)
 }
 
 const MOVEMENT_SPEED: u32 = 26
 const MINING_EFFICIENCY: u32 = 24
+const WATER_MOVEMENT: u32 = 37
+const WET_MINING: u32 = 34
+const SNEAKING: u32 = 31
 
-/// Tells a player how fast the tool in the hand digs, when that has changed.
+/// Tells a player what the tool in the hand and the armor change, when that has changed.
 pub fn feel_tool(mut g: game.Game, fd: i32) {
     let .Some(i) = g.players.index_of_opt(fd) else { return }
-    let digs = magic.digs(g.players.values_view()[i].hand())
+    let q = g.players.values_view()[i]
+    // One number for all that the client has to know.
+    let worn = magic.level(q.slots[8], "depth_strider") * 100 + magic.level(q.slots[5], "aqua_affinity") * 1_000 + magic.level(q.slots[7], "swift_sneak") * 10_000
+    let digs = magic.digs(q.hand()) + worn.to_f64()
     if digs == g.players.values_view()[i].digs { return }
     g.players.with_value_mut(i) { mut q => q.digs = digs }
     pace(mut g, fd)

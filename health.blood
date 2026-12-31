@@ -675,6 +675,8 @@ pub fn tick(mut g: game.Game, fd: i32) {
         let starves = false
         let level = g.hard
         let breathes = effects.level(p, "water_breathing") + effects.level(p, "conduit_power") > 0
+        // Respiration: most ticks take no air.
+        let holds = g.dice.below(magic.level(p.slots[5], "respiration") + 1) != 0
         let flicker = g.dice.below(2).to_i32()
         g.players.with_value_mut(i) { mut q =>
             let h = q.health
@@ -690,7 +692,7 @@ pub fn tick(mut g: game.Game, fd: i32) {
                 h.air = AIR
             } else {
                 if a.drowns && !breathes {
-                    h.air -= 1
+                    if !holds { h.air -= 1 }
                     if h.air <= -20 {
                         h.air = 0
                         hits.push((2.0, "drown"))

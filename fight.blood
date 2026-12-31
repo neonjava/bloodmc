@@ -119,10 +119,12 @@ pub fn attack(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.M
         g.tell_near(there.x.floor().to_i32() >> 4, there.z.floor().to_i32() >> 4, ids.PLAY_OUT_ANIMATE, b, -1)
     }
     if sound == "sweep" {
+        let sweeps = magic.level(held, "sweeping_edge").to_f32()
+        let swept = sweeps / (sweeps + 1.0)
         // Those beside the struck one get a little of it.
         for b in g.beasts.clone() {
             if b.id == struck || (b.at.x - there.x).abs() > 1.5 || (b.at.z - there.z).abs() > 1.5 || (b.at.y - there.y).abs() > 1.0 { continue }
-            if beasts.number(g, b.id) is .Some(i) { let _ = beasts.hurt(mut g, i, charge, "player_attack", .Some(me.clone())) }
+            if beasts.number(g, b.id) is .Some(i) { let _ = beasts.hurt(mut g, i, (1.0 + hurts.to_f32() * swept) * charge, "player_attack", .Some(me.clone())) }
         }
     }
     let .Some(k) = g.players.index_of_opt(fd) else { return }
