@@ -159,6 +159,7 @@ pub struct Game {
     ops: Vec<str>
     /// The places of furnaces that have something to do.
     pub ovens: std.Set<u64>
+    pub cages: Map<u64, cages.Cage>
     /// The items that lie around, and the number of their kind of entity.
     pub lying: Vec<things.Item>
     pub item_type: u32
@@ -288,6 +289,7 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         lines: move lines,
         ops: move ops,
         ovens: std.Set.new(),
+        cages: Map.new(),
         lying: [],
         item_type,
         dice: rng.of_seed(seed),
@@ -947,6 +949,7 @@ pub fn Game.step(mut g: Game) {
     growing.tick(mut g)
     weather.tick(mut g)
     phantom.tick(mut g)
+    cages.tick(mut g)
     orbs.tick(mut g)
     sleep.tick(mut g)
     if g.tick % TIME_TICKS == 0 {

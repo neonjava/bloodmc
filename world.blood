@@ -34,13 +34,15 @@ pub struct World {
     /// Work for the threads that was not handed out yet.
     pub jobs: Vec<workers.Job>
     burning: Vec<wire.Block>
+    /// The spawners of new chunks.
+    cages: Vec<wire.Block>
     /// Chunks whose creatures the game does not have yet, and whether they were just made.
     new: Vec<(i32, i32, bool)>
     /// Trees that came back from the threads.
     grown: Vec<workers.Sprout>
 }
 
-pub fn World.new() -> World { World { chunks: Map.new(), making: std.Set.new(), jobs: [], burning: [], new: [], grown: [] } }
+pub fn World.new() -> World { World { chunks: Map.new(), making: std.Set.new(), jobs: [], burning: [], cages: [], new: [], grown: [] } }
 
 /// One number for a chunk's place.
 pub fn key(x: i32, z: i32) -> u64 { x.cast_unsigned().to_u64() << 32 | z.cast_unsigned().to_u64() }
@@ -89,6 +91,7 @@ pub fn World.take(mut w: World, move done: workers.Done, t: blocks.Table) {
             let z = one.z
             let k = key(x, z)
             for tag in one.tags {
+                if (tag.at("id") ?? .Text("")).text() == "minecraft:mob_spawner" { w.cages.push(wire.Block { x: ((tag.at("x") ?? .Int(0)).whole() ?? 0).to_i32(), y: ((tag.at("y") ?? .Int(0)).whole() ?? 0).to_i32(), z: ((tag.at("z") ?? .Int(0)).whole() ?? 0).to_i32() }) }
                 if ((tag.at("lit_time_remaining") ?? .Int(0)).whole() ?? 0) + ((tag.at("BrewTime") ?? .Int(0)).whole() ?? 0) == 0 { continue }
                 w.burning.push(wire.Block { x: ((tag.at("x") ?? .Int(0)).whole() ?? 0).to_i32(), y: ((tag.at("y") ?? .Int(0)).whole() ?? 0).to_i32(), z: ((tag.at("z") ?? .Int(0)).whole() ?? 0).to_i32() })
             }
@@ -305,6 +308,13 @@ pub fn World.drop_tag(mut w: World, at: wire.Block) {
         for tag in v.one.tags { if !is_at(tag, at) { kept.push(tag.clone()) } }
         v.one.tags = kept
     }
+}
+
+/// The spawners that came with new chunks, once.
+pub fn World.found(mut w: World) -> Vec<wire.Block> {
+    let out = w.cages.clone()
+    w.cages.clear()
+    out
 }
 
 /// The furnaces that burned when their chunk was saved, once after it was read.

@@ -3,7 +3,7 @@
 ///
 /// Why: the files about land name these by kind and give their sizes; the shapes are made here.
 /// Done: all kinds that the Overworld uses but those below.
-/// TODO: dungeons, fossils, icebergs, coral, sculk patches, azalea roots. The places are not those
+/// TODO: fossils, icebergs, coral, sculk patches, azalea roots. The places are not those
 /// of the official game, only how often and where in general.
 /// Sources: minecraft.wiki `Feature` and the pages of the blocks; the official data files.
 namespace hidden
@@ -44,6 +44,7 @@ pub struct Stone {
 pub enum Kind {
     Spring { state: u16, rock: Vec<u16> }
     Pool { fluid: u16, rim: u16 }
+    Room(cages.Stones)
     Geode { shell: u16, middle: u16, inner: u16, budding: u16, buds: Vec<u16>, wide: growth.Number }
     Magma { state: u16 }
     /// Lichen: a thin layer on the faces of blocks.
@@ -220,6 +221,7 @@ pub fn Kind.put(k: Kind, mut s: growth.Site, t: blocks.Table, at: wire.Block, mu
                 s.c.stirs.push(at)
             }
         },
+        .Room(of) => cages.build(mut s, t, of, at, mut r),
         .Pool { fluid, rim } => pool(mut s, t, fluid, rim, at, mut r),
         .Geode { shell, middle, inner, budding, buds, wide } => geode(mut s, t, at, [shell, middle, inner, budding], buds, growth.draw(wide, mut r), mut r),
         .Magma(state) => {

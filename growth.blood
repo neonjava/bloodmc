@@ -520,6 +520,7 @@ priv fn Growth.feature(mut g: Growth, v: std.json.Value, name: str, t: blocks.Ta
             for key in ["outer_layer_provider", "middle_layer_provider", "inner_layer_provider", "alternate_inner_layer_provider"] { of.push(state_of(density.part(made, key)?, t) ?? fail bad("$name has an unknown block")) }
             .Hidden(.Geode { shell: of[0], middle: of[1], inner: of[2], budding: of[3], buds: move buds, wide: number(density.part(v, "outer_wall_distance")?) })
         },
+        "minecraft:monster_room" => .Hidden(.Room(cages.stones(t)?)),
         "minecraft:underwater_magma" => .Hidden(.Magma(t.need("minecraft:magma_block")?)),
         "minecraft:multiface_growth" => .Hidden(.Faces { state: t.need(density.text(v, "block")?)?, onto: hidden.list_of(view_or(v, "can_be_placed_on"), t), far: whole(v, "search_range", 10).to_u32() }),
         "minecraft:speleothem" | "minecraft:speleothem_cluster" | "minecraft:large_dripstone" => {

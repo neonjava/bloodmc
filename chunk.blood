@@ -229,8 +229,20 @@ pub fn Chunk.packet(c: Chunk, t: blocks.Table, lit: light.Light, mut scratch: Sc
         out.push_byte(at)
         out.push_u16_be((y & 65_535).to_u16())
         wire.put_varint(mut out, kind)
-        // No contents.
-        out.push_byte(0)
+        // Only what the player sees: the monster in a spawner.
+        let shown = false
+        for tag in c.tags {
+            let x = ((tag.at("x") ?? .Int(0)).whole() ?? 0).to_i32()
+            let z = ((tag.at("z") ?? .Int(0)).whole() ?? 0).to_i32()
+            if tag.at("SpawnData") is .None || (tag.at("y") ?? .Int(0)).whole() != .Some(y.to_i64()) || ((x & 15) << 4 | z & 15) != at.to_i32() { continue }
+            let raw = nbt.write(tag)
+            // Without the empty name that files have.
+            out.push_byte(raw.byte(0))
+            for i in 3..raw.len() { out.push_byte(raw.byte(i)) }
+            shown = true
+            break
+        }
+        if !shown { out.push_byte(0) }
     }
     lit.put(mut out)
     out

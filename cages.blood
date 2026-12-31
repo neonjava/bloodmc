@@ -1,0 +1,228 @@
+/// Dungeons, the spawners in them, and chests that are filled when somebody opens them.
+///
+/// Why: they are the first thing to find underground.
+/// Done: the room, its two chests and their loot, spawners that send monsters near players.
+/// TODO: rooms that cross the edge of a chunk (they are moved into it), enchanted books, spawn
+/// eggs used on a spawner, other places with loot.
+/// Sources: minecraft.wiki `Monster Room`, `Monster Spawner`; the official data files.
+namespace cages
+
+const ROOM: str = "minecraft:chests/simple_dungeon"
+const MONSTERS: [str; 4] = ["skeleton", "zombie", "zombie", "spider"]
+/// How near a player must be, how far monsters appear, and how many may be there.
+const WAKES: f64 = 16.0
+const SPREAD: f64 = 4.0
+const MOST: u32 = 6
+const TRIES: u32 = 4
+const FLAMES: u32 = 2004
+
+/// The blocks of a room.
+pub struct Stones {
+    cobble: u16
+    mossy: u16
+    chest: u16
+    cage: u16
+}
+
+/// A spawner in the game: what it sends, and in how many ticks.
+pub struct Cage {
+    kind: str
+    wait: u32
+}
+
+pub fn stones(t: blocks.Table) -> Stones fails { registry.Problem } {
+    Stones { cobble: t.need("minecraft:cobblestone")?, mossy: t.need("minecraft:mossy_cobblestone")?, chest: t.need("minecraft:chest")?, cage: t.need("minecraft:spawner")? }
+}
+
+priv fn inner(v: i32, half: i32) -> i32 {
+    let own = v & 15
+    let low = half + 1
+    let high = 14 - half
+    (v - own) + (if own < low { low } else if own > high { high } else { own })
+}
+
+/// Builds a room around a place, if a cave leads to it.
+pub fn build(mut s: growth.Site, t: blocks.Table, of: Stones, near: wire.Block, mut r: rng.Rng) {
+    let wide = r.below(2).to_i32() + 2
+    let long = r.below(2).to_i32() + 2
+    let at = wire.Block { x: inner(near.x, wide), y: near.y, z: inner(near.z, long) }
+    if !chunk.in_height(at.y - 1) || !chunk.in_height(at.y + 4) { return }
+    let doors = 0u32
+    for x in -wide - 1..wide + 2 {
+        for z in -long - 1..long + 2 {
+            let floor = s.look(wire.Block { x: at.x + x, y: at.y - 1, z: at.z + z })
+            let roof = s.look(wire.Block { x: at.x + x, y: at.y + 4, z: at.z + z })
+            if !t.has(floor, blocks.SOLID) || !t.has(roof, blocks.SOLID) { return }
+            let edge = x == -wide - 1 || x == wide + 1 || z == -long - 1 || z == long + 1
+            if edge && is_air(s, t, wire.Block { x: at.x + x, y: at.y, z: at.z + z }) && is_air(s, t, wire.Block { x: at.x + x, y: at.y + 1, z: at.z + z }) { doors += 1 }
+        }
+    }
+    if doors < 1 || doors > 5 { return }
+    for x in -wide - 1..wide + 2 {
+        for z in -long - 1..long + 2 {
+            for up in 0i32..5 {
+                let y = 3 - up
+                let place = wire.Block { x: at.x + x, y: at.y + y, z: at.z + z }
+                let there = s.look(place)
+                let edge = x == -wide - 1 || x == wide + 1 || z == -long - 1 || z == long + 1 || y == -1
+                if there == of.chest || there == of.cage { continue }
+                if !edge || !t.has(s.look(wire.Block { x: place.x, y: place.y - 1, z: place.z }), blocks.SOLID) {
+                    s.pass(t, place, blocks.AIR)
+                } else if t.has(there, blocks.SOLID) {
+                    s.pass(t, place, if y == -1 && r.below(4) != 0 { of.mossy } else { of.cobble })
+                }
+            }
+        }
+    }
+    for _ in 0..2 {
+        for _ in 0..3 {
+            let place = wire.Block { x: at.x + r.below((wide * 2 + 1).to_u32()).to_i32() - wide, y: at.y, z: at.z + r.below((long * 2 + 1).to_u32()).to_i32() - long }
+            if !is_air(s, t, place) { continue }
+            let walls = 0u32
+            let front = "north"
+            for side in [face.NORTH, face.SOUTH, face.WEST, face.EAST] {
+                if !t.has(s.look(face.step(place, side)), blocks.SOLID) { continue }
+                walls += 1
+                front = if side == face.NORTH { "south" } else if side == face.SOUTH { "north" } else if side == face.WEST { "east" } else { "west" }
+            }
+            if walls != 1 { continue }
+            s.pass(t, place, t.with(of.chest, "facing", front))
+            s.c.tags.push(tag_of("chest", place, [nbt.field("LootTable", .Text(ROOM)), nbt.field("LootTableSeed", .Long(r.long()))]))
+            break
+        }
+    }
+    s.pass(t, at, of.cage)
+    if s.look(at) != of.cage { return }
+    let kind = MONSTERS[r.below(4).to_u64()]
+    s.c.tags.push(tag_of("mob_spawner", at, [
+        nbt.field("SpawnData", .Group([nbt.field("entity", .Group([nbt.field("id", .Text("minecraft:$kind"))]))])),
+        nbt.field("Delay", .Short(20)),
+        nbt.field("MinSpawnDelay", .Short(200)),
+        nbt.field("MaxSpawnDelay", .Short(800)),
+        nbt.field("SpawnCount", .Short(4)),
+        nbt.field("MaxNearbyEntities", .Short(6)),
+        nbt.field("RequiredPlayerRange", .Short(16)),
+        nbt.field("SpawnRange", .Short(4)),
+    ]))
+}
+
+priv fn is_air(s: growth.Site, t: blocks.Table, at: wire.Block) -> bool { t.has(s.look(at), blocks.IS_AIR) }
+
+priv fn tag_of(name: str, at: wire.Block, move more: Vec<nbt.Field>) -> nbt.Tag {
+    let out: Vec<nbt.Field> = [nbt.field("id", .Text("minecraft:$name")), nbt.field("x", .Int(at.x)), nbt.field("y", .Int(at.y)), nbt.field("z", .Int(at.z)), nbt.field("keepPacked", .Byte(0))]
+    for one in more { out.push(one.clone()) }
+    .Group(move out)
+}
+
+/// What a spawner sends, by its tag.
+pub fn sends(tag: nbt.Tag) -> str {
+    let data = tag.at("SpawnData") ?? .Group([])
+    let entity = data.at("entity") ?? .Group([])
+    let id = (entity.at("id") ?? .Text("")).text()
+    (id.strip_prefix("minecraft:") ?? "").clone()
+}
+
+/// One tick of all spawners.
+pub fn tick(mut g: game.Game) {
+    for at in g.world.found() {
+        let .Some(tag) = g.world.tag(at) else { continue }
+        g.cages.insert(wire.pack(at), Cage { kind: sends(tag), wait: 20 })
+    }
+    for packed in g.cages.keys() {
+        let at = wire.unpack(packed)
+        let is_there = support.short(g.table, g.world.block(at) ?? blocks.AIR) == "spawner"
+        if !is_there {
+            let _ = g.cages.remove(packed)
+            continue
+        }
+        let mid = body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 }
+        let close = beasts.nearest(g, mid, WAKES) { p => p.mode != join.SPECTATOR && p.alive() }
+        if close is .None { continue }
+        let .Some(i) = g.cages.index_of_opt(packed) else { continue }
+        let wait = g.cages.values_view()[i].wait
+        if wait > 0 {
+            g.cages.with_value_mut(i) { mut c => c.wait -= 1 }
+            continue
+        }
+        let name = g.cages.values_view()[i].kind.clone()
+        let sent = send(mut g, at, mid, name)
+        let pause = 200 + g.dice.below(600)
+        if sent { g.cages.with_value_mut(i) { mut c => c.wait = pause } }
+    }
+}
+
+/// Lets monsters appear around a spawner. True if it has to wait now.
+priv fn send(mut g: game.Game, at: wire.Block, mid: body.Place, name: str) -> bool {
+    let .Some(kind) = beasts.known(g, name) else { return true }
+    let half = g.herd.kinds[kind].half
+    let tall = g.herd.kinds[kind].tall
+    let sent = false
+    for _ in 0..TRIES {
+        let near = 0u32
+        for b in g.beasts { if b.kind == kind && (b.at.x - mid.x).abs() < SPREAD + 1.0 && (b.at.y - mid.y).abs() < SPREAD + 1.0 && (b.at.z - mid.z).abs() < SPREAD + 1.0 { near += 1 } }
+        if near >= MOST { return true }
+        let to = body.Place { x: mid.x + (g.dice.real() - g.dice.real()) * SPREAD, y: (at.y + g.dice.below(3).to_i32() - 1).to_f64(), z: mid.z + (g.dice.real() - g.dice.real()) * SPREAD }
+        if !body.free(g.table, g.world, to, half, tall) { continue }
+        let place = wire.Block { x: to.x.floor().to_i32(), y: to.y.floor().to_i32(), z: to.z.floor().to_i32() }
+        if g.herd.kinds[kind].hunts {
+            let (lamp, sky) = beasts.light_at(g, place)
+            let dimmed = if beasts.is_day(g) { sky } else if sky > 11 { sky - 11 } else { 0 }
+            if lamp > 0 || sky.to_u32() > g.dice.below(32) || dimmed.to_u32() > g.dice.below(8) { continue }
+        }
+        let _ = beasts.add(mut g, kind, to, false)
+        sent = true
+        let out = std.bytes.Bytes.new()
+        out.push_u32_be(FLAMES)
+        out.push_u64_be(wire.pack(at))
+        out.push_u32_be(0)
+        out.push_byte(0)
+        g.tell_near(at.x >> 4, at.z >> 4, ids.PLAY_OUT_LEVEL_EVENT, out, -1)
+    }
+    sent
+}
+
+/// Fills a chest that nobody has opened yet.
+pub fn fill(mut g: game.Game, at: wire.Block, size: u64) {
+    let .Some(tag) = g.world.tag(at) else { return }
+    let .Some(table) = tag.at("LootTable") else { return }
+    let name = table.text().strip_prefix("minecraft:chests/") ?? ""
+    let seed = (tag.at("LootTableSeed") ?? .Long(0)).whole() ?? 0
+    let r = rng.of_seed(if seed == 0 { g.dice.long().cast_signed() } else { seed })
+    g.world.put_tag(at, tag.without("LootTable").without("LootTableSeed"))
+    let single: Vec<items.Stack> = []
+    let many: Vec<items.Stack> = []
+    for one in g.loot.chest(name, mut r) {
+        let left = one.1
+        let most = g.items.kinds[one.0.to_u64()].stack.to_u32()
+        while left > 0 {
+            let n = if left > most { most } else { left }
+            left -= n
+            let s = items.Stack { item: one.0, count: n.to_u8(), damage: 0 }
+            if n > 1 { many.push(s) } else { single.push(s) }
+        }
+    }
+    // Stacks are torn apart and spread over the chest.
+    while !many.is_empty() && single.len() + many.len() < size {
+        let i = r.below(many.len().to_u32()).to_u64()
+        let s = many[i]
+        many[i] = many[many.len() - 1]
+        let _ = many.pop() ?? s
+        let part = (1 + r.below(s.count.to_u32() / 2)).to_u8()
+        for n in [part, s.count - part] {
+            let piece = items.Stack { item: s.item, count: n, damage: 0 }
+            if n > 1 && r.below(2) == 0 { many.push(piece) } else { single.push(piece) }
+        }
+    }
+    for s in many { single.push(s) }
+    let free: Vec<u64> = []
+    for i in 0..size { free.push(i) }
+    let slots = Vec.filled<items.Stack>(size, items.NOTHING)
+    for s in single {
+        if free.is_empty() { break }
+        let i = r.below(free.len().to_u32()).to_u64()
+        slots[free[i]] = s
+        free[i] = free[free.len() - 1]
+        let _ = free.pop() ?? 0
+    }
+    windows.keep(mut g, at, slots)
+}

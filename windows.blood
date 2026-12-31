@@ -391,7 +391,7 @@ pub fn stored(g: game.Game, at: wire.Block, size: u64) -> Vec<items.Stack> {
     out
 }
 
-priv fn keep(mut g: game.Game, at: wire.Block, slots: [items.Stack]) {
+pub fn keep(mut g: game.Game, at: wire.Block, slots: [items.Stack]) {
     let list: Vec<nbt.Tag> = []
     for i in 0..slots.len() {
         if slots[i].is_empty() { continue }
@@ -676,6 +676,10 @@ pub fn open(mut g: game.Game, fd: i32, at: wire.Block, state: u16) -> bool {
         },
         _ => return false,
     }
+    if plan.0 is .Box { at: first, other } {
+        cages.fill(mut g, first, BOX)
+        if other is .Some(half) { cages.fill(mut g, half, BOX) }
+    }
     leave(mut g, fd)
     let .Some(i) = g.players.index_of_opt(fd) else { return true }
     g.players.with_value_mut(i) { mut p =>
@@ -896,6 +900,7 @@ priv fn has_window(name: str) -> bool {
 /// The items that fall out of a block that breaks.
 pub fn spill(mut g: game.Game, at: wire.Block) {
     if g.world.tag(at) is .None { return }
+    cages.fill(mut g, at, BOX)
     for s in stored(g, at, BOX) { if !s.is_empty() { things.pop(mut g, at, s) } }
     g.world.drop_tag(at)
 }

@@ -57,6 +57,7 @@ pub struct Table { pools: Vec<Pool> }
 pub struct Loot {
     of_block: Map<str, Table>
     of_beast: Map<str, Table>
+    of_chest: Map<str, Table>
 }
 
 pub const EMPTY: str = ""
@@ -212,7 +213,7 @@ pub fn parse(v: std.json.Value, r: registry.Registries) -> Table {
 
 /// Reads the tables of all blocks.
 pub fn load(data: str, r: registry.Registries) -> Loot needs { std.sys.Fs } fails { registry.Problem } {
-    let l = Loot { of_block: Map.new(), of_beast: Map.new() }
+    let l = Loot { of_block: Map.new(), of_beast: Map.new(), of_chest: Map.new() }
     for name in r.names("minecraft:block") {
         let short = name.strip_prefix("minecraft:") ?? ""
         // Blocks that never drop anything have no table.
@@ -226,6 +227,13 @@ pub fn load(data: str, r: registry.Registries) -> Loot needs { std.sys.Fs } fail
         let file = std.json.Value.parse_bytes(text) catch { _ => fail registry.Problem { what: "the drops of $short are not JSON" } }
         l.of_beast.insert(short.clone(), parse(file, r))
     }
+    let dir = "$data/generated/data/minecraft/loot_table/chests"
+    for entry in std.sys.Fs.list(dir) catch { _ => fail registry.Problem { what: "$dir cannot be read" } } {
+        let short = entry.name.strip_suffix(".json") ?? ""
+        if short.is_empty() { continue }
+        let file = std.json.Value.parse_bytes(registry.read("$dir/$short.json")?) catch { _ => fail registry.Problem { what: "the loot of $short is not JSON" } }
+        l.of_chest.insert(short.clone(), parse(file, r))
+    }
     l
 }
 
@@ -233,6 +241,14 @@ pub fn load(data: str, r: registry.Registries) -> Loot needs { std.sys.Fs } fail
 pub fn Loot.block(l: Loot, block: str, name: str, tool: items.Stack, mut r: rng.Rng) -> Vec<(u16, u32)> {
     match l.of_block.get_view_str(block) {
         .Some(t) => t.draw(name, tool, mut r),
+        .None => [],
+    }
+}
+
+/// What lies in a chest that nobody opened yet.
+pub fn Loot.chest(l: Loot, name: str, mut r: rng.Rng) -> Vec<(u16, u32)> {
+    match l.of_chest.get_view_str(name) {
+        .Some(t) => t.draw(EMPTY, items.NOTHING, mut r),
         .None => [],
     }
 }
