@@ -132,6 +132,8 @@ pub struct Beast {
     trusted: u32
     /// What it holds and wears, by the numbers of `gear`.
     gear: Vec<items.Stack>
+    /// How a phantom flies.
+    wing: phantom.Wing
     /// The creature it fights.
     foe: Option<u32>
     /// Which look of its kind it has.
@@ -285,6 +287,7 @@ pub fn add(mut g: game.Game, kind: u64, at: body.Place, calf: bool) -> u32 {
     let b = Beast {
         id,
         gear: move gear,
+        wing: phantom.new(at),
         uuid: (g.dice.long(), g.dice.long()),
         kind,
         at,
@@ -685,7 +688,7 @@ fn away(a: body.Place, b: body.Place) -> f64 { ((a.x - b.x) * (a.x - b.x) + (a.y
 fn place_of(p: game.Player) -> body.Place { body.Place { x: p.x, y: p.y, z: p.z } }
 
 /// The nearest player within some blocks that `fits`.
-priv fn nearest(g: game.Game, at: body.Place, within: f64, fits: game.Player -> bool) -> Option<i32> {
+pub fn nearest(g: game.Game, at: body.Place, within: f64, fits: game.Player -> bool) -> Option<i32> {
     let best = within
     let out = Option<i32>.None
     for fd in g.players.keys() {
@@ -732,13 +735,14 @@ pub fn is_day(g: game.Game) -> bool {
 }
 
 /// Whether the sky is right above a place.
-priv fn is_open(g: game.Game, at: wire.Block) -> bool {
+pub fn is_open(g: game.Game, at: wire.Block) -> bool {
     for y in at.y..chunk.MAX_Y { if g.table.opacity(g.world.block(wire.Block { x: at.x, y, z: at.z }) ?? blocks.AIR) > 0 { return false } }
     true
 }
 
 /// What it does of its own will.
 priv fn Beast.think(mut b: Beast, mut g: game.Game) {
+    if g.herd.kinds[b.kind].name == "phantom" { return }
     if riding.carry(mut b, mut g) { return }
     if riding.driver(g, b.id) is .Some(_) {
         if b.path.is_empty() && !b.sits && b.owner.is_empty() { b.roam(mut g, 5, 1.2) }
@@ -1097,6 +1101,10 @@ priv fn Beast.move_freely(mut b: Beast, mut g: game.Game) -> bool {
 /// One step along the path, and falling.
 priv fn Beast.move_on(mut b: Beast, mut g: game.Game) {
     if riding.steered(g, b) { return }
+    if g.herd.kinds[b.kind].name == "phantom" && b.dying == 0 {
+        phantom.fly(mut b, mut g)
+        return
+    }
     if b.move_freely(mut g) { return }
     let k = g.herd.kinds[b.kind]
     let half = b.half(g)

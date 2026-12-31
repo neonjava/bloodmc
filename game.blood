@@ -91,6 +91,8 @@ pub struct Player {
     pub effects: Vec<effects.Effect>
     /// The bed they come back to, and the one they sleep in.
     pub home: Option<wire.Block>
+    /// How many ticks they have not slept.
+    pub awake: u32
     pub nap: Option<sleep.Nap>
     pub flies: bool
     /// Whether the player may use all commands.
@@ -133,6 +135,8 @@ pub struct Game {
     /// The kinds of creatures, and those that live.
     pub herd: beasts.Book
     pub beasts: Vec<beasts.Beast>
+    /// In how many seconds phantoms may come.
+    pub phantoms: u32
     pub arrows: Vec<shots.Arrow>
     pub sky: weather.Sky
     pub throws: Vec<throws.Thrown>
@@ -191,6 +195,7 @@ priv fn Game.file_of(g: Game, p: Player) -> nbt.Tag {
     t = t.put("active_effects", effects.saved(p.effects))
     t = t.put("XpLevel", .Int(p.xp.level.cast_signed()))
     t = t.put("XpP", .Float(p.xp.progress))
+    t = t.put("TimeSinceRest", .Int(p.awake.cast_signed()))
     t = t.put("XpTotal", .Int(p.xp.total.cast_signed()))
     if p.home is .Some(bed) {
         t = t.put("respawn", .Group([nbt.field("pos", .Ints([bed.x.cast_unsigned(), bed.y.cast_unsigned(), bed.z.cast_unsigned()])), nbt.field("yaw", .Float(p.yaw)), nbt.field("pitch", .Float(0.0)), nbt.field("dimension", .Text("minecraft:overworld"))]))
@@ -229,6 +234,7 @@ priv fn restore(mut p: Player, kinds: items.Items, move file: nbt.Tag) {
         if worn.at(pair.1) is .Some(entry) { p.slots[pair.0] = kinds.restored(entry) }
     }
     p.health = health.read(file)
+    p.awake = (((file.at("TimeSinceRest") ?? .Int(0)).whole() ?? 0) & 1_073_741_823).to_u32()
     p.effects = effects.restored(file.at("active_effects") ?? .List([]))
     p.xp = orbs.Points { level: ((file.at("XpLevel") ?? .Int(0)).whole() ?? 0).to_i32().cast_unsigned(), progress: (file.at("XpP") ?? .Float(0.0)).real_or(0.0).to_f32(), total: ((file.at("XpTotal") ?? .Int(0)).whole() ?? 0).to_i32().cast_unsigned() }
     if p.xp.level > 1_000_000 || p.xp.progress < 0.0 || p.xp.progress >= 1.0 { p.xp = orbs.none() }
@@ -267,6 +273,7 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         beasts: [],
         arrows: [],
         sky: weather.new(weather.still()),
+        phantoms: 0,
         throws: [],
         boats: [],
         riders: [],
@@ -402,6 +409,7 @@ pub fn Game.join(mut g: Game, fd: i32, move file: Option<nbt.Tag>) {
         xp: orbs.none(),
         effects: [],
         home: .None,
+        awake: 0,
         nap: .None,
         eats: .None,
         sprints: false,
@@ -938,6 +946,7 @@ pub fn Game.step(mut g: Game) {
     tnt.tick(mut g)
     growing.tick(mut g)
     weather.tick(mut g)
+    phantom.tick(mut g)
     orbs.tick(mut g)
     sleep.tick(mut g)
     if g.tick % TIME_TICKS == 0 {

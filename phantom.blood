@@ -1,0 +1,223 @@
+/// Phantoms: they come to who has not slept for three days, circle high up and dive.
+///
+/// Why: they are what makes players use a bed.
+/// Done: when they appear, circling, diving, biting, fear of cats, burning by day (`beasts`).
+/// TODO: larger ones, the official statistics file, the rule that turns them off.
+/// Sources: minecraft.wiki `Phantom`; RustMC.
+namespace phantom
+
+/// How one flies.
+@derive(Copy)
+pub struct Wing {
+    /// The middle of its circles, and the point it flies to now.
+    anchor: body.Place
+    goal: body.Place
+    speed: f64
+    radius: f64
+    height: f64
+    angle: f64
+    left: bool
+    dives: bool
+    /// When it may dive again.
+    wait: u32
+}
+
+const SLEEPLESS: u32 = 72_000
+const AMONG: f64 = 16.0
+const SIGHT: f64 = 64.0
+const FAST: f64 = 1.8
+const SLOW: f64 = 0.2
+const TURN: f64 = 4.0
+const HARM: f32 = 2.0
+const BITES: u32 = 1039
+const RAD: f64 = 0.017453292519943295
+
+pub fn new(at: body.Place) -> Wing {
+    Wing { anchor: body.Place { x: at.x, y: at.y + 5.0, z: at.z }, goal: at, speed: 0.1, radius: 10.0, height: 0.0, angle: 0.0, left: false, dives: false, wait: 0 }
+}
+
+/// An angle between -180 and 180.
+fn wrapped(a: f64) -> f64 {
+    let turns = ((a + 180.0) / 360.0).floor()
+    a - turns * 360.0
+}
+
+fn toward(from: f64, to: f64, most: f64) -> f64 {
+    let d = to - from
+    from + (if d > most { most } else if d < -most { -most } else { d })
+}
+
+priv fn Wing.round(mut w: Wing) {
+    w.angle = wrapped(w.angle + (if w.left { -15.0 } else { 15.0 }))
+    w.goal = body.Place { x: w.anchor.x + w.radius * (w.angle * RAD).cos(), y: w.anchor.y + w.height, z: w.anchor.z + w.radius * (w.angle * RAD).sin() }
+}
+
+/// The speed and turn after one tick towards the goal.
+pub fn steer(mut w: Wing, at: body.Place, v: body.Place, yaw: f64) -> (body.Place, f64, f64) {
+    let dx = w.goal.x - at.x
+    let dy = w.goal.y - at.y
+    let dz = w.goal.z - at.z
+    let far = (dx * dx + dz * dz).sqrt()
+    if far < 1.0e-5 { return (v, yaw, 0.0) }
+    let less = 1.0 - (dy * 0.7).abs() / far
+    dx = dx * less
+    dz = dz * less
+    let flat = (dx * dx + dz * dz).sqrt()
+    let whole = (flat * flat + dy * dy).sqrt()
+    if whole < 1.0e-9 { return (v, yaw, 0.0) }
+    let off = wrapped(std.f64.atan2(dz, dx) / RAD - 90.0 - yaw)
+    let next = yaw + toward(0.0, off, TURN)
+    w.speed = if off.abs() < TURN { toward(w.speed, FAST, 0.005 * FAST / w.speed) } else { toward(w.speed, SLOW, 0.025) }
+    let climb = std.f64.atan2(dy, flat)
+    let along = (next + 90.0) * RAD
+    let now = body.Place {
+        x: v.x + (w.speed * along.cos() * (dx / whole).abs() - v.x) * 0.2,
+        y: v.y + (w.speed * climb.sin() * (dy / whole).abs() - v.y) * 0.2,
+        z: v.z + (w.speed * along.sin() * (dz / whole).abs() - v.z) * 0.2,
+    }
+    (now, next, climb / RAD)
+}
+
+/// One tick of what it wants and how it flies.
+pub fn fly(mut b: beasts.Beast, mut g: game.Game) {
+    if b.dying > 0 { return }
+    let w = b.wing
+    if w.wait > 0 { w.wait -= 1 }
+    hunt(mut b, mut g, mut w)
+    if !w.dives { circle(b, mut g, mut w) }
+    let (v, yaw, pitch) = steer(mut w, b.at, b.v, b.yaw.to_f64())
+    let k = g.herd.kinds[b.kind]
+    let m = body.go(g.table, g.world, b.at, k.half, k.tall, v)
+    b.at = m.at
+    b.v = body.Place { x: v.x * 0.91, y: v.y * 0.91, z: v.z * 0.91 }
+    b.yaw = wrapped(yaw).to_f32()
+    if m.hit_wall {
+        b.yaw = wrapped(yaw + 180.0).to_f32()
+        w.speed = 0.1
+        if w.dives { rise(b, mut g, mut w) }
+    }
+    b.head = b.yaw
+    b.pitch = pitch.to_f32()
+    b.landed = m.landed
+    b.peak = b.at.y
+    b.wing = w
+}
+
+priv fn hunt(mut b: beasts.Beast, mut g: game.Game, mut w: Wing) {
+    let at = b.at
+    if b.prey is .None {
+        w.dives = false
+        if (b.age + b.id) % 60 != 0 { return }
+        let found = beasts.nearest(g, at, SIGHT) { p => health.hurts(p.mode) && (p.x - at.x).abs() < AMONG && (p.z - at.z).abs() < AMONG && beasts.sees(g, at, body.Place { x: p.x, y: p.y + 1.62, z: p.z }) }
+        if found is .None { return }
+        b.prey = found
+        w.wait = 10
+        rise(b, mut g, mut w)
+        return
+    }
+    let .Some(fd) = b.prey else { return }
+    let to = match g.players.get_view(fd) {
+        .Some(p) => if p.alive() && health.hurts(p.mode) && (p.x - at.x).abs() < SIGHT && (p.z - at.z).abs() < SIGHT { Option<body.Place>.Some(body.Place { x: p.x, y: p.y, z: p.z }) } else { Option<body.Place>.None },
+        .None => Option<body.Place>.None,
+    }
+    let .Some(p) = to else {
+        b.prey = .None
+        return
+    }
+    if !w.dives {
+        if w.wait > 0 { return }
+        w.dives = true
+        g.noise("minecraft:entity.phantom.swoop", at, game.HOSTILE, 10.0, 0.95 + g.dice.part() * 0.1, -1)
+    }
+    if b.safe > 0 || b.age % 20 == 0 && cat_near(g, at) {
+        rise(b, mut g, mut w)
+        return
+    }
+    w.goal = body.Place { x: p.x, y: p.y + 0.9, z: p.z }
+    let k = g.herd.kinds[b.kind]
+    let wide = k.half + 0.3 + 0.2
+    if (at.x - p.x).abs() > wide || (at.z - p.z).abs() > wide || at.y - 0.2 > p.y + 1.8 || at.y + k.tall + 0.2 < p.y { return }
+    let me = fight.Striker { entity: b.id, name: "entity.minecraft.phantom", at }
+    let _ = health.struck(mut g, fd, HARM, "mob_attack", "death.attack.mob", .Some(me))
+    let out = std.bytes.Bytes.new()
+    let here = wire.Block { x: at.x.floor().to_i32(), y: at.y.floor().to_i32(), z: at.z.floor().to_i32() }
+    out.push_u32_be(BITES)
+    out.push_u64_be(wire.pack(here))
+    out.push_u32_be(0)
+    out.push_byte(0)
+    g.tell_near(here.x >> 4, here.z >> 4, ids.PLAY_OUT_LEVEL_EVENT, out, -1)
+    rise(b, mut g, mut w)
+}
+
+priv fn cat_near(g: game.Game, at: body.Place) -> bool {
+    for one in g.beasts { if g.herd.kinds[one.kind].name == "cat" && (one.at.x - at.x).abs() < 16.0 && (one.at.y - at.y).abs() < 16.0 && (one.at.z - at.z).abs() < 16.0 { return true } }
+    false
+}
+
+/// Goes up again and circles over its prey.
+priv fn rise(b: beasts.Beast, mut g: game.Game, mut w: Wing) {
+    if w.dives { w.wait = (8 + g.dice.below(4)) * 20 }
+    w.dives = false
+    if b.prey is .Some(fd) {
+        if g.players.get_view(fd) is .Some(p) { w.anchor = body.Place { x: p.x, y: p.y + 20.0 + g.dice.below(20).to_f64(), z: p.z } }
+        if w.anchor.y < 64.0 && !g.info.flat { w.anchor.y = 64.0 }
+    }
+    w.radius = 5.0 + g.dice.real() * 10.0
+    w.height = -8.0 + g.dice.real() * 9.0
+    w.left = g.dice.below(2) == 0
+    w.round()
+}
+
+priv fn circle(b: beasts.Beast, mut g: game.Game, mut w: Wing) {
+    if g.dice.below(175) == 0 { w.height = -8.0 + g.dice.real() * 9.0 }
+    if g.dice.below(125) == 0 {
+        w.radius += 1.0
+        if w.radius > 15.0 {
+            w.radius = 5.0
+            w.left = !w.left
+        }
+    }
+    if g.dice.below(225) == 0 {
+        w.angle = g.dice.real() * 360.0
+        w.round()
+    }
+    let dx = w.goal.x - b.at.x
+    let dy = w.goal.y - b.at.y
+    let dz = w.goal.z - b.at.z
+    if dx * dx + dy * dy + dz * dz < 4.0 { w.round() }
+    // Neither into the ground nor into a ceiling.
+    let here = wire.Block { x: b.at.x.floor().to_i32(), y: b.at.y.floor().to_i32(), z: b.at.z.floor().to_i32() }
+    if dy < 0.0 && !is_air(g, face.step(here, face.DOWN)) && w.height < -3.0 {
+        w.height = -3.0
+        w.anchor.y += 3.0
+        w.round()
+    }
+    if dy > 0.0 && !is_air(g, face.step(here, face.UP)) && w.height > -5.0 {
+        w.height = -5.0
+        w.round()
+    }
+}
+
+priv fn is_air(g: game.Game, at: wire.Block) -> bool { (g.world.block(at) ?? blocks.AIR) == blocks.AIR }
+
+/// Counts how long players are awake, and sends phantoms now and then.
+pub fn tick(mut g: game.Game) {
+    if g.tick % 20 != 0 || g.players.is_empty() { return }
+    for i in 0..g.players.len() { g.players.with_value_mut(i) { mut p => p.awake = if p.nap is .Some(_) || !p.alive() { 0u32 } else if p.awake < 1_000_000_000 { p.awake + 20 } else { p.awake } } }
+    if g.phantoms > 0 {
+        g.phantoms -= 1
+        return
+    }
+    g.phantoms = 60 + g.dice.below(60)
+    if beasts.is_day(g) { return }
+    let .Some(kind) = beasts.known(g, "phantom") else { return }
+    for fd in g.players.keys() {
+        let .Some(p) = g.players.lookup(fd) else { continue }
+        let at = wire.Block { x: p.x.floor().to_i32(), y: p.y.floor().to_i32(), z: p.z.floor().to_i32() }
+        if p.mode == join.SPECTATOR || p.awake < SLEEPLESS || at.y < 63 && !g.info.flat || !beasts.is_open(g, face.step(at, face.UP)) { continue }
+        if gear.threat(g.time.to_i64()) <= g.dice.real() * 3.0 || g.dice.below(p.awake) < SLEEPLESS { continue }
+        let there = wire.Block { x: at.x + g.dice.below(21).to_i32() - 10, y: at.y + 20 + g.dice.below(15).to_i32(), z: at.z + g.dice.below(21).to_i32() - 10 }
+        if !is_air(g, there) { continue }
+        for _ in 0..1 + g.dice.below(3) { let _ = beasts.add(mut g, kind, body.Place { x: there.x.to_f64() + 0.5, y: there.y.to_f64(), z: there.z.to_f64() + 0.5 }, false) }
+    }
+}

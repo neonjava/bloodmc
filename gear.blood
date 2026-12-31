@@ -31,6 +31,12 @@ pub fn is_zombie(name: str) -> bool {
 
 /// How dangerous an old world is on normal difficulty, from 0 to 1.
 pub fn danger(time: i64) -> f32 {
+    let all = (threat(time) - 2.0) / 2.0
+    if all < 0.0 { 0.0f32 } else { all.to_f32() }
+}
+
+/// The regional difficulty, which grows with the age of the world and with the moon.
+pub fn threat(time: i64) -> f64 {
     let since = if time > 72_000 { time - 72_000 } else { 0i64 }
     let age = since.to_f64() / 1_440_000.0
     if age > 1.0 { age = 1.0 }
@@ -39,8 +45,7 @@ pub fn danger(time: i64) -> f32 {
     let day = (time / 24_000) % 8
     let moon = (if day > 4 { day - 4 } else { 4 - day }).to_f64() / 16.0
     if moon > age { moon = age }
-    let all = (2.0 * (0.75 + age + moon) - 2.0) / 2.0
-    if all < 0.0 { 0.0f32 } else { all.to_f32() }
+    2.0 * (0.75 + age + moon)
 }
 
 /// What a new monster comes with.

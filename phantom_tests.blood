@@ -1,0 +1,16 @@
+namespace phantom
+
+test "it turns slowly and speeds up when it flies straight" {
+    let w = new(body.Place { x: 0.0, y: 0.0, z: 0.0 })
+    w.goal = body.Place { x: 0.0, y: 0.0, z: 50.0 }
+    let at = body.Place { x: 0.0, y: 0.0, z: 0.0 }
+    let ahead = steer(mut w, at, at, 0.0)
+    assert ahead.0.z > 0.0 && ahead.1.abs() < 0.001 && w.speed > 0.1
+    let back = steer(mut w, at, at, 180.0)
+    assert (back.1 - 180.0).abs() > 3.9 && (back.1 - 180.0).abs() < 4.1
+}
+
+test "angles stay in half a turn" {
+    assert wrapped(190.0) == -170.0
+    assert wrapped(-190.0) == 170.0
+}
