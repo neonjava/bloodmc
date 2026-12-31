@@ -1,0 +1,381 @@
+/// Redstone: what gives power, what carries it, and what it moves.
+///
+/// Why: doors, lamps, traps and machines work by it.
+/// Done: levers, buttons, pressure plates, redstone blocks, torches, wire, repeaters; lamps,
+/// doors, trapdoors, gates, TNT, hoppers, droppers.
+/// TODO: pistons, comparators, observers, rails, note blocks, what dispensers do, locked
+/// repeaters, torches that burn out.
+/// Sources: minecraft.wiki `Redstone mechanics`, `Redstone Dust`, `Redstone Repeater`.
+namespace spark
+
+const FULL: u8 = 15
+/// How many blocks may change in one tick.
+const MOST: u64 = 4_000
+
+/// A block with what is asked about it.
+priv fn name_at(g: game.Game, at: wire.Block) -> (str, u16) {
+    let state = g.world.block(at) ?? blocks.AIR
+    if state == blocks.AIR { return ("", state) }
+    (support.short(g.table, state).clone(), state)
+}
+
+fn is_plate(name: str) -> bool { name.ends_with("_pressure_plate") }
+
+fn is_button(name: str) -> bool { name.ends_with("_button") }
+
+/// Whether anything here has to do with power.
+fn is_part(name: str) -> bool {
+    match name {
+        "redstone_wire" | "redstone_torch" | "redstone_wall_torch" | "repeater" | "redstone_lamp" | "tnt" | "hopper" | "dropper" | "dispenser" => true,
+        _ => name.ends_with("_door") || name.ends_with("_trapdoor") || name.ends_with("_fence_gate"),
+    }
+}
+
+/// The side on which a lever, a button or a torch is held.
+priv fn held(g: game.Game, state: u16) -> u32 {
+    match g.table.value(state, "face") {
+        "floor" => return face.DOWN,
+        "ceiling" => return face.UP,
+        _ => (),
+    }
+    match face.named(g.table.value(state, "facing")) {
+        .Some(f) => face.opposite(f),
+        .None => face.DOWN,
+    }
+}
+
+/// The power that a block gives to the one on its `side`. `strong` power also goes through a
+/// full block.
+priv fn gives(g: game.Game, at: wire.Block, side: u32, strong: bool, wires: bool) -> u8 {
+    let (name, state) = name_at(g, at)
+    if name.is_empty() { return 0 }
+    if name == "redstone_block" { return if strong { 0 } else { FULL } }
+    if name == "lever" || is_button(name) {
+        if g.table.value(state, "powered") != "true" { return 0 }
+        return if !strong || side == held(g, state) { FULL } else { 0 }
+    }
+    if is_plate(name) {
+        let level = std.num.parse_u32(g.table.value(state, "power")) ?? (if g.table.value(state, "powered") == "true" { 15u32 } else { 0u32 })
+        return if !strong || side == face.DOWN { level.to_u8() } else { 0 }
+    }
+    if name == "redstone_torch" || name == "redstone_wall_torch" {
+        if g.table.value(state, "lit") != "true" { return 0 }
+        if strong { return if side == face.UP { FULL } else { 0 } }
+        return if side == held(g, state) { 0 } else { FULL }
+    }
+    if name == "repeater" {
+        if g.table.value(state, "powered") != "true" { return 0 }
+        return if side == held(g, state) { FULL } else { 0 }
+    }
+    if name == "redstone_wire" && wires {
+        if side == face.UP { return 0 }
+        if side != face.DOWN && g.table.value(state, face.name(side)) == "none" { return 0 }
+        return (std.num.parse_u32(g.table.value(state, "power")) ?? 0).to_u8()
+    }
+    0
+}
+
+/// Whether power goes through a block.
+priv fn carries(g: game.Game, at: wire.Block) -> bool {
+    let state = g.world.block(at) ?? return false
+    g.table.has(state, blocks.OPAQUE) && g.table.has(state, blocks.SOLID) && support.short(g.table, state) != "redstone_block"
+}
+
+/// The power that comes to a place from one of its sides.
+priv fn from_side(g: game.Game, at: wire.Block, side: u32, wires: bool) -> u8 {
+    let next = face.step(at, side)
+    let best = gives(g, next, face.opposite(side), false, wires)
+    if best < FULL && carries(g, next) {
+        for other in face.ALL {
+            let n = gives(g, face.step(next, other), face.opposite(other), true, wires)
+            if n > best { best = n }
+        }
+    }
+    best
+}
+
+priv fn comes(g: game.Game, at: wire.Block, wires: bool) -> u8 {
+    let best = 0u8
+    for side in face.ALL {
+        let n = from_side(g, at, side, wires)
+        if n > best { best = n }
+    }
+    best
+}
+
+priv fn is_wire(g: game.Game, at: wire.Block) -> bool { name_at(g, at).0 == "redstone_wire" }
+
+/// The power of a wire: what comes to it, or one less than the strongest wire beside it.
+priv fn level(g: game.Game, at: wire.Block) -> u8 {
+    let best = comes(g, at, false)
+    let shut = carries(g, face.step(at, face.UP))
+    for side in [face.NORTH, face.SOUTH, face.WEST, face.EAST] {
+        let next = face.step(at, side)
+        let solid = carries(g, next)
+        for place in [next, face.step(next, face.UP), face.step(next, face.DOWN)] {
+            if place.y > next.y && (!solid || shut) || place.y < next.y && solid || !is_wire(g, place) { continue }
+            let n = (std.num.parse_u32(g.table.value(g.world.block(place) ?? blocks.AIR, "power")) ?? 0).to_u8()
+            if n > 0 && n - 1 > best { best = n - 1 }
+        }
+    }
+    best
+}
+
+/// Whether a wire turns to a block on its `side`.
+priv fn joins(g: game.Game, at: wire.Block, side: u32) -> bool {
+    let (name, state) = name_at(g, at)
+    if name == "repeater" { return face.axis(held(g, state)) == face.axis(side) }
+    if name == "observer" { return g.table.value(state, "facing") == face.name(side) }
+    match name {
+        "redstone_wire" | "redstone_torch" | "redstone_wall_torch" | "redstone_block" | "lever" | "comparator" | "daylight_detector" | "tripwire_hook" | "target" | "lectern" | "trapped_chest" => true,
+        _ => is_button(name) || is_plate(name),
+    }
+}
+
+/// How a wire lies.
+priv fn laid(g: game.Game, at: wire.Block, state: u16) -> u16 {
+    let shut = carries(g, face.step(at, face.UP))
+    let ways: Vec<str> = []
+    for side in [face.NORTH, face.SOUTH, face.WEST, face.EAST] {
+        let next = face.step(at, side)
+        let solid = carries(g, next)
+        ways.push(if !shut && solid && is_wire(g, face.step(next, face.UP)) { "up" } else if joins(g, next, side) || !solid && is_wire(g, face.step(next, face.DOWN)) { "side" } else { "none" })
+    }
+    let along = ways[0] != "none" || ways[1] != "none"
+    let across = ways[2] != "none" || ways[3] != "none"
+    let now = state
+    let names = ["north", "south", "west", "east"]
+    for i in 0..4u64 {
+        // With nothing to turn to, it goes on straight.
+        let way = if ways[i] == "none" && (if i < 2 { !across } else { !along }) { "side" } else { ways[i] }
+        now = g.table.with(now, names[i], way)
+    }
+    now
+}
+
+/// Remembers that a block changed.
+pub fn stir(mut g: game.Game, at: wire.Block) { g.sparks.push(at) }
+
+/// Lets a block act again in some ticks, unless it is already going to.
+priv fn later(mut g: game.Game, at: wire.Block, ticks: u64) {
+    if !g.clicks.contains(wire.pack(at)) { g.clicks.insert(wire.pack(at), g.tick + ticks) }
+}
+
+/// A repeater or a torch as it should be.
+priv fn should(g: game.Game, at: wire.Block, name: str, state: u16) -> bool {
+    if name == "repeater" { return from_side(g, at, face.opposite(held(g, state)), true) > 0 }
+    from_side(g, at, held(g, state), true) == 0
+}
+
+priv fn react(mut g: game.Game, at: wire.Block) {
+    let (name, state) = name_at(g, at)
+    if !is_part(name) { return }
+    match name {
+        "redstone_wire" => {
+            let next = g.table.with(laid(g, at, state), "power", "${level(g, at)}")
+            if next != state { let _ = g.change(at, next) }
+        },
+        "redstone_torch" | "redstone_wall_torch" => {
+            if (g.table.value(state, "lit") == "true") != should(g, at, name, state) { later(mut g, at, 2) }
+        },
+        "repeater" => {
+            let wait = (std.num.parse_u64(g.table.value(state, "delay")) ?? 1) * 2
+            if (g.table.value(state, "powered") == "true") != should(g, at, name, state) { later(mut g, at, wait) }
+        },
+        "redstone_lamp" => {
+            let on = comes(g, at, true) > 0
+            let lit = g.table.value(state, "lit") == "true"
+            if on && !lit { let _ = g.change(at, g.table.with(state, "lit", "true")) } else if !on && lit { later(mut g, at, 4) }
+        },
+        "tnt" => {
+            if comes(g, at, true) > 0 {
+                let _ = g.change(at, blocks.AIR)
+                tnt.light(mut g, at, 80, .None)
+            }
+        },
+        "hopper" => {
+            let next = g.table.with(state, "enabled", if comes(g, at, true) > 0 { "false" } else { "true" })
+            if next != state { let _ = g.change(at, next) }
+        },
+        "dropper" | "dispenser" => {
+            let on = comes(g, at, true) > 0 || comes(g, face.step(at, face.UP), true) > 0
+            let was = g.table.value(state, "triggered") == "true"
+            if on != was {
+                let _ = g.change(at, g.table.with(state, "triggered", if on { "true" } else { "false" }))
+                if on { later(mut g, at, 4) }
+            }
+        },
+        _ => swing(mut g, at, name, state),
+    }
+}
+
+/// Doors, trapdoors and gates.
+priv fn swing(mut g: game.Game, at: wire.Block, name: str, state: u16) {
+    let on = comes(g, at, true) > 0
+    let half = Option<wire.Block>.None
+    if name.ends_with("_door") {
+        half = shape.partner(g.table, state, at)
+        if half is .Some(other) { on = on || comes(g, other, true) > 0 }
+    }
+    let word = if on { "true" } else { "false" }
+    if g.table.value(state, "powered") == word { return }
+    let moves = g.table.value(state, "open") != word
+    let _ = g.change(at, g.table.with(g.table.with(state, "powered", word), "open", word))
+    if half is .Some(other) {
+        let there = g.world.block(other) ?? blocks.AIR
+        if g.table.block(there) == g.table.block(state) { let _ = g.change(other, g.table.with(g.table.with(there, "powered", word), "open", word)) }
+    }
+    if !moves { return }
+    let kind = if name.ends_with("_trapdoor") { "trapdoor" } else if name.ends_with("_door") { "door" } else { "fence_gate" }
+    let made = if name.starts_with("iron_") { "iron_$kind" } else if kind == "fence_gate" { kind.clone() } else { "wooden_$kind" }
+    g.noise("minecraft:block.$made.${if on { "open" } else { "close" }}", middle(at), 4, 1.0, 0.9 + g.dice.part() * 0.1, -1)
+}
+
+priv fn middle(at: wire.Block) -> body.Place { body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 } }
+
+priv fn click(mut g: game.Game, at: wire.Block, on: bool, name: str) {
+    let what = if name == "lever" { "lever.click" } else if is_plate(name) {
+        if name.starts_with("stone") || name.starts_with("polished") { "stone_pressure_plate.click" } else if name.contains("weighted") { "metal_pressure_plate.click" } else { "wooden_pressure_plate.click" }
+    } else if name.starts_with("stone") || name.starts_with("polished") { "stone_button.click" } else { "wooden_button.click" }
+    let end = if name == "lever" { "" } else if on { "_on" } else { "_off" }
+    g.noise("minecraft:block.$what$end", middle(at), 4, 0.3, if on { 0.6 } else { 0.5 }, -1)
+}
+
+/// A hand on a lever, a button, a repeater. False if it is none of them.
+pub fn touch(mut g: game.Game, at: wire.Block, state: u16) -> bool {
+    let name = support.short(g.table, state).clone()
+    if name == "lever" {
+        let on = g.table.value(state, "powered") != "true"
+        let _ = g.change(at, g.table.with(state, "powered", if on { "true" } else { "false" }))
+        click(mut g, at, on, name)
+        return true
+    }
+    if is_button(name) {
+        if g.table.value(state, "powered") == "true" { return true }
+        let _ = g.change(at, g.table.with(state, "powered", "true"))
+        click(mut g, at, true, name)
+        later(mut g, at, if name.starts_with("stone") || name.starts_with("polished") { 20 } else { 30 })
+        return true
+    }
+    if name == "repeater" {
+        let delay = std.num.parse_u32(g.table.value(state, "delay")) ?? 1
+        let _ = g.change(at, g.table.with(state, "delay", "${delay % 4 + 1}"))
+        return true
+    }
+    false
+}
+
+/// What a block does that waited.
+priv fn act(mut g: game.Game, at: wire.Block) {
+    let (name, state) = name_at(g, at)
+    match name {
+        "redstone_torch" | "redstone_wall_torch" => { let _ = g.change(at, g.table.with(state, "lit", if should(g, at, name, state) { "true" } else { "false" })) },
+        "repeater" => {
+            let on = should(g, at, name, state)
+            let was = g.table.value(state, "powered") == "true"
+            // A short pulse still goes through.
+            let _ = g.change(at, g.table.with(state, "powered", if was { if on { "true" } else { "false" } } else { "true" }))
+            if !was && !on { later(mut g, at, (std.num.parse_u64(g.table.value(state, "delay")) ?? 1) * 2) }
+        },
+        "redstone_lamp" => { if comes(g, at, true) == 0 { let _ = g.change(at, g.table.with(state, "lit", "false")) } },
+        "dropper" | "dispenser" => throw(mut g, at, state, name),
+        _ => {
+            if is_button(name) && g.table.value(state, "powered") == "true" {
+                let _ = g.change(at, g.table.with(state, "powered", "false"))
+                click(mut g, at, false, name)
+            } else if is_plate(name) { press(mut g, at, name, state) }
+        },
+    }
+}
+
+/// A dropper gives one item to what is before it, or throws it out.
+priv fn throw(mut g: game.Game, at: wire.Block, state: u16, name: str) {
+    let slots = windows.stored(g, at, 9)
+    let full: Vec<u64> = []
+    for i in 0..9u64 { if !slots[i].is_empty() { full.push(i) } }
+    let sound = if full.is_empty() { "minecraft:block.dispenser.fail" } else { "minecraft:block.dispenser.dispense" }
+    g.noise(sound, middle(at), 4, 1.0, if full.is_empty() { 1.2 } else { 1.0 }, -1)
+    if full.is_empty() { return }
+    let i = full[g.dice.below(full.len().to_u32()).to_u64()]
+    let one = items.Stack { item: slots[i].item, count: 1, damage: slots[i].damage }
+    let side = face.named(g.table.value(state, "facing")) ?? face.NORTH
+    if name == "dropper" && hoppers.pass(mut g, face.step(at, side), side, one) is .Some(done) {
+        if !done { return }
+    } else {
+        let out = face.step(wire.Block { x: 0, y: 0, z: 0 }, side)
+        let mid = middle(at)
+        let to = body.Place { x: mid.x + out.x.to_f64() * 0.7, y: mid.y + out.y.to_f64() * 0.7 - (if out.y == 0 { 0.156 } else { 0.125 }), z: mid.z + out.z.to_f64() * 0.7 }
+        let pace = g.dice.real() * 0.1 + 0.2
+        things.toss(mut g, one, to, body.Place { x: out.x.to_f64() * pace, y: 0.2, z: out.z.to_f64() * pace })
+    }
+    slots[i] = if slots[i].count == 1 { items.NOTHING } else { items.Stack { item: one.item, count: slots[i].count - 1, damage: one.damage } }
+    windows.keep(mut g, at, slots)
+    windows.refresh(mut g, at)
+}
+
+/// Sets a plate by what stands on it.
+priv fn press(mut g: game.Game, at: wire.Block, name: str, state: u16) {
+    let x = at.x.to_f64()
+    let y = at.y.to_f64()
+    let z = at.z.to_f64()
+    let weighs = 0u32
+    for p in g.players.values_view() { if p.alive() && p.mode != join.SPECTATOR && p.x > x - 0.24 && p.x < x + 1.24 && p.z > z - 0.24 && p.z < z + 1.24 && p.y >= y - 0.01 && p.y < y + 0.25 { weighs += 1 } }
+    for b in g.beasts { if b.dying == 0 && b.at.x > x - 0.1 && b.at.x < x + 1.1 && b.at.z > z - 0.1 && b.at.z < z + 1.1 && b.at.y >= y - 0.01 && b.at.y < y + 0.25 { weighs += 1 } }
+    // Stone feels only the living.
+    if !name.starts_with("stone") && !name.starts_with("polished") {
+        for i in g.lying { if i.at.x > x && i.at.x < x + 1.0 && i.at.z > z && i.at.z < z + 1.0 && i.at.y >= y - 0.01 && i.at.y < y + 0.25 { weighs += 1 } }
+    }
+    let next = state
+    if name.contains("weighted") {
+        let most = if name.starts_with("heavy") { 150u32 } else { 15u32 }
+        let level = if weighs >= most { 15u32 } else { (weighs * 15 + most - 1) / most }
+        next = g.table.with(state, "power", "$level")
+    } else { next = g.table.with(state, "powered", if weighs > 0 { "true" } else { "false" }) }
+    if next != state {
+        let _ = g.change(at, next)
+        if weighs == 0 || g.table.value(state, "powered") == "false" || g.table.value(state, "power") == "0" { click(mut g, at, weighs > 0, name) }
+    }
+    if weighs > 0 { later(mut g, at, if name.contains("weighted") { 10 } else { 20 }) }
+}
+
+/// Looks whether somebody steps on a plate.
+priv fn feel(mut g: game.Game) {
+    let steps: Vec<body.Place> = []
+    for p in g.players.values_view() { steps.push(body.Place { x: p.x, y: p.y, z: p.z }) }
+    for b in g.beasts { steps.push(b.at) }
+    for i in g.lying { steps.push(i.at) }
+    for s in steps {
+        let at = wire.Block { x: s.x.floor().to_i32(), y: (s.y + 0.01).floor().to_i32(), z: s.z.floor().to_i32() }
+        let state = g.world.block(at) ?? blocks.AIR
+        if state == blocks.AIR || g.clicks.contains(wire.pack(at)) || !g.table.is(state, "pressure_plates") { continue }
+        press(mut g, at, support.short(g.table, state).clone(), state)
+    }
+}
+
+pub fn tick(mut g: game.Game) {
+    if g.tick % 2 == 0 { feel(mut g) }
+    let due: Vec<u64> = []
+    for i in 0..g.clicks.len() { if g.clicks.values_view()[i] <= g.tick { due.push(g.clicks.keys()[i]) } }
+    for packed in due {
+        let _ = g.clicks.remove(packed)
+        act(mut g, wire.unpack(packed))
+    }
+    let done = 0u64
+    while !g.sparks.is_empty() && done < MOST {
+        let list = g.sparks.clone()
+        g.sparks.clear()
+        // Each place once, with all that power may reach from it.
+        let seen: std.Set<u64> = std.Set.new()
+        for at in list {
+            for side in face.ALL {
+                let next = face.step(at, side)
+                if seen.insert(wire.pack(next)) { react(mut g, next) }
+                for more in face.ALL {
+                    let far = face.step(next, more)
+                    if seen.insert(wire.pack(far)) { react(mut g, far) }
+                }
+            }
+            done += 1
+        }
+    }
+}

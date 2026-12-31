@@ -2,7 +2,7 @@
 ///
 /// Why: they are what sorts, fills and empties containers without a player.
 /// Done: picking up items, taking out of and putting into chests, furnaces, stands and hoppers.
-/// TODO: hoppers that redstone stops, carts with hoppers, composters.
+/// TODO: carts with hoppers, composters.
 /// Sources: minecraft.wiki `Hopper`.
 namespace hoppers
 
@@ -148,6 +148,23 @@ priv fn hand_on(mut g: game.Game, at: wire.Block, state: u16, mut own: Vec<items
         }
     }
     false
+}
+
+/// Puts one item into the container at a place, coming from a side. Nothing if there is none.
+pub fn pass(mut g: game.Game, to: wire.Block, side: u32, s: items.Stack) -> Option<bool> {
+    let name = name_at(g, to)
+    if size(name) == 0 { return .None }
+    let (from, end) = fills(name, side == face.DOWN)
+    for place in parts(g, to, name) {
+        cages.fill(mut g, place, size(name))
+        let slots = windows.stored(g, place, size(name))
+        for k in from..end {
+            if !takes(g, name, k, s) || !drop_in(mut slots, k, k + 1, s, g.items.kind(s).stack, name == "brewing_stand" && k < 3) { continue }
+            put(mut g, place, name, slots)
+            return .Some(true)
+        }
+    }
+    .Some(false)
 }
 
 /// Takes one item from the container above, or what lies on the hopper.
