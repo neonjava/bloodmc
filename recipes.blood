@@ -32,6 +32,7 @@ pub struct Book {
     pub smelting: Vec<Cooked>
     pub smoking: Vec<Cooked>
     pub blasting: Vec<Cooked>
+    pub brews: Vec<brewing.Brew>
 }
 
 priv fn view_or(v: std.json.Value, key: str) -> std.json.Value { v.get(key) catch { _ => .Null } }
@@ -46,15 +47,20 @@ priv fn result(v: std.json.Value, r: registry.Registries) -> Option<items.Stack>
 }
 
 pub fn load(data: str, r: registry.Registries) -> Book needs { std.sys.Fs } fails { registry.Problem } {
-    let b = Book { shaped: [], loose: [], smelting: [], smoking: [], blasting: [] }
+    let b = Book { shaped: [], loose: [], smelting: [], smoking: [], blasting: [], brews: [] }
     let dir = "$data/generated/data/minecraft/recipe"
     let names: Vec<str> = []
     for entry in std.sys.Fs.list(dir) catch { _ => fail registry.Problem { what: "$dir cannot be read" } } { names.push(entry.name.clone()) }
+    for entry in std.sys.Fs.list("$dir/brewing") catch { _ => fail registry.Problem { what: "$dir/brewing cannot be read" } } { names.push("brewing/${entry.name}") }
     names.sort()
     for name in names {
         if !name.ends_with(".json") { continue }
         let v = std.json.Value.parse_bytes(registry.read("$dir/$name")?) catch { _ => fail registry.Problem { what: "$dir/$name is not JSON" } }
         let kind = view_or(v, "type").as_str() ?? ""
+        if kind == "minecraft:brewing" {
+            if brewing.read(v, r) is .Some(one) { b.brews.push(one) }
+            continue
+        }
         let .Some(made) = result(v, r) else { continue }
         match kind {
             "minecraft:crafting_shaped" => {

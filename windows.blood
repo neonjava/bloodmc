@@ -16,6 +16,7 @@ pub enum Open {
     /// A chest or barrel, and the other half of a large chest.
     Box { at: wire.Block, other: Option<wire.Block> }
     Oven { at: wire.Block }
+    Stand { at: wire.Block }
 }
 
 /// The items that are moved through several slots with a held button.
@@ -57,7 +58,7 @@ priv fn some(s: items.Stack, count: u8) -> items.Stack {
 }
 
 priv fn Pane.most(p: Pane, t: items.Items, slot: u64, s: items.Stack) -> u8 {
-    if p.open is .Own && slot >= 5 && slot < 9 { return 1 }
+    if p.open is .Own && slot >= 5 && slot < 9 || p.open is .Stand { .. } && slot < brewing.REAGENT { return 1 }
     t.kind(s).stack
 }
 
@@ -65,13 +66,15 @@ priv fn Pane.is_output(p: Pane, slot: u64) -> bool {
     match p.open {
         .Own | .Bench { .. } => slot == 0,
         .Oven { .. } => slot == 2,
-        .Box { .. } => false,
+        .Box { .. } | .Stand { .. } => false,
     }
 }
 
 priv fn Pane.takes(p: Pane, t: items.Items, slot: u64, s: items.Stack) -> bool {
     if p.is_output(slot) { return false }
     if p.open is .Own && slot >= 5 && slot < 9 { return t.kind(s).worn.to_u64() == slot }
+    if p.open is .Stand { .. } && slot < brewing.REAGENT { return brewing.is_bottle(t.kind(s).name) }
+    if p.open is .Stand { .. } && slot == brewing.FUEL { return t.kind(s).name == "minecraft:blaze_powder" }
     if p.open is .Oven { .. } && slot == 1 { return t.kind(s).burn > 0 || t.kind(s).name == "minecraft:bucket" }
     true
 }
@@ -140,6 +143,14 @@ priv fn Pane.route(p: Pane, g: game.Game, slot: u64, s: items.Stack) -> (u64, u6
             if slot < start { return (start, end, false) }
             if smelts(g, at, s) is .Some(_) { return (0, 1, false) }
             if g.items.kind(s).burn > 0 { return (1, 2, false) }
+            next
+        },
+        .Stand { .. } => {
+            if slot < start { return (start, end, true) }
+            let name = g.items.kind(s).name.clone()
+            if name == "minecraft:blaze_powder" && p.slots[brewing.FUEL].count < 64 { return (brewing.FUEL, brewing.FUEL + 1, false) }
+            if brewing.is_reagent(g.book, s.item) { return (brewing.REAGENT, brewing.REAGENT + 1, false) }
+            if brewing.is_bottle(name) { return (0, brewing.REAGENT, false) }
             next
         },
         .Bench { .. } => {
@@ -410,6 +421,7 @@ priv fn pane(g: game.Game, p: game.Player) -> Pane {
         },
         .Bench { .. } => { out.slots = p.bench.clone() },
         .Oven { at } => { out.slots = stored(g, at, OVEN) },
+        .Stand { at } => { out.slots = stored(g, at, brewing.SLOTS) },
         .Box { at, other } => {
             out.slots = stored(g, at, BOX)
             if other is .Some(half) { for s in stored(g, half, BOX) { out.slots.push(s) } }
@@ -440,6 +452,12 @@ priv fn put_back(mut g: game.Game, fd: i32, p: Pane) {
         },
         .Oven { at } => {
             keep(mut g, at, p.slots[0..OVEN])
+            let _ = g.ovens.insert(wire.pack(at))
+            show_others(mut g, fd, p.open)
+        },
+        .Stand { at } => {
+            keep(mut g, at, p.slots[0..brewing.SLOTS])
+            brewing.dress(mut g, at, p.slots[0..brewing.SLOTS])
             let _ = g.ovens.insert(wire.pack(at))
             show_others(mut g, fd, p.open)
         },
@@ -643,6 +661,7 @@ pub fn open(mut g: game.Game, fd: i32, at: wire.Block, state: u16) -> bool {
         "furnace" => (.Oven { at }, 14, "container.furnace"),
         "blast_furnace" => (.Oven { at }, 10, "container.blast_furnace"),
         "smoker" => (.Oven { at }, 22, "container.smoker"),
+        "brewing_stand" => (.Stand { at }, 11, "container.brewing"),
         "barrel" => (.Box { at, other: .None }, 2, "container.barrel"),
         "chest" | "trapped_chest" => {
             let half = other_half(g, at, state)
@@ -675,6 +694,10 @@ pub fn open(mut g: game.Game, fd: i32, at: wire.Block, state: u16) -> bool {
         .Oven { .. } => {
             let _ = g.ovens.insert(wire.pack(at))
             tell_oven(mut g, fd, read_oven(g, at))
+        },
+        .Stand { .. } => {
+            let _ = g.ovens.insert(wire.pack(at))
+            tell_stand(mut g, fd, brewing.clocks(g.world.tag(at)))
         },
         _ => (),
     }
@@ -746,10 +769,49 @@ priv fn tell_oven(mut g: game.Game, fd: i32, o: Oven) {
     }
 }
 
+priv fn tell_stand(mut g: game.Game, fd: i32, now: (i32, i32)) {
+    let .Some(p) = g.players.lookup(fd) else { return }
+    let values = [now.0, now.1]
+    for i in 0..2u64 {
+        let b = std.bytes.Bytes.new()
+        wire.put_varint(mut b, p.window)
+        b.push_u16_be(i.to_u16())
+        b.push_u16_be(values[i].to_u16())
+        g.send(fd, ids.PLAY_OUT_CONTAINER_SET_DATA, b)
+    }
+}
+
+/// One tick of a brewing stand. False if it rests.
+priv fn brew(mut g: game.Game, at: wire.Block) -> bool {
+    let slots = stored(g, at, brewing.SLOTS)
+    let old = slots.clone()
+    let was = brewing.clocks(g.world.tag(at))
+    let left = was.0
+    let fuel = was.1
+    let done = brewing.step(g, mut slots, mut left, mut fuel)
+    if slots != old { keep(mut g, at, slots) }
+    if left != was.0 || fuel != was.1 { g.world.put_tag(at, blank(g, at).put("BrewTime", .Short(left.to_u16())).put("Fuel", .Byte(fuel.to_u8()))) }
+    if done {
+        brewing.ring(mut g, at)
+        brewing.dress(mut g, at, slots)
+    }
+    for fd in g.players.keys() {
+        let looks = match g.players.get_view(fd) {
+            .Some(p) => p.open == Open.Stand { at },
+            .None => false,
+        }
+        if !looks { continue }
+        if slots != old { show(mut g, fd) }
+        if left != was.0 || fuel != was.1 { tell_stand(mut g, fd, (left, fuel)) }
+    }
+    left > 0
+}
+
 /// One tick of a furnace. False if it has nothing to do until somebody comes.
 priv fn burn(mut g: game.Game, at: wire.Block) -> bool {
     let state = g.world.block(at) ?? return false
     let name = support.short(g.table, state)
+    if name == "brewing_stand" { return brew(mut g, at) }
     if name != "furnace" && name != "smoker" && name != "blast_furnace" { return false }
     let before = read_oven(g, at)
     let o = before
@@ -814,6 +876,7 @@ pub fn tick(mut g: game.Game) {
             .Bench { at } => at,
             .Box { at, .. } => at,
             .Oven { at } => at,
+            .Stand { at } => at,
         }
         let dx = p.x - place.x.to_f64() - 0.5
         let dy = p.y + 1.6 - place.y.to_f64() - 0.5
@@ -825,7 +888,7 @@ pub fn tick(mut g: game.Game) {
 
 priv fn has_window(name: str) -> bool {
     match name {
-        "crafting_table" | "furnace" | "blast_furnace" | "smoker" | "barrel" | "chest" | "trapped_chest" => true,
+        "crafting_table" | "furnace" | "blast_furnace" | "smoker" | "barrel" | "chest" | "trapped_chest" | "brewing_stand" => true,
         _ => false,
     }
 }

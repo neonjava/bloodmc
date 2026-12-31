@@ -1,0 +1,111 @@
+/// Brewing stands: potions from bottles, an ingredient and blaze powder.
+///
+/// Why: this is how players make potions themselves.
+/// Done: all official brewing recipes, fuel, the 400 ticks, bottles seen on the stand, saving.
+/// TODO: hoppers.
+/// Sources: minecraft.wiki `Brewing`; the official recipe files.
+namespace brewing
+
+/// One recipe: a bottle and an ingredient become another bottle.
+@derive(Copy)
+pub struct Brew {
+    from: items.Stack
+    with: u16
+    pub to: items.Stack
+}
+
+/// Three bottles, the ingredient and the fuel.
+pub const SLOTS: u64 = 5
+pub const REAGENT: u64 = 3
+pub const FUEL: u64 = 4
+const TAKES: i32 = 400
+/// How often one blaze powder brews.
+const PER_POWDER: i32 = 20
+const DONE: u32 = 1035
+
+priv fn part(v: std.json.Value, key: str) -> std.json.Value { v.get(key) catch { _ => .Null } }
+
+/// Reads one recipe of the official files.
+pub fn read(v: std.json.Value, r: registry.Registries) -> Option<Brew> {
+    let from = bottle(r, part(part(v, "input"), "item"), part(part(part(v, "input"), "potion_contents"), "potions")) ?? return .None
+    let to = bottle(r, part(part(v, "output"), "id"), part(part(part(part(v, "output"), "components"), "minecraft:potion_contents"), "potion")) ?? return .None
+    let .Some(with) = r.number("minecraft:item", part(part(v, "reagent"), "item").as_str() ?? "") else { return .None }
+    .Some(Brew { from, with: with.to_u16(), to })
+}
+
+priv fn bottle(r: registry.Registries, item: std.json.Value, potion: std.json.Value) -> Option<items.Stack> {
+    let .Some(id) = r.number("minecraft:item", item.as_str() ?? "") else { return .None }
+    let .Some(damage) = effects.potion_named(potion.as_str() ?? "") else { return .None }
+    .Some(items.Stack { item: id.to_u16(), count: 1, damage })
+}
+
+/// What a bottle becomes.
+priv fn made(g: game.Game, s: items.Stack, with: items.Stack) -> Option<items.Stack> {
+    if s.is_empty() || with.is_empty() { return .None }
+    for b in g.book.brews { if b.with == with.item && b.from.fits(s) { return .Some(b.to) } }
+    .None
+}
+
+pub fn is_reagent(b: recipes.Book, item: u16) -> bool {
+    for one in b.brews { if one.with == item { return true } }
+    false
+}
+
+pub fn is_bottle(name: str) -> bool {
+    match name {
+        "minecraft:potion" | "minecraft:splash_potion" | "minecraft:lingering_potion" | "minecraft:glass_bottle" => true,
+        _ => false,
+    }
+}
+
+/// How long the stand still brews, and how often its fuel lasts.
+pub fn clocks(tag: Option<nbt.Tag>) -> (i32, i32) {
+    let t = tag ?? .Group([])
+    ((((t.at("BrewTime") ?? .Int(0)).whole() ?? 0) & 1_023).to_i32(), (((t.at("Fuel") ?? .Int(0)).whole() ?? 0) & 63).to_i32())
+}
+
+/// One tick of a stand: its slots and clocks after it, and whether something was finished.
+pub fn step(g: game.Game, mut slots: Vec<items.Stack>, mut left: i32, mut fuel: i32) -> bool {
+    if fuel <= 0 && !slots[FUEL].is_empty() && g.items.kind(slots[FUEL]).name == "minecraft:blaze_powder" {
+        fuel = PER_POWDER
+        slots[FUEL] = less(slots[FUEL])
+    }
+    let works = false
+    for i in 0..REAGENT { works = works || made(g, slots[i], slots[REAGENT]) is .Some(_) }
+    if left > 0 {
+        if !works {
+            left = 0
+            return false
+        }
+        left -= 1
+        if left > 0 { return false }
+        for i in 0..REAGENT { if made(g, slots[i], slots[REAGENT]) is .Some(to) { slots[i] = to } }
+        slots[REAGENT] = less(slots[REAGENT])
+        return true
+    }
+    if works && fuel > 0 {
+        fuel -= 1
+        left = TAKES
+    }
+    false
+}
+
+priv fn less(s: items.Stack) -> items.Stack { if s.count < 2 { items.NOTHING } else { items.Stack { item: s.item, count: s.count - 1, damage: s.damage } } }
+
+/// Shows on the block which places hold a bottle.
+pub fn dress(mut g: game.Game, at: wire.Block, slots: [items.Stack]) {
+    let state = g.world.block(at) ?? return
+    let now = state
+    for i in 0..REAGENT { now = g.table.with(now, "has_bottle_$i", if slots[i].is_empty() { "false" } else { "true" }) }
+    if now != state { let _ = g.change(at, now) }
+}
+
+/// The sound of a finished brew.
+pub fn ring(mut g: game.Game, at: wire.Block) {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(DONE)
+    b.push_u64_be(wire.pack(at))
+    b.push_u32_be(0)
+    b.push_byte(0)
+    g.tell_near(at.x >> 4, at.z >> 4, ids.PLAY_OUT_LEVEL_EVENT, b, -1)
+}

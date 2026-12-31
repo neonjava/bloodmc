@@ -1,0 +1,13 @@
+namespace brewing
+
+test "clocks of a stand come from its tag" {
+    let none = clocks(.None)
+    assert none.0 == 0 && none.1 == 0
+    let some = clocks(.Some(.Group([nbt.field("BrewTime", .Short(399)), nbt.field("Fuel", .Byte(19))])))
+    assert some.0 == 399 && some.1 == 19
+}
+
+test "only bottles go below" {
+    assert is_bottle("minecraft:glass_bottle")
+    assert !is_bottle("minecraft:nether_wart")
+}

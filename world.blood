@@ -89,7 +89,7 @@ pub fn World.take(mut w: World, move done: workers.Done, t: blocks.Table) {
             let z = one.z
             let k = key(x, z)
             for tag in one.tags {
-                if ((tag.at("lit_time_remaining") ?? .Int(0)).whole() ?? 0) == 0 { continue }
+                if ((tag.at("lit_time_remaining") ?? .Int(0)).whole() ?? 0) + ((tag.at("BrewTime") ?? .Int(0)).whole() ?? 0) == 0 { continue }
                 w.burning.push(wire.Block { x: ((tag.at("x") ?? .Int(0)).whole() ?? 0).to_i32(), y: ((tag.at("y") ?? .Int(0)).whole() ?? 0).to_i32(), z: ((tag.at("z") ?? .Int(0)).whole() ?? 0).to_i32() })
             }
             let _ = w.making.remove(k)
