@@ -1,0 +1,55 @@
+namespace wire
+
+priv fn bytes_of(value: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_varint(mut out, value)
+    out
+}
+
+test "varints have the bytes the protocol page lists" {
+    assert bytes_of(0).view_of().eq([0])
+    assert bytes_of(127).view_of().eq([127])
+    assert bytes_of(128).view_of().eq([128, 1])
+    assert bytes_of(25565).view_of().eq([221, 199, 1])
+    assert bytes_of(4_294_967_295).view_of().eq([255, 255, 255, 255, 15])
+}
+
+test "varints come back as they went in" {
+    for value in [0u32, 1, 127, 128, 300, 2_097_151, 2_147_483_648, 4_294_967_295] {
+        let out = bytes_of(value)
+        assert varint_prefix(out) == Prefix.Whole { value, used: out.len() }
+    }
+}
+
+test "varints that are cut off or too long are told apart" {
+    assert varint_prefix([]) == Prefix.Unfinished
+    assert varint_prefix([128, 128]) == Prefix.Unfinished
+    assert varint_prefix([255, 255, 255, 255, 31]) == Prefix.Bad
+    assert varint_prefix([128, 128, 128, 128, 128, 0]) == Prefix.Bad
+}
+
+test "text longer than allowed, cut off or not UTF-8 is refused" {
+    let out = std.bytes.Bytes.new()
+    put_text(mut out, "hello")
+    let whole = std.bytes.Reader.new(out)
+    assert (text(mut whole, 5)?) == "hello"
+    let short = std.bytes.Reader.new(out)
+    assert (try text(mut short, 4)).is_err()
+    let cut = std.bytes.Reader.new(out.view_range(0, 4))
+    assert (try text(mut cut, 5)).is_err()
+    let bad = std.bytes.Reader.new([1, 255])
+    assert (try text(mut bad, 5)).is_err()
+}
+
+test "block positions survive packing at the edges of the world" {
+    for at in [
+        Block { x: 0, y: 0, z: 0 },
+        Block { x: -1, y: -64, z: -1 },
+        Block { x: 29_999_999, y: 319, z: -29_999_999 },
+        Block { x: -33_554_432, y: -2_048, z: 33_554_431 },
+    ] {
+        assert unpack(pack(at)) == at
+    }
+    // The example of the protocol page.
+    assert unpack(5_046_110_948_485_792_575) == Block { x: 18_357_644, y: 831, z: -20_882_616 }
+}

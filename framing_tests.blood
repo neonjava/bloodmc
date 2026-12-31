@@ -1,0 +1,55 @@
+namespace framing
+
+priv fn there_and_back(threshold: Option<u64>, size: u64) -> bool {
+    let body = Vec.filled<u8>(size, 7)
+    let line = std.bytes.Bytes.new()
+    put(mut line, threshold, 300, body)
+    put(mut line, threshold, 5, [1, 2, 3])
+    let first = next(mut line, threshold) ?? Option<Packet>.None
+    let second = next(mut line, threshold) ?? Option<Packet>.None
+    let .Some(a) = first else { return false }
+    let .Some(b) = second else { return false }
+    a.id == 300 && a.body.view_of().eq(body) && b.id == 5 && b.body.view_of().eq([1, 2, 3]) && line.is_empty()
+}
+
+test "packets come back as they were sent, compressed or not" {
+    assert there_and_back(.None, 0)
+    assert there_and_back(.None, 5_000)
+    assert there_and_back(.Some(256), 10)
+    assert there_and_back(.Some(256), 254)
+    assert there_and_back(.Some(256), 100_000)
+}
+
+test "a packet that arrives in pieces is read once it is whole" {
+    let line = std.bytes.Bytes.new()
+    put(mut line, .Some(16), 9, Vec.filled<u8>(500, 3))
+    let part = std.bytes.Bytes.new()
+    let whole = 0u64
+    for i in 0..line.len() {
+        part.push_byte(line.byte(i))
+        if (next(mut part, .Some(16))?) is .Some(packet) {
+            assert packet.id == 9 && packet.body.len() == 500
+            assert i + 1 == line.len()
+            whole += 1
+        }
+    }
+    assert whole == 1
+}
+
+test "lengths that lie are refused before anything is unpacked" {
+    let huge = std.bytes.Bytes.new()
+    huge.push_bytes([255, 255, 127])
+    assert (try next(mut huge, .None)).is_err()
+    let empty = std.bytes.Bytes.new()
+    empty.push_byte(0)
+    assert (try next(mut empty, .None)).is_err()
+    // Says 300 bytes, holds a zlib stream of 400.
+    let packed = std.compress.deflate.deflate_zlib(Vec.filled<u8>(400, 1))
+    let frame = std.bytes.Bytes.new()
+    wire.put_varint(mut frame, 300)
+    frame.push_bytes(packed)
+    let line = std.bytes.Bytes.new()
+    wire.put_varint(mut line, frame.len().to_u32())
+    line.push_bytes(frame)
+    assert (try next(mut line, .Some(256))).is_err()
+}

@@ -1,0 +1,152 @@
+/// The few number and text formats every packet is made of.
+///
+/// Why: a client can send any bytes, so reading them safely has to be right only once.
+/// Done: VarInt, VarLong, text with a length limit, block positions, plain text components.
+/// Sources: minecraft.wiki `Java Edition protocol/Packets` and `/Data types`, through RustMC's
+/// `java_wire`.
+namespace wire
+
+/// The client sent something that is not a packet of this version.
+@derive(Copy, Eq)
+pub struct Malformed {}
+
+/// Most bytes of a 32-bit VarInt.
+const MAX_VARINT_BYTES: u64 = 5
+
+/// Bits of the fifth VarInt byte that do not fit into 32 bits.
+const FIFTH_BYTE_OVERFLOW: u8 = 240
+
+/// NBT tag type of a string: a plain text component is one bare string tag.
+const NBT_STRING: u8 = 8
+
+/// What the bytes at the start of a buffer say about a VarInt.
+@derive(Copy, Eq)
+pub enum Prefix {
+    /// It goes on after the bytes that are there.
+    Unfinished
+    Bad
+    Whole { value: u32, used: u64 }
+}
+
+/// The VarInt `bytes` begin with.
+pub fn varint_prefix(bytes: [u8]) -> Prefix {
+    let value: u32 = 0
+    for i in 0..MAX_VARINT_BYTES {
+        if i >= bytes.len() { return .Unfinished }
+        let byte = bytes[i]
+        if i + 1 == MAX_VARINT_BYTES && byte & FIFTH_BYTE_OVERFLOW != 0 { return .Bad }
+        value |= (byte & 127).to_u32() << (i * 7).to_u32()
+        if byte & 128 == 0 { return .Whole { value, used: i + 1 } }
+    }
+    .Bad
+}
+
+/// The bytes not read yet.
+pub fn rest(r: std.bytes.Reader) -> [u8] { r.view_of()[r.pos()..] }
+
+/// Reads a VarInt.
+pub fn varint(mut r: std.bytes.Reader) -> u32 fails { Malformed } {
+    match varint_prefix(rest(r)) {
+        .Whole { value, used } => {
+            r.skip(used)
+            value
+        },
+        _ => fail Malformed {},
+    }
+}
+
+/// Reads text of at most `max` bytes.
+pub fn text(mut r: std.bytes.Reader, max: u64) -> str fails { Malformed } {
+    let length = varint(mut r)?.to_u64()
+    if length > max { fail Malformed {} }
+    let .Some(bytes) = r.take(length) else { fail Malformed {} }
+    std.bytes.to_str(bytes) catch { std.Malformed { .. } => fail Malformed {} }
+}
+
+/// Reads one byte.
+pub fn byte(mut r: std.bytes.Reader) -> u8 fails { Malformed } {
+    let .Some(value) = r.u8() else { fail Malformed {} }
+    value
+}
+
+/// Refuses bytes after the end of a packet.
+pub fn finish(r: std.bytes.Reader) fails { Malformed } {
+    if !r.is_empty() { fail Malformed {} }
+}
+
+/// Appends a VarLong: seven bits per byte, the lowest first. A VarInt is written the same way.
+pub fn put_varlong(mut out: std.bytes.Bytes, value: u64) {
+    let left = value
+    while left > 127 {
+        out.push_byte((left & 127).to_u8() | 128)
+        left = left >> 7
+    }
+    out.push_byte(left.to_u8())
+}
+
+pub fn put_varint(mut out: std.bytes.Bytes, value: u32) {
+    put_varlong(mut out, value.to_u64())
+}
+
+/// Appends a signed number as a VarInt, negative ones as their 32 bits.
+pub fn put_signed(mut out: std.bytes.Bytes, value: i32) {
+    put_varint(mut out, value.cast_unsigned())
+}
+
+pub fn put_text(mut out: std.bytes.Bytes, value: str) {
+    put_varint(mut out, value.len().to_u32())
+    out.push_str(value)
+}
+
+pub fn put_f32(mut out: std.bytes.Bytes, value: f32) { out.push_u32_be(value.to_bits()) }
+
+pub fn put_f64(mut out: std.bytes.Bytes, value: f64) { out.push_u64_be(value.to_bits()) }
+
+pub fn put_i32(mut out: std.bytes.Bytes, value: i32) { out.push_u32_be(value.cast_unsigned()) }
+
+pub fn put_bool(mut out: std.bytes.Bytes, value: bool) { out.push_byte(if value { 1 } else { 0 }) }
+
+/// Appends a text component that is nothing but text.
+pub fn put_component(mut out: std.bytes.Bytes, value: str) {
+    let shown = if value.len() > std.u16.MAX.to_u64() { "" } else { value.clone() }
+    out.push_byte(NBT_STRING)
+    out.push_u16_be(shown.len().to_u16())
+    out.push_str(shown)
+}
+
+/// The place of a block.
+@derive(Copy, Eq, Hash)
+pub struct Block {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+}
+
+/// Bits of `x` and `z`, and of `y`, in a packed position.
+const SIDE_BITS: u32 = 26
+const HEIGHT_BITS: u32 = 12
+const SIDE_MASK: u64 = 67_108_863
+const HEIGHT_MASK: u64 = 4_095
+
+/// `x`, then `z`, then `y`, from the highest bit down.
+pub fn pack(at: Block) -> u64 {
+    let x = at.x.cast_unsigned().to_u64() & SIDE_MASK
+    let z = at.z.cast_unsigned().to_u64() & SIDE_MASK
+    let y = at.y.cast_unsigned().to_u64() & HEIGHT_MASK
+    x << (SIDE_BITS + HEIGHT_BITS) | z << HEIGHT_BITS | y
+}
+
+/// The number in the lowest `bits` of `value`, whose highest one is the sign.
+priv fn signed(value: u64, bits: u32) -> i32 {
+    let half = 1u64 << (bits - 1)
+    let low = value & ((1u64 << bits) - 1)
+    ((low ^ half).to_i64() - half.to_i64()).to_i32()
+}
+
+pub fn unpack(value: u64) -> Block {
+    Block {
+        x: signed(value >> (SIDE_BITS + HEIGHT_BITS), SIDE_BITS),
+        y: signed(value, HEIGHT_BITS),
+        z: signed(value >> HEIGHT_BITS, SIDE_BITS),
+    }
+}

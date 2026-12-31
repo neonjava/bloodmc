@@ -1,0 +1,90 @@
+/// Packets as they travel: a length in front, and zlib around the larger ones.
+///
+/// Why: login switches a connection to the compressed format at a fixed point, and every later
+/// byte must go through it. The limits here keep a client from filling the memory.
+/// Done: both formats in both directions, with bounds before anything is unpacked.
+/// TODO: encryption, which online mode needs (see README, "Known limits of the language").
+/// Sources: minecraft.wiki `Java Edition protocol/Packets`, "Packet format".
+namespace framing
+
+/// Largest packet on the wire: what fits into a length of three bytes.
+pub const MAX_WIRE_BYTES: u64 = 2_097_151
+
+/// Largest packet a client may send, unpacked. The normal game stays far below it.
+pub const MAX_CLIENT_BYTES: u64 = 262_144
+
+/// Bytes of the length in front of a packet, at most.
+const LENGTH_BYTES: u64 = 3
+
+/// Bytes the compressed format's own length can add.
+const DATA_LENGTH_BYTES: u64 = 5
+
+/// zlib's own level that favours speed.
+const LEVEL: u8 = 1
+
+pub struct Packet {
+    pub id: u32
+    pub body: std.bytes.Bytes
+}
+
+/// The next whole packet at the start of `inbox`, which it takes out, or none yet.
+/// `threshold` is the size from which packets are compressed; none before that is agreed.
+pub fn next(mut inbox: std.bytes.Bytes, threshold: Option<u64>) -> Option<Packet> fails { wire.Malformed } {
+    let (length, used) = match wire.varint_prefix(inbox) {
+        .Unfinished => {
+            if inbox.len() >= LENGTH_BYTES { fail wire.Malformed {} }
+            return .None
+        },
+        .Bad => fail wire.Malformed {},
+        .Whole { value, used } => (value.to_u64(), used),
+    }
+    if used > LENGTH_BYTES || length == 0 || length > MAX_CLIENT_BYTES + DATA_LENGTH_BYTES { fail wire.Malformed {} }
+    if inbox.len() < used + length { return .None }
+    let data = match threshold {
+        .None => inbox.view_range(used, used + length).to_vec(),
+        .Some(from) => unpacked(inbox.view_range(used, used + length), from)?,
+    }
+    inbox.consume(used + length)
+    let r = std.bytes.Reader.new(data)
+    let id = wire.varint(mut r)?
+    let body = std.bytes.Bytes.with_capacity(r.remaining())
+    body.push_bytes(wire.rest(r))
+    .Some(Packet { id, body: move body })
+}
+
+/// The contents of a packet in the compressed format.
+priv fn unpacked(frame: [u8], threshold: u64) -> Vec<u8> fails { wire.Malformed } {
+    let r = std.bytes.Reader.new(frame)
+    let length = wire.varint(mut r)?.to_u64()
+    if length == 0 { return wire.rest(r).to_vec() }
+    if length < threshold || length > MAX_CLIENT_BYTES { fail wire.Malformed {} }
+    let options = std.compress.deflate.Options { max_out: length }
+    let data = std.compress.deflate.inflate_zlib(wire.rest(r), options) catch { _ => fail wire.Malformed {} }
+    if data.len() != length { fail wire.Malformed {} }
+    data
+}
+
+/// Appends one packet to `outbox`.
+pub fn put(mut outbox: std.bytes.Bytes, threshold: Option<u64>, id: u32, body: [u8]) {
+    let data = std.bytes.Bytes.with_capacity(body.len + DATA_LENGTH_BYTES)
+    wire.put_varint(mut data, id)
+    data.push_bytes(body)
+    match threshold {
+        .None => {
+            wire.put_varint(mut outbox, data.len().to_u32())
+            outbox.push_bytes(data)
+        },
+        .Some(from) => {
+            let frame = std.bytes.Bytes.with_capacity(data.len() + DATA_LENGTH_BYTES)
+            if data.len() < from {
+                frame.push_byte(0)
+                frame.push_bytes(data)
+            } else {
+                wire.put_varint(mut frame, data.len().to_u32())
+                frame.push_bytes(std.compress.deflate.deflate_zlib_level(data, LEVEL))
+            }
+            wire.put_varint(mut outbox, frame.len().to_u32())
+            outbox.push_bytes(frame)
+        },
+    }
+}
