@@ -73,6 +73,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Poll
         registries.add_builtin(registry.read("${o.data}/generated/reports/registries.json")?)?
         let table = blocks.parse(registry.read("${o.data}/blocks.json")?, registries)?
         std.sys.Stdio.eprintln("BloodMC for Minecraft ${ids.VERSION}: ${table.count()} blocks, ${registries.count("minecraft:worldgen/biome")} biomes")
+        let kinds = items.load("${o.data}/generated/reports/minecraft/components/item", registries, table)?
         let ground = land.Land.new(table, registries)?
         let info = join.info(registries, o.seed, o.players, o.view.to_u32(), o.view.to_u32(), ground.spawn())?
         let .Some(player_type) = registries.number("minecraft:entity_type", "minecraft:player") else { fail registry.Problem { what: "there is no player" } }
@@ -80,7 +81,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Poll
         let s = server.Server.new(
             server.Settings { port: o.port.to_u16(), motd: o.motd.clone(), max_players: o.players, threshold: .Some(DEFAULT_THRESHOLD) },
             move registries,
-            game.Game.new(move info, o.mode, player_type),
+            game.Game.new(move info, o.mode, player_type, known.table, move kinds),
         )
         std.sys.Stdio.eprintln("Done (listening on port ${o.port})")
         provide { std.tasks.PoolTasks } {

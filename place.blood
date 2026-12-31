@@ -1,0 +1,251 @@
+/// Which blocks an item becomes when a player places it.
+///
+/// Why: the state depends on where they click, where they look and what is there already.
+/// Done: directions, halves, slabs, forms for walls, water in blocks, doors, beds, tall plants,
+/// layers of snow, candles and the like, support and connections.
+/// TODO: chests that join, rails, vines and other covers, dripstone, scaffolding.
+/// Sources: RustMC's measurements on the official 26.3 server.
+namespace place
+
+/// A click on a block with an item in hand.
+pub struct Click {
+    pub at: wire.Block
+    pub side: u32
+    /// Where on the block, 0 to 1 in each direction.
+    pub cx: f32
+    pub cy: f32
+    pub cz: f32
+    pub yaw: f32
+    pub pitch: f32
+    pub sneaks: bool
+}
+
+pub struct Edit { pub at: wire.Block, pub state: u16 }
+
+priv fn gives_way(t: blocks.Table, state: u16) -> bool {
+    if support.short(t, state) == "snow" { return t.value(state, "layers") == "1" }
+    t.has(state, blocks.REPLACEABLE)
+}
+
+priv fn is_source(t: blocks.Table, state: u16) -> bool {
+    if support.short(t, state) == "water" { return t.value(state, "level") == "0" }
+    t.has(state, blocks.HAS_WATER) && t.value(state, "waterlogged").is_empty()
+}
+
+/// The form of a block for walls, such as `minecraft:wall_torch`.
+priv fn wall_form(t: blocks.Table, state: u16) -> Option<u16> {
+    let name = t.block_name(state)
+    if name == "minecraft:torch" { return t.id("minecraft:wall_torch") }
+    for pair in [("_torch", "_wall_torch"), ("_hanging_sign", "_wall_hanging_sign"), ("_sign", "_wall_sign"), ("_banner", "_wall_banner"), ("_skull", "_wall_skull"), ("_head", "_wall_head"), ("_coral_fan", "_coral_wall_fan")] {
+        if name.ends_with(pair.0) { return t.id("${name[..name.len() - pair.0.len()]}${pair.1}") }
+    }
+    .None
+}
+
+/// Whether the block hangs on to one of the blocks around it and tries another when the clicked
+/// one does not hold it.
+priv fn seeks(t: blocks.Table, state: u16) -> bool {
+    let name = support.short(t, state)
+    for end in ["torch", "lantern", "_banner", "_head", "_skull", "_coral_fan"] {
+        if name.ends_with(end) { return true }
+    }
+    if name.ends_with("_sign") && !name.ends_with("_hanging_sign") { return true }
+    name == "lever" || name == "ladder" || name == "tripwire_hook" || name == "cocoa" || t.is(state, "buttons")
+}
+
+/// One more of what is there: snow, candles, pickles, eggs and petals.
+priv fn one_more(t: blocks.Table, there: u16, placed: u16, sneaks: bool) -> Option<u16> {
+    if t.block(there) != t.block(placed) { return .None }
+    for key in ["layers", "candles", "pickles", "eggs", "flower_amount", "segment_amount"] {
+        let value = t.value(there, key)
+        if value.is_empty() { continue }
+        if sneaks && key != "layers" { return .None }
+        let n = (std.num.parse_u64(value) ?? 0) + 1
+        let more = t.with(there, key, "$n")
+        return if more == there { .None } else { .Some(more) }
+    }
+    .None
+}
+
+/// The way a block faces, if it does. None if it cannot be there.
+priv fn facing(t: blocks.Table, state: u16, c: Click, side: u32, on_wall: bool) -> Option<u32> {
+    let ahead = face.ahead(c.yaw)
+    let name = support.short(t, state)
+    let ups = t.with(state, "facing", "up") != state || t.value(state, "facing") == "up"
+    let downs = t.with(state, "facing", "down") != state || t.value(state, "facing") == "down"
+    if ups && downs {
+        if t.is(state, "shulker_boxes") || name == "end_rod" || name.ends_with("lightning_rod") || name.ends_with("_amethyst_bud") || name == "amethyst_cluster" {
+            return .Some(side)
+        }
+        let look = face.looked_at(c.yaw, c.pitch)[0]
+        return .Some(if name == "observer" { look } else { face.opposite(look) })
+    }
+    // Hoppers point at what they were put on.
+    if downs { return .Some(if face.is_side(side) { face.opposite(side) } else { face.DOWN }) }
+    if t.is(state, "trapdoors") { return .Some(if face.is_side(side) { side } else { face.opposite(ahead) }) }
+    if name.ends_with("_wall_hanging_sign") {
+        if !face.is_side(side) { return .None }
+        let turned = face.opposite(ahead)
+        return .Some(if face.axis(turned) == face.axis(side) { face.right(side) } else { turned })
+    }
+    if on_wall || name == "ladder" || name == "tripwire_hook" { return if face.is_side(side) { .Some(side) } else { .None } }
+    if name == "cocoa" { return if face.is_side(side) { .Some(face.opposite(side)) } else { .None } }
+    if t.is(state, "anvil") { return .Some(face.right(ahead)) }
+    for tag in ["stairs", "fence_gates", "doors", "beds", "campfires"] {
+        if t.is(state, tag) { return .Some(ahead) }
+    }
+    if name == "decorated_pot" || name == "calibrated_sculk_sensor" { return .Some(ahead) }
+    .Some(face.opposite(ahead))
+}
+
+/// The state of the block when it is put on `side` of another. None if that side does not do.
+priv fn oriented(t: blocks.Table, base: u16, c: Click, side: u32, there: u16) -> Option<u16> {
+    let state = base
+    let on_wall = false
+    if wall_form(t, base) is .Some(form) {
+        let hangs = t.block_name(base).ends_with("_hanging_sign")
+        if face.is_side(side) {
+            state = form
+            on_wall = true
+        } else if (side == face.UP) == hangs {
+            return .None
+        }
+    }
+    let ahead = face.ahead(c.yaw)
+    let upper = side == face.DOWN || side != face.UP && c.cy > 0.5
+    let name = support.short(t, state)
+    state = t.with(state, "waterlogged", if is_source(t, there) { "true" } else { "false" })
+    state = t.with(state, "axis", face.axis(side))
+    if t.is(state, "leaves") { state = t.with(state, "persistent", "true") }
+    if t.is(state, "rails") { state = t.with(state, "shape", if face.axis(ahead) == "x" { "east_west" } else { "north_south" }) }
+    if t.is(state, "slabs") { state = t.with(state, "type", if upper { "top" } else { "bottom" }) }
+    state = t.with(state, "half", if upper { "top" } else { "bottom" })
+    let turned = face.name(if face.is_side(side) { side } else { ahead })
+    if !t.value(state, "face").is_empty() {
+        state = t.with(state, "face", if side == face.DOWN { "ceiling" } else if side == face.UP { "floor" } else { "wall" })
+        state = t.with(state, "facing", turned)
+    } else if !t.value(state, "attachment").is_empty() {
+        state = t.with(state, "attachment", if side == face.DOWN { "ceiling" } else if side == face.UP { "floor" } else { "single_wall" })
+        state = t.with(state, "facing", face.name(if face.is_side(side) { face.opposite(side) } else { ahead }))
+    } else if !t.value(state, "facing").is_empty() {
+        let .Some(way) = facing(t, state, c, side, on_wall) else { return .None }
+        state = t.with(state, "facing", face.name(way))
+    }
+    if !t.value(state, "orientation").is_empty() {
+        let front = face.opposite(face.looked_at(c.yaw, c.pitch)[0])
+        let top = if front == face.DOWN { face.opposite(ahead) } else if front == face.UP { ahead } else { face.UP }
+        state = t.with(state, "orientation", "${face.name(front)}_${face.name(top)}")
+    }
+    if !t.value(state, "rotation").is_empty() {
+        let head = name.ends_with("_skull") || name.ends_with("_head")
+        state = t.with(state, "rotation", "${face.sixteenth(c.yaw, !head)}")
+    }
+    if name.ends_with("lantern") && !t.value(state, "hanging").is_empty() {
+        if face.is_side(side) { return .None }
+        state = t.with(state, "hanging", if side == face.DOWN { "true" } else { "false" })
+    }
+    .Some(state)
+}
+
+/// Whether there is the lower half of a door on this side.
+priv fn door(t: blocks.Table, w: world.World, at: wire.Block, side: u32) -> bool {
+    match w.block(face.step(at, side)) {
+        .Some(next) => t.is(next, "doors") && t.value(next, "half") == "lower",
+        .None => false,
+    }
+}
+
+/// How many of the two blocks on this side of a door are full.
+priv fn full(t: blocks.Table, w: world.World, at: wire.Block, side: u32) -> i32 {
+    let n = 0i32
+    let beside = face.step(at, side)
+    for place in [beside, face.step(beside, face.UP)] {
+        if w.block(place) is .Some(next) && support.is_full(t, next) { n += 1 }
+    }
+    n
+}
+
+/// Which side of a door has the hinge.
+priv fn hinge(t: blocks.Table, w: world.World, at: wire.Block, facing: u32, c: Click) -> str {
+    let left = face.left(facing)
+    let right = face.right(facing)
+    let more = full(t, w, at, right) - full(t, w, at, left)
+    if door(t, w, at, left) && !door(t, w, at, right) || more > 0 { return "right" }
+    if door(t, w, at, right) && !door(t, w, at, left) || more < 0 { return "left" }
+    // Otherwise by where the player clicked.
+    let x = (c.at.x - at.x).to_f32() + c.cx - 0.5
+    let z = (c.at.z - at.z).to_f32() + c.cz - 0.5
+    let aside = match right {
+        face.EAST => x,
+        face.WEST => -x,
+        face.SOUTH => z,
+        _ => -z,
+    }
+    if aside > 0.0 { "right" } else { "left" }
+}
+
+/// What placing a block changes; nothing if it cannot be placed.
+pub fn plan(t: blocks.Table, w: world.World, block: u16, c: Click) -> Vec<Edit> {
+    let .Some(clicked) = w.block(c.at) else { return [] }
+    if c.side == face.UP || support.short(t, clicked) != "snow" {
+        if one_more(t, clicked, block, c.sneaks) is .Some(more) { return [Edit { at: c.at, state: more }] }
+    }
+    let same = t.block(clicked) == t.block(block)
+    if t.is(block, "slabs") && same {
+        let kind = t.value(clicked, "type")
+        let joins = kind == "bottom" && (c.side == face.UP || face.is_side(c.side) && c.cy > 0.5)
+            || kind == "top" && (c.side == face.DOWN || face.is_side(c.side) && c.cy <= 0.5)
+        if joins { return [Edit { at: c.at, state: t.with(t.with(clicked, "type", "double"), "waterlogged", "false") }] }
+    }
+    let inside = gives_way(t, clicked) && !same
+    let at = if inside { c.at } else { face.step(c.at, c.side) }
+    if !chunk.in_height(at.y) { return [] }
+    let .Some(there) = w.block(at) else { return [] }
+    if t.block(there) == t.block(block) && !inside {
+        if t.is(block, "slabs") && t.value(there, "type") != "double" {
+            return [Edit { at, state: t.with(t.with(there, "type", "double"), "waterlogged", "false") }]
+        }
+        if one_more(t, there, block, c.sneaks) is .Some(more) { return [Edit { at, state: more }] }
+    }
+    if !gives_way(t, there) || t.block(there) == t.block(block) { return [] }
+
+    // The sides it may be put on, the clicked one first.
+    let sides: Vec<u32> = []
+    if !inside { sides.push(c.side) }
+    if inside || seeks(t, block) {
+        for look in face.looked_at(c.yaw, c.pitch) {
+            let side = face.opposite(look)
+            if !sides.contains(side) { sides.push(side) }
+        }
+    }
+    if inside && !seeks(t, block) {
+        sides.clear()
+        sides.push(c.side)
+    }
+    let state = blocks.AIR
+    for side in sides {
+        let .Some(turned) = oriented(t, block, c, side, there) else { continue }
+        if support.stays(t, w, at, turned) || shape.partner(t, turned, at) is .Some(_) {
+            state = turned
+            break
+        }
+    }
+    if state == blocks.AIR { return [] }
+
+    let ahead = face.ahead(c.yaw)
+    if t.is(state, "doors") {
+        state = t.with(state, "hinge", hinge(t, w, at, ahead, c))
+        if !support.stays(t, w, at, t.with(state, "half", "lower")) { return [] }
+    }
+    if t.is(state, "beds") { state = t.with(state, "part", "foot") }
+    state = t.with(state, "half", "lower")
+    if shape.partner(t, state, at) is .Some(other) {
+        let .Some(room) = w.block(other) else { return [] }
+        if !gives_way(t, room) || !chunk.in_height(other.y) { return [] }
+        if !t.is(state, "beds") && !support.stays(t, w, at, state) { return [] }
+        let second = t.with(t.with(state, "half", "upper"), "part", "head")
+        second = t.with(second, "waterlogged", if is_source(t, room) { "true" } else { "false" })
+        return [Edit { at, state }, Edit { at: other, state: second }]
+    }
+    [Edit { at, state: shape.fit(t, w, at, state) }]
+}

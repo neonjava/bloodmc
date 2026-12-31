@@ -1,0 +1,162 @@
+/// How blocks take the shape of what is beside them: fences, panes, walls, gates and stairs.
+///
+/// Why: these states have to change whenever a neighbour does.
+/// Done: fences, glass panes and bars, walls (`low` and `tall`, and the post), gates in walls,
+/// corners of stairs, connected double plants and doors that lose their other half.
+/// TODO: redstone wire, rails at curves, chests, dripstone, tripwire.
+/// Sources: RustMC's measurements on the official 26.3 server.
+namespace shape
+
+priv fn is_pane(t: blocks.Table, state: u16) -> bool { t.is(state, "bars") || t.block_name(state).ends_with("glass_pane") }
+
+/// Blocks that fill their space and yet connect to nothing.
+priv fn repels(t: blocks.Table, state: u16) -> bool {
+    if t.is(state, "leaves") || t.is(state, "shulker_boxes") { return true }
+    match support.short(t, state) {
+        "barrier" | "melon" | "pumpkin" | "carved_pumpkin" | "jack_o_lantern" | "chorus_flower" | "chorus_plant" => true,
+        _ => false,
+    }
+}
+
+/// Whether the block shows a whole side to a fence.
+priv fn sturdy(t: blocks.Table, state: u16, side: u32) -> bool {
+    if repels(t, state) { return false }
+    support.short(t, state) == "composter" || support.holds(t, state, side, .Whole)
+}
+
+/// Whether it is a gate that opens across this direction.
+priv fn gate_across(t: blocks.Table, state: u16, side: u32) -> bool {
+    if !t.is(state, "fence_gates") { return false }
+    let .Some(facing) = face.named(t.value(state, "facing")) else { return false }
+    face.axis(facing) != face.axis(side)
+}
+
+priv fn connects(t: blocks.Table, own: u16, next: u16, side: u32) -> bool {
+    let facing_side = face.opposite(side)
+    if t.is(own, "fences") {
+        let family = t.is(own, "wooden_fences") && t.is(next, "wooden_fences") || t.block(own) == t.block(next)
+        return family || gate_across(t, next, side) || sturdy(t, next, facing_side)
+    }
+    let near = is_pane(t, next) || t.is(next, "walls") || sturdy(t, next, facing_side)
+    near || t.is(own, "walls") && gate_across(t, next, side)
+}
+
+/// How the block above presses on a wall: whether it needs the post, touches the middle, and
+/// which of the arms (north, south, west, east) it covers.
+priv struct Above {
+    post: bool
+    middle: bool
+    arms: Vec<bool>
+}
+
+priv fn above_of(t: blocks.Table, state: u16) -> Above {
+    let nothing = Above { post: false, middle: false, arms: [false, false, false, false] }
+    let name = support.short(t, state)
+    if t.has(state, blocks.IS_AIR | blocks.LIQUID | blocks.REPLACEABLE) { return nothing }
+    if t.is(state, "wall_post_override") { return Above { post: true, middle: true, arms: [false, false, false, false] } }
+    if t.is(state, "walls") || t.is(state, "fences") || is_pane(t, state) {
+        let arms: Vec<bool> = []
+        let any = false
+        for side in face.SIDES {
+            let value = t.value(state, face.name(side))
+            let there = value != "none" && value != "false"
+            arms.push(there)
+            any = any || there
+        }
+        let up = t.value(state, "up") == "true"
+        return Above { post: t.is(state, "walls") && up, middle: !t.is(state, "walls") || up || any, arms: move arms }
+    }
+    if t.is(state, "fence_gates") {
+        if t.value(state, "open") == "true" { return nothing }
+        let facing = face.named(t.value(state, "facing")) ?? face.NORTH
+        let along_x = face.axis(facing) == "z"
+        return Above { post: false, middle: true, arms: [!along_x, !along_x, along_x, along_x] }
+    }
+    if support.holds(t, state, face.DOWN, .Whole) || t.is(state, "leaves") {
+        return Above { post: false, middle: true, arms: [true, true, true, true] }
+    }
+    let rests = name.ends_with("lantern") && t.value(state, "hanging") != "true"
+        || name.ends_with("chain") && t.value(state, "axis") == "y"
+        || name == "flower_pot" || name.starts_with("potted_") || name.ends_with("chest") || t.is(state, "candles")
+        || t.is(state, "anvil") || name == "hopper" || name == "cake" || name == "cactus" || name == "bamboo"
+        || (name.ends_with("_head") || name.ends_with("_skull")) && !name.contains("wall")
+    if rests { return Above { post: false, middle: true, arms: [false, false, false, false] } }
+    nothing
+}
+
+/// The stairs at a place: which way they face, and which half they fill.
+priv fn stairs_at(t: blocks.Table, w: world.World, at: wire.Block) -> Option<(u32, str)> {
+    let .Some(state) = w.block(at) else { return .None }
+    if !t.is(state, "stairs") { return .None }
+    let .Some(facing) = face.named(t.value(state, "facing")) else { return .None }
+    .Some((facing, t.value(state, "half")))
+}
+
+priv fn corner(t: blocks.Table, w: world.World, at: wire.Block, facing: u32, half: str) -> str {
+    // Stairs that go on beside these keep them straight.
+    let own: Option<(u32, str)> = .Some((facing, half.clone()))
+    if stairs_at(t, w, face.step(at, facing)) is .Some(front) {
+        if front.1 == half && face.axis(front.0) != face.axis(facing) && stairs_at(t, w, face.step(at, face.opposite(front.0))) != own {
+            return if front.0 == face.left(facing) { "outer_left" } else { "outer_right" }
+        }
+    }
+    if stairs_at(t, w, face.step(at, face.opposite(facing))) is .Some(back) {
+        if back.1 == half && face.axis(back.0) != face.axis(facing) && stairs_at(t, w, face.step(at, back.0)) != own {
+            return if back.0 == face.left(facing) { "inner_left" } else { "inner_right" }
+        }
+    }
+    "straight"
+}
+
+/// The state that the block `state` takes at `at`, with its neighbours as they are now.
+pub fn fit(t: blocks.Table, w: world.World, at: wire.Block, state: u16) -> u16 {
+    let out = state
+    if t.is(state, "stairs") {
+        let facing = face.named(t.value(state, "facing")) ?? face.NORTH
+        return t.with(state, "shape", corner(t, w, at, facing, t.value(state, "half")))
+    }
+    if t.is(state, "fence_gates") {
+        let facing = face.named(t.value(state, "facing")) ?? face.NORTH
+        let walled = false
+        for side in [face.left(facing), face.right(facing)] {
+            if w.block(face.step(at, side)) is .Some(next) { walled = walled || t.is(next, "walls") }
+        }
+        return t.with(state, "in_wall", if walled { "true" } else { "false" })
+    }
+    let wall = t.is(state, "walls")
+    if !wall && !t.is(state, "fences") && !is_pane(t, state) { return state }
+    let arms: Vec<bool> = []
+    for side in face.SIDES {
+        arms.push(match w.block(face.step(at, side)) {
+            .Some(next) => connects(t, state, next, side),
+            // The edge of what is loaded: leave it as it was.
+            .None => t.value(state, face.name(side)) != "false" && t.value(state, face.name(side)) != "none",
+        })
+    }
+    if !wall {
+        for i in 0..4u64 { out = t.with(out, face.name(face.SIDES[i]), if arms[i] { "true" } else { "false" }) }
+        return out
+    }
+    let above = above_of(t, w.block(face.step(at, face.UP)) ?? blocks.AIR)
+    let tall: Vec<bool> = []
+    for i in 0..4u64 {
+        tall.push(arms[i] && above.arms[i])
+        out = t.with(out, face.name(face.SIDES[i]), if !arms[i] { "none" } else if above.arms[i] { "tall" } else { "low" })
+    }
+    // A straight wall needs no post, nor does a cross.
+    let straight = arms[0] == arms[1] && arms[2] == arms[3] && (arms[0] || arms[2])
+    let tall_line = tall[0] && tall[1] || tall[2] && tall[3]
+    let post = above.post || !straight || above.middle && !tall_line
+    t.with(out, "up", if post { "true" } else { "false" })
+}
+
+/// The other half of a door, a bed or a tall plant.
+pub fn partner(t: blocks.Table, state: u16, at: wire.Block) -> Option<wire.Block> {
+    let half = t.value(state, "half")
+    if half == "lower" { return .Some(face.step(at, face.UP)) }
+    if half == "upper" { return .Some(face.step(at, face.DOWN)) }
+    let part = t.value(state, "part")
+    if part.is_empty() { return .None }
+    let .Some(facing) = face.named(t.value(state, "facing")) else { return .None }
+    .Some(face.step(at, if part == "foot" { facing } else { face.opposite(facing) }))
+}

@@ -1,8 +1,9 @@
 /// The running game: players and the world, 20 ticks a second.
 ///
 /// Why: everything that happens passes through here in one order.
-/// Done: joining, walking, chunks around each player, seeing each other, time, keep-alive.
-/// TODO: blocks, items, chat, health, mobs, saving.
+/// Done: joining, walking, chunks around each player, seeing each other, time, keep-alive, and
+/// changing blocks with all that follows from it.
+/// TODO: chat, health, mobs, saving.
 /// Sources: RustMC's `server::game`; minecraft.wiki `Java Edition protocol/Packets`.
 namespace game
 
@@ -22,6 +23,18 @@ const FARTHEST: f64 = 29_999_999.0
 const HIGHEST: f64 = 20_000_000.0
 /// Speed limit for one packet, in blocks. More is put back.
 const MAX_STEP: f64 = 100.0
+
+/// Slots of a player's own window: result and grid of crafting, armor, main part, the bar at the
+/// bottom, the other hand.
+pub const SLOTS: u64 = 46
+pub const BAR: u64 = 36
+/// Most blocks that may change after one another because of a single one.
+const MAX_FOLLOWING: u64 = 512
+/// The level event of a broken block, which clients see and hear.
+const BROKEN: u32 = 2_001
+
+/// The bit of the sneak key among a player's keys.
+const SNEAK: u8 = 32
 
 /// The player list: a new entry with name, game mode and whether it is shown.
 const ADD_LISTED: u8 = 13
@@ -55,7 +68,16 @@ pub struct Player {
     answered: bool
     /// Whether others have to be told of a move.
     moved: bool
+    pub sneaks: bool
+    /// The items they carry, by the slots of their own window, and which of the bar is held.
+    pub slots: Vec<items.Stack>
+    pub held: u64
+    window_state: u32
+    pub dig: Option<hands.Dig>
 }
+
+/// The item in the hand.
+pub fn Player.hand(p: Player) -> items.Stack { p.slots[BAR + p.held] }
 
 pub struct Game {
     pub conns: Map<i32, conn.Conn>
@@ -67,9 +89,11 @@ pub struct Game {
     pub time: u64
     next_entity: u32
     player_type: u32
+    pub table: blocks.Table
+    pub items: items.Items
 }
 
-pub fn Game.new(move info: join.Info, mode: u8, player_type: u32) -> Game {
+pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.Table, move kinds: items.Items) -> Game {
     Game {
         conns: Map.new(),
         players: Map.new(),
@@ -80,6 +104,8 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32) -> Game {
         time: 0,
         next_entity: 1,
         player_type,
+        table: table.clone(),
+        items: move kinds,
     }
 }
 
@@ -180,6 +206,11 @@ pub fn Game.join(mut g: Game, fd: i32) {
         asked_at: g.tick,
         answered: true,
         moved: false,
+        sneaks: false,
+        slots: Vec.filled<items.Stack>(SLOTS, items.NOTHING),
+        held: 0,
+        window_state: 0,
+        dig: .None,
     }
     let entry = listed(p)
     let body = g.appearance(p)
@@ -254,19 +285,28 @@ pub fn Game.packet(mut g: Game, fd: i32, packet: framing.Packet) fails { wire.Ma
             g.players.with_value_mut(i) { mut p => p.view = view }
             g.recentre(fd)
         },
+        ids.PLAY_IN_PLAYER_ACTION => hands.action(mut g, fd, mut r)?,
+        ids.PLAY_IN_USE_ITEM_ON => hands.use_on(mut g, fd, mut r)?,
+        ids.PLAY_IN_SET_CARRIED_ITEM => hands.hold(mut g, fd, mut r)?,
+        ids.PLAY_IN_SET_CREATIVE_MODE_SLOT => hands.creative_slot(mut g, fd, mut r)?,
+        ids.PLAY_IN_PLAYER_INPUT => {
+            let sneaks = wire.byte(mut r)? & SNEAK != 0
+            let .Some(i) = g.players.index_of_opt(fd) else { return }
+            g.players.with_value_mut(i) { mut p => p.sneaks = sneaks }
+        },
         _ => (),
     }
 }
 
 /// A number that is one.
-fn f64_of(mut r: std.bytes.Reader) -> f64 fails { wire.Malformed } {
+pub fn f64_of(mut r: std.bytes.Reader) -> f64 fails { wire.Malformed } {
     let .Some(bits) = r.u64_be() else { fail wire.Malformed {} }
     let v = std.f64.from_bits(bits)
     if !v.is_finite() { fail wire.Malformed {} }
     v
 }
 
-fn f32_of(mut r: std.bytes.Reader) -> f32 fails { wire.Malformed } {
+pub fn f32_of(mut r: std.bytes.Reader) -> f32 fails { wire.Malformed } {
     let .Some(bits) = r.u32_be() else { fail wire.Malformed {} }
     let v = std.f32.from_bits(bits)
     if !v.is_finite() { fail wire.Malformed {} }
@@ -379,6 +419,84 @@ priv fn Game.stream(mut g: Game, fd: i32) {
     g.players.insert(fd, move p)
 }
 
+/// Changes a block and shows it to everybody around. False where that is not possible.
+pub fn Game.change(mut g: Game, at: wire.Block, state: u16) -> bool {
+    if g.world.block(at) == .Some(state) { return true }
+    if !g.world.set(at, state, g.table) { return false }
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(wire.pack(at))
+    wire.put_varint(mut b, state.to_u32())
+    g.tell_near(at.x >> 4, at.z >> 4, ids.PLAY_OUT_BLOCK_UPDATE, b, -1)
+    true
+}
+
+/// What remains where a block is taken away: the water that was in it, or air.
+pub fn Game.left_behind(g: Game, state: u16) -> u16 {
+    if g.table.has(state, blocks.HAS_WATER) && !g.table.has(state, blocks.LIQUID) {
+        g.table.id("minecraft:water") ?? blocks.AIR
+    } else {
+        blocks.AIR
+    }
+}
+
+/// Breaks a block, with what others see and hear of it. `except` breaks it themself and knows.
+pub fn Game.shatter(mut g: Game, at: wire.Block, except: i32) {
+    let .Some(state) = g.world.block(at) else { return }
+    if g.table.has(state, blocks.IS_AIR | blocks.LIQUID) { return }
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(BROKEN)
+    b.push_u64_be(wire.pack(at))
+    b.push_u32_be(state.to_u32())
+    b.push_byte(0)
+    g.tell_near(at.x >> 4, at.z >> 4, ids.PLAY_OUT_LEVEL_EVENT, b, except)
+    let left = g.left_behind(state)
+    let _ = g.change(at, left)
+}
+
+/// Lets the blocks around changed ones follow: some change their shape, some fall off.
+pub fn Game.settle(mut g: Game, changed: [wire.Block]) {
+    let queue: Vec<wire.Block> = []
+    for at in changed {
+        for side in face.ALL { queue.push(face.step(at, side)) }
+    }
+    let next_up = 0u64
+    while next_up < queue.len() && next_up < MAX_FOLLOWING {
+        let at = queue[next_up]
+        next_up += 1
+        let .Some(state) = g.world.block(at) else { continue }
+        if g.table.has(state, blocks.IS_AIR | blocks.LIQUID) { continue }
+        let alone = match shape.partner(g.table, state, at) {
+            .Some(other) => match g.world.block(other) {
+                .Some(there) => g.table.block(there) != g.table.block(state),
+                .None => false,
+            },
+            .None => false,
+        }
+        if alone || !support.stays(g.table, g.world, at, state) {
+            g.shatter(at, -1)
+        } else {
+            let next = shape.fit(g.table, g.world, at, state)
+            if next == state { continue }
+            g.change(at, next)
+        }
+        for side in face.ALL { queue.push(face.step(at, side)) }
+    }
+}
+
+/// Shows a player one slot of their window.
+pub fn Game.show_slot(mut g: Game, fd: i32, slot: u64) {
+    let .Some(i) = g.players.index_of_opt(fd) else { return }
+    g.players.with_value_mut(i) { mut p => p.window_state = p.window_state + 1 & 32_767 }
+    let b = std.bytes.Bytes.new()
+    if g.players.get_view(fd) is .Some(p) {
+        wire.put_varint(mut b, 0)
+        wire.put_varint(mut b, p.window_state)
+        b.push_u16_be(slot.to_u16())
+        p.slots[slot].put(mut b)
+    }
+    g.send(fd, ids.PLAY_OUT_CONTAINER_SET_SLOT, b)
+}
+
 /// Tells the others where a player is.
 priv fn Game.show_move(mut g: Game, fd: i32) {
     let .Some(i) = g.players.index_of_opt(fd) else { return }
@@ -426,6 +544,7 @@ pub fn Game.step(mut g: Game) {
     g.time += 1
     for fd in g.players.keys() {
         g.ask_alive(fd)
+        hands.tick(mut g, fd)
         g.show_move(fd)
         g.stream(fd)
     }

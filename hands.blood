@@ -1,0 +1,284 @@
+/// What players do with their hands: digging, placing, opening, and what they hold.
+///
+/// Why: a client says what it does, and the server decides whether that may be.
+/// Done: digging in creative and survival with the official times, cracks for others, placing,
+/// doors, gates and trapdoors, the held slot, the creative inventory.
+/// TODO: wear of tools, dropping items, eating, buckets, containers.
+/// Sources: minecraft.wiki `Breaking`; RustMC's measurements on the official server.
+namespace hands
+
+/// Reach in blocks from the eyes, with some room for a client that is ahead of the server.
+const REACH: f64 = 4.5
+const CREATIVE_REACH: f64 = 5.0
+const REACH_ROOM: f64 = 1.0
+const EYES: f64 = 1.62
+const EYES_SNEAKING: f64 = 1.27
+
+/// Share of the work after which a client may say that it is done.
+const DONE_FROM: f32 = 0.7
+/// The work for a block of hardness 1 at speed 1, in ticks: with the right tool or without.
+const RIGHT_TOOL: f32 = 30.0
+const WRONG_TOOL: f32 = 100.0
+/// How much slower digging is with the head under water, and again without ground.
+const HINDERED: f32 = 5.0
+
+/// Cracks go through ten stages; any other number takes them away.
+const STAGES: f32 = 10.0
+const NO_CRACKS: u8 = 255
+
+/// Actions of the dig packet.
+const START: u32 = 0
+const STOP: u32 = 1
+const CANCEL: u32 = 2
+const FINISH: u32 = 3
+
+/// A click may be this far outside of the block's own space.
+const CLICK_ROOM: f32 = 0.5
+
+const PLAYER_WIDTH: f64 = 0.6
+const PLAYER_HEIGHT: f64 = 1.8
+
+/// A block somebody is breaking.
+@derive(Copy)
+pub struct Dig {
+    pub at: wire.Block
+    since: u64
+    stage: u8
+    /// The client says that it is done, but the time is not up yet.
+    late: bool
+}
+
+/// Whether the block is near enough to the eyes of a player.
+priv fn reaches(p: game.Player, at: wire.Block) -> bool {
+    let limit = (if p.mode == join.CREATIVE { CREATIVE_REACH } else { REACH }) + REACH_ROOM
+    let far = 0.0f64
+    let eyes = p.y + (if p.sneaks { EYES_SNEAKING } else { EYES })
+    for pair in [(p.x, at.x), (eyes, at.y), (p.z, at.z)] {
+        let low = pair.1.to_f64()
+        let d = if pair.0 < low { low - pair.0 } else if pair.0 > low + 1.0 { pair.0 - low - 1.0 } else { 0.0 }
+        far += d * d
+    }
+    far <= limit * limit
+}
+
+priv fn ack(mut g: game.Game, fd: i32, sequence: u32) {
+    let b = std.bytes.Bytes.new()
+    wire.put_varint(mut b, sequence)
+    g.send(fd, ids.PLAY_OUT_BLOCK_CHANGED_ACK, b)
+}
+
+/// Shows a client what is really there.
+priv fn show(mut g: game.Game, fd: i32, at: wire.Block) {
+    let .Some(state) = g.world.block(at) else { return }
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(wire.pack(at))
+    wire.put_varint(mut b, state.to_u32())
+    g.send(fd, ids.PLAY_OUT_BLOCK_UPDATE, b)
+}
+
+/// The share of the work on a block that a player does in one tick. 0 is never, 1 at once.
+priv fn work(g: game.Game, p: game.Player, state: u16) -> f32 {
+    let hard = g.table.hardness(state)
+    if hard < 0.0 { return 0.0 }
+    if hard == 0.0 { return 1.0 }
+    let (speed, right) = g.items.digs(p.hand(), state, g.table)
+    let eyes = wire.Block { x: p.x.floor().to_i32(), y: (p.y + EYES).floor().to_i32(), z: p.z.floor().to_i32() }
+    if g.table.has(g.world.block(eyes) ?? blocks.AIR, blocks.HAS_WATER) { speed = speed / HINDERED }
+    if !p.ground { speed = speed / HINDERED }
+    speed / (hard * (if right { RIGHT_TOOL } else { WRONG_TOOL }))
+}
+
+priv fn show_cracks(mut g: game.Game, fd: i32, at: wire.Block, stage: u8) {
+    let .Some(p) = g.players.get_view(fd) else { return }
+    let b = std.bytes.Bytes.new()
+    wire.put_varint(mut b, p.entity)
+    b.push_u64_be(wire.pack(at))
+    b.push_byte(stage)
+    g.tell_near(at.x >> 4, at.z >> 4, ids.PLAY_OUT_BLOCK_DESTRUCTION, b, fd)
+}
+
+priv fn set_dig(mut g: game.Game, fd: i32, dig: Option<Dig>) {
+    let .Some(i) = g.players.index_of_opt(fd) else { return }
+    g.players.with_value_mut(i) { mut p => p.dig = dig }
+}
+
+/// A player breaks a block.
+priv fn finish(mut g: game.Game, fd: i32, at: wire.Block) {
+    let .Some(state) = g.world.block(at) else { return }
+    let other = shape.partner(g.table, state, at)
+    set_dig(mut g, fd, .None)
+    show_cracks(mut g, fd, at, NO_CRACKS)
+    g.shatter(at, fd)
+    let changed: Vec<wire.Block> = [at]
+    if other is .Some(half) && g.world.block(half) is .Some(there) {
+        if g.table.block(there) == g.table.block(state) {
+            g.shatter(half, -1)
+            changed.push(half)
+        }
+    }
+    g.settle(changed)
+}
+
+/// The dig packet, which also drops and swaps items.
+pub fn action(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.Malformed } {
+    let what = wire.varint(mut r)?
+    let .Some(packed) = r.u64_be() else { fail wire.Malformed {} }
+    let at = wire.unpack(packed)
+    let side = wire.byte(mut r)?
+    let sequence = wire.varint(mut r)?
+    wire.finish(r)?
+    if what > 8 || side > 5 { fail wire.Malformed {} }
+    if what > FINISH { return }
+    let .Some(p) = g.players.lookup(fd) else { return }
+    if what == START || what == FINISH {
+        let state = g.world.block(at) ?? blocks.AIR
+        let digs = p.mode == join.SURVIVAL || p.mode == join.CREATIVE
+        if !digs || !reaches(p, at) || g.table.has(state, blocks.IS_AIR | blocks.LIQUID) {
+            show(mut g, fd, at)
+        } else if what == START {
+            let share = work(g, p, state)
+            if p.mode == join.CREATIVE || share >= 1.0 {
+                finish(mut g, fd, at)
+            } else {
+                if p.dig is .Some(old) { show_cracks(mut g, fd, old.at, NO_CRACKS) }
+                set_dig(mut g, fd, .Some(Dig { at, since: g.tick, stage: NO_CRACKS, late: false }))
+            }
+        } else if p.dig is .Some(dig) && dig.at == at {
+            let done = work(g, p, state) * (g.tick - dig.since + 1).to_f32()
+            if done >= DONE_FROM {
+                finish(mut g, fd, at)
+            } else {
+                set_dig(mut g, fd, .Some(Dig { at, since: dig.since, stage: dig.stage, late: true }))
+            }
+        } else {
+            show(mut g, fd, at)
+        }
+    } else if p.dig is .Some(dig) {
+        // Stopping and cancelling are the same here.
+        show_cracks(mut g, fd, dig.at, NO_CRACKS)
+        set_dig(mut g, fd, .None)
+    }
+    ack(mut g, fd, sequence)
+}
+
+/// Goes on with a block that is being broken.
+pub fn tick(mut g: game.Game, fd: i32) {
+    let .Some(p) = g.players.get_view(fd) else { return }
+    let .Some(dig) = p.dig else { return }
+    let state = g.world.block(dig.at) ?? blocks.AIR
+    let share = if g.table.has(state, blocks.IS_AIR) { 0.0f32 } else { work(g, p, state) }
+    if share == 0.0 {
+        show_cracks(mut g, fd, dig.at, NO_CRACKS)
+        set_dig(mut g, fd, .None)
+        return
+    }
+    let done = share * (g.tick - dig.since + 1).to_f32()
+    if dig.late && done >= 1.0 {
+        finish(mut g, fd, dig.at)
+        return
+    }
+    let stage = (if done >= 1.0 { STAGES - 1.0 } else { done * STAGES }).to_u8()
+    if stage != dig.stage {
+        show_cracks(mut g, fd, dig.at, stage)
+        set_dig(mut g, fd, .Some(Dig { at: dig.at, since: dig.since, stage, late: dig.late }))
+    }
+}
+
+/// Opens or closes what can be. False if the block does not react to a hand.
+priv fn open(mut g: game.Game, at: wire.Block, state: u16) -> bool {
+    let shut = g.table.value(state, "open")
+    let by_hand = !g.table.block_name(state).contains("iron_")
+    if shut.is_empty() || !by_hand { return false }
+    if !g.table.is(state, "doors") && !g.table.is(state, "trapdoors") && !g.table.is(state, "fence_gates") { return false }
+    let next = if shut == "true" { "false" } else { "true" }
+    g.change(at, g.table.with(state, "open", next))
+    if g.table.is(state, "doors") && shape.partner(g.table, state, at) is .Some(half) {
+        if g.world.block(half) is .Some(there) { g.change(half, g.table.with(there, "open", next)) }
+    }
+    g.settle([at])
+    true
+}
+
+/// Whether a player stands where this block would be.
+priv fn in_the_way(g: game.Game, at: wire.Block) -> bool {
+    for p in g.players.values_view() {
+        if p.mode == join.SPECTATOR { continue }
+        let half = PLAYER_WIDTH / 2.0
+        let x = p.x + half > at.x.to_f64() && p.x - half < at.x.to_f64() + 1.0
+        let z = p.z + half > at.z.to_f64() && p.z - half < at.z.to_f64() + 1.0
+        let y = p.y + PLAYER_HEIGHT > at.y.to_f64() && p.y < at.y.to_f64() + 1.0
+        if x && y && z { return true }
+    }
+    false
+}
+
+/// A click on a block with the item in the hand.
+pub fn use_on(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.Malformed } {
+    let hand = wire.varint(mut r)?
+    let .Some(packed) = r.u64_be() else { fail wire.Malformed {} }
+    let at = wire.unpack(packed)
+    let side = wire.varint(mut r)?
+    let cx = game.f32_of(mut r)?
+    let cy = game.f32_of(mut r)?
+    let cz = game.f32_of(mut r)?
+    let _inside = wire.byte(mut r)?
+    let _border = wire.byte(mut r)?
+    let sequence = wire.varint(mut r)?
+    wire.finish(r)?
+    if hand > 1 || side > 5 { fail wire.Malformed {} }
+    let .Some(p) = g.players.lookup(fd) else { return }
+    let near = true
+    for c in [cx, cy, cz] { near = near && c >= -CLICK_ROOM && c <= 1.0 + CLICK_ROOM }
+    if near && reaches(p, at) && p.mode != join.SPECTATOR {
+        let state = g.world.block(at) ?? blocks.AIR
+        let used = !(p.sneaks && !p.hand().is_empty()) && hand == 0 && open(mut g, at, state)
+        if !used { put_down(mut g, fd, p, hand, place.Click { at, side, cx, cy, cz, yaw: p.yaw, pitch: p.pitch, sneaks: p.sneaks }) }
+    }
+    show(mut g, fd, at)
+    show(mut g, fd, face.step(at, side))
+    ack(mut g, fd, sequence)
+}
+
+/// Places the block of the item in a hand.
+priv fn put_down(mut g: game.Game, fd: i32, p: game.Player, hand: u32, c: place.Click) {
+    let slot = if hand == 0 { game.BAR + p.held } else { game.SLOTS - 1 }
+    let stack = p.slots[slot]
+    if stack.is_empty() || p.mode == join.ADVENTURE { return }
+    let .Some(block) = g.items.kind(stack).block else { return }
+    let edits = place.plan(g.table, g.world, block, c)
+    if edits.is_empty() { return }
+    for e in edits {
+        if g.table.has(e.state, blocks.SOLID) && in_the_way(g, e.at) { return }
+    }
+    let changed: Vec<wire.Block> = []
+    for e in edits {
+        g.change(e.at, e.state)
+        changed.push(e.at)
+    }
+    g.settle(changed)
+    if p.mode != join.CREATIVE {
+        let .Some(i) = g.players.index_of_opt(fd) else { return }
+        g.players.with_value_mut(i) { mut q =>
+            q.slots[slot] = if stack.count == 1 { items.NOTHING } else { items.Stack { item: stack.item, count: stack.count - 1, damage: stack.damage } }
+        }
+        g.show_slot(fd, slot)
+    }
+}
+
+/// Which of the nine slots at the bottom is held.
+pub fn hold(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.Malformed } {
+    let .Some(slot) = r.u16_be() else { fail wire.Malformed {} }
+    wire.finish(r)?
+    if slot > 8 { fail wire.Malformed {} }
+    let .Some(i) = g.players.index_of_opt(fd) else { return }
+    g.players.with_value_mut(i) { mut p => p.held = slot.to_u64() }
+}
+
+/// A slot that a player in creative mode fills as they like.
+pub fn creative_slot(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.Malformed } {
+    let .Some(slot) = r.u16_be() else { fail wire.Malformed {} }
+    let stack = items.read_stack(mut r, g.items.kinds.len())?
+    let .Some(i) = g.players.index_of_opt(fd) else { return }
+    if g.players.values_view()[i].mode != join.CREATIVE || slot.to_u64() >= game.SLOTS { return }
+    g.players.with_value_mut(i) { mut p => p.slots[slot.to_u64()] = stack }
+}

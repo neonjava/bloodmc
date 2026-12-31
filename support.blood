@@ -1,0 +1,275 @@
+/// What a block needs in order to stay where it is.
+///
+/// Why: breaking the block under a torch, a flower or a rail must take them with it, and nothing
+/// may be placed where it could not stay.
+/// Done: torches, ladders, buttons, levers, lanterns, pressure plates, rails, redstone parts,
+/// carpets, snow, signs, banners, doors, plants by the ground their tags name, vines and cane.
+/// TODO: dripstone, chorus, amethyst, coral, scaffolding.
+/// Sources: the official 26.3 block tags; RustMC's measurements on the official server.
+namespace support
+
+/// How much of a side a block holds on to.
+pub enum Grip { Whole, Middle, Rim }
+
+/// Blocks that suffocate, but whose sides are not all whole.
+const PARTIAL: [str; 21] = [
+    "bamboo", "brewing_stand", "cactus", "cake", "composter", "daylight_detector", "dirt_path",
+    "dragon_egg", "enchanting_table", "end_portal_frame", "farmland", "honey_block", "hopper",
+    "lectern", "moving_piston", "mud", "piston_head", "sniffer_egg", "soul_sand", "stonecutter",
+    "turtle_egg",
+]
+
+/// Block tags whose members are too thin to hold a sign.
+const THIN_TAGS: [str; 14] = [
+    "buttons", "candles", "wool_carpets", "flower_pots", "rails", "flowers", "saplings", "crops",
+    "fire", "portals", "replaceable", "coral_plants", "corals", "wall_corals",
+]
+
+/// Single blocks of that kind.
+const THIN: [str; 52] = [
+    "activator_rail", "azalea", "bamboo", "cactus", "chorus_plant", "flowering_azalea",
+    "big_dripleaf_stem", "big_dripleaf", "cactus_flower", "cave_vines", "cocoa", "comparator",
+    "repeater", "redstone_wire", "end_gateway", "end_portal", "end_rod", "frogspawn",
+    "heavy_core", "kelp", "kelp_plant", "firefly_bush", "small_dripleaf", "sugar_cane", "ladder",
+    "lever", "light", "lily_pad", "melon_stem", "moss_carpet", "nether_wart", "pale_hanging_moss",
+    "pale_moss_carpet", "pitcher_crop", "powder_snow", "pumpkin_stem", "scaffolding",
+    "sea_pickle", "shelf_mushroom", "snow", "spore_blossom", "structure_void", "sweet_berry_bush",
+    "tripwire", "tripwire_hook", "twisting_vines", "weeping_vines", "wildflowers", "pink_petals",
+    "leaf_litter", "resin_clump", "torchflower_crop",
+]
+
+/// Blocks whose lower side is whole and the others not.
+const FLAT_BELOW: [str; 17] = [
+    "calibrated_sculk_sensor", "campfire", "comparator", "composter", "daylight_detector",
+    "dirt_path", "enchanting_table", "end_portal_frame", "farmland", "lectern", "moss_carpet",
+    "repeater", "sculk_sensor", "sculk_shrieker", "soul_campfire", "stonecutter", "straw_bed",
+]
+
+priv fn among(list: [str], name: str) -> bool {
+    for one in list {
+        if one == name { return true }
+    }
+    false
+}
+
+/// The name of a block without `minecraft:`.
+pub fn short(t: blocks.Table, state: u16) -> str { (t.block_name(state).strip_prefix("minecraft:") ?? "").clone() }
+
+/// Whether all six sides of the block are whole.
+pub fn is_full(t: blocks.Table, state: u16) -> bool {
+    let name = short(t, state)
+    if t.is(state, "leaves") || name == "barrier" || name == "chorus_flower" || name == "mangrove_roots" { return true }
+    if name.ends_with("copper_grate") || t.value(state, "type") == "double" { return true }
+    if !t.is(state, "causes_suffocation") || among(PARTIAL, name) { return false }
+    for key in ["waterlogged", "hinge", "part", "face", "attachment", "rotation", "in_wall"] {
+        if !t.value(state, key).is_empty() { return false }
+    }
+    for tag in ["pressure_plates", "banners", "candle_cakes", "cauldrons", "anvil"] {
+        if t.is(state, tag) { return false }
+    }
+    t.value(state, "extended") != "true"
+}
+
+/// Whether the block is more than a plant or a wire, so that signs and carpets hold on to it.
+pub fn is_solid(t: blocks.Table, state: u16) -> bool {
+    let name = short(t, state)
+    if t.has(state, blocks.IS_AIR) { return false }
+    if t.is(state, "leaves") || name.starts_with("dead_") && name.ends_with("_fan") { return true }
+    for tag in THIN_TAGS {
+        if t.is(state, tag) { return false }
+    }
+    for end in ["torch", "vines_plant", "_skull", "copper_golem_statue", "_fungus", "_mushroom"] {
+        if name.ends_with(end) { return false }
+    }
+    if name.ends_with("_stem") && name.starts_with("attached_") { return false }
+    if name.contains("coral") && name.ends_with("_fan") { return false }
+    if name.ends_with("_head") && name != "piston_head" { return false }
+    if name.ends_with("_roots") && !name.contains("mangrove") { return false }
+    !among(THIN, name)
+}
+
+/// Whether a whole side of the block is there.
+priv fn whole(t: blocks.Table, state: u16, side: u32) -> bool {
+    let name = short(t, state)
+    let facing = face.named(t.value(state, "facing"))
+    if name == "piston_head" { return facing == .Some(side) }
+    if (name == "piston" || name == "sticky_piston") && t.value(state, "extended") == "true" { return facing == .Some(face.opposite(side)) }
+    if t.is(state, "leaves") || name == "chorus_flower" { return false }
+    if is_full(t, state) || name == "mud" || name == "soul_sand" || name == "frosted_ice" { return true }
+    if name == "snow" && t.value(state, "layers") == "8" { return true }
+    let half = t.value(state, "half")
+    let kind = t.value(state, "type")
+    let shut = t.value(state, "open") == "false"
+    match side {
+        face.UP => {
+            if name == "azalea" || name == "flowering_azalea" || name == "scaffolding" { return true }
+            t.is(state, "slabs") && kind == "top" || t.is(state, "stairs") && half == "top" || t.is(state, "trapdoors") && half == "top" && shut
+        },
+        face.DOWN => {
+            if name == "snow" || t.is(state, "wool_carpets") || among(FLAT_BELOW, name) { return true }
+            if name == "pale_moss_carpet" { return t.value(state, "bottom") == "true" }
+            t.is(state, "slabs") && kind == "bottom" || t.is(state, "stairs") && half == "bottom" || t.is(state, "trapdoors") && half == "bottom" && shut
+        },
+        _ => {
+            if t.is(state, "stairs") {
+                let .Some(f) = facing else { return false }
+                return match t.value(state, "shape") {
+                    "straight" => side == f,
+                    "inner_left" => side == f || side == face.left(f),
+                    "inner_right" => side == f || side == face.right(f),
+                    _ => false,
+                }
+            }
+            if t.is(state, "doors") {
+                let .Some(f) = facing else { return false }
+                if shut { return side == face.opposite(f) }
+                return if t.value(state, "hinge") == "right" { side == face.right(f) } else { side == face.left(f) }
+            }
+            if t.is(state, "trapdoors") { return !shut && facing == .Some(face.opposite(side)) }
+            false
+        },
+    }
+}
+
+/// Whether `side` of a block holds something with this grip.
+pub fn holds(t: blocks.Table, state: u16, side: u32, grip: Grip) -> bool {
+    if t.has(state, blocks.IS_AIR) { return false }
+    if whole(t, state, side) { return true }
+    let name = short(t, state)
+    match grip {
+        .Whole => false,
+        .Rim => side == face.UP && (name == "composter" || name == "hopper" || t.is(state, "cauldrons")),
+        .Middle => {
+            if side == face.UP {
+                if t.is(state, "fences") || t.is(state, "walls") || t.is(state, "bars") || name.ends_with("glass_pane") { return true }
+                if name.ends_with("chain") || name == "end_rod" { return t.value(state, "axis") != "x" && t.value(state, "axis") != "z" }
+                name == "anvil" || name == "hopper" || t.is(state, "fence_gates") && t.value(state, "open") == "false"
+            } else {
+                t.is(state, "fences") || t.is(state, "walls") || t.is(state, "bars") || name.ends_with("glass_pane") || name.ends_with("chain") && t.value(state, "axis") == "y"
+            }
+        },
+    }
+}
+
+/// The tag that names the ground a plant may stand on; empty for what is no plant.
+priv fn ground_of(t: blocks.Table, state: u16, name: str) -> str {
+    match name {
+        "wheat" | "carrots" | "potatoes" | "beetroots" | "torchflower_crop" | "pitcher_crop" => "supports_crops",
+        "melon_stem" | "attached_melon_stem" => "supports_melon_stem",
+        "pumpkin_stem" | "attached_pumpkin_stem" => "supports_pumpkin_stem",
+        "nether_wart" => "supports_nether_wart",
+        "azalea" | "flowering_azalea" => "supports_azalea",
+        "wither_rose" => "supports_wither_rose",
+        "dead_bush" | "short_dry_grass" | "tall_dry_grass" => "supports_dry_vegetation",
+        "crimson_roots" => "supports_crimson_roots",
+        "warped_roots" => "supports_warped_roots",
+        "crimson_fungus" => "supports_crimson_fungus",
+        "warped_fungus" => "supports_warped_fungus",
+        "nether_sprouts" => "supports_nether_sprouts",
+        "lily_pad" => "supports_lily_pad",
+        "short_grass" | "fern" | "tall_grass" | "large_fern" | "bush" | "firefly_bush" => "supports_vegetation",
+        "sweet_berry_bush" | "pink_petals" | "wildflowers" | "pitcher_plant" | "red_shrub" => "supports_vegetation",
+        "mangrove_propagule" => "supports_mangrove_propagule",
+        "chorus_flower" | "spore_blossom" | "cactus_flower" => "",
+        _ => {
+            let plant = t.is(state, "saplings") || t.is(state, "flowers") && !t.is(state, "leaves")
+            if plant { "supports_vegetation" } else { "" }
+        },
+    }
+}
+
+/// The block that a vine or cane stands or hangs on besides its tag, and on which side of it.
+priv fn climbs(name: str) -> Option<(u32, str, str)> {
+    let known = match name {
+        "sugar_cane" => (face.DOWN, "sugar_cane", "supports_sugar_cane"),
+        "cactus" => (face.DOWN, "cactus", "supports_cactus"),
+        "bamboo" | "bamboo_sapling" => (face.DOWN, "bamboo", "supports_bamboo"),
+        "kelp" | "kelp_plant" => (face.DOWN, "kelp", ""),
+        "twisting_vines" | "twisting_vines_plant" => (face.DOWN, "twisting_vines", ""),
+        "weeping_vines" | "weeping_vines_plant" => (face.UP, "weeping_vines", ""),
+        "cave_vines" | "cave_vines_plant" => (face.UP, "cave_vines", ""),
+        _ => return .None,
+    }
+    .Some(known)
+}
+
+/// Whether the block on this side of a place holds what is there. An unknown one does.
+priv fn on(t: blocks.Table, w: world.World, at: wire.Block, side: u32, grip: Grip) -> bool {
+    match w.block(face.step(at, side)) {
+        .Some(next) => holds(t, next, face.opposite(side), grip),
+        .None => true,
+    }
+}
+
+/// Whether the block `state` at `at` has what it needs around it. Where a chunk is not loaded
+/// nothing is known, so nothing falls.
+pub fn stays(t: blocks.Table, w: world.World, at: wire.Block, state: u16) -> bool {
+    if t.has(state, blocks.IS_AIR | blocks.LIQUID) { return true }
+    let name = short(t, state)
+    let .Some(below) = w.block(face.step(at, face.DOWN)) else { return true }
+    let behind = face.opposite(face.named(t.value(state, "facing")) ?? face.UP)
+
+    if name.ends_with("wall_torch") || name == "ladder" || name == "tripwire_hook" { return on(t, w, at, behind, .Whole) }
+    if name.ends_with("torch") { return on(t, w, at, face.DOWN, .Middle) }
+    if name == "lever" || t.is(state, "buttons") {
+        return match t.value(state, "face") {
+            "floor" => on(t, w, at, face.DOWN, .Whole),
+            "ceiling" => on(t, w, at, face.UP, .Whole),
+            _ => on(t, w, at, behind, .Whole),
+        }
+    }
+    if name.ends_with("lantern") && !t.value(state, "hanging").is_empty() {
+        return if t.value(state, "hanging") == "true" { on(t, w, at, face.UP, .Middle) } else { on(t, w, at, face.DOWN, .Middle) }
+    }
+    if t.is(state, "pressure_plates") { return on(t, w, at, face.DOWN, .Rim) || on(t, w, at, face.DOWN, .Middle) }
+    if t.is(state, "rails") || name == "repeater" || name == "comparator" {
+        if !on(t, w, at, face.DOWN, .Rim) { return false }
+        let slope = face.named(t.value(state, "shape").strip_prefix("ascending_") ?? "")
+        return match slope {
+            .Some(side) => match w.block(face.step(at, side)) {
+                .Some(next) => holds(t, next, face.UP, .Rim),
+                .None => true,
+            },
+            .None => true,
+        }
+    }
+    if name == "redstone_wire" { return on(t, w, at, face.DOWN, .Whole) || short(t, below) == "hopper" }
+    if t.is(state, "wool_carpets") || name == "moss_carpet" { return !t.has(below, blocks.IS_AIR) }
+    if name == "snow" {
+        if t.is(below, "cannot_support_snow_layer") { return false }
+        return t.is(below, "support_override_snow_layer") || t.is(below, "leaves") || on(t, w, at, face.DOWN, .Whole)
+    }
+    if t.is(state, "standing_signs") || t.is(state, "banners") && !name.ends_with("wall_banner") { return is_solid(t, below) }
+    if t.is(state, "wall_signs") || name.ends_with("wall_banner") {
+        return match w.block(face.step(at, behind)) {
+            .Some(next) => is_solid(t, next),
+            .None => true,
+        }
+    }
+    if t.is(state, "doors") {
+        return if t.value(state, "half") == "upper" { t.block(below) == t.block(state) } else { on(t, w, at, face.DOWN, .Whole) }
+    }
+    if climbs(name) is .Some(climb) {
+        let next = w.block(face.step(at, climb.0)) ?? state
+        let same = short(t, next).starts_with(climb.1)
+        let held = same || (if climb.2.is_empty() { on(t, w, at, climb.0, .Whole) } else { t.is(next, climb.2) })
+        if !held { return false }
+        if name == "sugar_cane" && !same {
+            for side in face.SIDES {
+                let .Some(beside) = w.block(face.step(face.step(at, face.DOWN), side)) else { return true }
+                if t.has(beside, blocks.HAS_WATER) || t.is(beside, "supports_sugar_cane_adjacently") { return true }
+            }
+            return false
+        }
+        if name == "cactus" {
+            for side in face.SIDES {
+                let .Some(beside) = w.block(face.step(at, side)) else { continue }
+                if is_solid(t, beside) || t.has(beside, blocks.HAS_LAVA) { return false }
+            }
+        }
+        return true
+    }
+    if t.value(state, "half") == "upper" && !t.is(state, "stairs") { return t.block(below) == t.block(state) }
+    let ground = ground_of(t, state, name)
+    if ground.is_empty() { true } else { t.is(below, ground) }
+}

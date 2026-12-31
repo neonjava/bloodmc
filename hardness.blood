@@ -1,0 +1,220 @@
+/// How long each block takes to break, and which give nothing without the right tool.
+///
+/// Why: a server has to know when a block may be broken, and no official report says so.
+/// Done: every block of 26.3.
+/// Sources: RustMC's measurement of all 1,280 blocks on the official 26.3 server.
+namespace hardness
+
+/// The hardness of the block `b` (without `minecraft:`) and whether it needs the right tool to
+/// drop anything. Less than 0 cannot be broken, 0 breaks at once.
+pub fn of(b: str) -> (f32, bool) { exact(b) ?? family(b) ?? (0.0, false) }
+
+priv fn ends(b: str, endings: [str]) -> bool {
+    for end in endings {
+        if b.ends_with(end) { return true }
+    }
+    false
+}
+
+priv fn family(b: str) -> Option<(f32, bool)> {
+    if ends(b, ["_tulip", "_coral", "_coral_fan", "_coral_wall_fan"]) { return .Some((0.0, false)) }
+    if b.starts_with("potted_") { return .Some((0.0, false)) }
+    if (b.ends_with("_sapling") && b != "bamboo_sapling") { return .Some((0.0, false)) }
+    if b.ends_with("_candle") { return .Some((0.1, false)) }
+    if (b.ends_with("_carpet") && !(b == "moss_carpet" || b == "pale_moss_carpet")) { return .Some((0.1, false)) }
+    if ends(b, ["_bed", "_leaves"]) { return .Some((0.2, false)) }
+    if ends(b, ["_stained_glass", "_stained_glass_pane"]) { return .Some((0.3, false)) }
+    if ends(b, ["_concrete_powder", "_candle_cake", "_button"]) { return .Some((0.5, false)) }
+    if ends(b, ["_wool", "_wool_slab", "_wool_stairs"]) { return .Some((0.8, false)) }
+    if ends(b, ["_banner", "_sign", "_head", "_skull"]) { return .Some((1.0, false)) }
+    if b.ends_with("_glazed_terracotta") { return .Some((1.4, true)) }
+    if b.ends_with("_terracotta") { return .Some((1.25, true)) }
+    if b.ends_with("_coral_block") { return .Some((1.5, true)) }
+    if ends(b, ["_concrete", "_concrete_slab", "_concrete_stairs"]) { return .Some((1.8, true)) }
+    if ends(b, ["_shulker_box", "_planks", "_fence_gate", "_log", "_wood", "_hyphae"]) { return .Some((2.0, false)) }
+    if (b == "crimson_stem" || b == "stripped_crimson_stem" || b == "warped_stem" || b == "stripped_warped_stem") { return .Some((2.0, false)) }
+    if b.ends_with("_door") && b != "iron_door" { return .Some((3.0, false)) }
+    if b.ends_with("_trapdoor") && !b.ends_with("copper_trapdoor") && b != "iron_trapdoor" { return .Some((3.0, false)) }
+    if b.ends_with("_copper_lantern") { return .Some((3.5, true)) }
+    if b == "copper_lantern" { return .Some((3.5, true)) }
+    if ends(b, ["_copper_bars", "_copper_chain"]) { return .Some((5.0, true)) }
+    if b == "copper_bars" { return .Some((5.0, true)) }
+    if b == "copper_chain" { return .Some((5.0, true)) }
+    if b.starts_with("deepslate_") && b.ends_with("_ore") { return .Some((4.5, true)) }
+    if ends(b, ["_ore", "copper_trapdoor", "_copper_chest", "_copper_golem_statue"]) { return .Some((3.0, true)) }
+    if b == "copper_chest" { return .Some((3.0, true)) }
+    if b == "copper_golem_statue" { return .Some((3.0, true)) }
+    if ((b.ends_with("_copper") || b.ends_with("_copper_slab") || b.ends_with("_copper_stairs") || b.ends_with("_copper_grate") || b.ends_with("_copper_bulb") || b.ends_with("copper_block") || (b == "copper_grate" || b == "copper_bulb")) && !b.contains("raw_") && !b.contains("ore") && !b.contains("torch")) { return .Some((3.0, true)) }
+    .None
+}
+
+priv fn exact(b: str) -> Option<(f32, bool)> {
+    let known: (f32, bool) = match b {
+        "barrier" | "bedrock" | "chain_command_block" | "command_block" | "end_gateway" => (-1.0, false),
+        "end_portal" | "end_portal_frame" | "jigsaw" | "light" | "moving_piston" => (-1.0, false),
+        "nether_portal" | "repeating_command_block" | "structure_block" | "test_block" => (-1.0, false),
+        "test_instance_block" => (-1.0, false),
+        "allium" | "attached_melon_stem" | "attached_pumpkin_stem" | "azalea" | "azure_bluet" => (0.0, false),
+        "beetroots" | "blue_orchid" | "brown_mushroom" | "bush" | "cactus_flower" | "carrots" => (0.0, false),
+        "cave_vines" | "cave_vines_plant" | "closed_eyeblossom" | "comparator" | "copper_torch" => (0.0, false),
+        "copper_wall_torch" | "cornflower" | "crimson_fungus" | "crimson_roots" | "dandelion" => (0.0, false),
+        "dead_bush" | "decorated_pot" | "dragon_egg" | "dried_ghast" | "end_rod" | "fern" => (0.0, false),
+        "fire" | "firefly_bush" | "flower_pot" | "flowering_azalea" | "frogspawn" => (0.0, false),
+        "golden_dandelion" | "hanging_roots" | "honey_block" | "kelp" | "kelp_plant" => (0.0, false),
+        "large_fern" | "leaf_litter" | "lilac" | "lily_of_the_valley" | "lily_pad" => (0.0, false),
+        "mangrove_propagule" | "melon_stem" | "nether_sprouts" | "nether_wart" => (0.0, false),
+        "open_eyeblossom" | "oxeye_daisy" | "pale_hanging_moss" | "peony" | "pink_petals" => (0.0, false),
+        "pitcher_crop" | "pitcher_plant" | "poppy" | "potatoes" | "pumpkin_stem" => (0.0, false),
+        "red_mushroom" | "red_shrub" | "redstone_torch" | "redstone_wall_torch" => (0.0, false),
+        "redstone_wire" | "repeater" | "resin_block" | "resin_clump" | "rose_bush" => (0.0, false),
+        "scaffolding" | "sea_pickle" | "seagrass" | "shelf_mushroom" | "short_dry_grass" => (0.0, false),
+        "short_grass" | "slime_block" | "small_dripleaf" | "soul_fire" | "soul_torch" => (0.0, false),
+        "soul_wall_torch" | "spore_blossom" | "structure_void" | "sugar_cane" | "sunflower" => (0.0, false),
+        "sweet_berry_bush" | "tall_dry_grass" | "tall_grass" | "tall_seagrass" | "tnt" => (0.0, false),
+        "torch" | "torchflower" | "torchflower_crop" | "tripwire" | "tripwire_hook" => (0.0, false),
+        "twisting_vines" | "twisting_vines_plant" | "wall_torch" | "warped_fungus" => (0.0, false),
+        "warped_roots" | "weeping_vines" | "weeping_vines_plant" | "wheat" | "wildflowers" => (0.0, false),
+        "wither_rose" => (0.0, false),
+        "big_dripleaf" | "big_dripleaf_stem" | "candle" | "moss_block" | "moss_carpet" => (0.1, false),
+        "pale_moss_block" | "pale_moss_carpet" => (0.1, false),
+        "snow" => (0.1, true),
+        "brown_mushroom_block" | "cocoa" | "daylight_detector" | "glow_lichen" => (0.2, false),
+        "mushroom_stem" | "red_mushroom_block" | "sculk" | "sculk_vein" | "vine" => (0.2, false),
+        "snow_block" => (0.2, true),
+        "powder_snow" | "suspicious_gravel" | "suspicious_sand" => (0.25, false),
+        "bee_nest" | "glass" | "glass_pane" | "glowstone" | "ochre_froglight" => (0.3, false),
+        "pearlescent_froglight" | "redstone_lamp" | "sea_lantern" | "tinted_glass" => (0.3, false),
+        "verdant_froglight" => (0.3, false),
+        "cactus" | "chorus_flower" | "chorus_plant" | "ladder" => (0.4, false),
+        "crimson_nylium" | "netherrack" | "warped_nylium" => (0.4, true),
+        "acacia_pressure_plate" | "bamboo_pressure_plate" | "birch_pressure_plate" => (0.5, false),
+        "brewing_stand" | "cake" | "candle_cake" | "cherry_pressure_plate" | "coarse_dirt" => (0.5, false),
+        "crimson_pressure_plate" | "dark_oak_pressure_plate" | "dirt" | "dried_kelp_block" => (0.5, false),
+        "frosted_ice" | "hay_block" | "heavy_weighted_pressure_plate" | "ice" => (0.5, false),
+        "jungle_pressure_plate" | "lever" | "light_weighted_pressure_plate" => (0.5, false),
+        "mangrove_pressure_plate" | "mud" | "oak_pressure_plate" | "packed_ice" => (0.5, false),
+        "pale_oak_pressure_plate" | "podzol" | "polished_blackstone_pressure_plate" => (0.5, false),
+        "poplar_pressure_plate" | "red_sand" | "rooted_dirt" | "sand" | "sniffer_egg" => (0.5, false),
+        "soul_sand" | "soul_soil" | "spruce_pressure_plate" | "stone_pressure_plate" | "target" => (0.5, false),
+        "turtle_egg" | "warped_pressure_plate" => (0.5, false),
+        "magma_block" => (0.5, true),
+        "beehive" | "clay" | "composter" | "farmland" | "grass_block" | "gravel" => (0.6, false),
+        "honeycomb_block" | "mycelium" | "sponge" | "wet_sponge" => (0.6, false),
+        "dirt_path" => (0.65, false),
+        "activator_rail" | "detector_rail" | "mangrove_roots" | "muddy_mangrove_roots" => (0.7, false),
+        "powered_rail" | "rail" => (0.7, false),
+        "infested_chiseled_stone_bricks" | "infested_cracked_stone_bricks" => (0.75, false),
+        "infested_mossy_stone_bricks" | "infested_stone" | "infested_stone_bricks" => (0.75, false),
+        "calcite" => (0.75, true),
+        "note_block" => (0.8, false),
+        "chiseled_quartz_block" | "chiseled_red_sandstone" | "chiseled_sandstone" => (0.8, true),
+        "cut_red_sandstone" | "cut_sandstone" | "quartz_block" | "quartz_bricks" => (0.8, true),
+        "quartz_pillar" | "quartz_stairs" | "red_sandstone" | "red_sandstone_stairs" => (0.8, true),
+        "red_sandstone_wall" | "sandstone" | "sandstone_stairs" | "sandstone_wall" => (0.8, true),
+        "bamboo" | "bamboo_sapling" | "carved_pumpkin" | "infested_cobblestone" => (1.0, false),
+        "jack_o_lantern" | "melon" | "nether_wart_block" | "packed_mud" | "pumpkin" => (1.0, false),
+        "shroomlight" | "warped_wart_block" => (1.0, false),
+        "basalt" | "polished_basalt" | "smooth_basalt" | "terracotta" => (1.25, true),
+        "amethyst_cluster" | "bookshelf" | "calibrated_sculk_sensor" | "chiseled_bookshelf" => (1.5, false),
+        "crafter" | "infested_deepslate" | "large_amethyst_bud" | "medium_amethyst_bud" => (1.5, false),
+        "piston" | "piston_head" | "pointed_dripstone" | "sculk_sensor" | "small_amethyst_bud" => (1.5, false),
+        "sticky_piston" | "sulfur_spike" => (1.5, false),
+        "amethyst_block" | "andesite" | "andesite_slab" | "andesite_stairs" | "andesite_wall" => (1.5, true),
+        "blackstone" | "blackstone_stairs" | "blackstone_wall" | "budding_amethyst" => (1.5, true),
+        "chiseled_cinnabar" | "chiseled_polished_blackstone" | "chiseled_resin_bricks" => (1.5, true),
+        "chiseled_stone_bricks" | "chiseled_sulfur" | "chiseled_tuff" | "chiseled_tuff_bricks" => (1.5, true),
+        "cinnabar" | "cinnabar_brick_slab" | "cinnabar_brick_stairs" | "cinnabar_brick_wall" => (1.5, true),
+        "cinnabar_bricks" | "cinnabar_slab" | "cinnabar_stairs" | "cinnabar_wall" => (1.5, true),
+        "cracked_polished_blackstone_bricks" | "cracked_stone_bricks" | "dark_prismarine" => (1.5, true),
+        "dark_prismarine_slab" | "dark_prismarine_stairs" | "diorite" | "diorite_slab" => (1.5, true),
+        "diorite_stairs" | "diorite_wall" | "dripstone_block" | "gilded_blackstone" | "granite" => (1.5, true),
+        "granite_slab" | "granite_stairs" | "granite_wall" | "mossy_stone_brick_slab" => (1.5, true),
+        "mossy_stone_brick_stairs" | "mossy_stone_brick_wall" | "mossy_stone_bricks" => (1.5, true),
+        "mud_brick_slab" | "mud_brick_stairs" | "mud_brick_wall" | "mud_bricks" => (1.5, true),
+        "polished_andesite" | "polished_andesite_slab" | "polished_andesite_stairs" => (1.5, true),
+        "polished_blackstone_brick_stairs" | "polished_blackstone_brick_wall" => (1.5, true),
+        "polished_blackstone_bricks" | "polished_cinnabar" | "polished_cinnabar_slab" => (1.5, true),
+        "polished_cinnabar_stairs" | "polished_cinnabar_wall" | "polished_diorite" => (1.5, true),
+        "polished_diorite_slab" | "polished_diorite_stairs" | "polished_granite" => (1.5, true),
+        "polished_granite_slab" | "polished_granite_stairs" | "polished_sulfur" => (1.5, true),
+        "polished_sulfur_slab" | "polished_sulfur_stairs" | "polished_sulfur_wall" => (1.5, true),
+        "polished_tuff" | "polished_tuff_slab" | "polished_tuff_stairs" | "polished_tuff_wall" => (1.5, true),
+        "potent_sulfur" | "prismarine" | "prismarine_brick_slab" | "prismarine_brick_stairs" => (1.5, true),
+        "prismarine_bricks" | "prismarine_slab" | "prismarine_stairs" | "prismarine_wall" => (1.5, true),
+        "purpur_block" | "purpur_pillar" | "purpur_stairs" | "resin_brick_slab" => (1.5, true),
+        "resin_brick_stairs" | "resin_brick_wall" | "resin_bricks" | "stone" => (1.5, true),
+        "stone_brick_stairs" | "stone_brick_wall" | "stone_bricks" | "stone_stairs" | "sulfur" => (1.5, true),
+        "sulfur_brick_slab" | "sulfur_brick_stairs" | "sulfur_brick_wall" | "sulfur_bricks" => (1.5, true),
+        "sulfur_slab" | "sulfur_stairs" | "sulfur_wall" | "tuff" | "tuff_brick_slab" => (1.5, true),
+        "tuff_brick_stairs" | "tuff_brick_wall" | "tuff_bricks" | "tuff_slab" | "tuff_stairs" => (1.5, true),
+        "tuff_wall" => (1.5, true),
+        "acacia_fence" | "acacia_shelf" | "acacia_slab" | "acacia_stairs" | "bamboo_block" => (2.0, false),
+        "bamboo_fence" | "bamboo_mosaic" | "bamboo_mosaic_slab" | "bamboo_mosaic_stairs" => (2.0, false),
+        "bamboo_shelf" | "bamboo_slab" | "bamboo_stairs" | "birch_fence" | "birch_shelf" => (2.0, false),
+        "birch_slab" | "birch_stairs" | "campfire" | "cherry_fence" | "cherry_shelf" => (2.0, false),
+        "cherry_slab" | "cherry_stairs" | "crimson_fence" | "crimson_shelf" | "crimson_slab" => (2.0, false),
+        "crimson_stairs" | "dark_oak_fence" | "dark_oak_shelf" | "dark_oak_slab" => (2.0, false),
+        "dark_oak_stairs" | "jukebox" | "jungle_fence" | "jungle_shelf" | "jungle_slab" => (2.0, false),
+        "jungle_stairs" | "mangrove_fence" | "mangrove_shelf" | "mangrove_slab" => (2.0, false),
+        "mangrove_stairs" | "oak_fence" | "oak_shelf" | "oak_slab" | "oak_stairs" => (2.0, false),
+        "pale_oak_fence" | "pale_oak_shelf" | "pale_oak_slab" | "pale_oak_stairs" => (2.0, false),
+        "poplar_fence" | "poplar_shelf" | "poplar_slab" | "poplar_stairs" | "shulker_box" => (2.0, false),
+        "soul_campfire" | "spruce_fence" | "spruce_shelf" | "spruce_slab" | "spruce_stairs" => (2.0, false),
+        "stripped_bamboo_block" | "warped_fence" | "warped_shelf" | "warped_slab" => (2.0, false),
+        "warped_stairs" => (2.0, false),
+        "blackstone_slab" | "bone_block" | "brick_slab" | "brick_stairs" | "brick_wall" => (2.0, true),
+        "bricks" | "cauldron" | "chiseled_nether_bricks" | "cobblestone" | "cobblestone_slab" => (2.0, true),
+        "cobblestone_stairs" | "cobblestone_wall" | "cracked_nether_bricks" => (2.0, true),
+        "cut_red_sandstone_slab" | "cut_sandstone_slab" | "grindstone" | "lava_cauldron" => (2.0, true),
+        "mossy_cobblestone" | "mossy_cobblestone_slab" | "mossy_cobblestone_stairs" => (2.0, true),
+        "mossy_cobblestone_wall" | "nether_brick_fence" | "nether_brick_slab" => (2.0, true),
+        "nether_brick_stairs" | "nether_brick_wall" | "nether_bricks" | "petrified_oak_slab" => (2.0, true),
+        "polished_blackstone" | "polished_blackstone_brick_slab" | "polished_blackstone_slab" => (2.0, true),
+        "polished_blackstone_stairs" | "polished_blackstone_wall" | "powder_snow_cauldron" => (2.0, true),
+        "purpur_slab" | "quartz_slab" | "red_nether_brick_slab" | "red_nether_brick_stairs" => (2.0, true),
+        "red_nether_brick_wall" | "red_nether_bricks" | "red_sandstone_slab" | "sandstone_slab" => (2.0, true),
+        "smooth_quartz" | "smooth_quartz_slab" | "smooth_quartz_stairs" => (2.0, true),
+        "smooth_red_sandstone" | "smooth_red_sandstone_slab" | "smooth_red_sandstone_stairs" => (2.0, true),
+        "smooth_sandstone" | "smooth_sandstone_slab" | "smooth_sandstone_stairs" => (2.0, true),
+        "smooth_stone" | "smooth_stone_slab" | "stone_brick_slab" | "stone_slab" => (2.0, true),
+        "water_cauldron" => (2.0, true),
+        "barrel" | "cartography_table" | "chest" | "crafting_table" | "fletching_table" => (2.5, false),
+        "lectern" | "loom" | "smithing_table" | "trapped_chest" => (2.5, false),
+        "blue_ice" => (2.8, false),
+        "beacon" | "conduit" | "copper_golem_statue" | "exposed_copper_golem_statue" => (3.0, false),
+        "oxidized_copper_golem_statue" | "sculk_catalyst" | "sculk_shrieker" => (3.0, false),
+        "waxed_copper_golem_statue" | "waxed_exposed_copper_golem_statue" => (3.0, false),
+        "waxed_oxidized_copper_golem_statue" | "waxed_weathered_copper_golem_statue" => (3.0, false),
+        "weathered_copper_golem_statue" => (3.0, false),
+        "deepslate" | "end_stone" | "end_stone_brick_slab" | "end_stone_brick_stairs" => (3.0, true),
+        "end_stone_brick_wall" | "end_stone_bricks" | "exposed_lightning_rod" | "gold_block" => (3.0, true),
+        "hopper" | "lapis_block" | "lightning_rod" | "observer" | "oxidized_lightning_rod" => (3.0, true),
+        "waxed_exposed_lightning_rod" | "waxed_lightning_rod" | "waxed_oxidized_lightning_rod" => (3.0, true),
+        "waxed_weathered_lightning_rod" | "weathered_lightning_rod" => (3.0, true),
+        "copper_lantern" | "exposed_copper_lantern" | "lantern" | "oxidized_copper_lantern" => (3.5, false),
+        "soul_lantern" | "waxed_copper_lantern" | "waxed_exposed_copper_lantern" => (3.5, false),
+        "waxed_oxidized_copper_lantern" | "waxed_weathered_copper_lantern" => (3.5, false),
+        "weathered_copper_lantern" => (3.5, false),
+        "blast_furnace" | "chiseled_deepslate" | "cobbled_deepslate" | "cobbled_deepslate_slab" => (3.5, true),
+        "cobbled_deepslate_stairs" | "cobbled_deepslate_wall" | "cracked_deepslate_bricks" => (3.5, true),
+        "cracked_deepslate_tiles" | "deepslate_brick_slab" | "deepslate_brick_stairs" => (3.5, true),
+        "deepslate_brick_wall" | "deepslate_bricks" | "deepslate_tile_slab" => (3.5, true),
+        "deepslate_tile_stairs" | "deepslate_tile_wall" | "deepslate_tiles" | "dispenser" => (3.5, true),
+        "dropper" | "furnace" | "lodestone" | "polished_deepslate" | "polished_deepslate_slab" => (3.5, true),
+        "polished_deepslate_stairs" | "polished_deepslate_wall" | "smoker" | "stonecutter" => (3.5, true),
+        "cobweb" => (4.0, true),
+        "bell" | "iron_door" => (5.0, false),
+        "anvil" | "chipped_anvil" | "coal_block" | "damaged_anvil" | "diamond_block" => (5.0, true),
+        "emerald_block" | "enchanting_table" | "iron_bars" | "iron_block" | "iron_chain" => (5.0, true),
+        "iron_trapdoor" | "raw_copper_block" | "raw_gold_block" | "raw_iron_block" => (5.0, true),
+        "redstone_block" | "spawner" => (5.0, true),
+        "creaking_heart" | "heavy_core" => (10.0, false),
+        "ender_chest" => (22.5, false),
+        "ancient_debris" => (30.0, true),
+        "trial_spawner" | "vault" => (50.0, false),
+        "crying_obsidian" | "netherite_block" | "obsidian" | "respawn_anchor" => (50.0, true),
+        "reinforced_deepslate" => (55.0, false),
+        _ => return .None,
+    }
+    .Some(known)
+}

@@ -24,7 +24,7 @@ server.
 | Login (offline mode), registries and tags | works |
 | Online mode (encryption, account check) | not started |
 | World a player can walk in | works: a flat world, seen with the official client; several players see each other |
-| Breaking and placing blocks | not started |
+| Breaking and placing blocks | works: digging times, directions, slabs, doors, beds, fences, walls, stairs, and blocks that fall off; not yet: water and lava, falling sand, redstone |
 | Saving the world | not started |
 | Items, crafting, containers | not started |
 | Animals, monsters, fighting | not started |

@@ -49,10 +49,29 @@ pub fn Registries.tag(r: Registries, registry: str, tag: str) -> Vec<u32> fails 
     found
 }
 
+/// The names of all tags of a registry.
+pub fn Registries.tags_of(r: Registries, registry: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for key in r.tags.keys() {
+        if key.starts_with("$registry ") { out.push(key[registry.len() + 1..].clone()) }
+    }
+    out
+}
+
 /// The number of an entry in a registry that is built into every client, such as items.
 pub fn Registries.number(r: Registries, registry: str, entry: str) -> Option<u32> {
     let .Some(found) = r.builtin.get_view_str(registry) else { return .None }
     found.lookup_str(entry)
+}
+
+/// The names of the entries of a built-in registry by number.
+pub fn Registries.names(r: Registries, registry: str) -> Vec<str> {
+    let .Some(found) = r.builtin.get_view_str(registry) else { return [] }
+    let out: Vec<str> = Vec.filled(found.len(), "")
+    found.for_each { name, id =>
+        if id.to_u64() < out.len() { out[id.to_u64()] = name.clone() }
+    }
+    out
 }
 
 /// Adds the registries that are built into every client, from the official `registries.json`.

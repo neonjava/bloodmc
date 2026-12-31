@@ -1,0 +1,114 @@
+/// The six sides of a block, by their numbers in the protocol.
+///
+/// Why: placing, connecting and supporting blocks all speak of sides and turns.
+/// Done: names, opposites, steps, turns, and which way a player looks.
+/// Sources: minecraft.wiki; the ties at diagonals as RustMC measured them.
+namespace face
+
+pub const DOWN: u32 = 0
+pub const UP: u32 = 1
+pub const NORTH: u32 = 2
+pub const SOUTH: u32 = 3
+pub const WEST: u32 = 4
+pub const EAST: u32 = 5
+
+/// The four sides around, in compass order, and all six.
+pub const SIDES: [u32; 4] = [2, 3, 4, 5]
+pub const ALL: [u32; 6] = [0, 1, 2, 3, 4, 5]
+
+const NAMES: [str; 6] = ["down", "up", "north", "south", "west", "east"]
+
+pub fn name(f: u32) -> str { NAMES[f.to_u64()].clone() }
+
+/// The side with this name.
+pub fn named(name: str) -> Option<u32> {
+    for f in ALL {
+        if NAMES[f.to_u64()] == name { return .Some(f) }
+    }
+    .None
+}
+
+pub fn opposite(f: u32) -> u32 { f ^ 1 }
+
+pub fn is_side(f: u32) -> bool { f >= NORTH }
+
+pub fn axis(f: u32) -> str {
+    if f < NORTH { "y" } else if f < WEST { "z" } else { "x" }
+}
+
+/// A quarter turn to the right, seen from above.
+pub fn right(f: u32) -> u32 {
+    match f {
+        NORTH => EAST,
+        EAST => SOUTH,
+        SOUTH => WEST,
+        WEST => NORTH,
+        _ => f,
+    }
+}
+
+pub fn left(f: u32) -> u32 { opposite(right(f)) }
+
+/// The next place on this side.
+pub fn step(at: wire.Block, f: u32) -> wire.Block {
+    match f {
+        DOWN => wire.Block { x: at.x, y: at.y - 1, z: at.z },
+        UP => wire.Block { x: at.x, y: at.y + 1, z: at.z },
+        NORTH => wire.Block { x: at.x, y: at.y, z: at.z - 1 },
+        SOUTH => wire.Block { x: at.x, y: at.y, z: at.z + 1 },
+        WEST => wire.Block { x: at.x - 1, y: at.y, z: at.z },
+        _ => wire.Block { x: at.x + 1, y: at.y, z: at.z },
+    }
+}
+
+/// The side of the compass a player looks to.
+pub fn ahead(yaw: f32) -> u32 {
+    match (yaw.to_f64() * 4.0 / 360.0 + 0.5).floor().to_i64() & 3 {
+        0 => SOUTH,
+        1 => WEST,
+        2 => NORTH,
+        _ => EAST,
+    }
+}
+
+const TO_RADIANS: f64 = 0.017_453_292_519_943_295
+/// Parts of a view smaller than this count as none.
+const NO_LENGTH: f64 = 0.0001
+
+/// The six sides from the one a player looks to most to the one behind them. Between equal ones
+/// north and south come first, then east and west.
+pub fn looked_at(yaw: f32, pitch: f32) -> Vec<u32> {
+    let y = yaw.to_f64() * TO_RADIANS
+    let p = pitch.to_f64() * TO_RADIANS
+    let z = y.cos() * p.cos()
+    let x = -(y.sin()) * p.cos()
+    let up = -(p.sin())
+    let parts: Vec<(f64, u32)> = [
+        (z, if z > 0.0 { SOUTH } else { NORTH }),
+        (x, if x > 0.0 { EAST } else { WEST }),
+        (up, if up > 0.0 { UP } else { DOWN }),
+    ]
+    // Three things are sorted by swapping neighbours; equal ones keep their order.
+    for _ in 0..2 {
+        for i in 0..2u64 {
+            let a = parts[i].0.abs()
+            let b = parts[i + 1].0.abs()
+            let flat = b < NO_LENGTH && a < NO_LENGTH && parts[i + 1].1 < NORTH
+            if b > a + NO_LENGTH || flat {
+                let kept = parts[i]
+                parts[i] = parts[i + 1]
+                parts[i + 1] = kept
+            }
+        }
+    }
+    let first = parts[0].1
+    let second = parts[1].1
+    let third = parts[2].1
+    [first, second, third, opposite(third), opposite(second), opposite(first)]
+}
+
+/// One of 16 directions, as signs and heads turn. `towards` is for those that face the player.
+pub fn sixteenth(yaw: f32, towards: bool) -> u32 {
+    let degrees = yaw.to_f64() + (if towards { 180.0 } else { 0.0 })
+    ((degrees * 16.0 / 360.0 + 0.5).floor().to_i64() & 15).to_u32()
+}

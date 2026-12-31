@@ -1,0 +1,252 @@
+/// What each item is: how many stack, which block it places and what it digs well.
+///
+/// Why: these facts belong to Mojang's data, so they are read from the official component
+/// reports in the data folder.
+/// Done: stack sizes, tools, durability, food, attack damage and speed, the block an item places.
+/// TODO: equipment, enchantments and the other parts of an item.
+/// Sources: `reports/minecraft/components/item/*.json`; RustMC's `server::items`.
+namespace items
+
+const DEFAULT_STACK: u8 = 64
+/// Largest component report of one item that is read.
+const MAX_REPORT_BYTES: u64 = 1_048_576
+
+/// Attack damage and speed of a bare hand; items add to them.
+const HAND_DAMAGE: f64 = 1.0
+const HAND_SPEED: f64 = 4.0
+
+pub struct Rule {
+    /// A block tag without `#minecraft:`, or a block without `minecraft:`.
+    what: str
+    is_tag: bool
+    speed: Option<f32>
+    correct: Option<bool>
+}
+
+pub struct Kind {
+    pub name: str
+    pub stack: u8
+    pub max_damage: u16
+    pub nutrition: u8
+    pub saturation: f32
+    /// The default state of the block it places.
+    pub block: Option<u16>
+    pub damage: f64
+    pub speed: f64
+    rules: Vec<Rule>
+    default_speed: f32
+    /// Damage the tool takes for each block.
+    pub wear: u16
+}
+
+pub struct Items {
+    pub kinds: Vec<Kind>
+    ids: Map<str, u16>
+}
+
+/// Some items in one slot. No items is the count 0.
+@derive(Copy, Eq)
+pub struct Stack {
+    pub item: u16
+    pub count: u8
+    /// Damage of a tool.
+    pub damage: u16
+}
+
+pub const NOTHING: Stack = Stack { item: 0, count: 0, damage: 0 }
+
+pub fn Stack.is_empty(s: Stack) -> bool { s.count == 0 }
+
+/// Whether two stacks may become one.
+pub fn Stack.fits(s: Stack, other: Stack) -> bool { s.item == other.item && s.damage == other.damage }
+
+pub fn Items.id(t: Items, name: str) -> Option<u16> { t.ids.lookup_str(name) }
+
+pub fn Items.kind(t: Items, s: Stack) -> view Kind from { t } { t.kinds[s.item.to_u64()] }
+
+/// How fast an item digs a block, and whether the block then drops anything.
+pub fn Items.digs(t: Items, s: Stack, state: u16, b: blocks.Table) -> (f32, bool) {
+    let speed = 1.0f32
+    let correct = false
+    let found_speed = false
+    let found_correct = false
+    if !s.is_empty() {
+        speed = t.kinds[s.item.to_u64()].default_speed
+        let name = b.block_name(state).strip_prefix("minecraft:") ?? ""
+        // The first rule that says something about a thing decides it.
+        for rule in t.kinds[s.item.to_u64()].rules {
+            let hit = if rule.is_tag { b.is(state, rule.what) } else { rule.what == name }
+            if !hit { continue }
+            if !found_speed && rule.speed is .Some(v) {
+                speed = v
+                found_speed = true
+            }
+            if !found_correct && rule.correct is .Some(v) {
+                correct = v
+                found_correct = true
+            }
+        }
+    }
+    (speed, correct || !b.needs_tool(state))
+}
+
+/// The block that an item places, where its name is another one than the item's.
+priv fn block_name(item: str) -> str {
+    match item {
+        "minecraft:redstone" => "minecraft:redstone_wire",
+        "minecraft:string" => "minecraft:tripwire",
+        "minecraft:wheat_seeds" => "minecraft:wheat",
+        "minecraft:beetroot_seeds" => "minecraft:beetroots",
+        "minecraft:melon_seeds" => "minecraft:melon_stem",
+        "minecraft:pumpkin_seeds" => "minecraft:pumpkin_stem",
+        "minecraft:torchflower_seeds" => "minecraft:torchflower_crop",
+        "minecraft:pitcher_pod" => "minecraft:pitcher_crop",
+        "minecraft:carrot" => "minecraft:carrots",
+        "minecraft:potato" => "minecraft:potatoes",
+        "minecraft:sweet_berries" => "minecraft:sweet_berry_bush",
+        "minecraft:glow_berries" => "minecraft:cave_vines",
+        "minecraft:cocoa_beans" => "minecraft:cocoa",
+        "minecraft:bamboo" => "minecraft:bamboo_sapling",
+        // The grown plant is no item's block.
+        "minecraft:wheat" | "minecraft:air" => "",
+        _ => item.clone(),
+    }
+}
+
+/// Reads the reports of all items in `dir`.
+pub fn load(dir: str, r: registry.Registries, b: blocks.Table) -> Items needs { std.sys.Fs } fails { registry.Problem } {
+    let kinds: Vec<Kind> = []
+    let ids: Map<str, u16> = Map.new()
+    for name in r.names("minecraft:item") {
+        let short = name.strip_prefix("minecraft:") ?? ""
+        let text = registry.read("$dir/$short.json")?
+        if text.len() > MAX_REPORT_BYTES { fail registry.Problem { what: "$short.json is too large" } }
+        let kind = parse(name, text) catch { _ => fail registry.Problem { what: "$short.json is not valid" } }
+        kind.block = b.id(block_name(name))
+        ids.insert(name.clone(), kinds.len().to_u16())
+        kinds.push(move kind)
+    }
+    Items { kinds: move kinds, ids: move ids }
+}
+
+/// Reads one report.
+pub fn parse(name: str, text: [u8]) -> Kind fails { std.json.Bad, std.Malformed } {
+    let k = Kind {
+        name: name.clone(),
+        stack: DEFAULT_STACK,
+        max_damage: 0,
+        nutrition: 0,
+        saturation: 0.0,
+        block: .None,
+        damage: HAND_DAMAGE,
+        speed: HAND_SPEED,
+        rules: [],
+        default_speed: 1.0,
+        wear: 1,
+    }
+    let parts = std.json.Cursor.new(text).field("components")?
+    while parts.next_field()? is .Some(part) {
+        match std.bytes.to_str(part.key_raw)? {
+            "minecraft:max_stack_size" => { k.stack = part.value.as_u64()?.to_u8() },
+            "minecraft:max_damage" => { k.max_damage = part.value.as_u64()?.to_u16() },
+            "minecraft:food" => {
+                let food = part.value
+                while food.next_field()? is .Some(f) {
+                    match std.bytes.to_str(f.key_raw)? {
+                        "nutrition" => { k.nutrition = f.value.as_u64()?.to_u8() },
+                        "saturation" => { k.saturation = f.value.as_f64()?.to_f32() },
+                        _ => (),
+                    }
+                }
+            },
+            "minecraft:attribute_modifiers" => {
+                let list = part.value
+                while list.next_elem()? is .Some(modifier) {
+                    let m = modifier
+                    let kind = ""
+                    let amount = 0.0f64
+                    while m.next_field()? is .Some(f) {
+                        match std.bytes.to_str(f.key_raw)? {
+                            "type" => { kind = f.value.as_str()? },
+                            "amount" => { amount = f.value.as_f64()? },
+                            _ => (),
+                        }
+                    }
+                    if kind == "minecraft:attack_damage" { k.damage += amount }
+                    if kind == "minecraft:attack_speed" { k.speed += amount }
+                }
+            },
+            "minecraft:tool" => {
+                let tool = part.value
+                while tool.next_field()? is .Some(f) {
+                    match std.bytes.to_str(f.key_raw)? {
+                        "default_mining_speed" => { k.default_speed = f.value.as_f64()?.to_f32() },
+                        "damage_per_block" => { k.wear = f.value.as_u64()?.to_u16() },
+                        "rules" => {
+                            let list = f.value
+                            while list.next_elem()? is .Some(rule) {
+                                let one = rule
+                                read_rule(mut k.rules, mut one)?
+                            }
+                        },
+                        _ => (),
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    k
+}
+
+/// Adds a rule; one that names several blocks becomes several rules.
+priv fn read_rule(mut rules: Vec<Rule>, mut c: std.json.Cursor) fails { std.json.Bad, std.Malformed } {
+    let names: Vec<str> = []
+    let speed: Option<f32> = .None
+    let correct: Option<bool> = .None
+    while c.next_field()? is .Some(f) {
+        match std.bytes.to_str(f.key_raw)? {
+            "blocks" => {
+                if f.value.kind()? is .Array {
+                    let list = f.value
+                    while list.next_elem()? is .Some(one) { names.push(one.as_str()?) }
+                } else {
+                    names.push(f.value.as_str()?)
+                }
+            },
+            "speed" => { speed = .Some(f.value.as_f64()?.to_f32()) },
+            "correct_for_drops" => { correct = .Some(f.value.as_bool()?) },
+            _ => (),
+        }
+    }
+    for name in names {
+        let is_tag = name.starts_with("#")
+        let what = (if is_tag { name[1..].clone() } else { name.clone() }).strip_prefix("minecraft:") ?? ""
+        rules.push(Rule { what: what.clone(), is_tag, speed, correct })
+    }
+}
+
+/// Reads a stack as clients send it. Its components are not kept yet.
+pub fn read_stack(mut r: std.bytes.Reader, count_of_items: u64) -> Stack fails { wire.Malformed } {
+    let count = wire.varint(mut r)?
+    if count == 0 { return NOTHING }
+    let item = wire.varint(mut r)?
+    if count > 99 || item.to_u64() >= count_of_items { fail wire.Malformed {} }
+    Stack { item: item.to_u16(), count: count.to_u8(), damage: 0 }
+}
+
+/// Number of the damage component.
+const DAMAGE: u32 = 3
+
+/// Writes a stack for a client.
+pub fn Stack.put(s: Stack, mut out: std.bytes.Bytes) {
+    wire.put_varint(mut out, s.count.to_u32())
+    if s.count == 0 { return }
+    wire.put_varint(mut out, s.item.to_u32())
+    wire.put_varint(mut out, if s.damage > 0 { 1 } else { 0 })
+    wire.put_varint(mut out, 0)
+    if s.damage > 0 {
+        wire.put_varint(mut out, DAMAGE)
+        wire.put_varint(mut out, s.damage.to_u32())
+    }
+}
