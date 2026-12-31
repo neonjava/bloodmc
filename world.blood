@@ -20,6 +20,12 @@ pub struct Loaded {
     saving: bool
     /// The file is damaged, and stays as it is.
     broken: bool
+    /// What grows out of this chunk into the next ones.
+    spill: Vec<growth.Spill>
+    /// Made now and not read: it still takes what grows into it.
+    fresh: bool
+    /// From which of the chunks around that has come, a bit for each.
+    poured: u32
 }
 
 pub struct World {
@@ -71,12 +77,21 @@ pub fn World.packet(mut w: World, x: i32, z: i32) -> Option<std.bytes.Bytes> {
 }
 
 /// Takes finished work from the threads.
-pub fn World.take(mut w: World, move done: workers.Done) {
+pub fn World.take(mut w: World, move done: workers.Done, t: blocks.Table) {
     match move done {
-        .Made { one, shade, broken } => {
-            let k = key(one.x, one.z)
+        .Made { one, shade, spill, fresh, broken } => {
+            let x = one.x
+            let z = one.z
+            let k = key(x, z)
             let _ = w.making.remove(k)
-            w.chunks.insert(k, Loaded { one: move one, shade: move shade, version: 0, packet: std.bytes.Bytes.new(), dressing: false, edits: 0, saved: 0, saving: false, broken })
+            w.chunks.insert(k, Loaded { one: move one, shade: move shade, version: 0, packet: std.bytes.Bytes.new(), dressing: false, edits: 0, saved: 0, saving: false, broken, spill: move spill, fresh, poured: 0 })
+            for dz in -1i32..2 {
+                for dx in -1i32..2 {
+                    if dx == 0 && dz == 0 { continue }
+                    w.pour(x, z, dx, dz, t)
+                    w.pour(x + dx, z + dz, -dx, -dz, t)
+                }
+            }
         },
         .Saved { x, z, edits } => {
             let .Some(i) = w.chunks.index_of_opt(key(x, z)) else { return }
@@ -91,6 +106,28 @@ pub fn World.take(mut w: World, move done: workers.Done) {
             w.chunks.with_value_mut(i) { mut v => v.dressing = false }
             if current { w.set_packet(i, move packet) }
         },
+    }
+}
+
+/// Puts into a chunk what grows out of the one beside it, once.
+priv fn World.pour(mut w: World, x: i32, z: i32, dx: i32, dz: i32, t: blocks.Table) {
+    let .Some(to) = w.chunks.index_of_opt(key(x, z)) else { return }
+    let .Some(from) = w.chunks.index_of_opt(key(x + dx, z + dz)) else { return }
+    let bit = 1u32 << ((dz + 1) * 3 + dx + 1).cast_unsigned()
+    let c = w.chunks.values_view()[to]
+    if !c.fresh || c.poured & bit != 0 { return }
+    let spill: Vec<growth.Spill> = []
+    for one in w.chunks.values_view()[from].spill {
+        if one.x >> 4 == x && one.z >> 4 == z { spill.push(one) }
+    }
+    w.chunks.with_value_mut(to) { mut v =>
+        v.poured = v.poured | bit
+        for one in spill {
+            if !growth.fits_in(v.one, one, t) { continue }
+            v.one.set(one.x, one.y, one.z, one.state)
+            v.shade.change(wire.Block { x: one.x, y: one.y, z: one.z }, t.opacity(one.state), t.glow(one.state))
+        }
+        // Only a chunk whose neighbours are all there is packed, so no packet is out of date.
     }
 }
 

@@ -51,6 +51,7 @@ pub struct Land {
     snow: u16
     plains: u8
     hills: Option<Hills>
+    growth: Option<growth.Growth>
     start: wire.Block
 }
 
@@ -69,6 +70,7 @@ pub fn Land.new(data: str, seed: i64, flat: bool, t: blocks.Table, r: registry.R
         snow: t.need("minecraft:snow")?,
         plains: r.id("minecraft:worldgen/biome", "minecraft:plains")?.to_u8(),
         hills: .None,
+        growth: .None,
         start: wire.Block { x: 0, y: GRASS_AT + 1, z: 0 },
     }
     if flat { return l }
@@ -87,6 +89,7 @@ pub fn Land.new(data: str, seed: i64, flat: bool, t: blocks.Table, r: registry.R
         let warmth = density.real(density.json(dir, "biome", name)?, "temperature")?
         cold.push(warmth < FREEZES)
     }
+    l.growth = .Some(growth.load(dir, net.forks, t, r)?)
     l.hills = .Some(Hills { net: move net, rules: move rules, climate: move table, ground, depth, guess, places: move places, cold: move cold })
     l.start = l.find_start(t)
     l
@@ -118,6 +121,15 @@ pub fn Land.make(l: Land, x: i32, z: i32, t: blocks.Table) -> chunk.Chunk {
     c.fill_rows(GRASS_AT, GRASS_AT + 1, l.grass)
     for i in 0..c.biomes.len() { c.biomes[i] = l.plains }
     c
+}
+
+/// A chunk with all that grows in it, and what reaches into the ones beside it.
+pub fn Land.grown(l: Land, x: i32, z: i32, t: blocks.Table) -> (chunk.Chunk, Vec<growth.Spill>) {
+    let c = l.make(x, z, t)
+    match l.growth {
+        .Some(g) => g.decorate(move c, t),
+        .None => (c, []),
+    }
 }
 
 /// Where players appear.

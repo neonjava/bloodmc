@@ -28,7 +28,7 @@ server.
 | Saving the world | works: changed chunks, players, the clock; opens worlds of the official 26.3 server; not yet: creatures, contents of chests |
 | Items, crafting, containers | not started |
 | Animals, monsters, fighting | not started |
-| Land like the official server's | partly: hills, seas, noise caves, biomes and the ground from a seed; in 64 chunks compared with the official server 99.99 % of biomes and 99.1 % of ground or air were the same; not yet: carved caves, water in caves, ores, trees and plants, structures |
+| Land like the official server's | partly: hills, seas, noise caves, biomes and the ground from a seed; in 64 chunks compared with the official server 99.99 % of biomes were the same; ores, trees, grass, flowers, sand patches and cane in about the official amounts; not yet: carved caves, water in caves, geodes, dungeons, sea plants, some tree shapes, structures |
 | Bedrock Edition | not started |
 
 ## Build and run

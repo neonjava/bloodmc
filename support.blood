@@ -152,7 +152,7 @@ pub fn holds(t: blocks.Table, state: u16, side: u32, grip: Grip) -> bool {
 }
 
 /// The tag that names the ground a plant may stand on; empty for what is no plant.
-priv fn ground_of(t: blocks.Table, state: u16, name: str) -> str {
+pub fn ground_of(t: blocks.Table, state: u16, name: str) -> str {
     match name {
         "wheat" | "carrots" | "potatoes" | "beetroots" | "torchflower_crop" | "pitcher_crop" => "supports_crops",
         "melon_stem" | "attached_melon_stem" => "supports_melon_stem",
@@ -179,7 +179,7 @@ priv fn ground_of(t: blocks.Table, state: u16, name: str) -> str {
 }
 
 /// The block that a vine or cane stands or hangs on besides its tag, and on which side of it.
-priv fn climbs(name: str) -> Option<(u32, str, str)> {
+pub fn climbs(name: str) -> Option<(u32, str, str)> {
     let known = match name {
         "sugar_cane" => (face.DOWN, "sugar_cane", "supports_sugar_cane"),
         "cactus" => (face.DOWN, "cactus", "supports_cactus"),
