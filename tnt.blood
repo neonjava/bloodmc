@@ -1,0 +1,96 @@
+/// TNT that burns down.
+///
+/// Why: a lit block of TNT is a thing of its own that falls, slides and blows up after four seconds.
+/// Done: lighting by hand, by fire and by other explosions; falling; the explosion.
+/// TODO: redstone, dispensers, being pushed by explosions, saving while it burns.
+/// Sources: minecraft.wiki `TNT`.
+namespace tnt
+
+pub struct Charge {
+    id: u32
+    uuid: (u64, u64)
+    at: body.Place
+    v: body.Place
+    fuse: u32
+    landed: bool
+    who: fight.Striker
+    seen: std.Set<i32>
+}
+
+pub const FUSE: u32 = 80
+const POWER: f32 = 4.0
+const GRAVITY: f64 = 0.04
+const DRAG: f64 = 0.98
+
+/// Lights the TNT block at a place. `who` is told as the one who did it.
+pub fn light(mut g: game.Game, at: wire.Block, fuse: u32, who: Option<fight.Striker>) {
+    g.change(at, blocks.AIR)
+    g.settle([at])
+    let id = g.new_entity()
+    let angle = g.dice.real() * std.f64.PI * 2.0
+    let place = body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64(), z: at.z.to_f64() + 0.5 }
+    let me = fight.Striker { entity: id, name: "block.minecraft.tnt", at: place }
+    if who is .Some(other) { me = other.clone() }
+    g.charges.push(Charge { id, uuid: (g.dice.long(), g.dice.long()), at: place, v: body.Place { x: -angle.sin() * 0.02, y: 0.2, z: -angle.cos() * 0.02 }, fuse, landed: false, who: me.clone(), seen: std.Set.new() })
+    g.noise("minecraft:entity.tnt.primed", place, 4, 1.0, 1.0, -1)
+}
+
+priv fn Charge.show(mut c: Charge, mut g: game.Game) {
+    let place = world.key(c.at.x.floor().to_i32() >> 4, c.at.z.floor().to_i32() >> 4)
+    for fd in g.players.keys() {
+        let sees = match g.players.get_view(fd) {
+            .Some(p) => p.sees(place),
+            .None => false,
+        }
+        if sees && c.seen.insert(fd) {
+            let b = std.bytes.Bytes.new()
+            wire.put_varint(mut b, c.id)
+            b.push_u64_be(c.uuid.0)
+            b.push_u64_be(c.uuid.1)
+            wire.put_varint(mut b, g.herd.charge)
+            for v in [c.at.x, c.at.y, c.at.z] { wire.put_f64(mut b, v) }
+            body.put_speed(mut b, c.v)
+            b.push_bytes([0u8, 0u8, 0u8, 0u8])
+            g.send(fd, ids.PLAY_OUT_ADD_ENTITY, b)
+            let more = std.bytes.Bytes.new()
+            wire.put_varint(mut more, c.id)
+            more.push_bytes([8u8, 1u8])
+            wire.put_varint(mut more, c.fuse)
+            more.push_byte(255)
+            g.send(fd, ids.PLAY_OUT_SET_ENTITY_DATA, more)
+        } else if !sees && c.seen.remove(fd) {
+            g.send(fd, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(c.id))
+        }
+    }
+}
+
+pub fn tick(mut g: game.Game) {
+    if g.charges.is_empty() { return }
+    let list = g.charges.clone()
+    g.charges.clear()
+    for one in list {
+        let c = one.clone()
+        c.show(mut g)
+        c.v.y -= GRAVITY
+        let m = body.go(g.table, g.world, c.at, 0.49, 0.98, c.v)
+        c.at = m.at
+        c.v = body.Place { x: c.v.x * DRAG, y: c.v.y * DRAG, z: c.v.z * DRAG }
+        if m.landed { c.v = body.Place { x: c.v.x * 0.7, y: c.v.y * -0.5, z: c.v.z * 0.7 } }
+        c.fuse -= 1
+        if c.fuse > 0 {
+            if c.fuse % 10 == 0 {
+                let b = std.bytes.Bytes.new()
+                wire.put_varint(mut b, c.id)
+                wire.put_varint(mut b, 0)
+                for v in [c.at.x, c.at.y, c.at.z] { wire.put_f64(mut b, v) }
+                b.push_u64_be(0)
+                wire.put_bool(mut b, m.landed)
+                for fd in c.seen.items_view() { g.send(fd, ids.PLAY_OUT_ENTITY_POSITION_SYNC, b) }
+            }
+            g.charges.push(move c)
+            continue
+        }
+        for fd in c.seen.items_view() { g.send(fd, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(c.id)) }
+        blast.go(mut g, body.Place { x: c.at.x, y: c.at.y + 0.06, z: c.at.z }, POWER, c.who.clone(), true)
+    }
+}

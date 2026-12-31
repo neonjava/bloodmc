@@ -127,6 +127,7 @@ pub struct Game {
     pub arrows: Vec<shots.Arrow>
     /// Blocks in the air, and what flows and falls soon.
     pub fallers: Vec<sand.Faller>
+    pub charges: Vec<tnt.Charge>
     pub waits: flow.Waiting
     sounds: Map<str, u32>
     /// The numbers of the kinds of damage.
@@ -236,6 +237,7 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         beasts: [],
         arrows: [],
         fallers: [],
+        charges: [],
         waits: flow.none(),
         sounds: move sounds,
         harms: move harms,
@@ -866,6 +868,7 @@ pub fn Game.step(mut g: Game) {
     shots.tick(mut g)
     flow.tick(mut g)
     sand.tick(mut g)
+    tnt.tick(mut g)
     if g.tick % TIME_TICKS == 0 {
         let now = join.clock(g.info, g.tick, g.time)
         g.tell(ids.PLAY_OUT_SET_TIME, now, -1)

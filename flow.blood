@@ -98,7 +98,7 @@ pub fn falls(t: blocks.Table, state: u16) -> bool {
     }
 }
 
-priv fn Waiting.add(mut w: Waiting, at: wire.Block, tick: u64) {
+pub fn Waiting.add(mut w: Waiting, at: wire.Block, tick: u64) {
     if !w.known.insert(wire.pack(at)) { return }
     if w.due.index_of_opt(tick) is .Some(i) {
         w.due.with_value_mut(i) { mut v => v.push(at) }
@@ -121,6 +121,9 @@ priv fn stir(mut g: game.Game, at: wire.Block) {
         g.waits.add(at, g.tick + LAVA_WAITS)
     } else if g.table.has(state, blocks.HAS_WATER) {
         g.waits.add(at, g.tick + WATER_WAITS)
+    } else if fire.is_fire(g.table, state) {
+        let due = g.tick + fire.wait(mut g)
+        g.waits.add(at, due)
     } else if falls(g.table, state) {
         g.waits.add(at, g.tick + FALL_WAITS)
     }
@@ -309,6 +312,8 @@ pub fn tick(mut g: game.Game) {
         let state = g.world.block(at) ?? continue
         if g.table.has(state, blocks.HAS_LAVA | blocks.HAS_WATER) {
             move_fluid(mut g, at, state)
+        } else if fire.is_fire(g.table, state) {
+            fire.burn(mut g, at, state)
         } else if falls(g.table, state) {
             sand.begin(mut g, at, state)
         }

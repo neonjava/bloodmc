@@ -1,0 +1,139 @@
+/// Fire that spreads and burns blocks.
+///
+/// Why: it is lit with flint and steel, eats wood, leaves and wool, and goes out by itself.
+/// Done: lighting, burning down, spreading by how well blocks burn, lasting fire on netherrack.
+/// TODO: rain, lightning, portals to the Nether.
+/// Sources: minecraft.wiki `Fire`, with its table of how blocks burn.
+namespace fire
+
+/// How easily a block catches fire from near, and how quickly it is gone.
+priv fn burns(t: blocks.Table, state: u16) -> (u32, u32) {
+    if t.has(state, blocks.IS_AIR) || t.value(state, "waterlogged") == "true" { return (0, 0) }
+    let name = support.short(t, state)
+    if name.contains("crimson") || name.contains("warped") || name.contains("nether") { return (0, 0) }
+    if t.is(state, "leaves") || t.is(state, "wool") { return (30, 60) }
+    if t.is(state, "logs") { return (5, 5) }
+    if t.is(state, "wool_carpets") { return (60, 20) }
+    if t.is(state, "planks") || t.is(state, "wooden_slabs") || t.is(state, "wooden_stairs") || t.is(state, "wooden_fences") || t.is(state, "fence_gates") { return (5, 20) }
+    if t.is(state, "flowers") { return (60, 100) }
+    match name {
+        "tnt" => (15, 100),
+        "bookshelf" | "chiseled_bookshelf" | "lectern" | "beehive" | "bee_nest" => (30, 20),
+        "composter" => (5, 20),
+        "coal_block" => (5, 5),
+        "hay_block" | "target" | "bamboo" | "dried_kelp_block" => (60, 60),
+        "vine" | "cave_vines" | "cave_vines_plant" | "glow_lichen" | "hanging_roots" => (15, 100),
+        "short_grass" | "tall_grass" | "fern" | "large_fern" | "dead_bush" | "bush" | "leaf_litter" | "short_dry_grass" | "tall_dry_grass" | "sweet_berry_bush" | "spore_blossom" => (60, 100),
+        _ => (0, 0),
+    }
+}
+
+priv fn fuel_beside(g: game.Game, at: wire.Block) -> u32 {
+    let most = 0u32
+    for side in face.ALL {
+        let ease = burns(g.table, g.world.block(face.step(at, side)) ?? blocks.AIR).0
+        if ease > most { most = ease }
+    }
+    most
+}
+
+priv fn holds(g: game.Game, at: wire.Block) -> bool {
+    let below = g.world.block(face.step(at, face.DOWN)) ?? return false
+    support.holds(g.table, below, face.UP, .Whole) || fuel_beside(g, at) > 0
+}
+
+/// The fire that fits a place: it licks at the burning blocks around it.
+priv fn state_at(g: game.Game, at: wire.Block, age: u32) -> u16 {
+    let below = g.world.block(face.step(at, face.DOWN)) ?? blocks.AIR
+    if g.table.is(below, "soul_fire_base_blocks") { return g.table.id("minecraft:soul_fire") ?? blocks.AIR }
+    let state = g.table.with(g.table.id("minecraft:fire") ?? blocks.AIR, "age", "${if age > 15 { 15 } else { age }}")
+    if !support.holds(g.table, below, face.UP, .Whole) && burns(g.table, below).0 == 0 {
+        for side in face.ALL {
+            if side != face.DOWN && burns(g.table, g.world.block(face.step(at, side)) ?? blocks.AIR).0 > 0 { state = g.table.with(state, face.name(side), "true") }
+        }
+    }
+    state
+}
+
+/// Sets a place on fire. False if fire cannot be there.
+pub fn set(mut g: game.Game, at: wire.Block, age: u32) -> bool {
+    if g.world.block(at) != .Some(blocks.AIR) || !holds(g, at) { return false }
+    g.change(at, state_at(g, at, age))
+}
+
+pub fn is_fire(t: blocks.Table, state: u16) -> bool { t.is(state, "fire") }
+
+/// When a fire is looked at next.
+pub fn wait(mut g: game.Game) -> u64 { 30 + g.dice.below(10).to_u64() }
+
+/// A step of the fire at a place.
+pub fn burn(mut g: game.Game, at: wire.Block, state: u16) {
+    if !holds(g, at) {
+        g.change(at, blocks.AIR)
+        return
+    }
+    if g.table.block_name(state) == "minecraft:soul_fire" { return }
+    let below = g.world.block(face.step(at, face.DOWN)) ?? return
+    let lasts = g.table.is(below, "infiniburn_overworld")
+    let age = std.num.parse_u32(g.table.value(state, "age")) ?? 0
+    let older = age + g.dice.below(3) / 2
+    if older > 15 { older = 15 }
+    if older != age { g.change(at, g.table.with(state, "age", "$older")) }
+    let due = g.tick + wait(mut g)
+    g.waits.add(at, due)
+    if !lasts {
+        if fuel_beside(g, at) == 0 {
+            if !support.holds(g.table, below, face.UP, .Whole) || age > 3 { g.change(at, blocks.AIR) }
+            return
+        }
+        if age == 15 && g.dice.below(4) == 0 && burns(g.table, below).0 == 0 {
+            g.change(at, blocks.AIR)
+            return
+        }
+    }
+    for side in face.ALL { eat(mut g, face.step(at, side), if face.is_side(side) { 300 } else { 250 }, age) }
+    for x in -1i32..2 {
+        for z in -1i32..2 {
+            for y in -1i32..5 {
+                if x == 0 && y == 0 && z == 0 { continue }
+                let to = wire.Block { x: at.x + x, y: at.y + y, z: at.z + z }
+                if g.world.block(to) != .Some(blocks.AIR) { continue }
+                let ease = fuel_beside(g, to)
+                if ease == 0 { continue }
+                let bound = 100 + (if y > 1 { (y - 1).to_u32() * 100 } else { 0 })
+                // As on normal difficulty.
+                let chance = (ease + 40 + 14) / (age + 30)
+                if chance > 0 && g.dice.below(bound) <= chance { let _ = set(mut g, to, age + g.dice.below(5) / 4) }
+            }
+        }
+    }
+}
+
+/// Burns the block at a place away, or not.
+priv fn eat(mut g: game.Game, at: wire.Block, luck: u32, age: u32) {
+    let state = g.world.block(at) ?? return
+    let speed = burns(g.table, state).1
+    if speed == 0 || g.dice.below(luck) >= speed { return }
+    if g.table.block_name(state) == "minecraft:tnt" {
+        tnt.light(mut g, at, tnt.FUSE, .None)
+        return
+    }
+    g.change(at, blocks.AIR)
+    if g.dice.below(age + 10) < 5 { let _ = set(mut g, at, age + g.dice.below(5) / 4) }
+    g.settle([at])
+}
+
+/// Flint and steel, or a fire charge, on a side of a block. True if something was lit.
+pub fn strike(mut g: game.Game, at: wire.Block, side: u32, who: fight.Striker) -> bool {
+    let state = g.world.block(at) ?? return false
+    let name = support.short(g.table, state)
+    if name == "tnt" {
+        tnt.light(mut g, at, tnt.FUSE, .Some(who.clone()))
+        return true
+    }
+    if (g.table.is(state, "campfires") || g.table.is(state, "candles") || g.table.is(state, "candle_cakes")) && g.table.value(state, "lit") == "false" && g.table.value(state, "waterlogged") != "true" {
+        g.change(at, g.table.with(state, "lit", "true"))
+        return true
+    }
+    set(mut g, face.step(at, side), 0)
+}

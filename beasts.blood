@@ -57,6 +57,7 @@ pub struct Book {
     /// Numbers of the arrow and of what an explosion shows.
     pub arrow: u32
     pub faller: u32
+    pub charge: u32
     pub burst: u32
     pub poof: u32
     pub smoke: u32
@@ -169,7 +170,7 @@ priv fn chances(list: std.json.Value) -> Vec<Chance> {
 }
 
 pub fn load(data: str, r: registry.Registries) -> Book needs { std.sys.Fs } fails { registry.Problem } {
-    let b = Book { kinds: [], wild: [], arrow: r.number("minecraft:entity_type", "minecraft:arrow") ?? 0, faller: r.number("minecraft:entity_type", "minecraft:falling_block") ?? 0, burst: r.number("minecraft:particle_type", "minecraft:explosion_emitter") ?? 0, poof: r.number("minecraft:particle_type", "minecraft:poof") ?? 0, smoke: r.number("minecraft:particle_type", "minecraft:smoke") ?? 0 }
+    let b = Book { kinds: [], wild: [], arrow: r.number("minecraft:entity_type", "minecraft:arrow") ?? 0, faller: r.number("minecraft:entity_type", "minecraft:falling_block") ?? 0, charge: r.number("minecraft:entity_type", "minecraft:tnt") ?? 0, burst: r.number("minecraft:particle_type", "minecraft:explosion_emitter") ?? 0, poof: r.number("minecraft:particle_type", "minecraft:poof") ?? 0, smoke: r.number("minecraft:particle_type", "minecraft:smoke") ?? 0 }
     for row in 0..roster.ALL.len { b.kinds.push(kind_of(row, r)) }
     for name in r.names("minecraft:worldgen/biome") {
         let file = "$data/generated/data/minecraft/worldgen/biome/${name.strip_prefix("minecraft:") ?? name}.json"
@@ -831,7 +832,7 @@ priv fn Beast.swell(mut b: Beast, mut g: game.Game, far: f64, sees_it: bool) -> 
     b.fuse += 1
     if b.fuse >= 30 {
         let me = fight.Striker { entity: b.id, name: "entity.minecraft.${g.herd.kinds[b.kind].name}", at: b.at }
-        blast.go(mut g, b.at, 3.0, me)
+        blast.go(mut g, b.at, 3.0, me, false)
         b.dying = DIES_FOR + 1
     }
     true
@@ -1264,6 +1265,13 @@ pub fn interact(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire
     if s.is_empty() { return }
     let k = g.herd.kinds[b.kind]
     let used = g.items.kind(s).name.clone()
+    if used == "minecraft:${k.name}_spawn_egg" {
+        if !k.breeds { return }
+        // An egg used on its own kind gives a young one.
+        let _ = add(mut g, b.kind, b.at, true)
+        hands.use_up(mut g, fd, slot, items.NOTHING)
+        return
+    }
     if k.food.contains(s.item) {
         if b.grown < 0 {
             // A tenth of what is left.

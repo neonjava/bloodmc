@@ -24,7 +24,7 @@ server.
 | Login (offline mode), registries and tags | works |
 | Online mode (encryption, account check) | not started |
 | World a player can walk in | works: a flat world, seen with the official client; several players see each other |
-| Breaking and placing blocks | works: digging times, directions, slabs, doors, beds, fences, walls, stairs, blocks that fall off, flowing water and lava, buckets, falling sand; not yet: redstone |
+| Breaking and placing blocks | works: digging times, directions, slabs, doors, beds, fences, walls, stairs, blocks that fall off, flowing water and lava, buckets, falling sand, TNT, flint and steel, fire that spreads and burns blocks, spawn eggs; not yet: redstone |
 | Saving the world | works: changed chunks, players, the clock; opens worlds of the official 26.3 server; contents of chests and furnaces, animals and monsters |
 | Items | works: blocks drop what the official tables say, items lie around, join, float and are picked up, throwing, tool wear; not yet: enchantments, names |
 | Health and food | works: falls, drowning, lava, fire, suffocating, the void, hunger, healing, eating, armor, death messages, respawning; not yet: effects such as poison, freezing, beds, experience, difficulties |
