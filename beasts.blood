@@ -30,6 +30,8 @@ pub struct Kind {
     bursts: bool
     /// Lays eggs; fights back when it is hit; is an enderman.
     lays: bool
+    /// Throws potions.
+    brews: bool
     angers: bool
     ender: bool
     gait: roster.Gait
@@ -59,6 +61,8 @@ pub struct Book {
     pub faller: u32
     pub charge: u32
     pub orb: u32
+    /// Snowball, egg, pearl, potion, bottle of experience.
+    pub thrown: Vec<u32>
     /// The names of the coats of cats.
     cats: Vec<str>
     pub burst: u32
@@ -158,7 +162,7 @@ priv fn kind_of(row: u64, r: registry.Registries) -> Kind {
     let gait = if more.contains("swim") { roster.Gait.Swims } else if more.contains("both") { roster.Gait.Both } else if more.contains("fly") { roster.Gait.Flies } else if more.contains("hop") { roster.Gait.Hops } else { roster.Gait.Walks }
     // Creepers and slimes make no sound of their own.
     let quiet = if more.contains("burst") || more.contains("hop") { 1_000_000_000u32 } else if hunts { 80 } else { 120 }
-    let k = Kind { name: name.clone(), number: r.number("minecraft:entity_type", "minecraft:$name") ?? 0, half, tall, health, speed, hunts, harm, shuns_day: more.contains("day"), climbs: more.contains("climb"), glides: more.contains("glide"), lays: more.contains("lay"), breeds: more.contains("young"), shoots: more.contains("bow"), bursts: more.contains("burst"), angers: more.contains("anger"), ender: more.contains("ender"), gait, group: if hunts { roster.MONSTER } else { roster.group_of(name) }, food: [], quiet }
+    let k = Kind { name: name.clone(), number: r.number("minecraft:entity_type", "minecraft:$name") ?? 0, half, tall, health, speed, hunts, harm, shuns_day: more.contains("day"), climbs: more.contains("climb"), glides: more.contains("glide"), lays: more.contains("lay"), brews: more.contains("brew"), breeds: more.contains("young"), shoots: more.contains("bow"), bursts: more.contains("burst"), angers: more.contains("anger"), ender: more.contains("ender"), gait, group: if hunts { roster.MONSTER } else { roster.group_of(name) }, food: [], quiet }
     if !k.hunts { for id in r.tag("minecraft:item", "minecraft:${name}_food") catch { _ => [] } { k.food.push(id.to_u16()) } }
     k
 }
@@ -182,7 +186,8 @@ priv fn chances(list: std.json.Value) -> Vec<Chance> {
 }
 
 pub fn load(data: str, r: registry.Registries) -> Book needs { std.sys.Fs } fails { registry.Problem } {
-    let b = Book { cats: r.names("minecraft:cat_variant"), kinds: [], wild: [], arrow: r.number("minecraft:entity_type", "minecraft:arrow") ?? 0, faller: r.number("minecraft:entity_type", "minecraft:falling_block") ?? 0, charge: r.number("minecraft:entity_type", "minecraft:tnt") ?? 0, orb: r.number("minecraft:entity_type", "minecraft:experience_orb") ?? 0, burst: r.number("minecraft:particle_type", "minecraft:explosion_emitter") ?? 0, poof: r.number("minecraft:particle_type", "minecraft:poof") ?? 0, smoke: r.number("minecraft:particle_type", "minecraft:smoke") ?? 0 }
+    let b = Book { cats: r.names("minecraft:cat_variant"), kinds: [], wild: [], arrow: r.number("minecraft:entity_type", "minecraft:arrow") ?? 0, faller: r.number("minecraft:entity_type", "minecraft:falling_block") ?? 0, charge: r.number("minecraft:entity_type", "minecraft:tnt") ?? 0, orb: r.number("minecraft:entity_type", "minecraft:experience_orb") ?? 0, thrown: [], burst: r.number("minecraft:particle_type", "minecraft:explosion_emitter") ?? 0, poof: r.number("minecraft:particle_type", "minecraft:poof") ?? 0, smoke: r.number("minecraft:particle_type", "minecraft:smoke") ?? 0 }
+    for name in ["snowball", "egg", "ender_pearl", "splash_potion", "experience_bottle"] { b.thrown.push(r.number("minecraft:entity_type", "minecraft:$name") ?? 0) }
     for row in 0..roster.ALL.len { b.kinds.push(kind_of(row, r)) }
     for name in r.names("minecraft:worldgen/biome") {
         let file = "$data/generated/data/minecraft/worldgen/biome/${name.strip_prefix("minecraft:") ?? name}.json"
@@ -202,6 +207,15 @@ priv fn low(v: f64) -> i32 { v.floor().to_i32() }
 pub fn Beast.half(b: Beast, g: game.Game) -> f64 { g.herd.kinds[b.kind].half * b.size.to_f64() * (if b.grown < 0 { 0.5 } else { 1.0 }) }
 
 pub fn Beast.tall(b: Beast, g: game.Game) -> f64 { g.herd.kinds[b.kind].tall * b.size.to_f64() * (if b.grown < 0 { 0.5 } else { 1.0 }) }
+
+pub fn Beast.kind_name(b: Beast, g: game.Game) -> str { g.herd.kinds[b.kind].name.clone() }
+
+/// Gives a creature health back.
+pub fn heal(mut g: game.Game, i: u64, by: f32) {
+    let most = g.herd.kinds[g.beasts[i].kind].health
+    let now = g.beasts[i].health + by
+    g.beasts[i].health = if now > most { most } else { now }
+}
 
 /// Where a creature with this number is in the list.
 pub fn number(g: game.Game, id: u32) -> Option<u64> {
@@ -390,10 +404,12 @@ priv fn Beast.cry(b: Beast, mut g: game.Game, of: str) {
 pub fn hurt(mut g: game.Game, i: u64, harm: f32, kind: str, by: Option<fight.Striker>) -> bool {
     let b = g.beasts[i].clone()
     if b.dying > 0 || harm <= 0.0 { return false }
+    // Witches know magic.
+    let sore = if kind == "magic" && g.herd.kinds[b.kind].brews { harm * 0.15 } else { harm }
     let fresh = b.safe == 0
-    let counts = if fresh { harm } else { harm - b.last }
+    let counts = if fresh { sore } else { sore - b.last }
     if counts <= 0.0 { return false }
-    b.last = harm
+    b.last = sore
     b.health -= counts
     if fresh {
         b.safe = 10
@@ -828,6 +844,7 @@ priv fn Beast.hunt(mut b: Beast, mut g: game.Game, eyes: body.Place) {
     let shoots = k.shoots
     if k.ender && far > 16.0 && b.age % 30 == 0 { let _ = b.leap(mut g, .Some(to)) }
     if k.bursts && b.swell(mut g, far, sees_it) { return }
+    if k.brews && b.brew(mut g, fd, far, eyes) { return }
     if shoots && sees_it {
         b.path.clear()
         b.aim(mut g, eyes, to)
@@ -853,6 +870,41 @@ priv fn Beast.hunt(mut b: Beast, mut g: game.Game, eyes: body.Place) {
         if health.struck(mut g, fd, harm, "mob_attack", "death.attack.mob", .Some(me)) { effects.bite(mut g, fd, k.name) }
         let _ = entity
     }
+}
+
+/// Throws the potion that harms a player most, or drinks one that heals. True while it stands.
+priv fn Beast.brew(mut b: Beast, mut g: game.Game, fd: i32, far: f64, eyes: body.Place) -> bool {
+    let most = g.herd.kinds[b.kind].health
+    if b.fuse > 0 {
+        b.fuse -= 1
+        if b.fuse == 0 { b.health = if b.health + 4.0 > most { most } else { b.health + 4.0 } }
+        return true
+    }
+    let voice = 0.8 + g.dice.part() * 0.4
+    if b.health < most && g.dice.below(20) == 0 {
+        b.fuse = 33
+        b.path.clear()
+        g.noise("minecraft:entity.witch.drink", b.at, game.HOSTILE, 1.0, voice, -1)
+        return true
+    }
+    let .Some(p) = g.players.get_view(fd) else { return false }
+    let to = place_of(p)
+    if far > 10.0 || !sees(g, eyes, body.Place { x: to.x, y: to.y + 1.62, z: to.z }) { return false }
+    b.path.clear()
+    b.aims += 1
+    if b.aims < 60 { return true }
+    b.aims = 0
+    let name = if far >= 8.0 && effects.level(p, "slowness") == 0 { "slowness" } else if p.health.points >= 8.0 && effects.level(p, "poison") == 0 { "poison" } else if far <= 3.0 && effects.level(p, "weakness") == 0 && g.dice.below(4) == 0 { "weakness" } else { "harming" }
+    let .Some(brew) = effects.potion_named(name) else { return true }
+    let .Some(item) = g.items.id("minecraft:splash_potion") else { return true }
+    let x = to.x - b.at.x
+    let z = to.z - b.at.z
+    let flat = (x * x + z * z).sqrt()
+    let way = body.Place { x, y: to.y + 0.52 - b.at.y + flat * 0.2, z }
+    let me = fight.Striker { entity: b.id, name: "entity.minecraft.witch", at: b.at }
+    g.noise("minecraft:entity.witch.throw", b.at, game.HOSTILE, 1.0, voice, -1)
+    throws.launch(mut g, me, .None, .Bottle((brew - effects.BREW).to_u64()), items.Stack { item, count: 1, damage: brew }, body.Place { x: eyes.x, y: eyes.y - 0.1, z: eyes.z }, way, if flat < 2.0 { 0.45 } else { 0.75 }, 8.0)
+    true
 }
 
 /// Draws the bow and shoots.

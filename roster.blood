@@ -33,8 +33,8 @@ pub const GROUPS: [(str, u64); 7] = [("creature", 10), ("monster", 70), ("ambien
 
 /// Name, half its width, height, health, speed, how hard it hits, and what else there is to it:
 /// `day` burns in the sun, `climb` goes up walls, `glide` falls slowly, `young` has young, `bow`,
-/// `burst` blows up, `anger` fights back only, `dark` hunts, `ender` is an enderman.
-pub const ALL: [(str, f64, f64, f32, f64, f32, str); 45] = [
+/// `brew` throws potions, `burst` blows up, `anger` fights back only, `dark` hunts, `ender` is an enderman.
+pub const ALL: [(str, f64, f64, f32, f64, f32, str); 46] = [
     ("pig", 0.45, 0.9, 10.0, 0.25, 0.0, "young"),
     ("cow", 0.45, 1.4, 10.0, 0.2, 0.0, "young"),
     ("sheep", 0.45, 1.3, 8.0, 0.23, 0.0, "young"),
@@ -72,6 +72,7 @@ pub const ALL: [(str, f64, f64, f32, f64, f32, str); 45] = [
     ("drowned", 0.3, 1.95, 20.0, 0.23, 3.0, "dark young day both"),
     ("spider", 0.7, 0.9, 16.0, 0.3, 2.0, "dark climb"),
     ("cave_spider", 0.35, 0.5, 12.0, 0.3, 2.0, "dark climb"),
+    ("witch", 0.3, 1.95, 26.0, 0.25, 0.0, "dark brew"),
     ("skeleton", 0.3, 1.99, 20.0, 0.25, 2.0, "dark bow day"),
     ("stray", 0.3, 1.99, 20.0, 0.25, 2.0, "dark bow day"),
     ("bogged", 0.3, 1.99, 16.0, 0.25, 2.0, "dark bow day"),
@@ -139,5 +140,13 @@ pub fn coats(name: str) -> u32 {
         "rabbit" => 6,
         "axolotl" => 4,
         _ => 1,
+    }
+}
+
+/// Whether healing harms a creature.
+pub fn is_undead(name: str) -> bool {
+    match name {
+        "zombie" | "husk" | "zombie_villager" | "drowned" | "skeleton" | "stray" | "bogged" | "parched" | "phantom" | "zombie_horse" | "skeleton_horse" | "zombie_nautilus" => true,
+        _ => false,
     }
 }

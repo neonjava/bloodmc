@@ -333,3 +333,21 @@ pub fn swirls(p: game.Player, mut out: std.bytes.Bytes) {
         out.push_u32_be(0xFF00_0000 | KINDS[e.kind.to_u64()].1)
     }
 }
+
+/// A part of an effect, from a splash near by.
+pub fn splashed(mut g: game.Game, fd: i32, e: Effect, part: f64) {
+    if e.left > 1 {
+        let left = (e.left.to_f64() * part + 0.5).to_u32()
+        if left >= 20 { let _ = give(mut g, fd, Effect { kind: e.kind, strength: e.strength, left }) }
+        return
+    }
+    let .Some(p) = g.players.get_view(fd) else { return }
+    let .Some(i) = g.players.index_of_opt(fd) else { return }
+    let times = (1u32 << (if e.strength > 20 { 20u32 } else { e.strength.to_u32() })).to_f64()
+    if KINDS[e.kind.to_u64()].0 == "instant_health" {
+        let more = (4.0 * times * part + 0.5).floor().to_f32()
+        g.players.with_value_mut(i) { mut q => q.health.points = if q.health.points + more > health.MOST { health.MOST } else { q.health.points + more } }
+    } else if health.hurts(p.mode) {
+        let _ = health.hurt(mut g, fd, (6.0 * times * part + 0.5).floor().to_f32(), "magic", "death.attack.magic")
+    }
+}

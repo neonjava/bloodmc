@@ -1,0 +1,321 @@
+/// Snowballs, eggs, ender pearls, splash potions and bottles of experience.
+///
+/// Why: they are thrown, fall in a bow and do something where they land.
+/// Done: their flight, what each does to players and creatures, witches use it too.
+/// TODO: the clouds of lingering potions, wind charges, tridents; thrown things are not saved.
+/// Sources: minecraft.wiki `Snowball`, `Egg`, `Ender Pearl`, `Splash Potion`, `Bottle o' Enchanting`.
+namespace throws
+
+@derive(Copy, Eq)
+pub enum What {
+    Snowball
+    Egg
+    Pearl
+    Bottle(u64)
+    Wisdom
+}
+
+pub struct Thrown {
+    id: u32
+    uuid: (u64, u64)
+    what: What
+    /// The item that is seen flying.
+    looks: items.Stack
+    at: body.Place
+    v: body.Place
+    age: u32
+    who: fight.Striker
+    /// The player who threw it.
+    owner: Option<i32>
+    seen: std.Set<i32>
+}
+
+const EYES: f64 = 1.62
+const THROWN: f64 = 1.5
+const POURED: f64 = 0.5
+const GIVEN: f64 = 0.7
+/// Bottles fly this many degrees higher than one looks.
+const HIGHER: f64 = 20.0
+const IN_AIR: f64 = 0.99
+const IN_WATER: f64 = 0.8
+const LASTS: u32 = 1_200
+const PEARL_RESTS: u64 = 20
+const PEARL_HARM: f32 = 5.0
+/// How far a potion reaches.
+const REACHES: f64 = 4.0
+const REACHES_UP: f64 = 2.0
+const BREAKS: u32 = 2002
+const BREAKS_AT_ONCE: u32 = 2007
+const EVENT_POOF: u8 = 3
+
+priv fn gravity(what: What) -> f64 {
+    match what {
+        .Bottle(_) => 0.05,
+        .Wisdom => 0.07,
+        _ => 0.03,
+    }
+}
+
+/// What an item is when it is thrown.
+priv fn of(g: game.Game, s: items.Stack) -> Option<What> {
+    match g.items.kind(s).name {
+        "minecraft:snowball" => .Some(.Snowball),
+        "minecraft:egg" | "minecraft:blue_egg" | "minecraft:brown_egg" => .Some(.Egg),
+        "minecraft:ender_pearl" => .Some(.Pearl),
+        "minecraft:experience_bottle" => .Some(.Wisdom),
+        "minecraft:splash_potion" => .Some(.Bottle(effects.potion_of(s) ?? 0)),
+        _ => .None,
+    }
+}
+
+/// A player throws what is in a slot. False if it is nothing to throw.
+pub fn throw(mut g: game.Game, fd: i32, slot: u64) -> bool {
+    let .Some(p) = g.players.lookup(fd) else { return false }
+    let s = p.slots[slot]
+    let .Some(what) = of(g, s) else { return false }
+    let at = body.Place { x: p.x, y: p.y, z: p.z }
+    if what == What.Pearl {
+        if g.tick < p.pearl { return true }
+        let ready = g.tick + PEARL_RESTS
+        if g.players.index_of_opt(fd) is .Some(i) { g.players.with_value_mut(i) { mut q => q.pearl = ready } }
+        let b = std.bytes.Bytes.new()
+        wire.put_text(mut b, "minecraft:ender_pearl")
+        wire.put_varint(mut b, PEARL_RESTS.to_u32())
+        g.send(fd, ids.PLAY_OUT_COOLDOWN, b)
+    }
+    let how: (str, f64, f64) = match what {
+        .Snowball => ("snowball", THROWN, 0.0),
+        .Egg => ("egg", THROWN, 0.0),
+        .Pearl => ("ender_pearl", THROWN, 0.0),
+        .Bottle(_) => ("splash_potion", POURED, HIGHER),
+        .Wisdom => ("experience_bottle", GIVEN, HIGHER),
+    }
+    let pitch = 0.4 / (g.dice.part() * 0.4 + 0.8)
+    g.noise("minecraft:entity.${how.0}.throw", at, game.PLAYERS, 0.5, pitch, -1)
+    let turn = p.yaw.to_f64() * std.f64.PI / 180.0
+    let up = p.pitch.to_f64() * std.f64.PI / 180.0
+    let rise = (p.pitch.to_f64() - how.2) * std.f64.PI / 180.0
+    let way = body.Place { x: -turn.sin() * up.cos(), y: -rise.sin(), z: turn.cos() * up.cos() }
+    let me = fight.Striker { entity: p.entity, name: p.name.clone(), at }
+    launch(mut g, me, .Some(fd), what, items.Stack { item: s.item, count: 1, damage: s.damage }, body.Place { x: p.x, y: p.y + EYES - 0.1, z: p.z }, way, how.1, 1.0)
+    hands.use_up(mut g, fd, slot, items.NOTHING)
+    true
+}
+
+/// Sends something flying; `strays` is how badly it is aimed.
+pub fn launch(mut g: game.Game, who: fight.Striker, owner: Option<i32>, what: What, looks: items.Stack, from: body.Place, way: body.Place, speed: f64, strays: f64) {
+    let long = (way.x * way.x + way.y * way.y + way.z * way.z).sqrt()
+    if long < 1.0e-6 { return }
+    let off = strays * shots.SPREAD
+    let v = body.Place { x: (way.x / long + (g.dice.part() - g.dice.part()).to_f64() * off) * speed, y: (way.y / long + (g.dice.part() - g.dice.part()).to_f64() * off) * speed, z: (way.z / long + (g.dice.part() - g.dice.part()).to_f64() * off) * speed }
+    let id = g.new_entity()
+    let t = Thrown { id, uuid: (g.dice.long(), g.dice.long()), what, looks, at: from, v, age: 0, who: who.clone(), owner, seen: std.Set.new() }
+    g.throws.push(move t)
+}
+
+priv fn Thrown.number(t: Thrown, g: game.Game) -> u32 {
+    match t.what {
+        .Snowball => g.herd.thrown[0],
+        .Egg => g.herd.thrown[1],
+        .Pearl => g.herd.thrown[2],
+        .Bottle(_) => g.herd.thrown[3],
+        .Wisdom => g.herd.thrown[4],
+    }
+}
+
+priv fn Thrown.show(mut t: Thrown, mut g: game.Game) {
+    let place = world.key(t.at.x.floor().to_i32() >> 4, t.at.z.floor().to_i32() >> 4)
+    for fd in g.players.keys() {
+        let sees = match g.players.get_view(fd) {
+            .Some(p) => p.sees(place),
+            .None => false,
+        }
+        if sees && t.seen.insert(fd) {
+            let out = std.bytes.Bytes.new()
+            wire.put_varint(mut out, t.id)
+            out.push_u64_be(t.uuid.0)
+            out.push_u64_be(t.uuid.1)
+            wire.put_varint(mut out, t.number(g))
+            for part in [t.at.x, t.at.y, t.at.z] { wire.put_f64(mut out, part) }
+            body.put_speed(mut out, t.v)
+            out.push_bytes([0u8, 0u8, 0u8])
+            wire.put_varint(mut out, t.who.entity)
+            g.send(fd, ids.PLAY_OUT_ADD_ENTITY, out)
+            let m = std.bytes.Bytes.new()
+            wire.put_varint(mut m, t.id)
+            m.push_bytes([8u8, 7u8])
+            t.looks.put(mut m)
+            m.push_byte(255)
+            g.send(fd, ids.PLAY_OUT_SET_ENTITY_DATA, m)
+        } else if !sees && t.seen.remove(fd) {
+            g.send(fd, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(t.id))
+        }
+    }
+}
+
+priv fn Thrown.tell(t: Thrown, mut g: game.Game, id: u32, what: [u8]) { for fd in t.seen.items_view() { g.send(fd, id, what) } }
+
+/// Whom it meets first: a player, or the number of a creature.
+priv fn Thrown.meets(t: Thrown, g: game.Game, to: body.Place) -> (Option<i32>, Option<u32>, f64) {
+    let best = 2.0f64
+    let player = Option<i32>.None
+    let beast = Option<u32>.None
+    // It leaves its thrower before it can hit them.
+    let own = t.age < 5
+    for fd in g.players.keys() {
+        let .Some(p) = g.players.get_view(fd) else { continue }
+        if !p.alive() || p.mode == join.SPECTATOR || own && p.entity == t.who.entity { continue }
+        if shots.enters([p.x - 0.6, p.y - 0.3, p.z - 0.6], [p.x + 0.6, p.y + 2.1, p.z + 0.6], t.at, to) is .Some(far) {
+            if far < best {
+                best = far
+                player = .Some(fd)
+            }
+        }
+    }
+    for b in g.beasts {
+        if b.is_dying() || own && b.id == t.who.entity { continue }
+        let half = b.half(g) + 0.3
+        if shots.enters([b.at.x - half, b.at.y - 0.3, b.at.z - half], [b.at.x + half, b.at.y + b.tall(g) + 0.3, b.at.z + half], t.at, to) is .Some(far) {
+            if far < best {
+                best = far
+                player = .None
+                beast = .Some(b.id)
+            }
+        }
+    }
+    (player, beast, best)
+}
+
+/// One tick of flight. False once it broke.
+priv fn Thrown.fly(mut t: Thrown, mut g: game.Game) -> bool {
+    let here = wire.Block { x: t.at.x.floor().to_i32(), y: t.at.y.floor().to_i32(), z: t.at.z.floor().to_i32() }
+    let .Some(state) = g.world.block(here) else { return t.age < LASTS }
+    let slows = if g.table.has(state, blocks.HAS_WATER) { IN_WATER } else { IN_AIR }
+    t.v = body.Place { x: t.v.x * slows, y: (t.v.y - gravity(t.what)) * slows, z: t.v.z * slows }
+    let to = body.Place { x: t.at.x + t.v.x, y: t.at.y + t.v.y, z: t.at.z + t.v.z }
+    let stops = 2.0f64
+    if shots.wall(g, t.at, to) is .Some(found) { stops = found.0 }
+    let (player, beast, far) = t.meets(g, to)
+    let hits = far <= 1.0 && far <= stops
+    if !hits && stops > 1.0 {
+        t.at = to
+        return to.y > -128.0 && t.age < LASTS
+    }
+    // A little before the wall, so that nobody lands in it.
+    let part = if hits { far } else { stops * 0.98 }
+    t.at = body.Place { x: t.at.x + t.v.x * part, y: t.at.y + t.v.y * part, z: t.at.z + t.v.z * part }
+    t.lands(mut g, if hits { player } else { .None }, if hits { beast } else { .None })
+    false
+}
+
+priv fn Thrown.lands(t: Thrown, mut g: game.Game, player: Option<i32>, beast: Option<u32>) {
+    let from = fight.Striker { entity: t.who.entity, name: t.who.name.clone(), at: body.Place { x: t.at.x - t.v.x * 50.0, y: t.at.y, z: t.at.z - t.v.z * 50.0 } }
+    let bumps = t.what == What.Snowball || t.what == What.Egg || t.what == What.Pearl
+    if bumps {
+        if beast is .Some(id) { beasts.push(mut g, id, from.at, fight.PUSH) }
+        if player is .Some(fd) {
+            if g.players.get_view(fd) is .Some(p) {
+                let m = std.bytes.Bytes.new()
+                wire.put_varint(mut m, p.entity)
+                body.put_speed(mut m, fight.pushed(body.Place { x: 0.0, y: -0.0784, z: 0.0 }, body.Place { x: p.x, y: p.y, z: p.z }, from.at, p.ground, fight.PUSH))
+                g.send(fd, ids.PLAY_OUT_SET_ENTITY_MOTION, m)
+            }
+        }
+        let b = std.bytes.Bytes.new()
+        b.push_u32_be(t.id)
+        b.push_byte(EVENT_POOF)
+        t.tell(mut g, ids.PLAY_OUT_ENTITY_EVENT, b)
+    }
+    match t.what {
+        .Snowball => (),
+        .Egg => {
+            // One of eight has a chick, one of these 32 has four.
+            if g.dice.below(8) == 0 && beasts.known(g, "chicken") is .Some(kind) {
+                let count = if g.dice.below(32) == 0 { 4u32 } else { 1 }
+                for _ in 0..count { let _ = beasts.add(mut g, kind, t.at, true) }
+            }
+        },
+        .Pearl => {
+            let .Some(fd) = t.owner else { return }
+            let .Some(p) = g.players.get_view(fd) else { return }
+            if !p.alive() || p.entity != t.who.entity { return }
+            let harmed = health.hurts(p.mode)
+            talk.move_to(mut g, fd, t.at.x, t.at.y, t.at.z)
+            g.noise("minecraft:entity.player.teleport", t.at, game.PLAYERS, 1.0, 1.0, -1)
+            if harmed { let _ = health.hurt(mut g, fd, PEARL_HARM, "ender_pearl", "death.attack.fall") }
+        },
+        .Wisdom => {
+            breaks(mut g, t.at, BREAKS, 0x385DC6)
+            let points = 3 + g.dice.below(5) + g.dice.below(5)
+            orbs.spill(mut g, t.at, points)
+        },
+        .Bottle(n) => {
+            let what = effects.of_potion(n)
+            let at_once = false
+            for e in what { at_once = at_once || e.left == 1 }
+            breaks(mut g, t.at, if at_once { BREAKS_AT_ONCE } else { BREAKS }, effects.color(n))
+            t.splash(mut g, what, player, beast)
+        },
+    }
+}
+
+/// How much of a potion reaches a body.
+priv fn share(at: body.Place, x: f64, y: f64, z: f64, half: f64, tall: f64) -> f64 {
+    let dx = (at.x - x).abs() - half
+    let dz = (at.z - z).abs() - half
+    if dx > REACHES || dz > REACHES || y > at.y + REACHES_UP || y + tall < at.y - REACHES_UP { return 0.0 }
+    let far = ((at.x - x) * (at.x - x) + (at.y - y) * (at.y - y) + (at.z - z) * (at.z - z)).sqrt()
+    if far >= REACHES { 0.0 } else { 1.0 - far / REACHES }
+}
+
+priv fn Thrown.splash(t: Thrown, mut g: game.Game, what: Vec<effects.Effect>, player: Option<i32>, beast: Option<u32>) {
+    for fd in g.players.keys() {
+        let .Some(p) = g.players.get_view(fd) else { continue }
+        let part = share(t.at, p.x, p.y, p.z, 0.3, 1.8)
+        if player is .Some(hit) { if hit == fd { part = 1.0 } }
+        if part <= 0.0 || !p.alive() || p.mode == join.SPECTATOR { continue }
+        for e in what { effects.splashed(mut g, fd, e, part) }
+    }
+    let struck: Vec<(u32, f64, str)> = []
+    for b in g.beasts {
+        if b.is_dying() { continue }
+        let part = share(t.at, b.at.x, b.at.y, b.at.z, b.half(g), b.tall(g))
+        if beast is .Some(hit) { if hit == b.id { part = 1.0 } }
+        if part > 0.0 { struck.push((b.id, part, b.kind_name(g))) }
+    }
+    for one in struck {
+        for e in what {
+            if e.left != 1 { continue }
+            let .Some(i) = beasts.number(g, one.0) else { continue }
+            let strength = (1u32 << (if e.strength > 20 { 20u32 } else { e.strength.to_u32() })).to_f64()
+            let heals = effects.KINDS[e.kind.to_u64()].0 == "instant_health"
+            // What heals the living harms the undead.
+            if heals != roster.is_undead(one.2) { beasts.heal(mut g, i, (4.0 * strength * one.1 + 0.5).floor().to_f32()) } else { let _ = beasts.hurt(mut g, i, (6.0 * strength * one.1 + 0.5).floor().to_f32(), "magic", .Some(t.who.clone())) }
+        }
+    }
+}
+
+priv fn breaks(mut g: game.Game, at: body.Place, what: u32, color: u32) {
+    let here = wire.Block { x: at.x.floor().to_i32(), y: at.y.floor().to_i32(), z: at.z.floor().to_i32() }
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(what)
+    b.push_u64_be(wire.pack(here))
+    b.push_u32_be(color)
+    b.push_byte(0)
+    g.tell_near(here.x >> 4, here.z >> 4, ids.PLAY_OUT_LEVEL_EVENT, b, -1)
+}
+
+pub fn tick(mut g: game.Game) {
+    if g.throws.is_empty() { return }
+    let list = g.throws.clone()
+    g.throws.clear()
+    let kept: Vec<Thrown> = []
+    for one in list {
+        let t = one.clone()
+        t.show(mut g)
+        t.age += 1
+        if t.fly(mut g) { kept.push(move t) } else { t.tell(mut g, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(t.id)) }
+    }
+    for t in g.throws { kept.push(t.clone()) }
+    g.throws = move kept
+}
