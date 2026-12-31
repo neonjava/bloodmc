@@ -1,0 +1,13 @@
+namespace gear
+
+test "a young world is harmless and an old one is not" {
+    assert danger(0) == 0.0
+    assert danger(18_000) == 0.0
+    let old = danger(8 * 24_000 * 20)
+    assert old > 0.2 && old <= 0.25
+}
+
+test "bare monsters wear nothing" {
+    assert is_empty(none())
+    assert is_zombie("husk") && !is_zombie("skeleton")
+}

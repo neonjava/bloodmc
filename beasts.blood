@@ -4,7 +4,7 @@
 /// Done: all kinds of `roster`: appearing by the official spawn lists, wandering, swimming, flying,
 /// fleeing, following food, breeding, growing, wool, milk, eggs, hunting players, fighting back,
 /// burning in the sun, falling, drowning in lava, drops, saving.
-/// TODO: riding, doors, armor and weapons of monsters, variants by climate, difficulty,
+/// TODO: riding, doors, variants by climate, difficulty,
 /// experience, packs that help each other, poison, villages.
 /// Sources: minecraft.wiki `Mob`, `Spawn`, `Breeding` and the page of each creature; the official
 /// data files; RustMC's tests against the official server.
@@ -130,6 +130,8 @@ pub struct Beast {
     /// Whether it wears a saddle, and how far a horse trusts players.
     saddle: bool
     trusted: u32
+    /// What it holds and wears, by the numbers of `gear`.
+    gear: Vec<items.Stack>
     /// The creature it fights.
     foe: Option<u32>
     /// Which look of its kind it has.
@@ -279,8 +281,10 @@ pub fn add(mut g: game.Game, kind: u64, at: body.Place, calf: bool) -> u32 {
     let coat = if coats > 1 { g.dice.below(coats) } else { 0 }
     let yaw = g.dice.part() * 360.0
     let hops = g.herd.kinds[kind].gait == .Hops
+    let gear = gear.chosen(g.items, g.herd.kinds[kind].name, g.herd.kinds[kind].shoots, g.time.to_i64(), mut g.dice)
     let b = Beast {
         id,
+        gear: move gear,
         uuid: (g.dice.long(), g.dice.long()),
         kind,
         at,
@@ -450,6 +454,11 @@ pub fn hurt(mut g: game.Game, i: u64, harm: f32, kind: str, by: Option<fight.Str
     let fresh = b.safe == 0
     let counts = if fresh { sore } else { sore - b.last }
     if counts <= 0.0 { return false }
+    if health.armor_helps(kind) {
+        let worn = gear.armor(g.items, b.gear)
+        let own = if gear.is_zombie(g.herd.kinds[b.kind].name) { 2.0f32 } else { 0.0f32 }
+        if worn.0 + own > 0.0 { counts = health.through_armor(counts, worn.0 + own, worn.1) }
+    }
     b.last = sore
     b.health -= counts
     if fresh {
@@ -576,6 +585,7 @@ pub fn push(mut g: game.Game, id: u32, from: body.Place, force: f64) {
 
 priv fn drop(mut g: game.Game, b: Beast) {
     if b.saddle { if g.items.id("minecraft:saddle") is .Some(item) { things.scatter(mut g, b.at, items.Stack { item, count: 1, damage: 0 }) } }
+    if b.struck > b.age { for s in gear.left(g.items, b.gear, mut g.dice) { things.scatter(mut g, b.at, s) } }
     if b.grown < 0 { return }
     let name = g.herd.kinds[b.kind].name.clone()
     let facts = "${if b.fire > 0 { "burns" } else { "" }} ${if b.struck > b.age { "slain" } else { "" }}"
@@ -606,13 +616,7 @@ priv fn Beast.show(mut b: Beast, mut g: game.Game) {
             g.send(fd, ids.PLAY_OUT_SET_ENTITY_DATA, b.looks(g))
             if b.saddle { g.send(fd, ids.PLAY_OUT_SET_EQUIPMENT, b.harness(g)) }
             if riding.count(g, b.id) > 0 { g.send(fd, ids.PLAY_OUT_SET_PASSENGERS, riding.seats(g, b.id)) }
-            if g.herd.kinds[b.kind].shoots {
-                let holds = std.bytes.Bytes.new()
-                wire.put_varint(mut holds, b.id)
-                holds.push_byte(0)
-                items.Stack { item: g.items.id("minecraft:bow") ?? 0, count: 1, damage: 0 }.put(mut holds)
-                g.send(fd, ids.PLAY_OUT_SET_EQUIPMENT, holds)
-            }
+            if !gear.is_empty(b.gear) { g.send(fd, ids.PLAY_OUT_SET_EQUIPMENT, gear.shown(b.id, b.gear)) }
         } else if !sees && b.seen.remove(fd) {
             g.send(fd, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(b.id))
         }
@@ -926,6 +930,7 @@ priv fn Beast.hunt(mut b: Beast, mut g: game.Game, eyes: body.Place) {
     let wide = b.half(g) + 0.83 + 0.3
     // A slime hits as hard as it is large; the smallest not at all.
     let harm = if k.gait == .Hops && b.size > 1 { b.size.to_f32() } else { k.harm }
+    if harm > 0.0 && !b.gear[0].is_empty() { harm += g.items.kind(b.gear[0]).damage.to_f32() - g.items.kinds[0].damage.to_f32() }
     if harm > 0.0 && !k.shoots && b.bites == 0 && (b.at.x - to.x).abs() < wide && (b.at.z - to.z).abs() < wide && to.y < b.at.y + b.tall(g) && to.y + 1.8 > b.at.y && sees(g, eyes, body.Place { x: to.x, y: to.y + 1.0, z: to.z }) {
         b.bites = 20
         b.tell(mut g, ids.PLAY_OUT_SWING_ANIMATION, fight.swinging(b.id))
@@ -1200,7 +1205,14 @@ priv fn Beast.suffer(mut b: Beast, mut g: game.Game) {
         if b.fire < 160 { b.fire = 160 }
         b.wounds(mut g, 1.0, "in_fire")
     }
-    if g.herd.kinds[b.kind].shuns_day && b.age % 20 == 0 && b.grown >= 0 && is_day(g) && !g.table.has(here, blocks.HAS_WATER) && is_open(g, face.step(at, face.UP)) && !weather.wets(g, at) { b.fire = 160 }
+    if g.herd.kinds[b.kind].shuns_day && b.age % 20 == 0 && b.grown >= 0 && is_day(g) && !g.table.has(here, blocks.HAS_WATER) && is_open(g, face.step(at, face.UP)) && !weather.wets(g, at) {
+        if b.gear[gear.HEAD].is_empty() {
+            b.fire = 160
+        } else if gear.shades(g.items, mut b.gear, mut g.dice) {
+            b.event(mut g, gear.break_event())
+            b.tell(mut g, ids.PLAY_OUT_SET_EQUIPMENT, gear.shown(b.id, b.gear))
+        }
+    }
     if b.fire > 0 {
         if b.fire % 20 == 0 { b.wounds(mut g, 1.0, "on_fire") }
         b.fire -= 1
@@ -1515,7 +1527,9 @@ priv fn Beast.saved(b: Beast, g: game.Game) -> nbt.Tag {
         out.push(nbt.field("Tame", .Byte(if b.owner.is_empty() { 0 } else { 1 })))
         out.push(nbt.field("Temper", .Int(b.trusted.to_i32())))
     }
-    if b.saddle { out.push(nbt.field("equipment", .Group([nbt.field("saddle", .Group([nbt.field("id", .Text("minecraft:saddle")), nbt.field("count", .Int(1))]))]))) }
+    let worn = gear.saved(g.items, b.gear)
+    if b.saddle { worn.push(nbt.field("saddle", .Group([nbt.field("id", .Text("minecraft:saddle")), nbt.field("count", .Int(1))]))) }
+    if !worn.is_empty() { out.push(nbt.field("equipment", .Group(move worn))) }
     if roster.coats(k.name) > 1 {
         if k.name == "cat" { out.push(nbt.field("variant", .Text(g.herd.cats[b.coat.to_u64()].clone()))) } else { out.push(nbt.field(if k.name == "rabbit" { "RabbitType" } else { "Variant" }, .Int(b.coat.to_i32()))) }
     }
@@ -1548,6 +1562,10 @@ priv fn restore(mut g: game.Game, tag: nbt.Tag) {
     }
     b.trusted = (whole(tag, "Temper") & 127).to_u32()
     b.saddle = (tag.at("equipment") ?? .Group([])).at("saddle") is .Some(_)
+    let had = b.gear[0]
+    b.gear = gear.restored(g.items, tag.at("equipment") ?? .Group([]))
+    // Older worlds did not name the bow.
+    if g.herd.kinds[kind].shoots && tag.at("equipment") is .None { b.gear[0] = had }
     b.sits = whole(tag, "Sitting") != 0
     if tag.at("CollarColor") is .Some(_) { b.collar = (whole(tag, "CollarColor") & 15).to_u8() }
     let coats = roster.coats(g.herd.kinds[kind].name)

@@ -1,0 +1,140 @@
+/// What monsters hold and wear.
+///
+/// Why: some zombies and skeletons come with armor or a weapon, which makes them harder.
+/// Done: chances by the age of the world, materials, weapons, hats against the sun, drops, saving.
+/// TODO: tridents, picking up items, enchanted pieces, difficulties other than normal.
+/// Sources: minecraft.wiki `Zombie`, `Skeleton`, `Armor`, `Regional difficulty`; RustMC.
+namespace gear
+
+/// Main hand, off hand, feet, legs, chest, head: the numbers that the game has for them.
+pub const HEAD: u64 = 5
+const SLOTS: u64 = 6
+const NAMES: [str; 6] = ["mainhand", "offhand", "feet", "legs", "chest", "head"]
+/// From worst to best.
+const MATERIALS: [str; 6] = ["leather", "copper", "golden", "chainmail", "iron", "diamond"]
+const PIECES: [(u64, str); 4] = [(5, "helmet"), (4, "chestplate"), (3, "leggings"), (2, "boots")]
+const FALLS: f32 = 0.085
+const BREAKS: u8 = 49
+
+pub fn none() -> Vec<items.Stack> {
+    let out: Vec<items.Stack> = []
+    for _ in 0..SLOTS { out.push(items.NOTHING) }
+    out
+}
+
+pub fn is_zombie(name: str) -> bool {
+    match name {
+        "zombie" | "husk" | "zombie_villager" | "drowned" => true,
+        _ => false,
+    }
+}
+
+/// How dangerous an old world is on normal difficulty, from 0 to 1.
+pub fn danger(time: i64) -> f32 {
+    let since = if time > 72_000 { time - 72_000 } else { 0i64 }
+    let age = since.to_f64() / 1_440_000.0
+    if age > 1.0 { age = 1.0 }
+    age = age * 0.25
+    // The moon is full on the first of its eight days, and new on the fifth.
+    let day = (time / 24_000) % 8
+    let moon = (if day > 4 { day - 4 } else { 4 - day }).to_f64() / 16.0
+    if moon > age { moon = age }
+    let all = (2.0 * (0.75 + age + moon) - 2.0) / 2.0
+    if all < 0.0 { 0.0f32 } else { all.to_f32() }
+}
+
+/// What a new monster comes with.
+pub fn chosen(kinds: items.Items, name: str, bow: bool, time: i64, mut r: rng.Rng) -> Vec<items.Stack> {
+    let out = none()
+    if bow { out[0] = one(kinds, "bow") }
+    if name == "drowned" {
+        if r.part() < 0.0375 { out[0] = one(kinds, "fishing_rod") }
+        if r.part() < 0.03 { out[1] = one(kinds, "nautilus_shell") }
+        return out
+    }
+    if !bow && !is_zombie(name) { return out }
+    if r.part() < 0.15 * danger(time) {
+        let best = r.below(3).to_u64()
+        for _ in 0..3 { if r.part() < 0.095 { best += 1 } }
+        for i in 0..PIECES.len() {
+            if i > 0 && r.part() >= 0.75 { break }
+            out[PIECES[i].0] = one(kinds, "${MATERIALS[best]}_${PIECES[i].1}")
+        }
+    }
+    if !bow && r.part() < 0.01 {
+        let luck = r.below(6)
+        out[0] = one(kinds, if luck == 0 { "iron_sword" } else if luck == 1 { "iron_spear" } else { "iron_shovel" })
+    }
+    out
+}
+
+priv fn one(kinds: items.Items, name: str) -> items.Stack {
+    let .Some(item) = kinds.id("minecraft:$name") else { return items.NOTHING }
+    items.Stack { item, count: 1, damage: 0 }
+}
+
+pub fn is_empty(has: [items.Stack]) -> bool {
+    for s in has { if !s.is_empty() { return false } }
+    true
+}
+
+/// The packet that shows all of it.
+pub fn shown(id: u32, has: [items.Stack]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    wire.put_varint(mut out, id)
+    for i in 0..SLOTS {
+        // The high bit says that more follows.
+        out.push_byte(if i + 1 < SLOTS { i.to_u8() | 128 } else { i.to_u8() })
+        has[i].put(mut out)
+    }
+    out
+}
+
+/// The armor and its toughness.
+pub fn armor(kinds: items.Items, has: [items.Stack]) -> (f32, f32) {
+    let armor = 0.0f32
+    let tough = 0.0f32
+    for i in 2..SLOTS {
+        if has[i].is_empty() { continue }
+        armor += kinds.kind(has[i]).armor
+        tough += kinds.kind(has[i]).tough
+    }
+    (armor, tough)
+}
+
+/// Keeps the sun off with a hat, which wears out. The byte says what happened: nothing, worn or broken.
+pub fn shades(kinds: items.Items, mut has: Vec<items.Stack>, mut r: rng.Rng) -> bool {
+    let most = kinds.kind(has[HEAD]).max_damage
+    if most == 0 { return false }
+    has[HEAD].damage += r.below(2).to_u16()
+    if has[HEAD].damage < most { return false }
+    has[HEAD] = items.NOTHING
+    true
+}
+
+pub fn break_event() -> u8 { BREAKS }
+
+/// What falls when a player killed its owner.
+pub fn left(kinds: items.Items, has: [items.Stack], mut r: rng.Rng) -> Vec<items.Stack> {
+    let out: Vec<items.Stack> = []
+    for s in has {
+        if s.is_empty() || r.part() >= FALLS { continue }
+        let most = kinds.kind(s).max_damage.to_u32()
+        let worn = if most == 0 { 0u32 } else { most - r.below(r.below(most) + 1) }
+        if most > 0 && worn >= most { worn = most - 1 }
+        out.push(items.Stack { item: s.item, count: s.count, damage: worn.to_u16() })
+    }
+    out
+}
+
+pub fn saved(kinds: items.Items, has: [items.Stack]) -> Vec<nbt.Field> {
+    let out: Vec<nbt.Field> = []
+    for i in 0..SLOTS { if !has[i].is_empty() { out.push(nbt.field(NAMES[i], .Group(kinds.saved(has[i])))) } }
+    out
+}
+
+pub fn restored(kinds: items.Items, tag: nbt.Tag) -> Vec<items.Stack> {
+    let out = none()
+    for i in 0..SLOTS { if tag.at(NAMES[i]) is .Some(s) { out[i] = kinds.restored(s) } }
+    out
+}

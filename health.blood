@@ -281,7 +281,7 @@ pub fn fell(mut g: game.Game, fd: i32, from: f64) {
 }
 
 /// Whether armor holds this kind of damage back.
-priv fn armor_helps(kind: str) -> bool {
+pub fn armor_helps(kind: str) -> bool {
     match kind {
         "lava" | "in_fire" | "hot_floor" | "campfire" | "cactus" | "sweet_berry_bush" | "player_attack" | "mob_attack" | "arrow" | "explosion" => true,
         _ => false,
