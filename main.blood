@@ -21,6 +21,7 @@ usage: bloodmc-server [options]
   --motd TEXT    text in the server list
   --view N       how far players see, in chunks (default: 10)
   --seed N       number the land is made from
+  --land NAME    normal or flat (default: normal)
   --world DIR    folder of the world, made if missing (default: world)
   --mode NAME    survival or creative (default: survival)
 """
@@ -32,6 +33,7 @@ priv struct Options {
     motd: str = "A BloodMC server"
     view: u64 = DEFAULT_VIEW
     seed: i64 = 0
+    flat: bool = false
     world: str = "world"
     mode: u8 = join.SURVIVAL
 }
@@ -53,6 +55,13 @@ priv fn options(args: Vec<str>) -> Options fails { BadOption } {
             "--players" => { o.players = std.num.parse_u64(value) catch { _ => fail BadOption { what: "--players $value" } } },
             "--view" => { o.view = std.num.parse_u64(value) catch { _ => fail BadOption { what: "--view $value" } } },
             "--seed" => { o.seed = std.num.parse_i64(value) catch { _ => fail BadOption { what: "--seed $value" } } },
+            "--land" => {
+                o.flat = match value {
+                    "normal" => false,
+                    "flat" => true,
+                    _ => fail BadOption { what: "--land $value" },
+                }
+            },
             "--mode" => {
                 o.mode = match value {
                     "survival" => join.SURVIVAL,
@@ -77,9 +86,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Poll
         let table = blocks.parse(registry.read("${o.data}/blocks.json")?, registries)?
         std.sys.Stdio.eprintln("BloodMC for Minecraft ${ids.VERSION}: ${table.count()} blocks, ${registries.count("minecraft:worldgen/biome")} biomes")
         let kinds = items.load("${o.data}/generated/reports/minecraft/components/item", registries, table)?
-        let ground = land.Land.new(table, registries)?
         saves.prepare(o.world)?
         let level = saves.level(o.world, o.seed)?
+        let ground = land.Land.new(o.data, level.seed, o.flat, table, registries)?
         let info = join.info(registries, level.seed, o.players, o.view.to_u32(), o.view.to_u32(), ground.spawn())?
         let .Some(player_type) = registries.number("minecraft:entity_type", "minecraft:player") else { fail registry.Problem { what: "there is no player" } }
         let known = workers.Known { table: move table, land: move ground, biomes: registries.count("minecraft:worldgen/biome"), threshold: .Some(DEFAULT_THRESHOLD), root: o.world.clone(), names: registries.names("minecraft:worldgen/biome") }

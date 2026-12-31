@@ -1,0 +1,600 @@
+/// The formulas that say where there is ground: the density functions of the official data files.
+///
+/// Why: the shape of the land is written down in data, not in the program. This reads it once
+/// and works it out for whole chunks.
+/// Done: every function that the Overworld uses. Lists of places are worked out together; what
+/// does not depend on the height only once for a column.
+/// TODO: the functions of the End.
+/// Sources: minecraft.wiki `Density function`; RustMC's tests against the official server.
+namespace density
+
+enum Op {
+    Const
+    /// A noise, with its scales and shifts.
+    Noise
+    ShiftA
+    ShiftB
+    /// Rises or falls along the height.
+    Gradient
+    Abs
+    Square
+    Cube
+    HalfNegative
+    QuarterNegative
+    Negate
+    Squeeze
+    Add
+    Sub
+    Mul
+    Div
+    Min
+    Max
+    Clamp
+    Lerp
+    Range
+    Interval
+    Spline
+    Cache
+    /// Worked out at the corners of cells and evened out between them.
+    Mixed
+    TopSurface
+    Blended
+}
+
+priv struct Node {
+    op: Op
+    /// The functions it is made of.
+    a: u32 = 0
+    b: u32 = 0
+    c: u32 = 0
+    p: f32 = 0.0
+    q: f32 = 0.0
+    stack: u32 = 0
+    xz: f64 = 0.0
+    ys: f64 = 0.0
+    kids: Vec<u32> = []
+    at: Vec<f32> = []
+    slopes: Vec<f32> = []
+    /// Whether the height does not matter.
+    flat: bool = false
+}
+
+/// All functions of a dimension.
+pub struct Net {
+    nodes: Vec<Node>
+    pub stacks: Vec<noise.Stack>
+    names: Map<str, u32>
+    stack_names: Map<str, u32>
+    /// The functions that are evened out between cells of 4 by 8 blocks.
+    mixed: Vec<u32>
+    pub forks: rng.Forks
+    pub dir: str
+}
+
+/// Sizes of the cells of the Overworld.
+const CELL: i32 = 4
+const CELL_HIGH: i32 = 8
+
+const OLD_SCALE: f64 = 684.412
+const OLD_LIMIT: f64 = 0.999_984_741_210_937_5
+const OLD_MAIN: f64 = 12.75
+
+pub fn Net.new(dir: str, seed: i64) -> Net {
+    let r = rng.of_seed(seed)
+    Net { nodes: [], stacks: [], names: Map.new(), stack_names: Map.new(), mixed: [], forks: r.forks(), dir: dir.clone() }
+}
+
+priv fn bad(what: str) -> registry.Problem { registry.Problem { what: "the files about land: $what" } }
+
+/// Reads a data file by its name, such as `noise` and `minecraft:offset`.
+pub fn json(dir: str, kind: str, name: str) -> std.json.Value needs { std.sys.Fs } fails { registry.Problem } {
+    let path = "$dir/$kind/${name.strip_prefix("minecraft:") ?? name}.json"
+    std.json.Value.parse_bytes(registry.read(path)?) catch { _ => fail registry.Problem { what: "$path is not JSON" } }
+}
+
+pub fn part(v: std.json.Value, key: str) -> std.json.Value fails { registry.Problem } { v.get(key) catch { _ => fail bad("$key is missing") } }
+
+pub fn real(v: std.json.Value, key: str) -> f64 fails { registry.Problem } { part(v, key)?.as_f64() ?? fail bad("$key is not a number") }
+
+pub fn text(v: std.json.Value, key: str) -> str fails { registry.Problem } { part(v, key)?.as_str() ?? fail bad("$key is not a text") }
+
+/// The noise with this name.
+pub fn Net.noise(mut n: Net, name: str) -> u32 needs { std.sys.Fs } fails { registry.Problem } {
+    if n.stack_names.lookup_str(name) is .Some(known) { return known }
+    let v = json(n.dir, "noise", name)?
+    let weights: Vec<f64> = []
+    if v.get_view("amplitude_modifiers") is .Some(list) {
+        for i in 0..list.len() { weights.push((list.at(i) catch { _ => .Null }).as_f64() ?? 0.0) }
+    }
+    let evens_out = match v.get_view("normalize") {
+        .Some(flag) => flag.as_bool() ?? true,
+        .None => true,
+    }
+    let count = match v.get_view("octave_count") {
+        .Some(number) => number.as_u64() ?? 1,
+        .None => 1,
+    }
+    if !weights.is_empty() && weights.len() < count { fail bad("$name has too few weights") }
+    let shape = noise.Shape { octave: real(v, "base_octave")?.to_i32(), count, amplitude: real(v, "base_amplitude")?, evens_out, weights: move weights }
+    let r = n.forks.named(name)
+    let id = n.stacks.len().to_u32()
+    n.stacks.push(noise.normal(shape, mut r))
+    n.stack_names.insert(name.clone(), id)
+    id
+}
+
+pub fn Net.sample(n: Net, stack: u32, x: f64, y: f64, z: f64) -> f32 { n.stacks[stack.to_u64()].at(x, y, z) }
+
+priv fn Net.push(mut n: Net, move node: Node) -> u32 {
+    n.nodes.push(move node)
+    n.nodes.len().to_u32() - 1
+}
+
+priv fn Net.constant(mut n: Net, v: f64) -> u32 { n.push(Node { op: .Const, p: v.to_f32(), flat: true }) }
+
+priv fn Net.is_flat(n: Net, id: u32) -> bool { n.nodes[id.to_u64()].flat }
+
+/// The function with this name.
+pub fn Net.named(mut n: Net, name: str) -> u32 needs { std.sys.Fs } fails { registry.Problem } {
+    if n.names.lookup_str(name) is .Some(known) { return known }
+    let v = json(n.dir, "density_function", name)?
+    let id = n.build(v)?
+    n.names.insert(name.clone(), id)
+    id
+}
+
+/// The function that belongs to a key. 0 if it is not there.
+priv fn Net.child(mut n: Net, v: std.json.Value, key: str) -> u32 needs { std.sys.Fs } fails { registry.Problem } {
+    let inner = v.get(key) catch { _ => return n.constant(0.0) }
+    n.build(inner)?
+}
+
+priv fn Net.spline(mut n: Net, v: std.json.Value) -> u32 needs { std.sys.Fs } fails { registry.Problem } {
+    if v.as_f64() is .Some(number) { return n.constant(number) }
+    let a = n.build(part(v, "coordinate")?)?
+    let points = part(v, "points")?
+    let kids: Vec<u32> = []
+    let at: Vec<f32> = []
+    let slopes: Vec<f32> = []
+    for i in 0..points.len() {
+        let point = points.at(i) catch { _ => .Null }
+        at.push(real(point, "location")?.to_f32())
+        slopes.push(real(point, "derivative")?.to_f32())
+        kids.push(n.spline(part(point, "value")?)?)
+    }
+    if at.is_empty() { fail bad("a spline has no points") }
+    n.push(Node { op: .Spline, a, kids: move kids, at: move at, slopes: move slopes, flat: true })
+}
+
+/// Builds a function from its JSON.
+pub fn Net.build(mut n: Net, v: std.json.Value) -> u32 needs { std.sys.Fs } fails { registry.Problem } {
+    if v.as_f64() is .Some(number) { return n.constant(number) }
+    if v.as_str() is .Some(name) { return n.named(name)? }
+    let kind = (text(v, "type")?.strip_prefix("minecraft:") ?? "").clone()
+    match kind {
+        "constant" => { return n.constant(real(v, "value")?) },
+        // Old worlds are not blended into new ones here, and structures do not shape the land yet.
+        "blend_alpha" => { return n.constant(1.0) },
+        "blend_offset" | "beardifier" => { return n.constant(0.0) },
+        "blend_density" => { return n.child(v, "input")? },
+        "noise" => {
+            let stack = n.noise(text(v, "noise")?)?
+            let a = n.child(v, "shift_x")?
+            let b = n.child(v, "shift_y")?
+            let c = n.child(v, "shift_z")?
+            let ys = real(v, "y_scale")?
+            let flat = ys == 0.0 && n.is_flat(a) && n.is_flat(b) && n.is_flat(c)
+            return n.push(Node { op: .Noise, a, b, c, stack, xz: real(v, "xz_scale")?, ys, flat })
+        },
+        "shift_a" | "shift_b" => {
+            let stack = n.noise(text(v, "noise")?)?
+            return n.push(Node { op: if kind == "shift_a" { .ShiftA } else { .ShiftB }, stack, flat: true })
+        },
+        "gradient" => {
+            if text(v, "axis")? != "y" { fail bad("a gradient that is not along the height") }
+            let from = real(v, "from_coordinate")?
+            let to = real(v, "to_coordinate")?
+            let low = real(v, "from_value")?.to_f32()
+            let high = real(v, "to_value")?.to_f32()
+            return n.push(Node { op: .Gradient, xz: from, ys: to, p: low, q: (high - low) / (to - from).to_f32() })
+        },
+        "clamp" => {
+            let a = n.child(v, "input")?
+            let flat = n.is_flat(a)
+            return n.push(Node { op: .Clamp, a, p: real(v, "min")?.to_f32(), q: real(v, "max")?.to_f32(), flat })
+        },
+        "lerp" => {
+            let a = n.child(v, "alpha")?
+            let b = n.child(v, "first")?
+            let c = n.child(v, "second")?
+            let flat = n.is_flat(a) && n.is_flat(b) && n.is_flat(c)
+            return n.push(Node { op: .Lerp, a, b, c, flat })
+        },
+        "range_choice" => {
+            let a = n.child(v, "input")?
+            let b = n.child(v, "when_in_range")?
+            let c = n.child(v, "when_out_of_range")?
+            let flat = n.is_flat(a) && n.is_flat(b) && n.is_flat(c)
+            return n.push(Node { op: .Range, a, b, c, p: real(v, "min_inclusive")?.to_f32(), q: real(v, "max_exclusive")?.to_f32(), flat })
+        },
+        "interval_select" => {
+            let a = n.child(v, "input")?
+            let flat = n.is_flat(a)
+            let kids: Vec<u32> = []
+            let at: Vec<f32> = []
+            let functions = part(v, "functions")?
+            for i in 0..functions.len() {
+                let kid = n.build(functions.at(i) catch { _ => .Null })?
+                flat = flat && n.is_flat(kid)
+                kids.push(kid)
+            }
+            let limits = part(v, "thresholds")?
+            for i in 0..limits.len() { at.push(((limits.at(i) catch { _ => .Null }).as_f64() ?? 0.0).to_f32()) }
+            if at.len() + 1 != kids.len() { fail bad("an interval has the wrong number of limits") }
+            return n.push(Node { op: .Interval, a, kids: move kids, at: move at, flat })
+        },
+        "spline" => { return n.spline(part(v, "spline")?)? },
+        "interpolated" => {
+            let a = n.child(v, "input")?
+            if real(v, "cell_size_xz")? != CELL.to_f64() || real(v, "cell_size_y")? != CELL_HIGH.to_f64() { fail bad("cells of another size") }
+            let id = n.push(Node { op: .Mixed, a })
+            n.mixed.push(id)
+            return id
+        },
+        "find_top_surface" => {
+            let a = n.child(v, "density")?
+            let b = n.child(v, "upper_bound")?
+            return n.push(Node { op: .TopSurface, a, b, p: real(v, "lower_bound")?.to_f32(), q: real(v, "cell_height")?.to_f32(), flat: true })
+        },
+        "old_blended_noise" => {
+            let r = n.forks.named("minecraft:terrain")
+            let xz = OLD_SCALE * real(v, "xz_scale")?
+            let ys = OLD_SCALE * real(v, "y_scale")?
+            let smear = ys * real(v, "smear_scale_multiplier")?
+            let high = real(v, "y_factor")?
+            let stack = n.stacks.len().to_u32()
+            n.stacks.push(noise.blended(mut r, 16, smear, OLD_LIMIT))
+            n.stacks.push(noise.blended(mut r, 16, smear, OLD_LIMIT))
+            n.stacks.push(noise.blended(mut r, 8, smear / high, OLD_MAIN))
+            return n.push(Node { op: .Blended, stack, xz, ys, p: real(v, "xz_factor")?.to_f32(), q: high.to_f32() })
+        },
+        "add" | "sub" | "mul" | "div" | "min" | "max" => {
+            let a = n.child(v, "left")?
+            let b = n.child(v, "right")?
+            let flat = n.is_flat(a) && n.is_flat(b)
+            let op: Op = match kind {
+                "add" => .Add,
+                "sub" => .Sub,
+                "mul" => .Mul,
+                "div" => .Div,
+                "min" => .Min,
+                _ => .Max,
+            }
+            return n.push(Node { op, a, b, flat })
+        },
+        _ => (),
+    }
+    let op: Op = match kind {
+        "cache" => .Cache,
+        "abs" => .Abs,
+        "square" => .Square,
+        "cube" => .Cube,
+        "half_negative" => .HalfNegative,
+        "quarter_negative" => .QuarterNegative,
+        "negate" => .Negate,
+        "squeeze" => .Squeeze,
+        _ => fail bad("the function $kind is not known"),
+    }
+    let a = n.child(v, "input")?
+    let flat = n.is_flat(a)
+    n.push(Node { op, a, flat })
+}
+
+/// The places for which functions are worked out, with what is known already.
+pub struct Grid {
+    /// The columns, and for each place its column and height.
+    xs: Vec<i32>
+    zs: Vec<i32>
+    pub col: Vec<u16>
+    pub y: Vec<i32>
+    /// Results by function: for columns, and for all places.
+    flats: Vec<Vec<f32>>
+    wholes: Vec<Vec<f32>>
+    /// Results at the corners of the cells. Empty for the grid of corners itself.
+    corners: Vec<Vec<f32>>
+}
+
+/// Corners of the cells along a side of a chunk and along its height.
+const EDGE: u64 = 5
+const ROWS: u64 = 49
+
+/// The grid of the corners of a chunk's cells. Its columns are by z, then x.
+pub fn corners(n: Net, x: i32, z: i32) -> Grid { grid(n, x * 16, z * 16, EDGE, CELL, ROWS, CELL_HIGH) }
+
+/// The grid of all blocks of a chunk. Fills the grid of the corners before.
+pub fn full(n: Net, x: i32, z: i32, mut c: Grid) -> Grid {
+    let g = grid(n, x * 16, z * 16, 16, 1, chunk.HEIGHT, 1)
+    let all: Vec<u32> = []
+    for i in 0..c.y.len() { all.push(i.to_u32()) }
+    for id in n.mixed { g.corners[id.to_u64()] = n.work(mut c, n.nodes[id.to_u64()].a, all) }
+    g
+}
+
+priv fn grid(n: Net, x0: i32, z0: i32, side: u64, step: i32, rows: u64, high: i32) -> Grid {
+    let g = Grid { xs: [], zs: [], col: [], y: [], flats: [], wholes: [], corners: [] }
+    for i in 0..side * side {
+        g.xs.push(x0 + (i % side).to_i32() * step)
+        g.zs.push(z0 + (i / side).to_i32() * step)
+        for row in 0..rows {
+            g.col.push(i.to_u16())
+            g.y.push(chunk.MIN_Y + row.to_i32() * high)
+        }
+    }
+    for _ in 0..n.nodes.len() {
+        g.flats.push([])
+        g.wholes.push([])
+        g.corners.push([])
+    }
+    g
+}
+
+fn low(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+
+fn high(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+fn within(v: f32, least: f32, most: f32) -> f32 { if v < least { least } else if v > most { most } else { v } }
+
+fn lerp(t: f32, a: f32, b: f32) -> f32 { a + t * (b - a) }
+
+priv fn alone(op: Op, v: f32) -> f32 {
+    match op {
+        .Abs => v.abs(),
+        .Square => v * v,
+        .Cube => v * v * v,
+        .HalfNegative => if v > 0.0 { v } else { v * 0.5 },
+        .QuarterNegative => if v > 0.0 { v } else { v * 0.25 },
+        .Negate => -v,
+        .Squeeze => {
+            let c = within(v, -1.0, 1.0)
+            c / 2.0 - c * c * c / 24.0
+        },
+        _ => v,
+    }
+}
+
+priv fn joined(op: Op, a: f32, b: f32) -> f32 {
+    match op {
+        .Add => a + b,
+        .Sub => a - b,
+        .Mul => if a == 0.0 { 0.0 } else { a * b },
+        .Div => if a == 0.0 { 0.0 } else { a / b },
+        .Min => low(a, b),
+        _ => high(a, b),
+    }
+}
+
+/// The value of a function for a column and a height.
+pub fn Net.one(n: Net, mut g: Grid, id: u32, col: u64, y: i32) -> f32 {
+    let i = id.to_u64()
+    let op = n.nodes[i].op
+    let a = n.nodes[i].a
+    let b = n.nodes[i].b
+    let c = n.nodes[i].c
+    let p = n.nodes[i].p
+    let q = n.nodes[i].q
+    match op {
+        .Const => p,
+        .Gradient => {
+            let at = y.to_f64()
+            let from = n.nodes[i].xz
+            let to = n.nodes[i].ys
+            let bound = if at < from { from } else if at > to { to } else { at }
+            p + (bound - from).to_f32() * q
+        },
+        .Noise => {
+            let x = g.xs[col].to_f64() * n.nodes[i].xz + n.one(mut g, a, col, y).to_f64()
+            let h = y.to_f64() * n.nodes[i].ys + n.one(mut g, b, col, y).to_f64()
+            let z = g.zs[col].to_f64() * n.nodes[i].xz + n.one(mut g, c, col, y).to_f64()
+            n.sample(n.nodes[i].stack, x, h, z)
+        },
+        .ShiftA => n.sample(n.nodes[i].stack, g.xs[col].to_f64() * 0.25, 0.0, g.zs[col].to_f64() * 0.25) * 4.0,
+        .ShiftB => n.sample(n.nodes[i].stack, g.zs[col].to_f64() * 0.25, g.xs[col].to_f64() * 0.25, 0.0) * 4.0,
+        .Blended => {
+            let s = n.nodes[i].stack
+            let x = g.xs[col].to_f64() * n.nodes[i].xz
+            let h = y.to_f64() * n.nodes[i].ys
+            let z = g.zs[col].to_f64() * n.nodes[i].xz
+            let t = within(n.sample(s + 2, x / p.to_f64(), h / q.to_f64(), z / p.to_f64()) + 0.5, 0.0, 1.0)
+            if t == 0.0 {
+                n.sample(s, x, h, z)
+            } else if t == 1.0 {
+                n.sample(s + 1, x, h, z)
+            } else {
+                lerp(t, n.sample(s, x, h, z), n.sample(s + 1, x, h, z))
+            }
+        },
+        .Clamp => within(n.one(mut g, a, col, y), p, q),
+        .Lerp => {
+            let t = n.one(mut g, a, col, y)
+            if t == 0.0 {
+                n.one(mut g, b, col, y)
+            } else if t == 1.0 {
+                n.one(mut g, c, col, y)
+            } else {
+                lerp(t, n.one(mut g, b, col, y), n.one(mut g, c, col, y))
+            }
+        },
+        .Range => {
+            let v = n.one(mut g, a, col, y)
+            n.one(mut g, if v >= p && v < q { b } else { c }, col, y)
+        },
+        .Interval => {
+            let kid = n.nodes[i].kids[n.pick(i, n.one(mut g, a, col, y))]
+            n.one(mut g, kid, col, y)
+        },
+        .Spline => n.curve(mut g, i, col, y),
+        .Cache => {
+            if !n.nodes[i].flat { return n.one(mut g, a, col, y) }
+            n.fill(mut g, id)
+            g.flats[i][col]
+        },
+        .TopSurface => {
+            let at = ((n.one(mut g, b, col, 0) / q).floor() * q).to_i32()
+            let least = p.to_i32()
+            while at > least {
+                if n.one(mut g, a, col, at) > 0.0 { return at.to_f32() }
+                at -= q.to_i32()
+            }
+            p
+        },
+        .Mixed => n.one(mut g, a, col, y),
+        .Add | .Sub | .Mul | .Div | .Min | .Max => joined(op, n.one(mut g, a, col, y), n.one(mut g, b, col, y)),
+        _ => alone(op, n.one(mut g, a, col, y)),
+    }
+}
+
+/// Which function of an interval belongs to a value.
+priv fn Net.pick(n: Net, i: u64, v: f32) -> u64 {
+    for k in 0..n.nodes[i].at.len() {
+        if v < n.nodes[i].at[k] { return k }
+    }
+    n.nodes[i].at.len()
+}
+
+priv fn Net.curve(n: Net, mut g: Grid, i: u64, col: u64, y: i32) -> f32 {
+    let v = n.one(mut g, n.nodes[i].a, col, y)
+    let last = n.nodes[i].at.len() - 1
+    let after = 0u64
+    while after <= last && v >= n.nodes[i].at[after] { after += 1 }
+    if after == 0 || after > last {
+        let end = if after == 0 { 0u64 } else { last }
+        return n.one(mut g, n.nodes[i].kids[end], col, y) + n.nodes[i].slopes[end] * (v - n.nodes[i].at[end])
+    }
+    let k = after - 1
+    let wide = n.nodes[i].at[k + 1] - n.nodes[i].at[k]
+    let t = (v - n.nodes[i].at[k]) / wide
+    let from = n.one(mut g, n.nodes[i].kids[k], col, y)
+    let to = n.one(mut g, n.nodes[i].kids[k + 1], col, y)
+    let a = n.nodes[i].slopes[k] * wide - (to - from)
+    let b = -n.nodes[i].slopes[k + 1] * wide + (to - from)
+    lerp(t, from, to) + t * (1.0 - t) * lerp(t, a, b)
+}
+
+/// Works a flat function out for all columns, once.
+priv fn Net.fill(n: Net, mut g: Grid, id: u32) {
+    let i = id.to_u64()
+    if !g.flats[i].is_empty() { return }
+    let inner = if n.nodes[i].op is .Cache { n.nodes[i].a } else { id }
+    let out: Vec<f32> = Vec.with_capacity(g.xs.len())
+    for col in 0..g.xs.len() { out.push(n.one(mut g, inner, col, 0)) }
+    g.flats[i] = move out
+}
+
+/// Between the corners of the cell that a block is in.
+priv fn between(v: Vec<f32>, col: u64, y: i32) -> f32 {
+    let x = col & 15
+    let z = col >> 4
+    let row = (y - chunk.MIN_Y).to_u64()
+    let base = ((z >> 2) * EDGE + (x >> 2)) * ROWS + (row >> 3)
+    let tx = (x & 3).to_f32() / 4.0
+    let ty = (row & 7).to_f32() / 8.0
+    let tz = (z & 3).to_f32() / 4.0
+    let south = EDGE * ROWS
+    let near = lerp(ty, lerp(tx, v[base], v[base + ROWS]), lerp(tx, v[base + 1], v[base + ROWS + 1]))
+    let far = lerp(ty, lerp(tx, v[base + south], v[base + south + ROWS]), lerp(tx, v[base + south + 1], v[base + south + ROWS + 1]))
+    lerp(tz, near, far)
+}
+
+/// The values of a function at the places `at` of a grid.
+pub fn Net.work(n: Net, mut g: Grid, id: u32, at: [u32]) -> Vec<f32> {
+    let i = id.to_u64()
+    let op = n.nodes[i].op
+    let a = n.nodes[i].a
+    let b = n.nodes[i].b
+    let c = n.nodes[i].c
+    let p = n.nodes[i].p
+    let q = n.nodes[i].q
+    if op is .Const { return Vec.filled<f32>(at.len, p) }
+    let out: Vec<f32> = Vec.with_capacity(at.len)
+    if n.nodes[i].flat {
+        n.fill(mut g, id)
+        for k in at { out.push(g.flats[i][g.col[k.to_u64()].to_u64()]) }
+        return out
+    }
+    match op {
+        .Cache => {
+            // Used in more than one place: worked out for the whole grid at once.
+            if g.wholes[i].is_empty() {
+                let all: Vec<u32> = Vec.with_capacity(g.y.len())
+                for k in 0..g.y.len() { all.push(k.to_u32()) }
+                g.wholes[i] = n.work(mut g, a, all)
+            }
+            for k in at { out.push(g.wholes[i][k.to_u64()]) }
+        },
+        .Mixed => {
+            if g.corners[i].is_empty() { return n.work(mut g, a, at) }
+            for k in at { out.push(between(g.corners[i], g.col[k.to_u64()].to_u64(), g.y[k.to_u64()])) }
+        },
+        .Add | .Sub | .Mul | .Div | .Min | .Max => {
+            let left = n.work(mut g, a, at)
+            let right = n.work(mut g, b, at)
+            for k in 0..left.len() { out.push(joined(op, left[k], right[k])) }
+        },
+        .Clamp => {
+            for v in n.work(mut g, a, at) { out.push(within(v, p, q)) }
+        },
+        .Abs | .Square | .Cube | .HalfNegative | .QuarterNegative | .Negate | .Squeeze => {
+            for v in n.work(mut g, a, at) { out.push(alone(op, v)) }
+        },
+        .Lerp | .Range | .Interval => {
+            // Each part only where it counts.
+            let ts = n.work(mut g, a, at)
+            let parts: Vec<u32> = if op is .Interval { n.nodes[i].kids.clone() } else { [b, c] }
+            let places: Vec<Vec<u32>> = []
+            for _ in parts { places.push([]) }
+            for k in 0..ts.len() {
+                if op is .Lerp {
+                    if ts[k] != 1.0 { places[0].push(at[k]) }
+                    if ts[k] != 0.0 { places[1].push(at[k]) }
+                } else {
+                    let which = if op is .Interval { n.pick(i, ts[k]) } else if ts[k] >= p && ts[k] < q { 0u64 } else { 1u64 }
+                    places[which].push(at[k])
+                }
+            }
+            let results: Vec<Vec<f32>> = []
+            let next: Vec<u64> = []
+            for k in 0..parts.len() {
+                results.push(if places[k].is_empty() { [] } else { n.work(mut g, parts[k], places[k]) })
+                next.push(0)
+            }
+            for k in 0..ts.len() {
+                if op is .Lerp {
+                    let first = 0.0f32
+                    if ts[k] != 1.0 {
+                        first = results[0][next[0]]
+                        next[0] += 1
+                    }
+                    if ts[k] == 0.0 {
+                        out.push(first)
+                        continue
+                    }
+                    let second = results[1][next[1]]
+                    next[1] += 1
+                    out.push(if ts[k] == 1.0 { second } else { lerp(ts[k], first, second) })
+                } else {
+                    let which = if op is .Interval { n.pick(i, ts[k]) } else if ts[k] >= p && ts[k] < q { 0u64 } else { 1u64 }
+                    out.push(results[which][next[which]])
+                    next[which] += 1
+                }
+            }
+        },
+        _ => {
+            for k in at {
+                let col = g.col[k.to_u64()].to_u64()
+                let y = g.y[k.to_u64()]
+                out.push(n.one(mut g, id, col, y))
+            }
+        },
+    }
+    out
+}

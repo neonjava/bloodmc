@@ -1,0 +1,102 @@
+/// Which biome is where.
+///
+/// Why: each biome has a place among six numbers, such as warmth and distance from the sea, and
+/// the nearest one wins.
+/// Done: the official table, searched exactly and once per column.
+/// Sources: minecraft.wiki `Biome`; the official report `biome_parameters`.
+namespace climate
+
+/// The table holds whole numbers: ten thousandths.
+const PARTS: f32 = 10_000.0
+
+const KEYS: [str; 6] = ["temperature", "humidity", "continentalness", "erosion", "weirdness", "depth"]
+
+pub struct Climate {
+    /// For each entry five ranges, and which range of depths it has.
+    ranges: Vec<i64>
+    offsets: Vec<i64>
+    biomes: Vec<u8>
+    of_depth: Vec<u8>
+    depths: Vec<(i64, i64)>
+}
+
+/// The best entry for each range of depths at one column.
+pub struct Column {
+    costs: Vec<i64>
+    entries: Vec<u32>
+}
+
+priv fn whole(v: std.json.Value) -> i64 { ((v.as_f64() ?? 0.0) * PARTS.to_f64()).round().to_i64() }
+
+pub fn parse(text: [u8], r: registry.Registries) -> Climate fails { registry.Problem } {
+    let file = std.json.Value.parse_bytes(text) catch { _ => fail registry.Problem { what: "the report about biomes is not JSON" } }
+    let list = density.part(file, "biomes")?
+    let c = Climate { ranges: [], offsets: [], biomes: [], of_depth: [], depths: [] }
+    for i in 0..list.len() {
+        let entry = list.at(i) catch { _ => .Null }
+        let places = density.part(entry, "parameters")?
+        c.biomes.push(r.id("minecraft:worldgen/biome", density.text(entry, "biome")?)?.to_u8())
+        c.offsets.push(whole(density.part(places, "offset")?))
+        for k in 0..KEYS.len {
+            let v = density.part(places, KEYS[k])?
+            let from = whole(if v.is_array() { v.at(0) catch { _ => .Null } } else { v.clone() })
+            let to = whole(if v.is_array() { v.at(1) catch { _ => .Null } } else { v.clone() })
+            if k < 5 {
+                c.ranges.push(from)
+                c.ranges.push(to)
+                continue
+            }
+            let known = 0u64
+            while known < c.depths.len() && c.depths[known] != (from, to) { known += 1 }
+            if known == c.depths.len() { c.depths.push((from, to)) }
+            c.of_depth.push(known.to_u8())
+        }
+    }
+    if c.biomes.is_empty() { fail registry.Problem { what: "the report about biomes is empty" } }
+    c
+}
+
+fn far(v: i64, from: i64, to: i64) -> i64 {
+    let d = if v > to { v - to } else if v < from { from - v } else { 0 }
+    d * d
+}
+
+fn quantized(v: f32) -> i64 { (v * PARTS).to_i64() }
+
+/// Weighs all entries for a column. `at` is warmth, wetness, distance from the sea, erosion and
+/// weirdness.
+pub fn Climate.column(c: Climate, at: [f32; 5]) -> Column {
+    let out = Column { costs: Vec.filled<i64>(c.depths.len(), std.i64.MAX), entries: Vec.filled<u32>(c.depths.len(), 0) }
+    let a = quantized(at[0])
+    let b = quantized(at[1])
+    let d = quantized(at[2])
+    let e = quantized(at[3])
+    let w = quantized(at[4])
+    for i in 0..c.biomes.len() {
+        let k = i * 10
+        let cost = c.offsets[i] * c.offsets[i] + far(a, c.ranges[k], c.ranges[k + 1]) + far(b, c.ranges[k + 2], c.ranges[k + 3])
+        cost += far(d, c.ranges[k + 4], c.ranges[k + 5]) + far(e, c.ranges[k + 6], c.ranges[k + 7]) + far(w, c.ranges[k + 8], c.ranges[k + 9])
+        let of = c.of_depth[i].to_u64()
+        if cost < out.costs[of] {
+            out.costs[of] = cost
+            out.entries[of] = i.to_u32()
+        }
+    }
+    out
+}
+
+/// The biome of a column at a depth.
+pub fn Climate.biome(c: Climate, column: Column, depth: f32) -> u8 {
+    let v = quantized(depth)
+    let best = std.i64.MAX
+    let entry = 0u32
+    for k in 0..c.depths.len() {
+        if column.costs[k] == std.i64.MAX { continue }
+        let cost = column.costs[k] + far(v, c.depths[k].0, c.depths[k].1)
+        if cost < best || cost == best && column.entries[k] < entry {
+            best = cost
+            entry = column.entries[k]
+        }
+    }
+    c.biomes[entry.to_u64()]
+}

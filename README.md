@@ -28,7 +28,7 @@ server.
 | Saving the world | works: changed chunks, players, the clock; opens worlds of the official 26.3 server; not yet: creatures, contents of chests |
 | Items, crafting, containers | not started |
 | Animals, monsters, fighting | not started |
-| Land like the official server's | not started |
+| Land like the official server's | partly: hills, seas, noise caves, biomes and the ground from a seed; in 64 chunks compared with the official server 99.99 % of biomes and 99.1 % of ground or air were the same; not yet: carved caves, water in caves, ores, trees and plants, structures |
 | Bedrock Edition | not started |
 
 ## Build and run
@@ -43,10 +43,20 @@ blood build bloodmc.main -o bloodmc-server
 ./bloodmc-server --data official-26-3
 ```
 
-The folder given with `--data` needs two files made from the official server:
-`registries.toml` and `blocks.json`. RustMC writes both into its folder
-`official-26-3` on its first start. They are Mojang's data and not part of this
-repository.
+The folder given with `--data` needs files made from the official server. They
+are Mojang's data and not part of this repository:
+
+- `registries.toml` and `blocks.json`. RustMC writes both into its folder
+  `official-26-3` on its first start.
+- `generated/reports`, the reports of the official server (`registries.json`,
+  `minecraft/components/item` and `biome_parameters`). It writes them with
+  `java -DbundlerMainClass=net.minecraft.data.Main -jar server.jar --reports`.
+- `generated/data/minecraft/worldgen`, from the `data` folder inside the
+  official `server.jar`.
+
+Other options: `--port`, `--players`, `--motd`, `--view`, `--seed`, `--land
+normal|flat`, `--world DIR`, `--mode survival|creative`. Stop it with Ctrl+C;
+it saves the world first.
 
 ## Known limits of the language
 

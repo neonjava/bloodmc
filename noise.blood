@@ -1,0 +1,167 @@
+/// Smooth noise in three dimensions, from which the land is made.
+///
+/// Why: hills, caves and biomes are sums of such noises.
+/// Done: Perlin noise, sums of octaves with the official weights, the old blended noise.
+/// Sources: minecraft.wiki `Noise`; RustMC's tests against the official server.
+namespace noise
+
+const GRAD_X: [f32; 16] = [1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.0, 0.0]
+const GRAD_Y: [f32; 16] = [1.0, 1.0, -1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0]
+const GRAD_Z: [f32; 16] = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 0.0, 1.0, 0.0, -1.0]
+
+/// Noise repeats after so many units, so that far places stay exact.
+const ROUND: f64 = 33_554_432.0
+
+/// The second layer of each octave is stretched by this.
+const SECOND_LAYER: f64 = 1.018_126_888_217_522_7
+/// The usual spread of Perlin noise, and the one that sums of it are brought to.
+const PERLIN_SPREAD: f64 = 0.270_224_783_124_521_1
+const SPREAD: f64 = 0.333_333_333_333_333_3
+const TINY: f64 = 0.000_000_100_000_001_168_609_74
+
+pub struct Layer {
+    perms: Vec<u8>
+    ox: f64
+    oy: f64
+    oz: f64
+    frequency: f64
+    amplitude: f32
+    /// Heights are rounded down to steps of this size. 0 is off.
+    smear: f64
+}
+
+pub struct Stack { layers: Vec<Layer> }
+
+priv fn layer(mut r: rng.Rng, frequency: f64, amplitude: f64, smear: f64) -> Layer {
+    let ox = r.real() * 256.0
+    let oy = r.real() * 256.0
+    let oz = r.real() * 256.0
+    let perms: Vec<u8> = []
+    for i in 0..256u32 { perms.push(i.to_u8()) }
+    for i in 0..256u32 {
+        let j = (i + r.below(256 - i)).to_u64()
+        let kept = perms[i.to_u64()]
+        perms[i.to_u64()] = perms[j]
+        perms[j] = kept
+    }
+    Layer { perms: move perms, ox, oy, oz, frequency, amplitude: amplitude.to_f32(), smear }
+}
+
+fn wrap(v: f64) -> f64 {
+    if v >= -ROUND / 2.0 && v < ROUND / 2.0 { v } else { v - (v / ROUND + 0.5).floor() * ROUND }
+}
+
+fn fade(t: f32) -> f32 { t * t * t * (t * (t * 6.0 - 15.0) + 10.0) }
+
+fn lerp(t: f32, a: f32, b: f32) -> f32 { a + t * (b - a) }
+
+fn grad(hash: u8, x: f32, y: f32, z: f32) -> f32 {
+    let i = (hash & 15).to_u64()
+    GRAD_X[i] * x + GRAD_Y[i] * y + GRAD_Z[i] * z
+}
+
+fn Layer.at(l: Layer, px: f64, py: f64, pz: f64) -> f32 {
+    let x = wrap(px) + l.ox
+    let y = wrap(py) + l.oy
+    let z = wrap(pz) + l.oz
+    let fx = x.floor()
+    let fy = y.floor()
+    let fz = z.floor()
+    let rx = (x - fx).to_f32()
+    let ry = y - fy
+    let rz = (z - fz).to_f32()
+    let up = ry.to_f32()
+    let low = up
+    if l.smear > 0.0 {
+        let limit = if py >= 0.0 && py < ry { py } else { ry }
+        low = (ry - (limit / l.smear + TINY).floor() * l.smear).to_f32()
+    }
+    let ix = (fx.to_i64() & 255).to_u64()
+    let iy = (fy.to_i64() & 255).to_u64()
+    let iz = (fz.to_i64() & 255).to_u64()
+    let a = l.perms[ix].to_u64() + iy
+    let b = l.perms[ix + 1 & 255].to_u64() + iy
+    let aa = l.perms[a & 255].to_u64() + iz
+    let ab = l.perms[a + 1 & 255].to_u64() + iz
+    let ba = l.perms[b & 255].to_u64() + iz
+    let bb = l.perms[b + 1 & 255].to_u64() + iz
+    let sx = fade(rx)
+    let near = lerp(fade(up),
+        lerp(sx, grad(l.perms[aa & 255], rx, low, rz), grad(l.perms[ba & 255], rx - 1.0, low, rz)),
+        lerp(sx, grad(l.perms[ab & 255], rx, low - 1.0, rz), grad(l.perms[bb & 255], rx - 1.0, low - 1.0, rz)))
+    let far = lerp(fade(up),
+        lerp(sx, grad(l.perms[aa + 1 & 255], rx, low, rz - 1.0), grad(l.perms[ba + 1 & 255], rx - 1.0, low, rz - 1.0)),
+        lerp(sx, grad(l.perms[ab + 1 & 255], rx, low - 1.0, rz - 1.0), grad(l.perms[bb + 1 & 255], rx - 1.0, low - 1.0, rz - 1.0)))
+    lerp(fade(rz), near, far)
+}
+
+pub fn Stack.at(s: Stack, x: f64, y: f64, z: f64) -> f32 {
+    let sum = 0.0f32
+    for i in 0..s.layers.len() {
+        let f = s.layers[i].frequency
+        sum += s.layers[i].amplitude * s.layers[i].at(x * f, y * f, z * f)
+    }
+    sum
+}
+
+/// What a file about a noise says.
+pub struct Shape {
+    pub octave: i32
+    pub count: u64
+    pub amplitude: f64
+    pub evens_out: bool
+    pub weights: Vec<f64>
+}
+
+/// Two to the power of `n`.
+priv fn two_to(n: i32) -> f64 {
+    let out = 1.0f64
+    for _ in 0..n.abs() { out = if n > 0 { out * 2.0 } else { out / 2.0 } }
+    out
+}
+
+/// A sum of octaves, two layers each.
+pub fn normal(shape: Shape, mut r: rng.Rng) -> Stack {
+    let first = r.forks()
+    let second = r.forks()
+    let n = shape.count.to_i32()
+    let frequency = two_to(shape.octave)
+    let amplitude = shape.amplitude
+    if shape.evens_out { amplitude = amplitude * (two_to(n - 1) / (two_to(n) - 1.0)) }
+    let total = 0.0f64
+    let variance = 0.0f64
+    let parts: Vec<(i32, f64, f64)> = []
+    for i in 0..shape.count {
+        let weight = if shape.weights.is_empty() { 1.0f64 } else { shape.weights[i] }
+        if weight != 0.0 {
+            let a = amplitude * weight
+            parts.push((shape.octave + i.to_i32(), frequency, a))
+            total += a.abs()
+            variance += PERLIN_SPREAD * a.abs() * (PERLIN_SPREAD * a.abs())
+        }
+        frequency = frequency * 2.0
+        amplitude = amplitude * 0.5
+    }
+    let factor = if variance == 0.0 { 0.0f64 } else { total * SPREAD / (variance.sqrt() * 2.0f64.sqrt()) }
+    let layers: Vec<Layer> = []
+    for p in parts {
+        let a = first.named("octave_${p.0}")
+        let b = second.named("octave_${p.0}")
+        layers.push(layer(mut a, p.1, factor * p.2, 0.0))
+        layers.push(layer(mut b, p.1 * SECOND_LAYER, factor * p.2, 0.0))
+    }
+    Stack { layers: move layers }
+}
+
+/// The noise of old versions: each octave twice as wide and strong as the one before.
+pub fn blended(mut r: rng.Rng, octaves: i32, smear: f64, strength: f64) -> Stack {
+    let amplitude = strength / (two_to(octaves) - 1.0)
+    let factor = 1.0f64
+    let layers: Vec<Layer> = []
+    for _ in 0..octaves {
+        layers.push(layer(mut r, factor, amplitude, smear * factor))
+        factor = factor / 2.0
+        amplitude = amplitude * 2.0
+    }
+    Stack { layers: move layers }
+}

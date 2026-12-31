@@ -1,0 +1,97 @@
+/// The random numbers that make the land.
+///
+/// Why: the same seed must give the same land as in the official game.
+/// Done: the main generator (Xoroshiro128++), and generators for names and for places.
+/// Sources: prng.di.unimi.it; minecraft.wiki `World seed`; RustMC's tests against the official server.
+namespace rng
+
+const GOLDEN: u64 = 0x9E37_79B9_7F4A_7C15
+const SILVER: u64 = 0x6A09_E667_F3BC_C909
+
+/// One step of a float and of a double between 0 and 1.
+const FLOAT_STEP: f32 = 0.000_000_059_604_645
+const DOUBLE_STEP: f64 = 0.000_000_000_000_000_111_022_302_462_515_65
+
+@derive(Copy)
+pub struct Rng {
+    lo: u64
+    hi: u64
+}
+
+/// Makes a generator for each name or place.
+@derive(Copy)
+pub struct Forks {
+    lo: u64
+    hi: u64
+}
+
+priv fn mix(value: u64) -> u64 {
+    let z = value
+    z = (z ^ z >> 30).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    z = (z ^ z >> 27).wrapping_mul(0x94D0_49BB_1331_11EB)
+    z ^ z >> 31
+}
+
+pub fn of_state(lo: u64, hi: u64) -> Rng {
+    if lo == 0 && hi == 0 { Rng { lo: GOLDEN, hi: SILVER } } else { Rng { lo, hi } }
+}
+
+pub fn of_seed(seed: i64) -> Rng {
+    let lo = seed.cast_unsigned() ^ SILVER
+    of_state(mix(lo), mix(lo.wrapping_add(GOLDEN)))
+}
+
+pub fn Rng.long(mut r: Rng) -> u64 {
+    let a = r.lo
+    let b = r.hi
+    let out = a.wrapping_add(b).rotate_left(17).wrapping_add(a)
+    b = b ^ a
+    r.lo = a.rotate_left(49) ^ b ^ b << 21
+    r.hi = b.rotate_left(28)
+    out
+}
+
+/// A number from 0 up to and without `bound`.
+pub fn Rng.below(mut r: Rng, bound: u32) -> u32 {
+    let n = bound.to_u64()
+    let product = (r.long() & 0xFFFF_FFFF) * n
+    let rest = product & 0xFFFF_FFFF
+    if rest < n {
+        let least = (0x1_0000_0000 - n) % n
+        while rest < least {
+            product = (r.long() & 0xFFFF_FFFF) * n
+            rest = product & 0xFFFF_FFFF
+        }
+    }
+    (product >> 32).to_u32()
+}
+
+pub fn Rng.real(mut r: Rng) -> f64 { (r.long() >> 11).to_f64() * DOUBLE_STEP }
+
+pub fn Rng.part(mut r: Rng) -> f32 { (r.long() >> 40).to_f32() * FLOAT_STEP }
+
+pub fn Rng.coin(mut r: Rng) -> bool { r.long() & 1 != 0 }
+
+pub fn Rng.forks(mut r: Rng) -> Forks {
+    let lo = r.long()
+    let hi = r.long()
+    Forks { lo, hi }
+}
+
+/// The generator for a name.
+pub fn Forks.named(f: Forks, name: str) -> Rng {
+    let hash = std.crypto.md5(std.bytes.of_str(name))
+    let r = std.bytes.Reader.new(hash)
+    let lo = r.u64_be() ?? 0
+    let hi = r.u64_be() ?? 0
+    of_state(lo ^ f.lo, hi ^ f.hi)
+}
+
+/// The generator for a place.
+pub fn Forks.at(f: Forks, x: i32, y: i32, z: i32) -> Rng {
+    let a = x.wrapping_mul(3_129_871).to_i64()
+    let b = z.to_i64().wrapping_mul(116_129_781)
+    let s = a ^ b ^ y.to_i64()
+    let mixed = s.wrapping_mul(s).wrapping_mul(42_317_861).wrapping_add(s.wrapping_mul(11))
+    of_state((mixed >> 16).cast_unsigned() ^ f.lo, f.hi)
+}

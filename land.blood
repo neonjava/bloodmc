@@ -2,34 +2,117 @@
 ///
 /// Why: chunks are made one by one in any order and by several threads, so all that a chunk
 /// needs is known beforehand and never changes.
-/// Done: the classic flat world of the official game: bedrock, two layers of dirt, grass.
-/// TODO: hills, seas, caves and biomes, as the official game makes them from a seed.
-/// Sources: minecraft.wiki `Superflat`.
+/// Done: hills, seas, mountains, noise caves and biomes from a seed by the official formulas; the
+/// ground by the official rules; snow and ice in cold biomes; the classic flat world.
+/// TODO: water and lava in closed caves, carved caves and ravines, ores, plants, structures.
+/// Sources: minecraft.wiki `World generation` and `Superflat`; RustMC's tests against the
+/// official server.
 namespace land
 
 /// Rows of the flat world, from the bottom.
 const DIRT_FROM: i32 = -63
 const GRASS_AT: i32 = -61
 
+/// The first row above the sea, and above the lava of deep caves.
+const SEA: i32 = 63
+const LAVA: i32 = -54
+
+/// Rain is snow below this warmth.
+const FREEZES: f64 = 0.15
+
+/// How far from the middle a dry place to appear is looked for, in chunks.
+const SPAWN_SEARCH: i32 = 24
+
+/// A step in the ground of this height is steep.
+const STEEP: i32 = 4
+
+priv struct Hills {
+    net: density.Net
+    rules: surface.Rules
+    climate: climate.Climate
+    ground: u32
+    depth: u32
+    guess: u32
+    /// The five other numbers that choose a biome.
+    places: Vec<u32>
+    /// By biome: whether it snows.
+    cold: Vec<bool>
+}
+
 pub struct Land {
     bedrock: u16
     dirt: u16
     grass: u16
+    snowy_grass: u16
+    stone: u16
+    water: u16
+    lava: u16
+    ice: u16
+    snow: u16
     plains: u8
+    hills: Option<Hills>
+    start: wire.Block
 }
 
-pub fn Land.new(t: blocks.Table, r: registry.Registries) -> Land fails { registry.Problem } {
-    Land {
+/// The land of a seed, or the flat world.
+pub fn Land.new(data: str, seed: i64, flat: bool, t: blocks.Table, r: registry.Registries) -> Land needs { std.sys.Fs } fails { registry.Problem } {
+    let grass = t.need("minecraft:grass_block")?
+    let l = Land {
         bedrock: t.need("minecraft:bedrock")?,
         dirt: t.need("minecraft:dirt")?,
-        grass: t.need("minecraft:grass_block")?,
+        grass,
+        snowy_grass: t.with(grass, "snowy", "true"),
+        stone: t.need("minecraft:stone")?,
+        water: t.need("minecraft:water")?,
+        lava: t.need("minecraft:lava")?,
+        ice: t.need("minecraft:ice")?,
+        snow: t.need("minecraft:snow")?,
         plains: r.id("minecraft:worldgen/biome", "minecraft:plains")?.to_u8(),
+        hills: .None,
+        start: wire.Block { x: 0, y: GRASS_AT + 1, z: 0 },
     }
+    if flat { return l }
+    let dir = "$data/generated/data/minecraft/worldgen"
+    let net = density.Net.new(dir, seed)
+    let router = density.part(density.json(dir, "noise_settings", "overworld")?, "noise_router")?
+    let ground = net.build(density.part(router, "final_density")?)?
+    let depth = net.build(density.part(router, "depth")?)?
+    let guess = net.named("minecraft:overworld/preliminary_surface_level")?
+    let places: Vec<u32> = []
+    for key in ["temperature", "vegetation", "continents", "erosion", "ridges"] { places.push(net.build(density.part(router, key)?)?) }
+    let rules = surface.load(mut net, t, r)?
+    let table = climate.parse(registry.read("$data/generated/reports/biome_parameters/minecraft/overworld.json")?, r)?
+    let cold: Vec<bool> = []
+    for name in r.names("minecraft:worldgen/biome") {
+        let warmth = density.real(density.json(dir, "biome", name)?, "temperature")?
+        cold.push(warmth < FREEZES)
+    }
+    l.hills = .Some(Hills { net: move net, rules: move rules, climate: move table, ground, depth, guess, places: move places, cold: move cold })
+    l.start = l.find_start(t)
+    l
+}
+
+/// The nearest column to the middle that is not under water.
+priv fn Land.find_start(l: Land, t: blocks.Table) -> wire.Block {
+    for ring in 0..SPAWN_SEARCH {
+        for side in 0..(if ring == 0 { 1i32 } else { 4i32 }) {
+            let x = if side == 0 { ring } else if side == 1 { -ring } else { 0 }
+            let z = if side == 2 { ring } else if side == 3 { -ring } else { 0 }
+            let c = l.make(x, z, t)
+            let y = chunk.MAX_Y - 1
+            while y > SEA && !t.has(c.get(8, y, 8), blocks.SOLID) { y -= 1 }
+            if y >= SEA { return wire.Block { x: x * 16 + 8, y: y + 1, z: z * 16 + 8 } }
+        }
+    }
+    wire.Block { x: 8, y: SEA + 1, z: 8 }
 }
 
 pub fn Land.make(l: Land, x: i32, z: i32, t: blocks.Table) -> chunk.Chunk {
-    let _ = t
     let c = chunk.Chunk.empty(x, z)
+    if l.hills is .Some(h) {
+        l.shape(h, mut c, t)
+        return c
+    }
     c.fill_rows(chunk.MIN_Y, DIRT_FROM, l.bedrock)
     c.fill_rows(DIRT_FROM, GRASS_AT, l.dirt)
     c.fill_rows(GRASS_AT, GRASS_AT + 1, l.grass)
@@ -37,5 +120,115 @@ pub fn Land.make(l: Land, x: i32, z: i32, t: blocks.Table) -> chunk.Chunk {
     c
 }
 
-/// Where players appear: the first free row at the middle of the world.
-pub fn Land.spawn(_l: Land) -> wire.Block { wire.Block { x: 0, y: GRASS_AT + 1, z: 0 } }
+/// Where players appear.
+pub fn Land.spawn(l: Land) -> wire.Block { l.start }
+
+/// Makes a chunk by the formulas. The blocks are held by column first, from the bottom up.
+priv fn Land.shape(l: Land, h: Hills, mut c: chunk.Chunk, t: blocks.Table) {
+    let corners = density.corners(h.net, c.x, c.z)
+    let g = density.full(h.net, c.x, c.z, mut corners)
+    let all: Vec<u32> = Vec.with_capacity(g.y.len())
+    for i in 0..g.y.len() { all.push(i.to_u32()) }
+    let solid = h.net.work(mut g, h.ground, all)
+    let high = chunk.HEIGHT
+    let raw: Vec<u16> = Vec.with_capacity(solid.len())
+    for v in solid { raw.push(if v > 0.0 { l.stone } else { blocks.AIR }) }
+
+    // Seas reach down from the sky to the first ground. Where the land lies high, caves are dry.
+    let tops: Vec<i32> = []
+    for col in 0..chunk.LAYER {
+        let row = high
+        while row > 0 && raw[col * high + row - 1] == blocks.AIR {
+            row -= 1
+            if row.to_i32() + chunk.MIN_Y < SEA { raw[col * high + row] = l.water }
+        }
+        tops.push(row.to_i32() + chunk.MIN_Y - 1)
+        for low in 0..(LAVA - chunk.MIN_Y).to_u64() {
+            if raw[col * high + low] == blocks.AIR { raw[col * high + low] = l.lava }
+        }
+    }
+
+    // Biomes, for cubes of four blocks. The grid of corners has the same columns, and one more.
+    for q in 0..16u64 {
+        let col = (q >> 2) * 5 + (q & 3)
+        let at: [f32; 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
+        for k in 0..5u64 { at[k] = h.net.one(mut corners, h.places[k], col, 0) }
+        let costs = h.climate.column(at)
+        for up in 0..(high / 4) {
+            let y = chunk.MIN_Y + up.to_i32() * 4
+            c.biomes[up * 16 + q] = h.climate.biome(costs, h.net.one(mut corners, h.depth, col, y))
+        }
+    }
+
+    // The ground, from the top down.
+    let guesses: Vec<f32> = []
+    for col in [0u64, 4, 20, 24] { guesses.push(h.net.one(mut corners, h.guess, col, 0)) }
+    for col in 0..chunk.LAYER {
+        let x = col & 15
+        let z = col >> 4
+        let tx = x.to_f32() / 16.0
+        let tz = z.to_f32() / 16.0
+        let north = guesses[0] + tx * (guesses[1] - guesses[0])
+        let south = guesses[2] + tx * (guesses[3] - guesses[2])
+        let p = h.rules.column(h.net, c.x * 16 + x.to_i32(), c.z * 16 + z.to_i32(), north + tz * (south - north))
+        let west = tops[if x > 0 { col - 1 } else { col }]
+        let east = tops[if x < 15 { col + 1 } else { col }]
+        let before = tops[if z > 0 { col - 16 } else { col }]
+        let after = tops[if z < 15 { col + 16 } else { col }]
+        p.steep = east - west <= -STEEP || after - before >= STEEP
+        let row = high
+        let bottom = high
+        while row > 0 {
+            row -= 1
+            let state = raw[col * high + row]
+            if state == blocks.AIR {
+                p.above = 0
+                p.water = surface.DRY
+                continue
+            }
+            let y = row.to_i32() + chunk.MIN_Y
+            if state != l.stone {
+                if p.water == surface.DRY { p.water = y + 1 }
+                continue
+            }
+            if bottom > row {
+                // A new run of stone: where does it end?
+                bottom = row
+                while bottom > 0 && raw[col * high + bottom - 1] == l.stone { bottom -= 1 }
+            }
+            p.above += 1
+            p.below = (row - bottom).to_i32() + 1
+            p.y = y
+            p.biome = c.biomes[(row >> 2) * 16 + (z >> 2) * 4 + (x >> 2)]
+            if h.rules.at(h.net, mut p) is .Some(state) { raw[col * high + row] = state }
+            if bottom == row { bottom = high }
+        }
+        l.freeze(h, mut raw, c.biomes, col, t)
+    }
+
+    for i in 0..chunk.SECTIONS {
+        let cells: Vec<u16> = Vec.with_capacity(chunk.SECTION_CELLS)
+        for row in i * 16..i * 16 + 16 {
+            for col in 0..chunk.LAYER { cells.push(raw[col * high + row]) }
+        }
+        c.sections[i].cells = move cells
+    }
+    c.compact()
+}
+
+/// Snow on the ground and ice on the water of a cold column.
+priv fn Land.freeze(l: Land, h: Hills, mut raw: Vec<u16>, biomes: Vec<u8>, col: u64, t: blocks.Table) {
+    let base = col * chunk.HEIGHT
+    let row = chunk.HEIGHT - 1
+    while row > 0 && raw[base + row] == blocks.AIR { row -= 1 }
+    if row + 1 >= chunk.HEIGHT { return }
+    let q = (col >> 6) * 4 + (col >> 2 & 3)
+    if !h.cold[biomes[(row >> 2) * 16 + q].to_u64()] { return }
+    let top = raw[base + row]
+    if top == l.water {
+        raw[base + row] = l.ice
+    } else if t.has(top, blocks.SOLID) && top != l.ice && !t.is(top, "cannot_support_snow_layer") {
+        raw[base + row + 1] = l.snow
+        if top == l.grass { raw[base + row] = l.snowy_grass }
+    }
+}

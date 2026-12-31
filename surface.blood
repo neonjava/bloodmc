@@ -1,0 +1,316 @@
+/// What the ground is made of: grass, sand, snow, clay, deep slate and bedrock.
+///
+/// Why: the land is made of stone first; the material rules of the official data files then say
+/// which stone becomes what.
+/// Done: all conditions and rules of the Overworld but ore veins.
+/// TODO: ore veins, icebergs, the pillars of eroded badlands, the soft borders of biomes.
+/// Sources: minecraft.wiki `Surface rule`; RustMC's tests against the official server.
+namespace surface
+
+enum Op {
+    /// Rules.
+    Block
+    Sequence
+    When
+    Bands
+    /// Conditions.
+    Biome
+    Noise
+    Gradient
+    Above
+    Water
+    Depth
+    Steep
+    Hole
+    Not
+    NearSurface
+    Never
+}
+
+priv struct Rule {
+    op: Op
+    a: u32 = 0
+    b: u32 = 0
+    kids: Vec<u32> = []
+    state: u16 = 0
+    /// Numbers of conditions: heights, offsets, factors.
+    from: i32 = 0
+    to: i32 = 0
+    times: i32 = 0
+    /// Adds the depth in the ground; for depths, measures from below.
+    adds: bool = false
+    below: bool = false
+    deep: bool = false
+    least: f64 = 0.0
+    most: f64 = 0.0
+    forks: Option<rng.Forks> = .None
+}
+
+pub struct Rules {
+    rules: Vec<Rule>
+    names: Map<str, u32>
+    root: u32
+    ground: u32
+    second: u32
+    bands_shift: u32
+    bands: Vec<u16>
+    forks: rng.Forks
+}
+
+/// No liquid above.
+pub const DRY: i32 = -1_000_000
+
+const BAND_COUNT: u32 = 192
+
+/// The surface may lie this much under the first guess.
+const UNSURE: i32 = 8
+
+/// How far a block of the ground is from air, and where it is.
+pub struct Spot {
+    pub x: i32
+    pub z: i32
+    pub y: i32
+    pub above: i32
+    pub below: i32
+    pub water: i32
+    pub biome: u8
+    pub steep: bool
+    /// The first guess of the surface, and how deep the soil is.
+    guess: i32
+    depth: i32
+    second: f32
+    /// Noises that are known for this column.
+    known: Vec<Option<f32>>
+}
+
+priv fn bad(what: str) -> registry.Problem { registry.Problem { what: "the rules of the ground: $what" } }
+
+pub fn load(mut n: density.Net, t: blocks.Table, r: registry.Registries) -> Rules needs { std.sys.Fs } fails { registry.Problem } {
+    let ground = n.noise("minecraft:surface")?
+    let second = n.noise("minecraft:surface_secondary")?
+    let shift = n.noise("minecraft:clay_bands_offset")?
+    let s = Rules { rules: [], names: Map.new(), root: 0, ground, second, bands_shift: shift, bands: bands(n, t)?, forks: n.forks }
+    s.root = s.named(mut n, t, r, "material_rule", "minecraft:overworld")?
+    s
+}
+
+priv fn Rules.push(mut s: Rules, move rule: Rule) -> u32 {
+    s.rules.push(move rule)
+    s.rules.len().to_u32() - 1
+}
+
+priv fn Rules.named(mut s: Rules, mut n: density.Net, t: blocks.Table, r: registry.Registries, kind: str, name: str) -> u32 needs { std.sys.Fs } fails { registry.Problem } {
+    if s.names.lookup_str("$kind $name") is .Some(known) { return known }
+    let v = density.json(n.dir, kind, name)?
+    let id = if kind == "material_rule" { s.rule(mut n, t, r, v)? } else { s.condition(mut n, t, r, v)? }
+    s.names.insert("$kind $name", id)
+    id
+}
+
+priv fn height(v: std.json.Value) -> i32 fails { registry.Problem } {
+    if v.get_view("absolute") is .Some(at) { return (at.as_i64() ?? 0).to_i32() }
+    if v.get_view("above_bottom") is .Some(up) { return chunk.MIN_Y + (up.as_i64() ?? 0).to_i32() }
+    if v.get_view("below_top") is .Some(down) { return chunk.MAX_Y - 1 - (down.as_i64() ?? 0).to_i32() }
+    fail bad("a height is missing")
+}
+
+priv fn flag(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(one) => one.as_bool() ?? false,
+        .None => false,
+    }
+}
+
+priv fn Rules.rule(mut s: Rules, mut n: density.Net, t: blocks.Table, r: registry.Registries, v: std.json.Value) -> u32 needs { std.sys.Fs } fails { registry.Problem } {
+    if v.as_str() is .Some(name) { return s.named(mut n, t, r, "material_rule", name)? }
+    let kind = density.text(v, "type")?
+    match kind {
+        "minecraft:sequence" => {
+            let list = density.part(v, "sequence")?
+            let kids: Vec<u32> = []
+            for i in 0..list.len() { kids.push(s.rule(mut n, t, r, list.at(i) catch { _ => .Null })?) }
+            s.push(Rule { op: .Sequence, kids: move kids })
+        },
+        "minecraft:condition" => {
+            let a = s.condition(mut n, t, r, density.part(v, "if_true")?)?
+            let b = s.rule(mut n, t, r, density.part(v, "then_run")?)?
+            s.push(Rule { op: .When, a, b })
+        },
+        "minecraft:block" => {
+            let result = density.part(v, "result_state")?
+            let name = result.as_str() ?? density.text(result, "id")?
+            s.push(Rule { op: .Block, state: t.need(name)? })
+        },
+        "minecraft:bandlands" => s.push(Rule { op: .Bands }),
+        "minecraft:ore_vein" => s.push(Rule { op: .Sequence }),
+        _ => fail bad("the rule $kind is not known"),
+    }
+}
+
+priv fn Rules.condition(mut s: Rules, mut n: density.Net, t: blocks.Table, r: registry.Registries, v: std.json.Value) -> u32 needs { std.sys.Fs } fails { registry.Problem } {
+    if v.as_str() is .Some(name) { return s.named(mut n, t, r, "material_condition", name)? }
+    let kind = density.text(v, "type")?
+    let made: Rule = match kind {
+        "minecraft:biome" => {
+            let is = density.part(v, "biome_is")?
+            let kids: Vec<u32> = []
+            if is.as_str() is .Some(one) {
+                kids.push(r.id("minecraft:worldgen/biome", one)?)
+            } else {
+                for i in 0..is.len() { kids.push(r.id("minecraft:worldgen/biome", (is.at(i) catch { _ => .Null }).as_str() ?? "")?) }
+            }
+            Rule { op: .Biome, kids: move kids }
+        },
+        "minecraft:noise_threshold" => Rule {
+            op: .Noise,
+            a: n.noise(density.text(v, "noise")?)?,
+            least: density.real(v, "min_threshold")?,
+            most: density.real(v, "max_threshold")?,
+            deep: flag(v, "is_3d"),
+        },
+        "minecraft:vertical_gradient" => {
+            let own = n.forks.named(density.text(v, "random_name")?)
+            Rule { op: .Gradient, from: height(density.part(v, "true_at_and_below")?)?, to: height(density.part(v, "false_at_and_above")?)?, forks: .Some(own.forks()) }
+        },
+        "minecraft:y_above" => Rule {
+            op: .Above,
+            from: height(density.part(v, "anchor")?)?,
+            times: density.real(v, "surface_depth_multiplier")?.to_i32(),
+            adds: flag(v, "add_stone_depth"),
+        },
+        "minecraft:water" => Rule {
+            op: .Water,
+            from: density.real(v, "offset")?.to_i32(),
+            times: density.real(v, "surface_depth_multiplier")?.to_i32(),
+            adds: flag(v, "add_stone_depth"),
+        },
+        "minecraft:stone_depth" => Rule {
+            op: .Depth,
+            from: density.real(v, "offset")?.to_i32(),
+            to: density.real(v, "secondary_depth_range")?.to_i32(),
+            adds: flag(v, "add_surface_depth"),
+            below: density.text(v, "surface_type")? == "ceiling",
+        },
+        "minecraft:steep" => Rule { op: .Steep },
+        "minecraft:hole" => Rule { op: .Hole },
+        "minecraft:above_preliminary_surface" => Rule { op: .NearSurface },
+        "minecraft:not" => Rule { op: .Not, a: s.condition(mut n, t, r, density.part(v, "invert")?)? },
+        _ => fail bad("the condition $kind is not known"),
+    }
+    s.push(move made)
+}
+
+/// The layers of clay in badlands, the same everywhere in a world.
+priv fn bands(n: density.Net, t: blocks.Table) -> Vec<u16> fails { registry.Problem } {
+    let r = n.forks.named("minecraft:clay_bands")
+    let orange = t.need("minecraft:orange_terracotta")?
+    let out = Vec.filled<u16>(BAND_COUNT.to_u64(), t.need("minecraft:terracotta")?)
+    let i = 0u32
+    while i < BAND_COUNT {
+        i += r.below(5) + 1
+        if i < BAND_COUNT { out[i.to_u64()] = orange }
+        i += 1
+    }
+    for kind in [(1u32, "yellow"), (2u32, "brown"), (1u32, "red")] {
+        let state = t.need("minecraft:${kind.1}_terracotta")?
+        let count = r.below(10) + 6
+        for _ in 0..count {
+            let wide = kind.0 + r.below(3)
+            let start = r.below(BAND_COUNT)
+            for k in start..start + wide {
+                if k < BAND_COUNT { out[k.to_u64()] = state }
+            }
+        }
+    }
+    let white = t.need("minecraft:white_terracotta")?
+    let gray = t.need("minecraft:light_gray_terracotta")?
+    let count = r.below(7) + 9
+    let start = 0u32
+    for _ in 0..count {
+        if start >= BAND_COUNT { break }
+        out[start.to_u64()] = white
+        if start > 1 && r.coin() { out[start.to_u64() - 1] = gray }
+        if start + 1 < BAND_COUNT && r.coin() { out[start.to_u64() + 1] = gray }
+        start += r.below(16) + 4
+    }
+    out
+}
+
+/// Begins a column. `guess` is where the formulas expect the surface.
+pub fn Rules.column(s: Rules, n: density.Net, x: i32, z: i32, guess: f32) -> Spot {
+    let r = s.forks.at(x, 0, z)
+    let noise = n.sample(s.ground, x.to_f64(), 0.0, z.to_f64()).to_f64()
+    let depth = (noise * 2.75 + 3.0 + r.real() * 0.25).to_i32()
+    Spot {
+        x, z, y: 0, above: 0, below: 0, water: DRY, biome: 0, steep: false,
+        guess: guess.floor().to_i32() + depth - UNSURE,
+        depth,
+        second: n.sample(s.second, x.to_f64(), 0.0, z.to_f64()),
+        known: Vec.filled<Option<f32>>(n.stacks.len(), .None),
+    }
+}
+
+/// What the stone at a spot becomes. None if it stays stone.
+pub fn Rules.at(s: Rules, n: density.Net, mut p: Spot) -> Option<u16> { s.run(n, mut p, s.root.to_u64()) }
+
+priv fn Rules.run(s: Rules, n: density.Net, mut p: Spot, i: u64) -> Option<u16> {
+    match s.rules[i].op {
+        .Block => .Some(s.rules[i].state),
+        .Sequence => {
+            for k in 0..s.rules[i].kids.len() {
+                let found = s.run(n, mut p, s.rules[i].kids[k].to_u64())
+                if found is .Some(_) { return found }
+            }
+            .None
+        },
+        .When => if s.holds(n, mut p, s.rules[i].a.to_u64()) { s.run(n, mut p, s.rules[i].b.to_u64()) } else { .None },
+        .Bands => {
+            let shift = (n.sample(s.bands_shift, p.x.to_f64(), 0.0, p.z.to_f64()) * 4.0 + 0.5).floor().to_i32()
+            let count = BAND_COUNT.to_i32()
+            .Some(s.bands[((p.y + shift) % count + count).to_u64() % BAND_COUNT.to_u64()])
+        },
+        _ => .None,
+    }
+}
+
+priv fn Rules.holds(s: Rules, n: density.Net, mut p: Spot, i: u64) -> bool {
+    let from = s.rules[i].from
+    let to = s.rules[i].to
+    let soil = p.depth * s.rules[i].times
+    let under = if s.rules[i].adds { p.above } else { 0 }
+    match s.rules[i].op {
+        .Biome => s.rules[i].kids.contains(p.biome.to_u32()),
+        .Noise => {
+            let stack = s.rules[i].a
+            let v = if s.rules[i].deep {
+                n.sample(stack, p.x.to_f64(), p.y.to_f64(), p.z.to_f64())
+            } else if p.known[stack.to_u64()] is .Some(old) {
+                old
+            } else {
+                let new = n.sample(stack, p.x.to_f64(), 0.0, p.z.to_f64())
+                p.known[stack.to_u64()] = .Some(new)
+                new
+            }
+            v.to_f64() >= s.rules[i].least && v.to_f64() <= s.rules[i].most
+        },
+        .Gradient => {
+            if p.y <= from { return true }
+            if p.y >= to { return false }
+            let .Some(own) = s.rules[i].forks else { return false }
+            let r = own.at(p.x, p.y, p.z)
+            r.part().to_f64() < 1.0 - (p.y - from).to_f64() / (to - from).to_f64()
+        },
+        .Above => p.y + under >= from + soil,
+        .Water => p.water == DRY || p.y + under >= p.water + from + soil,
+        .Depth => {
+            let depth = if s.rules[i].below { p.below } else { p.above }
+            let more = if to == 0 { 0i32 } else { ((p.second.to_f64() + 1.0) / 2.0 * to.to_f64()).to_i32() }
+            depth <= 1 + from + (if s.rules[i].adds { p.depth } else { 0 }) + more
+        },
+        .Steep => p.steep,
+        .Hole => p.depth <= 0,
+        .Not => !s.holds(n, mut p, s.rules[i].a.to_u64()),
+        .NearSurface => p.y >= p.guess,
+        _ => false,
+    }
+}
