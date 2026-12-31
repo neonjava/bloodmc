@@ -970,11 +970,15 @@ pub fn Game.step(mut g: Game) {
         let now = join.clock(g.info, g.tick, g.time)
         g.tell(ids.PLAY_OUT_SET_TIME, now, -1)
     }
-    if g.tick % FORGET_TICKS == 0 { g.forget() }
+    if g.tick % FORGET_TICKS == 0 {
+        g.forget()
+    } else if g.tick % TIME_TICKS == 0 && g.world.has_asleep() {
+        g.world.revive(g.needed())
+    }
 }
 
-/// Lets go of chunks out of everybody's sight.
-priv fn Game.forget(mut g: Game) {
+/// The chunks that players need.
+priv fn Game.needed(g: Game) -> std.Set<u64> {
     let needed: std.Set<u64> = std.Set.new()
     g.players.for_each { _, p =>
         // Two more than they see: light needs the neighbours, and a step back is common.
@@ -983,6 +987,12 @@ priv fn Game.forget(mut g: Game) {
             for dx in -far..far + 1 { needed.insert(world.key(p.cx + dx, p.cz + dz)) }
         }
     }
+    needed
+}
+
+/// Lets go of chunks out of everybody's sight.
+priv fn Game.forget(mut g: Game) {
+    let needed = g.needed()
     beasts.keep(mut g, .Some(needed.clone()))
     g.world.forget(needed)
 }

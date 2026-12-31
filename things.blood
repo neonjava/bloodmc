@@ -307,3 +307,56 @@ priv fn join_up(mut g: game.Game) {
     g.lying.clear()
     for i in 0..list.len() { if !dead.contains(i) { g.lying.push(list[i].clone()) } }
 }
+
+/// The fields that everything has that is not a block.
+pub fn base(name: str, id: (u64, u64), at: body.Place, v: body.Place) -> Vec<nbt.Field> {
+    let uuid: Vec<u32> = [(id.0 >> 32).to_u32(), (id.0 & 4_294_967_295).to_u32(), (id.1 >> 32).to_u32(), (id.1 & 4_294_967_295).to_u32()]
+    [
+        nbt.field("id", .Text("minecraft:$name")),
+        nbt.field("UUID", .Ints(move uuid)),
+        nbt.field("Pos", .List([.Double(at.x), .Double(at.y), .Double(at.z)])),
+        nbt.field("Motion", .List([.Double(v.x), .Double(v.y), .Double(v.z)])),
+    ]
+}
+
+pub fn place_in(tag: nbt.Tag, name: str) -> Option<body.Place> {
+    let at = (tag.at(name) ?? .List([])).list()
+    if at.len() != 3 { return .None }
+    .Some(body.Place { x: at[0].real_or(0.0), y: at[1].real_or(0.0), z: at[2].real_or(0.0) })
+}
+
+pub fn Item.place(i: Item) -> body.Place { i.at }
+
+pub fn Item.saved(i: Item, g: game.Game) -> nbt.Tag {
+    let out = base("item", i.uuid, i.at, i.v)
+    out.push(nbt.field("Age", .Short((i.age & 32_767).to_u16())))
+    out.push(nbt.field("PickupDelay", .Short((i.delay & 32_767).to_u16())))
+    out.push(nbt.field("Item", .Group(g.items.saved(i.stack))))
+    .Group(move out)
+}
+
+/// Reads what lies there from a file. False if it is something else.
+pub fn restore(mut g: game.Game, tag: nbt.Tag) -> bool {
+    if (tag.at("id") ?? .Text("")).text() != "minecraft:item" { return false }
+    let .Some(at) = place_in(tag, "Pos") else { return true }
+    let stack = g.items.restored(tag.at("Item") ?? .Group([]))
+    if stack.is_empty() { return true }
+    let before = g.lying.len()
+    add(mut g, stack, at, place_in(tag, "Motion") ?? body.Place { x: 0.0, y: 0.0, z: 0.0 }, (((tag.at("PickupDelay") ?? .Int(0)).whole() ?? 0) & 32_767).to_u32())
+    let age = (((tag.at("Age") ?? .Int(0)).whole() ?? 0) & 32_767).to_u32()
+    for i in before..g.lying.len() { g.lying[i].age = age }
+    true
+}
+
+/// Lets go of what lies outside of the chunks that are needed; their files have it.
+pub fn forget(mut g: game.Game, needed: std.Set<u64>) {
+    let list = g.lying.clone()
+    g.lying.clear()
+    for i in list {
+        if needed.contains(world.key(i.at.x.floor().to_i32() >> 4, i.at.z.floor().to_i32() >> 4)) {
+            g.lying.push(i.clone())
+        } else {
+            for fd in i.seen.items_view().to_vec() { g.send(fd, ids.PLAY_OUT_REMOVE_ENTITIES, gone(i.id)) }
+        }
+    }
+}

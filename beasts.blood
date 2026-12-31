@@ -1562,7 +1562,7 @@ priv fn whole(tag: nbt.Tag, name: str) -> i64 { (tag.at(name) ?? .Int(0)).whole(
 
 priv fn restore(mut g: game.Game, tag: nbt.Tag) {
     let name = (tag.at("id") ?? .Text("")).text()
-    if boats.restore(mut g, tag) { return }
+    if boats.restore(mut g, tag) || things.restore(mut g, tag) || orbs.restore(mut g, tag) { return }
     let .Some(kind) = known(g, name.strip_prefix("minecraft:") ?? "") else { return }
     let at = (tag.at("Pos") ?? .List([])).list()
     if at.len() != 3 { return }
@@ -1632,5 +1632,20 @@ pub fn keep(mut g: game.Game, needed: Option<std.Set<u64>>) {
         }
     }
     g.boats = move afloat
+    for i in g.lying { store(mut by, i.place(), i.saved(g)) }
+    for o in g.orbs { store(mut by, o.place(), o.saved()) }
+    if needed is .Some(set) {
+        things.forget(mut g, set)
+        orbs.forget(mut g, set)
+    }
     g.world.keep_mobs(by, needed)
+}
+
+priv fn store(mut by: Map<u64, Vec<nbt.Tag>>, at: body.Place, tag: nbt.Tag) {
+    let k = world.key(low(at.x) >> 4, low(at.z) >> 4)
+    if by.index_of_opt(k) is .Some(i) {
+        by.with_value_mut(i) { mut v => v.push(tag.clone()) }
+    } else {
+        by.insert(k, [tag.clone()])
+    }
 }

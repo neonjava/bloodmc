@@ -347,6 +347,20 @@ pub fn World.save(mut w: World) -> bool {
     open
 }
 
+/// Whether some chunk is kept whose creatures are out of the game.
+pub fn World.has_asleep(w: World) -> bool {
+    for c in w.chunks.values_view() { if !c.one.live { return true } }
+    false
+}
+
+/// Brings back the creatures of chunks that are needed again.
+pub fn World.revive(mut w: World, needed: std.Set<u64>) {
+    for i in 0..w.chunks.len() {
+        let k = w.chunks.keys()[i]
+        if needed.contains(k) && !w.chunks.values_view()[i].one.live { w.new.push((x_of(k), z_of(k), false)) }
+    }
+}
+
 /// Forgets the chunks that `needed` does not ask for. Changed ones are saved before.
 pub fn World.forget(mut w: World, needed: std.Set<u64>) {
     for k in w.chunks.keys() {

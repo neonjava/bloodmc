@@ -211,3 +211,40 @@ pub fn tick(mut g: game.Game) {
         g.orbs.push(move o)
     }
 }
+
+pub fn Orb.place(o: Orb) -> body.Place { o.at }
+
+pub fn Orb.saved(o: Orb) -> nbt.Tag {
+    let out = things.base("experience_orb", o.uuid, o.at, o.v)
+    out.push(nbt.field("Age", .Short((o.age & 32_767).to_u16())))
+    out.push(nbt.field("Value", .Short((o.value & 32_767).to_u16())))
+    out.push(nbt.field("Count", .Int(1)))
+    .Group(move out)
+}
+
+/// Reads an orb from a file. False if it is something else.
+pub fn restore(mut g: game.Game, tag: nbt.Tag) -> bool {
+    if (tag.at("id") ?? .Text("")).text() != "minecraft:experience_orb" { return false }
+    let .Some(at) = things.place_in(tag, "Pos") else { return true }
+    let value = (((tag.at("Value") ?? .Int(0)).whole() ?? 0) & 32_767).to_u32()
+    let age = (((tag.at("Age") ?? .Int(0)).whole() ?? 0) & 32_767).to_u32()
+    let count = (((tag.at("Count") ?? .Int(1)).whole() ?? 1) & 63).to_u32()
+    for _ in 0..count {
+        let id = g.new_entity()
+        g.orbs.push(Orb { id, uuid: (g.dice.long(), g.dice.long()), at, v: things.place_in(tag, "Motion") ?? body.Place { x: 0.0, y: 0.0, z: 0.0 }, value, age, lies: false, seen: std.Set.new() })
+    }
+    true
+}
+
+/// Lets go of orbs outside of the chunks that are needed.
+pub fn forget(mut g: game.Game, needed: std.Set<u64>) {
+    let list = g.orbs.clone()
+    g.orbs.clear()
+    for o in list {
+        if needed.contains(world.key(o.at.x.floor().to_i32() >> 4, o.at.z.floor().to_i32() >> 4)) {
+            g.orbs.push(o.clone())
+        } else {
+            for fd in o.seen.items_view().to_vec() { g.send(fd, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(o.id)) }
+        }
+    }
+}
