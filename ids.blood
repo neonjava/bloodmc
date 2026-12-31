@@ -78,6 +78,7 @@ pub const PLAY_IN_USE_ITEM: u32 = 67
 // play, to the client
 pub const PLAY_OUT_ADD_ENTITY: u32 = 1
 pub const PLAY_OUT_ANIMATE: u32 = 2
+pub const PLAY_OUT_EXPLODE: u32 = 36
 pub const PLAY_OUT_BLOCK_CHANGED_ACK: u32 = 4
 pub const PLAY_OUT_BLOCK_DESTRUCTION: u32 = 5
 pub const PLAY_OUT_BLOCK_EVENT: u32 = 7

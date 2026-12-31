@@ -480,7 +480,7 @@ pub fn looks(p: game.Player) -> std.bytes.Bytes {
     b.push_bytes([1u8, 1u8])
     wire.put_varint(mut b, (if p.health.air < 0 { 0i32 } else { p.health.air }).to_u32())
     b.push_bytes([6u8, 20u8, if p.sneaks { 5u8 } else { 0u8 }])
-    let hand = if p.eats is .Some(m) { if m.slot == game.SLOTS - 1 { 3u8 } else { 1u8 } } else { 0u8 }
+    let hand = if p.eats is .Some(m) { if m.slot == game.SLOTS - 1 { 3u8 } else { 1u8 } } else if p.draws is .Some(d) { if d.0 == game.SLOTS - 1 { 3u8 } else { 1u8 } } else { 0u8 }
     b.push_bytes([8u8, 0u8, hand])
     b.push_bytes([9u8, 3u8])
     wire.put_f32(mut b, p.health.points)
@@ -493,7 +493,7 @@ pub fn looks(p: game.Player) -> std.bytes.Bytes {
 priv fn show_looks(mut g: game.Game, fd: i32) {
     let .Some(i) = g.players.index_of_opt(fd) else { return }
     let p = g.players.values_view()[i]
-    let hand = if p.eats is .Some(_) { 16u8 } else { 0u8 }
+    let hand = if p.eats is .Some(_) || p.draws is .Some(_) { 16u8 } else { 0u8 }
     let flags = (if p.health.fire > 0 { 1u8 } else { 0u8 }) | (if p.sneaks { 2u8 } else { 0u8 }) | (if p.sprints { 8u8 } else { 0u8 }) | hand
     let now = (flags, p.health.air, p.health.points.to_u8())
     if now == p.health.told_looks { return }
@@ -519,7 +519,7 @@ pub fn use_item(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire
     let s = p.slots[slot]
     if s.is_empty() { return }
     let k = g.items.kind(s)
-    if fight.put_on(mut g, fd, slot) { return }
+    if fight.put_on(mut g, fd, slot) || shots.draw(mut g, fd, slot) { return }
     if k.eats == 0 || k.nutrition > 0 && !k.always && p.health.food >= FULL && p.mode != join.CREATIVE { return }
     let meal = Meal { slot, item: s.item, left: k.eats }
     let .Some(i) = g.players.index_of_opt(fd) else { return }

@@ -1,0 +1,282 @@
+/// Explosions.
+///
+/// Why: creepers blow up; blocks break by how hard they are, and those near are hurt and thrown.
+/// Done: the blocks that go, by rays from the middle; drops, harm by distance and cover, pushing.
+/// TODO: TNT, beds, fire, items that are destroyed, ghast fireballs.
+/// Sources: minecraft.wiki `Explosion`; RustMC's measurement of what each block withstands.
+namespace blast
+
+/// What a block withstands where it is not the same as its hardness.
+priv fn withstands(g: game.Game, state: u16) -> f32 {
+    let own = match support.short(g.table, state) {
+        "infested_cobblestone" | "infested_deepslate" => 0.75,
+        "cut_red_sandstone_slab" | "quartz_slab" | "red_sandstone_slab" => 0.8,
+        "dripstone_block" => 1.0,
+        "dried_kelp_block" => 2.5,
+        "acacia_fence" | "acacia_fence_gate" | "acacia_planks" | "acacia_shelf" | "acacia_slab" |
+        "acacia_stairs" | "bamboo_fence" | "bamboo_fence_gate" | "bamboo_mosaic" | "bamboo_mosaic_slab" |
+        "bamboo_mosaic_stairs" | "bamboo_planks" | "bamboo_shelf" | "bamboo_slab" | "bamboo_stairs" |
+        "birch_fence" | "birch_fence_gate" | "birch_planks" | "birch_shelf" | "birch_slab" |
+        "birch_stairs" | "cherry_fence" | "cherry_fence_gate" | "cherry_planks" | "cherry_shelf" |
+        "cherry_slab" | "cherry_stairs" | "cocoa" | "crimson_fence" | "crimson_fence_gate" |
+        "crimson_planks" | "crimson_shelf" | "crimson_slab" | "crimson_stairs" | "dark_oak_fence" |
+        "dark_oak_fence_gate" | "dark_oak_planks" | "dark_oak_shelf" | "dark_oak_slab" | "dark_oak_stairs" |
+        "deepslate_coal_ore" | "deepslate_copper_ore" | "deepslate_diamond_ore" | "deepslate_emerald_ore" |
+        "deepslate_gold_ore" | "deepslate_iron_ore" | "deepslate_lapis_ore" | "deepslate_redstone_ore" |
+        "jungle_fence" | "jungle_fence_gate" | "jungle_planks" | "jungle_shelf" | "jungle_slab" |
+        "jungle_stairs" | "mangrove_fence" | "mangrove_fence_gate" | "mangrove_planks" | "mangrove_shelf" |
+        "mangrove_slab" | "mangrove_stairs" | "mud_brick_slab" | "mud_brick_stairs" | "mud_brick_wall" |
+        "mud_bricks" | "oak_fence" | "oak_fence_gate" | "oak_planks" | "oak_shelf" | "oak_slab" |
+        "oak_stairs" | "packed_mud" | "pale_oak_fence" | "pale_oak_fence_gate" | "pale_oak_planks" |
+        "pale_oak_shelf" | "pale_oak_slab" | "pale_oak_stairs" | "pointed_dripstone" | "poplar_fence" |
+        "poplar_fence_gate" | "poplar_planks" | "poplar_shelf" | "poplar_slab" | "poplar_stairs" |
+        "spruce_fence" | "spruce_fence_gate" | "spruce_planks" | "spruce_shelf" | "spruce_slab" |
+        "spruce_stairs" | "sulfur_spike" | "warped_fence" | "warped_fence_gate" | "warped_planks" |
+        "warped_shelf" | "warped_slab" | "warped_stairs" => 3.0,
+        "crafter" => 3.5,
+        "basalt" | "black_terracotta" | "blue_terracotta" | "brown_terracotta" | "cyan_terracotta" |
+        "gray_terracotta" | "green_terracotta" | "light_blue_terracotta" | "light_gray_terracotta" |
+        "lime_terracotta" | "magenta_terracotta" | "orange_terracotta" | "pink_terracotta" |
+        "polished_basalt" | "purple_terracotta" | "red_terracotta" | "smooth_basalt" | "terracotta" |
+        "white_terracotta" | "yellow_terracotta" => 4.2,
+        "hopper" => 4.8,
+        "andesite" | "andesite_slab" | "andesite_stairs" | "andesite_wall" | "blackstone" |
+        "blackstone_slab" | "blackstone_stairs" | "blackstone_wall" | "brain_coral_block" | "brick_slab" |
+        "brick_stairs" | "brick_wall" | "bricks" | "bubble_coral_block" | "chiseled_cinnabar" |
+        "chiseled_copper" | "chiseled_deepslate" | "chiseled_nether_bricks" |
+        "chiseled_polished_blackstone" | "chiseled_resin_bricks" | "chiseled_stone_bricks" |
+        "chiseled_sulfur" | "chiseled_tuff" | "chiseled_tuff_bricks" | "cinnabar" | "cinnabar_brick_slab" |
+        "cinnabar_brick_stairs" | "cinnabar_brick_wall" | "cinnabar_bricks" | "cinnabar_slab" |
+        "cinnabar_stairs" | "cinnabar_wall" | "coal_block" | "cobbled_deepslate" |
+        "cobbled_deepslate_slab" | "cobbled_deepslate_stairs" | "cobbled_deepslate_wall" | "cobblestone" |
+        "cobblestone_slab" | "cobblestone_stairs" | "cobblestone_wall" | "copper_bars" | "copper_block" |
+        "copper_bulb" | "copper_chain" | "copper_chest" | "copper_door" | "copper_golem_statue" |
+        "copper_grate" | "copper_trapdoor" | "cracked_deepslate_bricks" | "cracked_deepslate_tiles" |
+        "cracked_nether_bricks" | "cracked_polished_blackstone_bricks" | "cracked_stone_bricks" |
+        "cut_copper" | "cut_copper_slab" | "cut_copper_stairs" | "cut_sandstone_slab" | "dark_prismarine" |
+        "dark_prismarine_slab" | "dark_prismarine_stairs" | "dead_brain_coral_block" |
+        "dead_bubble_coral_block" | "dead_fire_coral_block" | "dead_horn_coral_block" |
+        "dead_tube_coral_block" | "deepslate" | "deepslate_brick_slab" | "deepslate_brick_stairs" |
+        "deepslate_brick_wall" | "deepslate_bricks" | "deepslate_tile_slab" | "deepslate_tile_stairs" |
+        "deepslate_tile_wall" | "deepslate_tiles" | "diamond_block" | "diorite" | "diorite_slab" |
+        "diorite_stairs" | "diorite_wall" | "emerald_block" | "exposed_chiseled_copper" | "exposed_copper" |
+        "exposed_copper_bars" | "exposed_copper_bulb" | "exposed_copper_chain" | "exposed_copper_chest" |
+        "exposed_copper_door" | "exposed_copper_golem_statue" | "exposed_copper_grate" |
+        "exposed_copper_trapdoor" | "exposed_cut_copper" | "exposed_cut_copper_slab" |
+        "exposed_cut_copper_stairs" | "exposed_lightning_rod" | "fire_coral_block" | "gilded_blackstone" |
+        "gold_block" | "granite" | "granite_slab" | "granite_stairs" | "granite_wall" | "grindstone" |
+        "horn_coral_block" | "iron_bars" | "iron_block" | "iron_chain" | "jukebox" | "lightning_rod" |
+        "mossy_cobblestone" | "mossy_cobblestone_slab" | "mossy_cobblestone_stairs" |
+        "mossy_cobblestone_wall" | "mossy_stone_brick_slab" | "mossy_stone_brick_stairs" |
+        "mossy_stone_brick_wall" | "mossy_stone_bricks" | "nether_brick_fence" | "nether_brick_slab" |
+        "nether_brick_stairs" | "nether_brick_wall" | "nether_bricks" | "oxidized_chiseled_copper" |
+        "oxidized_copper" | "oxidized_copper_bars" | "oxidized_copper_bulb" | "oxidized_copper_chain" |
+        "oxidized_copper_chest" | "oxidized_copper_door" | "oxidized_copper_golem_statue" |
+        "oxidized_copper_grate" | "oxidized_copper_trapdoor" | "oxidized_cut_copper" |
+        "oxidized_cut_copper_slab" | "oxidized_cut_copper_stairs" | "oxidized_lightning_rod" |
+        "petrified_oak_slab" | "polished_andesite" | "polished_andesite_slab" | "polished_andesite_stairs" |
+        "polished_blackstone" | "polished_blackstone_brick_slab" | "polished_blackstone_brick_stairs" |
+        "polished_blackstone_brick_wall" | "polished_blackstone_bricks" | "polished_blackstone_slab" |
+        "polished_blackstone_stairs" | "polished_blackstone_wall" | "polished_cinnabar" |
+        "polished_cinnabar_slab" | "polished_cinnabar_stairs" | "polished_cinnabar_wall" |
+        "polished_deepslate" | "polished_deepslate_slab" | "polished_deepslate_stairs" |
+        "polished_deepslate_wall" | "polished_diorite" | "polished_diorite_slab" |
+        "polished_diorite_stairs" | "polished_granite" | "polished_granite_slab" |
+        "polished_granite_stairs" | "polished_sulfur" | "polished_sulfur_slab" | "polished_sulfur_stairs" |
+        "polished_sulfur_wall" | "polished_tuff" | "polished_tuff_slab" | "polished_tuff_stairs" |
+        "polished_tuff_wall" | "potent_sulfur" | "prismarine" | "prismarine_brick_slab" |
+        "prismarine_brick_stairs" | "prismarine_bricks" | "prismarine_slab" | "prismarine_stairs" |
+        "prismarine_wall" | "purpur_block" | "purpur_pillar" | "purpur_slab" | "purpur_stairs" |
+        "raw_copper_block" | "raw_gold_block" | "raw_iron_block" | "red_nether_brick_slab" |
+        "red_nether_brick_stairs" | "red_nether_brick_wall" | "red_nether_bricks" | "redstone_block" |
+        "resin_brick_slab" | "resin_brick_stairs" | "resin_brick_wall" | "resin_bricks" | "sandstone_slab" |
+        "smooth_quartz" | "smooth_quartz_slab" | "smooth_quartz_stairs" | "smooth_red_sandstone" |
+        "smooth_red_sandstone_slab" | "smooth_red_sandstone_stairs" | "smooth_sandstone" |
+        "smooth_sandstone_slab" | "smooth_sandstone_stairs" | "smooth_stone" | "smooth_stone_slab" |
+        "stone" | "stone_brick_slab" | "stone_brick_stairs" | "stone_brick_wall" | "stone_bricks" |
+        "stone_slab" | "stone_stairs" | "sulfur" | "sulfur_brick_slab" | "sulfur_brick_stairs" |
+        "sulfur_brick_wall" | "sulfur_bricks" | "sulfur_slab" | "sulfur_stairs" | "sulfur_wall" |
+        "tube_coral_block" | "tuff" | "tuff_brick_slab" | "tuff_brick_stairs" | "tuff_brick_wall" |
+        "tuff_bricks" | "tuff_slab" | "tuff_stairs" | "tuff_wall" | "waxed_chiseled_copper" |
+        "waxed_copper_bars" | "waxed_copper_block" | "waxed_copper_bulb" | "waxed_copper_chain" |
+        "waxed_copper_chest" | "waxed_copper_door" | "waxed_copper_golem_statue" | "waxed_copper_grate" |
+        "waxed_copper_trapdoor" | "waxed_cut_copper" | "waxed_cut_copper_slab" | "waxed_cut_copper_stairs" |
+        "waxed_exposed_chiseled_copper" | "waxed_exposed_copper" | "waxed_exposed_copper_bars" |
+        "waxed_exposed_copper_bulb" | "waxed_exposed_copper_chain" | "waxed_exposed_copper_chest" |
+        "waxed_exposed_copper_door" | "waxed_exposed_copper_golem_statue" | "waxed_exposed_copper_grate" |
+        "waxed_exposed_copper_trapdoor" | "waxed_exposed_cut_copper" | "waxed_exposed_cut_copper_slab" |
+        "waxed_exposed_cut_copper_stairs" | "waxed_exposed_lightning_rod" | "waxed_lightning_rod" |
+        "waxed_oxidized_chiseled_copper" | "waxed_oxidized_copper" | "waxed_oxidized_copper_bars" |
+        "waxed_oxidized_copper_bulb" | "waxed_oxidized_copper_chain" | "waxed_oxidized_copper_chest" |
+        "waxed_oxidized_copper_door" | "waxed_oxidized_copper_golem_statue" |
+        "waxed_oxidized_copper_grate" | "waxed_oxidized_copper_trapdoor" | "waxed_oxidized_cut_copper" |
+        "waxed_oxidized_cut_copper_slab" | "waxed_oxidized_cut_copper_stairs" |
+        "waxed_oxidized_lightning_rod" | "waxed_weathered_chiseled_copper" | "waxed_weathered_copper" |
+        "waxed_weathered_copper_bars" | "waxed_weathered_copper_bulb" | "waxed_weathered_copper_chain" |
+        "waxed_weathered_copper_chest" | "waxed_weathered_copper_door" |
+        "waxed_weathered_copper_golem_statue" | "waxed_weathered_copper_grate" |
+        "waxed_weathered_copper_trapdoor" | "waxed_weathered_cut_copper" |
+        "waxed_weathered_cut_copper_slab" | "waxed_weathered_cut_copper_stairs" |
+        "waxed_weathered_lightning_rod" | "weathered_chiseled_copper" | "weathered_copper" |
+        "weathered_copper_bars" | "weathered_copper_bulb" | "weathered_copper_chain" |
+        "weathered_copper_chest" | "weathered_copper_door" | "weathered_copper_golem_statue" |
+        "weathered_copper_grate" | "weathered_copper_trapdoor" | "weathered_cut_copper" |
+        "weathered_cut_copper_slab" | "weathered_cut_copper_stairs" | "weathered_lightning_rod" => 6.0,
+        "dragon_egg" | "end_stone" | "end_stone_brick_slab" | "end_stone_brick_stairs" |
+        "end_stone_brick_wall" | "end_stone_bricks" => 9.0,
+        "ancient_debris" | "anvil" | "barrier" | "bedrock" | "chain_command_block" | "chipped_anvil" |
+        "command_block" | "crying_obsidian" | "damaged_anvil" | "enchanting_table" | "end_gateway" |
+        "end_portal" | "end_portal_frame" | "ender_chest" | "heavy_core" | "jigsaw" | "light" |
+        "netherite_block" | "obsidian" | "reinforced_deepslate" | "repeating_command_block" |
+        "respawn_anchor" | "structure_block" | "test_block" | "test_instance_block" => 554.0,
+        "bubble_column" | "kelp" | "kelp_plant" | "lava" | "seagrass" | "tall_seagrass" | "water" => 100.0,
+        _ => {
+            let hard = g.table.hardness(state)
+            if hard < 0.0 { 3_600_000.0f32 } else { hard }
+        },
+    }
+    if g.table.has(state, blocks.HAS_WATER | blocks.HAS_LAVA) && own < 100.0 { 100.0 } else { own }
+}
+
+const RAYS: i32 = 16
+const STEP: f64 = 0.3
+const STEP_LOSS: f32 = 0.225
+const HARM: f64 = 7.0
+
+/// The blocks that an explosion reaches.
+priv fn reached(mut g: game.Game, at: body.Place, power: f32) -> std.Set<u64> {
+    let out: std.Set<u64> = std.Set.new()
+    let known: Map<u64, f32> = Map.new()
+    for x in 0i32..RAYS {
+        for y in 0i32..RAYS {
+            for z in 0i32..RAYS {
+                if !(x == 0 || x == RAYS - 1 || y == 0 || y == RAYS - 1 || z == 0 || z == RAYS - 1) { continue }
+                let dx = x.to_f64() / 7.5 - 1.0
+                let dy = y.to_f64() / 7.5 - 1.0
+                let dz = z.to_f64() / 7.5 - 1.0
+                let long = (dx * dx + dy * dy + dz * dz).sqrt() / STEP
+                let here = at
+                let force = power * (0.7 + g.dice.part() * 0.6)
+                while force > 0.0 {
+                    let block = wire.Block { x: here.x.floor().to_i32(), y: here.y.floor().to_i32(), z: here.z.floor().to_i32() }
+                    let k = wire.pack(block)
+                    let holds = known.lookup(k) ?? -2.0
+                    if holds < -1.5 {
+                        let state = g.world.block(block) ?? break
+                        // Air holds nothing.
+                        holds = if g.table.has(state, blocks.IS_AIR) { -1.0 } else { withstands(g, state) }
+                        known.insert(k, holds)
+                    }
+                    if holds >= 0.0 { force -= (holds + 0.3) * 0.3 }
+                    if force > 0.0 && holds >= 0.0 { let _ = out.insert(k) }
+                    here = body.Place { x: here.x + dx / long, y: here.y + dy / long, z: here.z + dz / long }
+                    force -= STEP_LOSS
+                }
+            }
+        }
+    }
+    out
+}
+
+/// How much of a body the middle of an explosion sees, from 0 to 1.
+priv fn seen(g: game.Game, at: body.Place, feet: body.Place, half: f64, tall: f64) -> f64 {
+    let wide = 1.0 / (half * 4.0 + 1.0)
+    let up = 1.0 / (tall * 2.0 + 1.0)
+    let shift = (1.0 - (1.0 / wide).floor() * wide) / 2.0
+    let all = 0.0f64
+    let free = 0.0f64
+    let x = 0.0f64
+    while x <= 1.0 {
+        let y = 0.0f64
+        while y <= 1.0 {
+            let z = 0.0f64
+            while z <= 1.0 {
+                let from = body.Place { x: feet.x + (x - 0.5) * half * 2.0 + shift, y: feet.y + y * tall, z: feet.z + (z - 0.5) * half * 2.0 + shift }
+                all += 1.0
+                if shots.wall(g, from, at) is .None { free += 1.0 }
+                z += wide
+            }
+            y += up
+        }
+        x += wide
+    }
+    free / all
+}
+
+/// How hard a body is hit, and where it is thrown.
+priv fn hit(g: game.Game, at: body.Place, power: f32, feet: body.Place, half: f64, tall: f64, eyes: f64) -> Option<(f32, body.Place)> {
+    let reach = power.to_f64() * 2.0
+    let dx = feet.x - at.x
+    let dy = feet.y - at.y
+    let dz = feet.z - at.z
+    let near = 1.0 - (dx * dx + dy * dy + dz * dz).sqrt() / reach
+    if near < 0.0 { return .None }
+    let force = near * seen(g, at, feet, half, tall)
+    let up = dy + eyes
+    let far = (dx * dx + up * up + dz * dz).sqrt()
+    if far < 0.0001 { far = 0.0001 }
+    .Some((((force * force + force) / 2.0 * HARM * reach + 1.0).to_f32(), body.Place { x: dx / far * force, y: up / far * force, z: dz / far * force }))
+}
+
+/// Blows up at a place.
+pub fn go(mut g: game.Game, at: body.Place, power: f32, who: fight.Striker) {
+    let blocks_hit = reached(mut g, at, power)
+    let pushed: Map<i32, body.Place> = Map.new()
+    for fd in g.players.keys() {
+        let .Some(p) = g.players.get_view(fd) else { continue }
+        if !p.alive() || p.mode == join.SPECTATOR { continue }
+        let feet = body.Place { x: p.x, y: p.y, z: p.z }
+        let hurts = health.hurts(p.mode)
+        let .Some(h) = hit(g, at, power, feet, 0.3, 1.8, 1.62) else { continue }
+        if !hurts { continue }
+        pushed.insert(fd, h.1)
+        let _ = health.struck(mut g, fd, h.0, "explosion", "death.attack.explosion.player", .Some(who.clone()))
+    }
+    for b in g.beasts.clone() {
+        if b.id == who.entity || b.is_dying() { continue }
+        let .Some(h) = hit(g, at, power, b.at, b.half(g), b.tall(g), b.tall(g) * 0.85) else { continue }
+        if beasts.number(g, b.id) is .Some(i) { let _ = beasts.hurt(mut g, i, h.0, "explosion", .None) }
+        beasts.shove(mut g, b.id, h.1)
+    }
+    let changed: Vec<wire.Block> = []
+    for k in blocks_hit.items_view() {
+        let one = wire.unpack(k)
+        let state = g.world.block(one) ?? continue
+        if g.table.has(state, blocks.IS_AIR | blocks.LIQUID) { continue }
+        // One in `power` leaves its drops.
+        let drops = g.loot.block(g.table.block_name(state), g.table.name(state), items.NOTHING, mut g.dice)
+        if g.dice.part() * power < 1.0 { for d in drops { things.pop(mut g, one, items.Stack { item: d.0, count: d.1.to_u8(), damage: 0 }) } }
+        windows.spill(mut g, one)
+        let left = g.left_behind(state)
+        if g.change(one, left) { changed.push(one) }
+    }
+    g.settle(changed)
+    for fd in g.players.keys() {
+        let .Some(p) = g.players.get_view(fd) else { continue }
+        if (p.x - at.x).abs() > 64.0 || (p.z - at.z).abs() > 64.0 { continue }
+        let b = std.bytes.Bytes.new()
+        for v in [at.x, at.y, at.z] { wire.put_f64(mut b, v) }
+        wire.put_f32(mut b, power)
+        b.push_u32_be(blocks_hit.len().to_u32())
+        if pushed.lookup(fd) is .Some(v) {
+            b.push_byte(1)
+            for part in [v.x, v.y, v.z] { wire.put_f64(mut b, part) }
+        } else {
+            b.push_byte(0)
+        }
+        wire.put_varint(mut b, g.herd.burst)
+        wire.put_varint(mut b, (g.sounds.lookup("minecraft:entity.generic.explode") ?? 0) + 1)
+        // Clouds and smoke from the broken blocks.
+        wire.put_varint(mut b, 2)
+        wire.put_varint(mut b, g.herd.poof)
+        wire.put_f32(mut b, 0.5)
+        wire.put_f32(mut b, 1.0)
+        wire.put_varint(mut b, 1)
+        wire.put_varint(mut b, g.herd.smoke)
+        wire.put_f32(mut b, 1.0)
+        wire.put_f32(mut b, 1.0)
+        wire.put_varint(mut b, 1)
+        b.push_byte(1)
+        g.send(fd, ids.PLAY_OUT_EXPLODE, b)
+    }
+}

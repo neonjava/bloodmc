@@ -190,7 +190,10 @@ pub fn action(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.M
         DROP_ALL => drop(mut g, fd, true),
         DROP_ONE => drop(mut g, fd, false),
         SWAP => swap(mut g, fd),
-        LET_GO => health.stop(mut g, fd),
+        LET_GO => {
+            health.stop(mut g, fd)
+            shots.let_go(mut g, fd)
+        },
         _ => (),
     }
     if what > FINISH { return }

@@ -74,10 +74,10 @@ priv fn reach(t: blocks.Table, w: world.World, at: Place, half: f64, tall: f64, 
                 }
                 if beside { continue }
                 if way > 0.0 {
-                    let gap = block_low[a] - high[a]
+                    let gap = block_low[a] - high[a] - SKIN
                     if gap >= -0.01 && gap < left { left = if gap < 0.0 { 0.0 } else { gap } }
                 } else if way < 0.0 {
-                    let gap = block_high[a] - low[a]
+                    let gap = block_high[a] - low[a] + SKIN
                     if gap <= 0.01 && gap > left { left = if gap > 0.0 { 0.0 } else { gap } }
                 } else if high[a] > block_low[a] && low[a] < block_high[a] {
                     return .None

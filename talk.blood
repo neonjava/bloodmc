@@ -266,10 +266,14 @@ priv fn run(mut g: game.Game, fd: i32, text: str, words: [str]) fails { Wrong } 
                 _ => fail wrong("command.unknown.argument", ""),
             }
             if words[1] == "query" {
-                tell.push(("commands.time.query", ["$amount"]))
+                if words[2] == "gametime" {
+                    tell.push(("commands.time.query.gametime", ["$amount"]))
+                } else {
+                    tell.push(("commands.time.query.absolute", ["minecraft:overworld", "$amount"]))
+                }
             } else {
                 g.tell(ids.PLAY_OUT_SET_TIME, join.clock(g.info, g.tick, g.time), -1)
-                tell.push(("commands.time.set", ["${g.time}"]))
+                tell.push(("commands.time.set.absolute", ["minecraft:overworld", "${g.time}"]))
             }
         },
         "summon" => {

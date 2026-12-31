@@ -88,6 +88,8 @@ pub struct Player {
     pub steers: bool
     /// The tick of the last blow, and what others see in the hands and as armor.
     pub struck_at: u64
+    /// The slot of a bow that is drawn, and since when.
+    pub draws: Option<(u64, u64)>
     pub shown: Vec<items.Stack>
     pub dig: Option<hands.Dig>
     /// Their file as it was, for the tags that are not known here.
@@ -122,6 +124,7 @@ pub struct Game {
     /// The kinds of creatures, and those that live.
     pub herd: beasts.Book
     pub beasts: Vec<beasts.Beast>
+    pub arrows: Vec<shots.Arrow>
     sounds: Map<str, u32>
     /// The numbers of the kinds of damage.
     pub harms: Map<str, u32>
@@ -228,6 +231,7 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         book: move book,
         herd: move herd,
         beasts: [],
+        arrows: [],
         sounds: move sounds,
         harms: move harms,
         lines: move lines,
@@ -354,6 +358,7 @@ pub fn Game.join(mut g: Game, fd: i32, move file: Option<nbt.Tag>) {
         flies: false,
         steers,
         struck_at: g.tick,
+        draws: .None,
         shown: [],
         dig: .None,
         file: .Group([]),
@@ -852,6 +857,7 @@ pub fn Game.step(mut g: Game) {
     windows.tick(mut g)
     things.tick(mut g)
     beasts.tick(mut g)
+    shots.tick(mut g)
     if g.tick % TIME_TICKS == 0 {
         let now = join.clock(g.info, g.tick, g.time)
         g.tell(ids.PLAY_OUT_SET_TIME, now, -1)

@@ -1,0 +1,365 @@
+/// Arrows and bows.
+///
+/// Why: skeletons and players shoot; an arrow flies, hits, sticks and can be picked up.
+/// Done: drawing a bow, the flight in air and water, hits on creatures and players by speed,
+/// critical arrows, sticking in blocks, falling out of them, picking up.
+/// TODO: arrows with effects, crossbows, enchantments, saving arrows, burning arrows.
+/// Sources: minecraft.wiki `Arrow` and `Bow`; RustMC's measurements on the official server.
+namespace shots
+
+pub struct Arrow {
+    id: u32
+    uuid: (u64, u64)
+    at: body.Place
+    v: body.Place
+    yaw: f32
+    pitch: f32
+    harm: f64
+    critical: bool
+    stuck: bool
+    /// Ticks since it was shot or got stuck.
+    age: u32
+    who: fight.Striker
+    /// The one who shot it is not hit while it leaves them.
+    left: bool
+    item: u16
+    /// Who may take it: nobody, everybody, or players in creative mode.
+    pickup: u8
+    seen: std.Set<i32>
+}
+
+pub const NOBODY: u8 = 0
+pub const EVERYBODY: u8 = 1
+pub const CREATIVE: u8 = 2
+
+const GRAVITY: f64 = 0.05
+const IN_AIR: f64 = 0.99
+const IN_WATER: f64 = 0.6
+const LASTS: u32 = 1_200
+const SHAKES: u32 = 7
+const HALF: f64 = 0.25
+const PUSH: f64 = 0.4
+pub const SPREAD: f64 = 0.017_227_5
+const SPEED: f64 = 3.0
+const HARM: f64 = 2.0
+const EYES: f64 = 1.62
+const FULL_DRAW: f64 = 20.0
+
+/// Sends an arrow on its way.
+pub fn shoot(mut g: game.Game, who: fight.Striker, from: body.Place, v: body.Place, harm: f64, critical: bool, item: u16, pickup: u8) {
+    let id = g.new_entity()
+    let turned = angles(v)
+    let a = Arrow { id, uuid: (g.dice.long(), g.dice.long()), at: from, v, yaw: turned.0, pitch: turned.1, harm, critical, stuck: false, age: 0, who: who.clone(), left: false, item, pickup, seen: std.Set.new() }
+    g.arrows.push(move a)
+}
+
+priv fn angles(v: body.Place) -> (f32, f32) {
+    let flat = (v.x * v.x + v.z * v.z).sqrt()
+    ((std.f64.atan2(v.x, v.z) * 180.0 / std.f64.PI).to_f32(), (std.f64.atan2(v.y, flat) * 180.0 / std.f64.PI).to_f32())
+}
+
+/// Where a line goes into a box, as a part of its length.
+pub fn enters(low: [f64; 3], high: [f64; 3], from: body.Place, to: body.Place) -> Option<f64> {
+    let a = [from.x, from.y, from.z]
+    let b = [to.x, to.y, to.z]
+    let enter = 0.0f64
+    let leave = 1.0f64
+    for i in 0..3u64 {
+        let length = b[i] - a[i]
+        if length.abs() < 1.0e-12 {
+            if a[i] < low[i] || a[i] > high[i] { return .None }
+            continue
+        }
+        let one = (low[i] - a[i]) / length
+        let two = (high[i] - a[i]) / length
+        if one > two { std.mem.swap(mut one, mut two) }
+        if one > enter { enter = one }
+        if two < leave { leave = two }
+    }
+    if enter <= leave { .Some(enter) } else { .None }
+}
+
+/// The first solid block on a line: how far, and where.
+pub fn wall(g: game.Game, from: body.Place, to: body.Place) -> Option<(f64, wire.Block)> {
+    let best = 2.0f64
+    let out = wire.Block { x: 0, y: 0, z: 0 }
+    let (x0, x1) = ends(from.x, to.x)
+    let (y0, y1) = ends(from.y, to.y)
+    let (z0, z1) = ends(from.z, to.z)
+    // Fences are higher than their block.
+    for y in y0 - 1..y1 + 1 {
+        for z in z0..z1 + 1 {
+            for x in x0..x1 + 1 {
+                let state = g.world.block(wire.Block { x, y, z }) ?? continue
+                let high = body.height(g.table, state)
+                if high <= 0.0 { continue }
+                let low = [x.to_f64(), y.to_f64(), z.to_f64()]
+                if enters(low, [low[0] + 1.0, low[1] + high, low[2] + 1.0], from, to) is .Some(far) {
+                    if far < best {
+                        best = far
+                        out = wire.Block { x, y, z }
+                    }
+                }
+            }
+        }
+    }
+    if best <= 1.0 { .Some((best, out)) } else { .None }
+}
+
+priv fn ends(a: f64, b: f64) -> (i32, i32) { if a < b { (a.floor().to_i32(), b.floor().to_i32()) } else { (b.floor().to_i32(), a.floor().to_i32()) } }
+
+priv fn Arrow.appearance(a: Arrow, number: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    wire.put_varint(mut out, a.id)
+    out.push_u64_be(a.uuid.0)
+    out.push_u64_be(a.uuid.1)
+    wire.put_varint(mut out, number)
+    for v in [a.at.x, a.at.y, a.at.z] { wire.put_f64(mut out, v) }
+    body.put_speed(mut out, a.v)
+    out.push_byte(beasts.turn(a.pitch))
+    out.push_byte(beasts.turn(a.yaw))
+    out.push_byte(0)
+    wire.put_varint(mut out, a.who.entity)
+    out
+}
+
+priv fn Arrow.looks(a: Arrow) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    wire.put_varint(mut out, a.id)
+    out.push_bytes([8u8, 0u8, if a.critical { 1u8 } else { 0u8 }, 10u8, 8u8, if a.stuck { 1u8 } else { 0u8 }, 255u8])
+    out
+}
+
+priv fn Arrow.tell(a: Arrow, mut g: game.Game, id: u32, what: [u8]) { for fd in a.seen.items_view() { g.send(fd, id, what) } }
+
+priv fn Arrow.show(mut a: Arrow, mut g: game.Game) {
+    let place = world.key(a.at.x.floor().to_i32() >> 4, a.at.z.floor().to_i32() >> 4)
+    for fd in g.players.keys() {
+        let sees = match g.players.get_view(fd) {
+            .Some(p) => p.sees(place),
+            .None => false,
+        }
+        if sees && a.seen.insert(fd) {
+            g.send(fd, ids.PLAY_OUT_ADD_ENTITY, a.appearance(g.herd.arrow))
+            g.send(fd, ids.PLAY_OUT_SET_ENTITY_DATA, a.looks())
+        } else if !sees && a.seen.remove(fd) {
+            g.send(fd, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(a.id))
+        }
+    }
+    for fd in a.seen.items_view().to_vec() { if !g.players.contains(fd) { let _ = a.seen.remove(fd) } }
+}
+
+priv fn Arrow.moved(a: Arrow, mut g: game.Game) {
+    let out = std.bytes.Bytes.new()
+    wire.put_varint(mut out, a.id)
+    wire.put_varint(mut out, 0)
+    for v in [a.at.x, a.at.y, a.at.z] { wire.put_f64(mut out, v) }
+    wire.put_f32(mut out, a.yaw)
+    wire.put_f32(mut out, a.pitch)
+    out.push_byte(0)
+    a.tell(mut g, ids.PLAY_OUT_ENTITY_POSITION_SYNC, out)
+    let m = std.bytes.Bytes.new()
+    wire.put_varint(mut m, a.id)
+    body.put_speed(mut m, a.v)
+    a.tell(mut g, ids.PLAY_OUT_SET_ENTITY_MOTION, m)
+}
+
+/// Whom an arrow meets first on its way.
+priv enum Met {
+    Nobody
+    Player(i32)
+    Beast(u32)
+}
+
+priv fn Arrow.meets(a: Arrow, g: game.Game, to: body.Place) -> (Met, f64) {
+    let best = 2.0f64
+    let who = Met.Nobody
+    // An arrow gets wider in its first ticks.
+    let wide = if a.age < 2 { 0.0 } else if a.age > 7 { 0.3 } else { (a.age - 2).to_f64() * 0.05 }
+    for fd in g.players.keys() {
+        let .Some(p) = g.players.get_view(fd) else { continue }
+        if !p.alive() || p.mode == join.SPECTATOR || !a.left && p.entity == a.who.entity { continue }
+        if enters([p.x - 0.3 - wide, p.y - wide, p.z - 0.3 - wide], [p.x + 0.3 + wide, p.y + 1.8 + wide, p.z + 0.3 + wide], a.at, to) is .Some(far) {
+            if far < best {
+                best = far
+                who = .Player(fd)
+            }
+        }
+    }
+    for b in g.beasts {
+        if b.is_dying() || !a.left && b.id == a.who.entity { continue }
+        let half = b.half(g) + wide
+        if enters([b.at.x - half, b.at.y - wide, b.at.z - half], [b.at.x + half, b.at.y + b.tall(g) + wide, b.at.z + half], a.at, to) is .Some(far) {
+            if far < best {
+                best = far
+                who = .Beast(b.id)
+            }
+        }
+    }
+    (who, best)
+}
+
+/// One tick of flight. False once it is gone.
+priv fn Arrow.fly(mut a: Arrow, mut g: game.Game) -> bool {
+    let to = body.Place { x: a.at.x + a.v.x, y: a.at.y + a.v.y, z: a.at.z + a.v.z }
+    let block = wall(g, a.at, to)
+    let stops = match block {
+        .Some(found) => found.0,
+        .None => 2.0,
+    }
+    let met = a.meets(g, to)
+    let speed = (a.v.x * a.v.x + a.v.y * a.v.y + a.v.z * a.v.z).sqrt()
+    if met.1 <= 1.0 && met.1 <= stops {
+        let harm = (speed * a.harm).ceil()
+        if a.critical { harm += g.dice.below((harm / 2.0).to_u32() + 2).to_f64() }
+        // It pushes along its way.
+        let from = fight.Striker { entity: a.who.entity, name: a.who.name.clone(), at: body.Place { x: a.at.x - a.v.x * 50.0, y: a.at.y, z: a.at.z - a.v.z * 50.0 } }
+        let hurts = match met.0 {
+            .Player(fd) => {
+                let mode = match g.players.get_view(fd) {
+                    .Some(p) => p.mode,
+                    .None => join.CREATIVE,
+                }
+                health.hurts(mode) && health.struck(mut g, fd, harm.to_f32(), "arrow", "death.attack.arrow", .Some(from))
+            },
+            .Beast(id) => match beasts.number(g, id) {
+                .Some(i) => beasts.hurt(mut g, i, harm.to_f32(), "arrow", .Some(from)),
+                .None => false,
+            },
+            .Nobody => false,
+        }
+        if hurts {
+            g.noise("minecraft:entity.arrow.hit", a.at, game.PLAYERS, 1.0, 1.2 / (g.dice.part() * 0.2 + 0.9), -1)
+            return false
+        }
+        // It bounces off.
+        a.v = body.Place { x: a.v.x * -0.1, y: a.v.y * -0.1, z: a.v.z * -0.1 }
+        a.critical = false
+        a.left = true
+        a.moved(mut g)
+        return speed > 0.05
+    }
+    if stops <= 1.0 {
+        let step = 0.05 / (if speed > 0.0001 { speed } else { 0.0001 })
+        a.at = body.Place { x: a.at.x + a.v.x * stops - a.v.x * step, y: a.at.y + a.v.y * stops - a.v.y * step, z: a.at.z + a.v.z * stops - a.v.z * step }
+        a.v = body.Place { x: 0.0, y: 0.0, z: 0.0 }
+        a.stuck = true
+        a.critical = false
+        a.age = 0
+        a.left = true
+        g.noise("minecraft:entity.arrow.hit", a.at, 6, 1.0, 1.2 / (g.dice.part() * 0.2 + 0.9), -1)
+        a.moved(mut g)
+        a.tell(mut g, ids.PLAY_OUT_SET_ENTITY_DATA, a.looks())
+        return true
+    }
+    a.at = to
+    let here = g.world.block(wire.Block { x: to.x.floor().to_i32(), y: to.y.floor().to_i32(), z: to.z.floor().to_i32() }) ?? blocks.AIR
+    let keeps = if g.table.has(here, blocks.HAS_WATER) { IN_WATER } else { IN_AIR }
+    a.v = body.Place { x: a.v.x * keeps, y: a.v.y * keeps - GRAVITY, z: a.v.z * keeps }
+    let turned = angles(a.v)
+    a.yaw = turned.0
+    a.pitch = turned.1
+    a.age += 1
+    // Three blocks are enough to be clear of the one who shot.
+    if a.age > 2 { a.left = true }
+    if a.age % 10 == 0 { a.moved(mut g) }
+    a.at.y > -128.0
+}
+
+/// One tick in a block. False once it is gone.
+priv fn Arrow.rest(mut a: Arrow, mut g: game.Game) -> bool {
+    a.age += 1
+    if a.age > LASTS { return false }
+    if body.free(g.table, g.world, body.Place { x: a.at.x, y: a.at.y - 0.06, z: a.at.z }, 0.06, 0.12) {
+        a.stuck = false
+        a.age = 0
+        a.tell(mut g, ids.PLAY_OUT_SET_ENTITY_DATA, a.looks())
+        return true
+    }
+    if a.age < SHAKES || a.pickup == NOBODY { return true }
+    for fd in g.players.keys() {
+        let .Some(p) = g.players.get_view(fd) else { continue }
+        if !p.alive() || p.mode == join.SPECTATOR { continue }
+        let side = 0.3 + 1.0 + HALF
+        if (p.x - a.at.x).abs() > side || (p.z - a.at.z).abs() > side || a.at.y > p.y + 2.3 || a.at.y + 0.5 < p.y - 0.5 { continue }
+        let entity = p.entity
+        let creative = p.mode == join.CREATIVE
+        if a.pickup == CREATIVE && !creative { continue }
+        if a.pickup == EVERYBODY && g.give(fd, items.Stack { item: a.item, count: 1, damage: 0 }) > 0 { continue }
+        let b = std.bytes.Bytes.new()
+        wire.put_varint(mut b, a.id)
+        wire.put_varint(mut b, entity)
+        wire.put_varint(mut b, 1)
+        a.tell(mut g, ids.PLAY_OUT_TAKE_ITEM_ENTITY, b)
+        return false
+    }
+    true
+}
+
+pub fn tick(mut g: game.Game) {
+    if g.arrows.is_empty() { return }
+    let list = g.arrows.clone()
+    g.arrows.clear()
+    for one in list {
+        let a = one.clone()
+        a.show(mut g)
+        let stays = if g.world.block(wire.Block { x: a.at.x.floor().to_i32(), y: 0, z: a.at.z.floor().to_i32() }) is .None { false } else if a.stuck { a.rest(mut g) } else { a.fly(mut g) }
+        if stays { g.arrows.push(move a) } else { a.tell(mut g, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(a.id)) }
+    }
+}
+
+/// How strong a bow is after some ticks of drawing.
+pub fn strength(ticks: u64) -> f64 {
+    let drawn = ticks.to_f64() / FULL_DRAW
+    if drawn > 1.0 { drawn = 1.0 }
+    (drawn * drawn + drawn * 2.0) / 3.0
+}
+
+priv fn arrows_of(g: game.Game, p: game.Player) -> Option<u64> {
+    let .Some(item) = g.items.id("minecraft:arrow") else { return .None }
+    let order: Vec<u64> = [game.SLOTS - 1, game.BAR + p.held]
+    for slot in 9..game.SLOTS - 1 { order.push(slot) }
+    for slot in order { if !p.slots[slot].is_empty() && p.slots[slot].item == item { return .Some(slot) } }
+    .None
+}
+
+/// A player begins to draw a bow. True if the item is one.
+pub fn draw(mut g: game.Game, fd: i32, slot: u64) -> bool {
+    let .Some(i) = g.players.index_of_opt(fd) else { return false }
+    let p = g.players.values_view()[i]
+    if g.items.kind(p.slots[slot]).name != "minecraft:bow" { return false }
+    if p.mode != join.CREATIVE && arrows_of(g, p) is .None { return true }
+    let now = g.tick
+    g.players.with_value_mut(i) { mut q => q.draws = .Some((slot, now)) }
+    true
+}
+
+/// A player lets the string go.
+pub fn let_go(mut g: game.Game, fd: i32) {
+    let .Some(i) = g.players.index_of_opt(fd) else { return }
+    let p = g.players.values_view()[i].clone()
+    let .Some(drawn) = p.draws else { return }
+    g.players.with_value_mut(i) { mut q => q.draws = .None }
+    let force = strength(g.tick - drawn.1)
+    let bow = p.slots[drawn.0]
+    if force < 0.1 || bow.is_empty() || g.items.kind(bow).name != "minecraft:bow" || !p.alive() { return }
+    let from = arrows_of(g, p)
+    let creative = p.mode == join.CREATIVE
+    if from is .None && !creative { return }
+    let .Some(item) = g.items.id("minecraft:arrow") else { return }
+    let yaw = p.yaw.to_f64() * std.f64.PI / 180.0
+    let pitch = p.pitch.to_f64() * std.f64.PI / 180.0
+    let v = body.Place { x: -yaw.sin() * pitch.cos(), y: -pitch.sin(), z: yaw.cos() * pitch.cos() }
+    v.x = (v.x + SPREAD * chance(mut g)) * SPEED * force
+    v.y = (v.y + SPREAD * chance(mut g)) * SPEED * force
+    v.z = (v.z + SPREAD * chance(mut g)) * SPEED * force
+    let me = fight.Striker { entity: p.entity, name: p.name.clone(), at: body.Place { x: p.x, y: p.y, z: p.z } }
+    shoot(mut g, me, body.Place { x: p.x, y: p.y + EYES - 0.1, z: p.z }, v, HARM, force >= 1.0, item, if creative { CREATIVE } else { EVERYBODY })
+    g.noise("minecraft:entity.arrow.shoot", me.at, game.PLAYERS, 1.0, 1.0 / (g.dice.part() * 0.4 + 1.2) + force.to_f32() * 0.5, -1)
+    if creative { return }
+    if from is .Some(slot) { hands.use_up(mut g, fd, slot, items.NOTHING) }
+    if drawn.0 == game.BAR + p.held { hands.wear(mut g, fd, bow, 1) }
+}
+
+/// A number between -1 and 1 that is mostly small.
+pub fn chance(mut g: game.Game) -> f64 { g.dice.real() - g.dice.real() }

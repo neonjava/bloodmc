@@ -30,8 +30,8 @@ server.
 | Health and food | works: falls, drowning, lava, fire, suffocating, the void, hunger, healing, eating, armor, death messages, respawning; not yet: effects such as poison, freezing, beds, experience, difficulties |
 | Crafting and containers | works: inventory clicks and dragging, crafting in the inventory and at the table, chests of one and two blocks, barrels, furnaces, smokers and blast furnaces, contents saved; not yet: recipe book, recipes for dyes, maps, books and repairs, experience, other workstations |
 | Chat and commands | works: chat, `/me /say /msg /list /help /seed /gamemode /tp /give /clear /kill /time /setblock /fill /summon`, for players named with `--op`; not yet: signed chat, other commands, the console |
-| Fighting | works: waiting between blows, critical hits, sprinting, sweeping swords, pushing back, tool wear; held items, armor and arm swings are shown to others; not yet: shields, bows, maces, tridents |
-| Animals and monsters | partly: pigs, cows, sheep, chickens, zombies, husks and spiders appear by the official spawn lists, find their way, flee, follow food, breed, grow, give wool, milk and eggs, hunt players, burn in the sun and drop the official items; not yet: all others |
+| Fighting | works: waiting between blows, critical hits, sprinting, sweeping swords, pushing back, tool wear; held items, armor and arm swings are shown to others; bows and arrows; not yet: shields, maces, tridents |
+| Animals and monsters | partly: pigs, cows, sheep, chickens, zombies, husks, spiders, skeletons and creepers appear by the official spawn lists, find their way, flee, follow food, breed, grow, give wool, milk and eggs, hunt players, shoot, blow up, burn in the sun and drop the official items; not yet: all others |
 | Land like the official server's | partly: hills, seas, noise caves, biomes, ground, ores, trees and plants from a seed; in 64 chunks compared with the official server with the same seed 98.5 % of all blocks and 99.99 % of biomes were the same; not yet: carved caves, water in caves, geodes, dungeons, sea plants, structures |
 | Bedrock Edition | not started |
 
