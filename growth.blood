@@ -86,6 +86,8 @@ priv struct Placed {
 pub struct Growth {
     placed: Vec<Placed>
     names: Map<str, u32>
+    /// Trees and others that grow one by one.
+    alone: Map<str, u32>
     /// For each biome the features of each step.
     of_biome: Vec<Vec<Vec<u32>>>
     /// The features of each step in the order in which they are placed.
@@ -305,7 +307,7 @@ priv fn fits(rule: Rule, t: blocks.Table, state: u16, y: i32) -> bool {
 /// Reads what every biome grows.
 pub fn load(dir: str, seed: i64, order: Vec<u8>, t: blocks.Table, r: registry.Registries) -> Growth needs { std.sys.Fs } fails { registry.Problem } {
     let spread = rng.of_seed(2345)
-    let g = Growth { placed: [], names: Map.new(), of_biome: [], order: [], seed, dir: dir.clone(), spread: noise.normal(noise.Shape { octave: 0, count: 1, amplitude: 1.0, evens_out: false, weights: [] }, mut spread) }
+    let g = Growth { placed: [], names: Map.new(), alone: Map.new(), of_biome: [], order: [], seed, dir: dir.clone(), spread: noise.normal(noise.Shape { octave: 0, count: 1, amplitude: 1.0, evens_out: false, weights: [] }, mut spread) }
     for biome in r.names("minecraft:worldgen/biome") {
         let list = view_or(density.json(dir, "biome", biome)?, "features")
         let steps: Vec<Vec<u32>> = []
@@ -321,6 +323,11 @@ pub fn load(dir: str, seed: i64, order: Vec<u8>, t: blocks.Table, r: registry.Re
         g.of_biome.push(move steps)
     }
     g.sort(order)
+    for name in growing.ALONE {
+        let kind = g.feature(density.json(dir, "feature", name)?, name, t)?
+        let id = g.push([], move kind)
+        g.alone.insert(name.clone(), id)
+    }
     g
 }
 
@@ -651,6 +658,29 @@ pub fn Growth.decorate(g: Growth, move c: chunk.Chunk, t: blocks.Table) -> (chun
         }
     }
     (s.c.clone(), s.spill.clone())
+}
+
+/// Lets one feature grow at a place. Tells which blocks came, with what was there in this chunk.
+pub fn Growth.alone(g: Growth, move c: chunk.Chunk, t: blocks.Table, name: str, at: wire.Block, seed: u64) -> Vec<(wire.Block, Option<u16>, u16)> {
+    let .Some(id) = g.alone.lookup_str(name) else { return [] }
+    let before = c.clone()
+    let s = Site { c: move c, spill: [], floor: Vec.filled<i32>(256, at.y) }
+    let r = rng.of_seed(seed.cast_signed())
+    g.run(mut s, t, id, id, 0, at, mut r, 0)
+    let out: Vec<(wire.Block, Option<u16>, u16)> = []
+    for y in at.y - 8..at.y + 48 {
+        if !chunk.in_height(y) { continue }
+        for z in s.c.z * 16..s.c.z * 16 + 16 {
+            for x in s.c.x * 16..s.c.x * 16 + 16 {
+                let was = before.get(x, y, z)
+                let now = s.c.get(x, y, z)
+                if was != now { out.push((wire.Block { x, y, z }, .Some(was), now)) }
+            }
+        }
+    }
+    if out.is_empty() { return out }
+    for one in s.spill { out.push((wire.Block { x: one.x, y: one.y, z: one.z }, .None, one.state)) }
+    out
 }
 
 /// Goes through the steps of a feature from `from` on, then puts it down. `root` is the feature

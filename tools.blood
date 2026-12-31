@@ -1,0 +1,289 @@
+/// Items that do something to the block they are used on, and plants picked by hand.
+///
+/// Why: a hoe, a shovel, an axe, bone meal and others change blocks and place none.
+/// Done: hoes, shovels, axes on wood, shears on pumpkins, bone meal, flint and steel, fire
+/// charges, spawn eggs, berries, composters.
+/// TODO: axes on copper, honeycomb, flowers of the place from bone meal, brushes, candles by hand.
+/// Sources: minecraft.wiki `Hoe`, `Shovel`, `Axe`, `Bone Meal`, `Composter`; RustMC.
+namespace tools
+
+const MEAL: i32 = 1505
+const SPARKS: u32 = 15
+
+/// Uses the item in a hand on a block. True if it did something.
+pub fn use_on(mut g: game.Game, fd: i32, p: game.Player, hand: u32, at: wire.Block, side: u32) -> bool {
+    let slot = if hand == 0 { game.BAR + p.held } else { game.SLOTS - 1 }
+    let stack = p.slots[slot]
+    if stack.is_empty() || p.mode == join.ADVENTURE { return false }
+    let name = (g.items.kind(stack).name.strip_prefix("minecraft:") ?? return false).clone()
+    let to = face.step(at, side)
+    let middle = body.Place { x: to.x.to_f64() + 0.5, y: to.y.to_f64(), z: to.z.to_f64() + 0.5 }
+    if name == "flint_and_steel" || name == "fire_charge" {
+        let me = fight.Striker { entity: p.entity, name: p.name.clone(), at: body.Place { x: p.x, y: p.y, z: p.z } }
+        if !fire.strike(mut g, at, side, me) { return false }
+        g.noise(if name == "fire_charge" { "minecraft:item.firecharge.use" } else { "minecraft:item.flintandsteel.use" }, middle, 4, 1.0, g.dice.part() * 0.4 + 0.8, -1)
+        if name == "fire_charge" { hands.use_up(mut g, fd, slot, items.NOTHING) } else if hand == 0 { hands.wear(mut g, fd, stack, 1) }
+        return true
+    }
+    if name.ends_with("_spawn_egg") {
+        let .Some(number) = beasts.known(g, name.strip_suffix("_spawn_egg") ?? "") else { return false }
+        let _ = beasts.add(mut g, number, middle, false)
+        hands.use_up(mut g, fd, slot, items.NOTHING)
+        return true
+    }
+    let state = g.world.block(at) ?? return false
+    if name == "bone_meal" {
+        if !feed(mut g, at, state) { return false }
+        sparkle(mut g, at)
+        hands.use_up(mut g, fd, slot, items.NOTHING)
+        return true
+    }
+    let next = match worked(g, name, at, state, side) {
+        .Some(found) => found,
+        .None => return false,
+    }
+    let here = body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 }
+    g.noise(next.1, here, 4, 1.0, 1.0, fd)
+    let was = support.short(g.table, state)
+    growing.put(mut g, at, next.0)
+    if was == "rooted_dirt" { drop(mut g, to, "hanging_roots", 1) }
+    if name == "shears" { drop(mut g, to, "pumpkin_seeds", 4) }
+    if hand == 0 { hands.wear(mut g, fd, stack, 1) }
+    true
+}
+
+priv fn drop(mut g: game.Game, at: wire.Block, name: str, count: u8) {
+    if g.items.id("minecraft:$name") is .Some(item) { things.pop(mut g, at, items.Stack { item, count, damage: 0 }) }
+}
+
+priv fn sparkle(mut g: game.Game, at: wire.Block) {
+    let b = std.bytes.Bytes.new()
+    wire.put_i32(mut b, MEAL)
+    b.push_u64_be(wire.pack(at))
+    b.push_u32_be(SPARKS)
+    b.push_byte(0)
+    g.tell_near(at.x >> 4, at.z >> 4, ids.PLAY_OUT_LEVEL_EVENT, b, -1)
+}
+
+/// What a tool turns a block into, and its sound.
+priv fn worked(g: game.Game, tool: str, at: wire.Block, state: u16, side: u32) -> Option<(u16, str)> {
+    let t = g.table
+    let name = support.short(t, state)
+    let open = side != face.DOWN && growing.is_air(g, face.step(at, face.UP))
+    if tool.ends_with("_hoe") {
+        let to = if name == "rooted_dirt" || name == "coarse_dirt" && open { "dirt" } else if open && t.is(state, "turns_into_farmland") { "farmland" } else { return .None }
+        return .Some((t.id("minecraft:$to") ?? return .None, "minecraft:item.hoe.till"))
+    }
+    if tool.ends_with("_shovel") {
+        if t.is(state, "campfires") && t.value(state, "lit") == "true" { return .Some((t.with(state, "lit", "false"), "minecraft:entity.generic.extinguish_fire")) }
+        if !open || !t.is(state, "turns_into_dirt_path") { return .None }
+        return .Some((t.id("minecraft:dirt_path") ?? return .None, "minecraft:item.shovel.flatten"))
+    }
+    if tool.ends_with("_axe") {
+        let bare = t.id("minecraft:stripped_$name") ?? return .None
+        return .Some((t.with(bare, "axis", t.value(state, "axis")), "minecraft:item.axe.strip"))
+    }
+    if tool == "shears" && name == "pumpkin" && face.is_side(side) {
+        return .Some((t.with(t.id("minecraft:carved_pumpkin") ?? return .None, "facing", face.name(side)), "minecraft:block.pumpkin.carve"))
+    }
+    .None
+}
+
+/// Bone meal on a block. False if it does nothing there.
+priv fn feed(mut g: game.Game, at: wire.Block, state: u16) -> bool {
+    let name = support.short(g.table, state)
+    let above = face.step(at, face.UP)
+    match name {
+        "wheat" | "carrots" | "potatoes" | "melon_stem" | "pumpkin_stem" => return growing.ripen(mut g, at, state, 2 + g.dice.below(4)),
+        "beetroots" => {
+            if growing.age_of(g.table, state) >= 3 { return false }
+            if g.dice.below(4) != 0 { let _ = growing.ripen(mut g, at, state, 1) }
+            return true
+        },
+        "torchflower_crop" | "sweet_berry_bush" | "cocoa" => return growing.ripen(mut g, at, state, 1),
+        "pitcher_crop" => {
+            let low = if g.table.value(state, "half") == "upper" { face.step(at, face.DOWN) } else { at }
+            return growing.ripen(mut g, low, g.world.block(low) ?? state, 1)
+        },
+        "azalea" | "flowering_azalea" => {
+            if g.dice.below(100) < 45 { growing.tree(mut g, at, state) }
+            return true
+        },
+        "mangrove_propagule" => {
+            if g.table.value(state, "hanging") == "true" { return growing.ripen(mut g, at, state, 1) }
+            if g.dice.below(100) < 45 { growing.sprout(mut g, at, state) }
+            return true
+        },
+        "brown_mushroom" | "red_mushroom" => {
+            if g.dice.below(100) < 40 { growing.plant(mut g, "huge_$name", at, [at]) }
+            return true
+        },
+        "bamboo" | "bamboo_sapling" => return feed_bamboo(mut g, at),
+        "kelp" | "kelp_plant" => {
+            let tip = at
+            while support.short(g.table, g.world.block(tip) ?? blocks.AIR) == "kelp_plant" { tip = face.step(tip, face.UP) }
+            let there = g.world.block(tip) ?? return false
+            return support.short(g.table, there) == "kelp" && growing.climb(mut g, tip, there)
+        },
+        "cave_vines" | "cave_vines_plant" => {
+            if g.table.value(state, "berries") == "true" { return false }
+            return g.change(at, g.table.with(state, "berries", "true"))
+        },
+        "short_grass" | "fern" => {
+            if !growing.is_air(g, above) { return false }
+            tall(mut g, at, if name == "fern" { "large_fern" } else { "tall_grass" })
+            return true
+        },
+        "short_dry_grass" => {
+            growing.put_named(mut g, at, "tall_dry_grass")
+            return true
+        },
+        "sunflower" | "lilac" | "rose_bush" | "peony" => {
+            drop(mut g, at, name, 1)
+            return true
+        },
+        "pink_petals" | "wildflowers" => {
+            let petals = std.num.parse_u32(g.table.value(state, "flower_amount")) ?? 4
+            if petals < 4 { g.change(at, g.table.with(state, "flower_amount", "${petals + 1}")) } else { drop(mut g, at, name, 1) }
+            return true
+        },
+        "bush" | "firefly_bush" => {
+            let free: Vec<wire.Block> = []
+            for side in face.SIDES {
+                let to = face.step(at, side)
+                if growing.is_air(g, to) && g.table.is(g.world.block(face.step(to, face.DOWN)) ?? blocks.AIR, "supports_vegetation") { free.push(to) }
+            }
+            if free.is_empty() { return false }
+            return g.change(free[g.dice.below(free.len().to_u32()).to_u64()], state)
+        },
+        "grass_block" => {
+            if !growing.is_air(g, above) { return false }
+            sow(mut g, above)
+            return true
+        },
+        "moss_block" | "pale_moss_block" => {
+            if !growing.is_air(g, above) { return false }
+            growing.plant(mut g, if name == "moss_block" { "moss_patch_bonemeal" } else { "pale_moss_patch_bonemeal" }, above, [])
+            return true
+        },
+        _ => (),
+    }
+    if g.table.is(state, "saplings") && g.table.value(state, "stage").len() > 0 {
+        if g.dice.below(100) < 45 { growing.sprout(mut g, at, state) }
+        return true
+    }
+    // The ground under still water takes seagrass.
+    if !wet(g, above) || !g.table.has(state, blocks.SOLID) || g.table.is(state, "cannot_support_seagrass") { return false }
+    let grass = g.table.id("minecraft:seagrass") ?? return false
+    for i in 0..128u32 {
+        let to = wander(mut g, above, i / 16)
+        let below = g.world.block(face.step(to, face.DOWN)) ?? blocks.AIR
+        if wet(g, to) && support.is_full(g.table, below) && !g.table.is(below, "cannot_support_seagrass") { g.change(to, grass) }
+    }
+    true
+}
+
+priv fn wet(g: game.Game, at: wire.Block) -> bool {
+    let state = g.world.block(at) ?? return false
+    g.table.block_name(state) == "minecraft:water" && g.table.value(state, "level") == "0"
+}
+
+priv fn tall(mut g: game.Game, at: wire.Block, name: str) {
+    let state = g.table.id("minecraft:$name") ?? return
+    g.change(at, g.table.with(state, "half", "lower"))
+    let _ = g.change(face.step(at, face.UP), g.table.with(state, "half", "upper"))
+}
+
+/// Walks some random steps over the ground.
+priv fn wander(mut g: game.Game, from: wire.Block, steps: u32) -> wire.Block {
+    let at = from
+    for _ in 0..steps {
+        let slope = g.dice.below(9)
+        at = wire.Block { x: at.x + g.dice.below(3).to_i32() - 1, y: at.y + (if slope == 0 { 1 } else if slope == 1 { -1 } else { 0 }), z: at.z + g.dice.below(3).to_i32() - 1 }
+    }
+    at
+}
+
+/// Grass and flowers around a place.
+priv fn sow(mut g: game.Game, from: wire.Block) {
+    let grass = g.table.id("minecraft:short_grass") ?? return
+    for i in 0..128u32 {
+        let to = wander(mut g, from, i / 16)
+        if g.table.block_name(g.world.block(face.step(to, face.DOWN)) ?? blocks.AIR) != "minecraft:grass_block" { continue }
+        let there = g.world.block(to) ?? continue
+        if there == grass && g.dice.below(10) == 0 && growing.is_air(g, face.step(to, face.UP)) { tall(mut g, to, "tall_grass") }
+        if there != blocks.AIR { continue }
+        let kind = if g.dice.below(8) != 0 { "short_grass" } else if g.dice.below(3) == 0 { "poppy" } else { "dandelion" }
+        growing.put_named(mut g, to, kind)
+    }
+}
+
+priv fn feed_bamboo(mut g: game.Game, at: wire.Block) -> bool {
+    let top = at
+    while support.short(g.table, g.world.block(face.step(top, face.UP)) ?? blocks.AIR) == "bamboo" { top = face.step(top, face.UP) }
+    let low = at
+    while support.short(g.table, g.world.block(face.step(low, face.DOWN)) ?? blocks.AIR) == "bamboo" { low = face.step(low, face.DOWN) }
+    let grew = false
+    for _ in 0..1 + g.dice.below(2) {
+        let height = top.y - low.y + 1
+        let there = g.world.block(top) ?? break
+        if height >= 16 || g.table.value(there, "stage") == "1" && support.short(g.table, there) == "bamboo" || !growing.is_air(g, face.step(top, face.UP)) { break }
+        growing.bamboo(mut g, top, height)
+        top = face.step(top, face.UP)
+        grew = true
+    }
+    grew
+}
+
+/// Picks berries, or fills and empties a composter, with whatever is in the hand.
+pub fn by_hand(mut g: game.Game, fd: i32, p: game.Player, at: wire.Block, state: u16) -> bool {
+    let name = support.short(g.table, state)
+    let here = body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 }
+    let held = p.hand()
+    let item = if held.is_empty() { "" } else { g.items.kind(held).name.clone() }
+    if name == "sweet_berry_bush" {
+        let age = growing.age_of(g.table, state)
+        if age < 2 || age < 3 && item == "minecraft:bone_meal" { return false }
+        drop(mut g, at, "sweet_berries", (1 + g.dice.below(2)).to_u8() + (if age == 3 { 1u8 } else { 0u8 }))
+        g.noise("minecraft:block.sweet_berry_bush.pick_berries", here, 4, 1.0, 0.8 + g.dice.part() * 0.4, -1)
+        return g.change(at, g.table.with(state, "age", "1"))
+    }
+    if (name == "cave_vines" || name == "cave_vines_plant") && g.table.value(state, "berries") == "true" {
+        drop(mut g, at, "glow_berries", 1)
+        g.noise("minecraft:block.cave_vines.pick_berries", here, 4, 1.0, 0.8 + g.dice.part() * 0.4, -1)
+        return g.change(at, g.table.with(state, "berries", "false"))
+    }
+    if name != "composter" { return false }
+    let level = std.num.parse_u32(g.table.value(state, "level")) ?? 0
+    if level == 8 {
+        drop(mut g, face.step(at, face.UP), "bone_meal", 1)
+        g.noise("minecraft:block.composter.empty", here, 4, 1.0, 1.0, -1)
+        return g.change(at, g.table.with(state, "level", "0"))
+    }
+    let chance = rots(item.strip_prefix("minecraft:") ?? "")
+    if chance == 0 || level == 7 { return false }
+    let fills = level == 0 || g.dice.below(100) < chance
+    g.noise(if fills { "minecraft:block.composter.fill_success" } else { "minecraft:block.composter.fill" }, here, 4, 1.0, 1.0, -1)
+    if fills {
+        g.change(at, g.table.with(state, "level", "${level + 1}"))
+        if level == 6 {
+            let due = g.tick + 20
+            g.waits.add(at, due)
+        }
+    }
+    hands.use_up(mut g, fd, game.BAR + p.held, items.NOTHING)
+    true
+}
+
+/// How often, in a hundred, an item fills a composter. Nothing for what does not rot.
+priv fn rots(name: str) -> u32 {
+    if name.ends_with("_leaves") || name.ends_with("_sapling") || name.ends_with("_seeds") { return 30 }
+    match name {
+        "beetroot_seeds" | "dried_kelp" | "short_grass" | "grass_block" | "kelp" | "moss_carpet" | "seagrass" | "sweet_berries" | "glow_berries" | "hanging_roots" | "pink_petals" | "wildflowers" | "leaf_litter" | "bush" | "firefly_bush" | "mangrove_propagule" | "mangrove_roots" | "short_dry_grass" | "tall_dry_grass" => 30,
+        "cactus" | "dried_kelp_block" | "flowering_azalea_leaves" | "melon_slice" | "nether_sprouts" | "sugar_cane" | "tall_grass" | "twisting_vines" | "vine" | "weeping_vines" | "glow_lichen" => 50,
+        "apple" | "azalea" | "beetroot" | "big_dripleaf" | "small_dripleaf" | "brown_mushroom" | "red_mushroom" | "mushroom_stem" | "carrot" | "cocoa_beans" | "crimson_fungus" | "warped_fungus" | "crimson_roots" | "warped_roots" | "fern" | "large_fern" | "lily_pad" | "melon" | "moss_block" | "nether_wart" | "potato" | "pumpkin" | "carved_pumpkin" | "sea_pickle" | "shroomlight" | "spore_blossom" | "wheat" | "dandelion" | "poppy" | "blue_orchid" | "allium" | "azure_bluet" | "red_tulip" | "orange_tulip" | "white_tulip" | "pink_tulip" | "oxeye_daisy" | "cornflower" | "lily_of_the_valley" | "wither_rose" | "sunflower" | "lilac" | "rose_bush" | "peony" => 65,
+        "baked_potato" | "bread" | "cookie" | "flowering_azalea" | "hay_block" | "brown_mushroom_block" | "red_mushroom_block" | "nether_wart_block" | "warped_wart_block" | "pitcher_plant" | "torchflower" => 85,
+        "cake" | "pumpkin_pie" => 100,
+        _ => 0,
+    }
+}

@@ -110,6 +110,24 @@ priv fn corner(t: blocks.Table, w: world.World, at: wire.Block, facing: u32, hal
 
 /// The state that the block `state` takes at `at`, with its neighbours as they are now.
 pub fn fit(t: blocks.Table, w: world.World, at: wire.Block, state: u16) -> u16 {
+    if t.is(state, "leaves") { return t.with(state, "distance", "${to_log(t, w, at, state)}") }
+    let name = support.short(t, state)
+    if name == "farmland" || name == "dirt_path" {
+        let above = w.block(face.step(at, face.UP)) ?? return state
+        let pressed = t.has(above, blocks.SOLID) && !t.is(above, "fence_gates") && support.short(t, above) != "moving_piston"
+        return if pressed { t.id("minecraft:dirt") ?? state } else { state }
+    }
+    if name == "grass_block" || name == "mycelium" || name == "podzol" {
+        let above = w.block(face.step(at, face.UP)) ?? return state
+        return t.with(state, "snowy", if t.is(above, "snow") { "true" } else { "false" })
+    }
+    if name.starts_with("attached_") {
+        let side = face.named(t.value(state, "facing")) ?? return state
+        let next = w.block(face.step(at, side)) ?? return state
+        let fruit = (name.strip_prefix("attached_") ?? "").strip_suffix("_stem") ?? return state
+        if support.short(t, next) == fruit { return state }
+        return t.with(t.id("minecraft:${fruit}_stem") ?? return state, "age", "7")
+    }
     let out = state
     if t.is(state, "stairs") {
         let facing = face.named(t.value(state, "facing")) ?? face.NORTH
@@ -148,6 +166,17 @@ pub fn fit(t: blocks.Table, w: world.World, at: wire.Block, state: u16) -> u16 {
     let tall_line = tall[0] && tall[1] || tall[2] && tall[3]
     let post = above.post || !straight || above.middle && !tall_line
     t.with(out, "up", if post { "true" } else { "false" })
+}
+
+/// How far leaves are from wood, through other leaves. 7 is too far to live.
+priv fn to_log(t: blocks.Table, w: world.World, at: wire.Block, state: u16) -> u32 {
+    let near = 7u32
+    for side in face.ALL {
+        let next = w.block(face.step(at, side)) ?? return std.num.parse_u32(t.value(state, "distance")) ?? 7
+        let far = if t.is(next, "prevents_nearby_leaf_decay") { 0u32 } else if t.is(next, "leaves") { std.num.parse_u32(t.value(next, "distance")) ?? 7 } else { 7 }
+        if far + 1 < near { near = far + 1 }
+    }
+    near
 }
 
 /// The other half of a door, a bed or a tall plant.

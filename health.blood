@@ -244,6 +244,7 @@ pub fn fell(mut g: game.Game, fd: i32, from: f64) {
             q.health.peak = .Some(peak)
         }
     }
+    if far > 0.0 && p.mode != join.SPECTATOR { growing.trample(mut g, body.Place { x: p.x, y: p.y, z: p.z }, far) }
     if far <= 0.0 || !hurts(p.mode) { return }
     let floor = support.short(g.table, g.world.block(wire.Block { x: low(p.x), y: low(p.y - 0.2), z: low(p.z) }) ?? blocks.AIR)
     let harm = (far + 1.0e-6 - SAFE_FALL).floor()

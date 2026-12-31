@@ -36,9 +36,11 @@ pub struct World {
     burning: Vec<wire.Block>
     /// Chunks whose creatures the game does not have yet, and whether they were just made.
     new: Vec<(i32, i32, bool)>
+    /// Trees that came back from the threads.
+    grown: Vec<workers.Sprout>
 }
 
-pub fn World.new() -> World { World { chunks: Map.new(), making: std.Set.new(), jobs: [], burning: [], new: [] } }
+pub fn World.new() -> World { World { chunks: Map.new(), making: std.Set.new(), jobs: [], burning: [], new: [], grown: [] } }
 
 /// One number for a chunk's place.
 pub fn key(x: i32, z: i32) -> u64 { x.cast_unsigned().to_u64() << 32 | z.cast_unsigned().to_u64() }
@@ -101,6 +103,7 @@ pub fn World.take(mut w: World, move done: workers.Done, t: blocks.Table) {
                 }
             }
         },
+        .Grown { made } => w.grown.push(move made),
         .Saved { x, z, edits } => {
             let .Some(i) = w.chunks.index_of_opt(key(x, z)) else { return }
             w.chunks.with_value_mut(i) { mut v =>
@@ -142,6 +145,37 @@ priv fn World.pour(mut w: World, x: i32, z: i32, dx: i32, dz: i32, t: blocks.Tab
 priv fn World.set_packet(mut w: World, i: u64, move packet: std.bytes.Bytes) {
     let kept = Option.Some(move packet)
     w.chunks.with_value_mut(i) { mut v => v.packet = std.Option.take(mut kept) ?? std.bytes.Bytes.new() }
+}
+
+/// Orders a tree or another feature at a place.
+pub fn World.order(mut w: World, name: str, at: wire.Block, taken: Vec<wire.Block>, seed: u64) {
+    let .Some(c) = w.chunks.get_view(key(at.x >> 4, at.z >> 4)) else { return }
+    let one = c.one.clone()
+    w.jobs.push(.Grow { one: move one, name: name.clone(), at, taken: taken.clone(), seed })
+}
+
+pub fn World.take_grown(mut w: World) -> Vec<workers.Sprout> {
+    let out: Vec<workers.Sprout> = []
+    std.mem.swap(mut out, mut w.grown)
+    out
+}
+
+/// Picks some random blocks of a chunk and keeps those that live.
+pub fn World.pick(w: World, place: u64, ways: [growing.Way], speed: u32, mut r: rng.Rng, mut out: Vec<(wire.Block, u16)>) {
+    let .Some(c) = w.chunks.get_view(place) else { return }
+    let y = chunk.MIN_Y
+    for s in c.one.sections {
+        let bottom = y
+        y += 16
+        let all = s.cells.is_empty()
+        if all && ways[s.all.to_u64()] == .Still { continue }
+        for _ in 0..speed {
+            let cell = r.below(4_096).to_i32()
+            let state = if all { s.all } else { s.cells[cell.cast_unsigned().to_u64()] }
+            if ways[state.to_u64()] == .Still { continue }
+            out.push((wire.Block { x: x_of(place) * 16 + (cell & 15), y: bottom + (cell >> 8), z: z_of(place) * 16 + (cell >> 4 & 15) }, state))
+        }
+    }
 }
 
 /// The block at a place, or none where no chunk is loaded.

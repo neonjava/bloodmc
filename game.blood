@@ -29,7 +29,7 @@ const MAX_STEP: f64 = 100.0
 pub const SLOTS: u64 = 46
 pub const BAR: u64 = 36
 /// Most blocks that may change after one another because of a single one.
-const MAX_FOLLOWING: u64 = 512
+const MAX_FOLLOWING: u64 = 4_096
 /// The level event of a broken block, which clients see and hear.
 const BROKEN: u32 = 2_001
 
@@ -128,6 +128,9 @@ pub struct Game {
     /// Blocks in the air, and what flows and falls soon.
     pub fallers: Vec<sand.Faller>
     pub charges: Vec<tnt.Charge>
+    /// What each block state does as time passes, and the chunks in which it does.
+    pub ways: Vec<growing.Way>
+    pub living: Vec<u64>
     pub waits: flow.Waiting
     sounds: Map<str, u32>
     /// The numbers of the kinds of damage.
@@ -238,6 +241,8 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         arrows: [],
         fallers: [],
         charges: [],
+        ways: growing.ways(table),
+        living: [],
         waits: flow.none(),
         sounds: move sounds,
         harms: move harms,
@@ -869,6 +874,7 @@ pub fn Game.step(mut g: Game) {
     flow.tick(mut g)
     sand.tick(mut g)
     tnt.tick(mut g)
+    growing.tick(mut g)
     if g.tick % TIME_TICKS == 0 {
         let now = join.clock(g.info, g.tick, g.time)
         g.tell(ids.PLAY_OUT_SET_TIME, now, -1)

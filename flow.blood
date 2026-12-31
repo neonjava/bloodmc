@@ -314,6 +314,11 @@ pub fn tick(mut g: game.Game) {
             move_fluid(mut g, at, state)
         } else if fire.is_fire(g.table, state) {
             fire.burn(mut g, at, state)
+        } else if g.table.block_name(state) == "minecraft:composter" {
+            if g.table.value(state, "level") == "7" {
+                g.change(at, g.table.with(state, "level", "8"))
+                g.noise("minecraft:block.composter.ready", body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 }, 4, 1.0, 1.0, -1)
+            }
         } else if falls(g.table, state) {
             sand.begin(mut g, at, state)
         }

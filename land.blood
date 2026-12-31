@@ -74,8 +74,12 @@ pub fn Land.new(data: str, seed: i64, flat: bool, t: blocks.Table, r: registry.R
         growth: .None,
         start: wire.Block { x: 0, y: GRASS_AT + 1, z: 0 },
     }
-    if flat { return l }
     let dir = "$data/generated/data/minecraft/worldgen"
+    if flat {
+        // Nothing grows in it at first, but saplings do.
+        l.growth = .Some(growth.load(dir, seed, [], t, r)?)
+        return l
+    }
     let net = density.Net.new(dir, seed)
     let router = density.part(density.json(dir, "noise_settings", "overworld")?, "noise_router")?
     let ground = net.build(density.part(router, "final_density")?)?
@@ -129,9 +133,20 @@ pub fn Land.make(l: Land, x: i32, z: i32, t: blocks.Table, mut m: caves.Memory) 
 /// A chunk with all that grows in it, and what reaches into the ones beside it.
 pub fn Land.grown(l: Land, x: i32, z: i32, t: blocks.Table, mut m: caves.Memory) -> (chunk.Chunk, Vec<growth.Spill>) {
     let c = l.make(x, z, t, mut m)
+    if l.hills is .None { return (c, []) }
     match l.growth {
         .Some(g) => g.decorate(move c, t),
         .None => (c, []),
+    }
+}
+
+/// Lets one feature grow in a chunk, once the saplings are gone, and tells which blocks changed.
+pub fn Land.sprout(l: Land, c: chunk.Chunk, name: str, at: wire.Block, taken: Vec<wire.Block>, seed: u64, t: blocks.Table) -> Vec<(wire.Block, Option<u16>, u16)> {
+    let before = c.clone()
+    for one in taken { if one.x >> 4 == c.x && one.z >> 4 == c.z { before.set(one.x, one.y, one.z, blocks.AIR) } }
+    match l.growth {
+        .Some(g) => g.alone(move before, t, name, at, seed),
+        .None => [],
     }
 }
 

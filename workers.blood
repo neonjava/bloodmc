@@ -13,14 +13,24 @@ pub enum Job {
     Make { x: i32, z: i32 }
     /// Lights a chunk among its neighbours and writes its packet.
     Dress { version: u32, one: chunk.Chunk, around: Vec<light.Shade> }
+    /// Lets one tree or another feature grow in a chunk.
+    Grow { one: chunk.Chunk, name: str, at: wire.Block, taken: Vec<wire.Block>, seed: u64 }
     /// Writes a chunk into its file.
     Save { edits: u32, one: chunk.Chunk }
+}
+
+/// Blocks that grew: the place, what was there if it is known, and what comes there. `taken` are
+/// the saplings that it grew from.
+pub struct Sprout {
+    pub taken: Vec<wire.Block>
+    pub blocks: Vec<(wire.Block, Option<u16>, u16)>
 }
 
 pub enum Done {
     /// `spill` is what grows out of the chunk into the next ones. `fresh` if it was made now and
     /// not read. `broken` if the file of the chunk could not be read.
     Made { one: chunk.Chunk, shade: light.Shade, spill: Vec<growth.Spill>, fresh: bool, broken: bool }
+    Grown { made: Sprout }
     Saved { x: i32, z: i32, edits: u32 }
     /// The whole packet, as it goes to the client.
     Dressed { x: i32, z: i32, version: u32, packet: std.bytes.Bytes }
@@ -58,6 +68,7 @@ pub fn work(k: Known, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>)
                 let shade = light.Shade.of(one, k.table)
                 .Made { one: move one, shade: move shade, spill: move spill, fresh, broken }
             },
+            .Grow { one, name, at, taken, seed } => .Grown { made: Sprout { taken: taken.clone(), blocks: k.land.sprout(one, name, at, taken, seed, k.table) } },
             .Save { edits, one } => {
                 saves.store(k.root, one, k.table, k.names) catch { e => std.sys.Stdio.eprintln("not saved: ${e.what}") }
                 .Saved { x: one.x, z: one.z, edits }

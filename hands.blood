@@ -299,38 +299,13 @@ pub fn use_on(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.M
     for c in [cx, cy, cz] { near = near && c >= -CLICK_ROOM && c <= 1.0 + CLICK_ROOM }
     if near && reaches(p, at) && p.mode != join.SPECTATOR {
         let state = g.world.block(at) ?? blocks.AIR
-        let used = !(p.sneaks && !p.hand().is_empty()) && hand == 0 && (open(mut g, at, state) || windows.open(mut g, fd, at, state))
-        if !used { used = tool_on(mut g, fd, p, hand, at, side) }
+        let used = !(p.sneaks && !p.hand().is_empty()) && hand == 0 && (open(mut g, at, state) || tools.by_hand(mut g, fd, p, at, state) || windows.open(mut g, fd, at, state))
+        if !used { used = tools.use_on(mut g, fd, p, hand, at, side) }
         if !used { put_down(mut g, fd, p, hand, place.Click { at, side, cx, cy, cz, yaw: p.yaw, pitch: p.pitch, sneaks: p.sneaks }) }
     }
     show(mut g, fd, at)
     show(mut g, fd, face.step(at, side))
     ack(mut g, fd, sequence)
-}
-
-/// Items that do something to the block they are used on. True if this one did.
-priv fn tool_on(mut g: game.Game, fd: i32, p: game.Player, hand: u32, at: wire.Block, side: u32) -> bool {
-    let slot = if hand == 0 { game.BAR + p.held } else { game.SLOTS - 1 }
-    let stack = p.slots[slot]
-    if stack.is_empty() || p.mode == join.ADVENTURE { return false }
-    let name = g.items.kind(stack).name.strip_prefix("minecraft:") ?? return false
-    let name = name.clone()
-    let to = face.step(at, side)
-    let middle = body.Place { x: to.x.to_f64() + 0.5, y: to.y.to_f64(), z: to.z.to_f64() + 0.5 }
-    if name == "flint_and_steel" || name == "fire_charge" {
-        let me = fight.Striker { entity: p.entity, name: p.name.clone(), at: body.Place { x: p.x, y: p.y, z: p.z } }
-        if !fire.strike(mut g, at, side, me) { return false }
-        g.noise(if name == "fire_charge" { "minecraft:item.firecharge.use" } else { "minecraft:item.flintandsteel.use" }, middle, 4, 1.0, g.dice.part() * 0.4 + 0.8, -1)
-        if name == "fire_charge" { use_up(mut g, fd, slot, items.NOTHING) } else if hand == 0 { wear(mut g, fd, stack, 1) }
-        return true
-    }
-    if name.ends_with("_spawn_egg") {
-        let .Some(number) = beasts.known(g, name.strip_suffix("_spawn_egg") ?? "") else { return false }
-        let _ = beasts.add(mut g, number, middle, false)
-        use_up(mut g, fd, slot, items.NOTHING)
-        return true
-    }
-    false
 }
 
 /// Places the block of the item in a hand.
