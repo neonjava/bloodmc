@@ -85,6 +85,9 @@ pub fn Health.tire(mut h: Health, by: f32) {
     if h.exhaustion > 40.0 { h.exhaustion = 40.0 }
 }
 
+/// Forgets how far the player fell.
+pub fn Health.land(mut h: Health) { h.peak = .None }
+
 /// Damage that armor lets through.
 pub fn through_armor(damage: f32, armor: f32, tough: f32) -> f32 {
     let works = armor - damage / (2.0 + tough / 4.0)
@@ -368,13 +371,9 @@ priv fn die(mut g: game.Game, fd: i32, words: str) {
     let all = p.slots.clone()
     let kill = std.bytes.Bytes.new()
     wire.put_varint(mut kill, entity)
-    wire.put_filled(mut kill, words, [name.clone()])
+    wire.put_filled(mut kill, words, [name.clone()], "")
     g.send(fd, ids.PLAY_OUT_PLAYER_COMBAT_KILL, kill)
-    let said = std.bytes.Bytes.new()
-    wire.put_filled(mut said, words, [name])
-    // In the chat, not above the bar.
-    said.push_byte(0)
-    g.tell(ids.PLAY_OUT_SYSTEM_CHAT, said, -1)
+    g.tell(ids.PLAY_OUT_SYSTEM_CHAT, talk.line(words, [name], ""), -1)
     for s in all { if !s.is_empty() { things.scatter(mut g, at, s) } }
     if g.players.index_of_opt(fd) is .Some(k) { g.players.with_value_mut(k) { mut q => q.slots = Vec.filled<items.Stack>(game.SLOTS, items.NOTHING) } }
     windows.show(mut g, fd)

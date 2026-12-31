@@ -152,8 +152,15 @@ pub fn unpack(value: u64) -> Block {
 }
 
 /// A translated text with names in it.
-pub fn put_filled(mut out: std.bytes.Bytes, key: str, names: [str]) {
+pub fn put_filled(mut out: std.bytes.Bytes, key: str, names: [str], color: str) {
     out.push_byte(10)
+    if !color.is_empty() {
+        out.push_byte(NBT_STRING)
+        for text in ["color", color.clone()] {
+            out.push_u16_be(text.len().to_u16())
+            out.push_str(text)
+        }
+    }
     out.push_byte(NBT_STRING)
     for text in ["translate", key.clone()] {
         out.push_u16_be(text.len().to_u16())

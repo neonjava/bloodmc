@@ -84,6 +84,8 @@ pub struct Player {
     pub eats: Option<health.Meal>
     pub sprints: bool
     pub flies: bool
+    /// Whether the player may use all commands.
+    pub steers: bool
     pub dig: Option<hands.Dig>
     /// Their file as it was, for the tags that are not known here.
     file: nbt.Tag
@@ -114,6 +116,10 @@ pub struct Game {
     sounds: Map<str, u32>
     /// The numbers of the kinds of damage.
     pub harms: Map<str, u32>
+    /// The numbers of the kinds of chat lines.
+    pub lines: Map<str, u32>
+    /// Players who may use all commands.
+    ops: Vec<str>
     /// The places of furnaces that have something to do.
     pub ovens: std.Set<u64>
     /// The items that lie around, and the number of their kind of entity.
@@ -197,7 +203,7 @@ pub fn Game.save_players(mut g: Game) {
     }
 }
 
-pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.Table, move kinds: items.Items, move drops: loot.Loot, move book: recipes.Book, move sounds: Map<str, u32>, move harms: Map<str, u32>, item_type: u32, seed: i64) -> Game {
+pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.Table, move kinds: items.Items, move drops: loot.Loot, move book: recipes.Book, move sounds: Map<str, u32>, move harms: Map<str, u32>, move lines: Map<str, u32>, move ops: Vec<str>, item_type: u32, seed: i64) -> Game {
     Game {
         conns: Map.new(),
         players: Map.new(),
@@ -213,6 +219,8 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         book: move book,
         sounds: move sounds,
         harms: move harms,
+        lines: move lines,
+        ops: move ops,
         ovens: std.Set.new(),
         lying: [],
         item_type,
@@ -295,6 +303,7 @@ pub fn Game.join(mut g: Game, fd: i32, move file: Option<nbt.Tag>) {
     let info = g.info.clone()
     g.conns.with_value_mut(i) { mut c => join.enter(mut c, info, entity, mode, age, time) }
     let spawn = g.info.spawn
+    let steers = g.ops.contains(name)
     let p = Player {
         entity,
         name: move name,
@@ -332,6 +341,7 @@ pub fn Game.join(mut g: Game, fd: i32, move file: Option<nbt.Tag>) {
         eats: .None,
         sprints: false,
         flies: false,
+        steers,
         dig: .None,
         file: .Group([]),
     }
@@ -349,6 +359,9 @@ pub fn Game.join(mut g: Game, fd: i32, move file: Option<nbt.Tag>) {
     }
     g.players.insert(fd, move p)
     g.meet(fd)
+    talk.show(mut g, fd)
+    let who = [g.players.values_view()[g.players.index_of_opt(fd) ?? 0].name.clone()]
+    g.tell(ids.PLAY_OUT_SYSTEM_CHAT, talk.line("multiplayer.player.joined", who, "yellow"), -1)
     g.place(fd)
     g.recentre(fd)
     g.show_all_slots(fd)
@@ -367,6 +380,7 @@ pub fn Game.place(mut g: Game, fd: i32) {
 pub fn Game.leave(mut g: Game, fd: i32) {
     windows.leave(mut g, fd)
     let .Some(p) = g.players.remove(fd) else { return }
+    g.tell(ids.PLAY_OUT_SYSTEM_CHAT, talk.line("multiplayer.player.left", [p.name.clone()], "yellow"), fd)
     let file = g.file_of(p)
     g.files.push((p.uuid.clone(), move file))
     let gone = std.bytes.Bytes.new()
@@ -383,7 +397,7 @@ pub fn Game.leave(mut g: Game, fd: i32) {
 /// What a dead player may still send.
 priv fn for_dead(id: u32) -> bool {
     match id {
-        ids.PLAY_IN_ACCEPT_TELEPORTATION | ids.PLAY_IN_KEEP_ALIVE | ids.PLAY_IN_CHUNK_BATCH_RECEIVED | ids.PLAY_IN_CLIENT_INFORMATION | ids.PLAY_IN_CLIENT_COMMAND => true,
+        ids.PLAY_IN_ACCEPT_TELEPORTATION | ids.PLAY_IN_KEEP_ALIVE | ids.PLAY_IN_CHUNK_BATCH_RECEIVED | ids.PLAY_IN_CLIENT_INFORMATION | ids.PLAY_IN_CLIENT_COMMAND | ids.PLAY_IN_CHAT | ids.PLAY_IN_CHAT_COMMAND | ids.PLAY_IN_CHAT_COMMAND_SIGNED => true,
         _ => false,
     }
 }
@@ -423,6 +437,8 @@ pub fn Game.packet(mut g: Game, fd: i32, packet: framing.Packet) fails { wire.Ma
         ids.PLAY_IN_PLAYER_ACTION => hands.action(mut g, fd, mut r)?,
         ids.PLAY_IN_CONTAINER_CLICK => windows.click(mut g, fd, mut r)?,
         ids.PLAY_IN_CONTAINER_CLOSE => windows.closed(mut g, fd, mut r)?,
+        ids.PLAY_IN_CHAT => talk.chat(mut g, fd, mut r)?,
+        ids.PLAY_IN_CHAT_COMMAND | ids.PLAY_IN_CHAT_COMMAND_SIGNED => talk.command(mut g, fd, mut r)?,
         ids.PLAY_IN_USE_ITEM => health.use_item(mut g, fd, mut r)?,
         ids.PLAY_IN_CLIENT_COMMAND => { if wire.varint(mut r)? == 0 { health.respawn(mut g, fd) } },
         ids.PLAY_IN_PLAYER_COMMAND => {

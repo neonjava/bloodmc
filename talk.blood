@@ -1,0 +1,455 @@
+/// Chat and commands.
+///
+/// Why: players talk to each other, and operators steer the world.
+/// Done: chat, /me, /say, /msg, /list, /help, /seed, /gamemode, /tp, /give, /clear, /kill, /time,
+/// /setblock and /fill; the client learns the shape of all commands.
+/// TODO: signed chat, other commands, choosing by distance or kind, commands from the console,
+/// levels between a player and an operator.
+/// Sources: minecraft.wiki `Commands` and `Java Edition protocol/Command data`.
+namespace talk
+
+const LONGEST: u64 = 32_767
+const LONGEST_CHAT: u64 = 256
+/// Most blocks of one /fill, as in the official game.
+const MOST_FILLED: i64 = 32_768
+const MOST_GIVEN: u32 = 6_400
+const MODES: [str; 4] = ["survival", "creative", "adventure", "spectator"]
+
+/// Why a command did nothing: a text of the official game and what goes into it.
+priv struct Wrong {
+    key: str
+    parts: Vec<str>
+}
+
+/// The line that a player or all players see.
+pub fn line(key: str, parts: [str], color: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    wire.put_filled(mut b, key, parts, color)
+    // In the chat, not above the bar.
+    b.push_byte(0)
+    b
+}
+
+priv fn clean(text: str) -> bool {
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    for i in 0..b.len() { if b.byte(i) < 32 || b.byte(i) == 127 { return false } }
+    !text.contains("§")
+}
+
+/// Sends a line of a player: the text, its kind, who said it and to whom.
+priv fn say(mut g: game.Game, to: [i32], text: str, kind: str, from: str, target: str) {
+    let b = std.bytes.Bytes.new()
+    wire.put_component(mut b, text)
+    wire.put_varint(mut b, (g.lines.lookup("minecraft:$kind") ?? 0) + 1)
+    wire.put_component(mut b, from)
+    wire.put_bool(mut b, !target.is_empty())
+    if !target.is_empty() { wire.put_component(mut b, target) }
+    for fd in to { g.send(fd, ids.PLAY_OUT_DISGUISED_CHAT, b) }
+}
+
+/// A chat line.
+pub fn chat(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.Malformed } {
+    let text = wire.text(mut r, LONGEST_CHAT)?
+    if !clean(text) { fail wire.Malformed {} }
+    let .Some(p) = g.players.lookup(fd) else { return }
+    say(mut g, g.players.keys(), text, "chat", p.name, "")
+}
+
+/// A command.
+pub fn command(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.Malformed } {
+    let text = wire.text(mut r, LONGEST)?
+    if !clean(text) { fail wire.Malformed {} }
+    let words: Vec<str> = []
+    for word in text.split(" ") { if !word.is_empty() { words.push(word.clone()) } }
+    if words.is_empty() { return }
+    run(mut g, fd, text, words) catch { Wrong { key, parts } => g.send(fd, ids.PLAY_OUT_SYSTEM_CHAT, line(key, parts, "red")) }
+}
+
+priv fn wrong(key: str, one: str) -> Wrong { Wrong { key: key.clone(), parts: [one.clone()] } }
+
+/// The part of a text after its first `n` words.
+priv fn after(words: [str], n: u64) -> str {
+    let out = ""
+    for i in n..words.len() { out = if out.is_empty() { words[i].clone() } else { "$out ${words[i]}" } }
+    out
+}
+
+priv fn need(words: [str], n: u64) fails { Wrong } { if words.len() < n { fail wrong("command.unknown.command", "") } }
+
+/// The players that a word means.
+priv fn who(mut g: game.Game, fd: i32, word: str) -> Vec<i32> fails { Wrong } {
+    let all = g.players.keys()
+    let out: Vec<i32> = []
+    match word {
+        "@s" => out.push(fd),
+        "@a" | "@e" => { out = all },
+        "@r" => out.push(all[g.dice.below(all.len().to_u32()).to_u64()]),
+        // The nearest one is who asks.
+        "@p" | "@n" => out.push(fd),
+        _ => {
+            for one in all { if g.players.get_view(one) is .Some(p) { if std.text.eq_ignore_ascii_case(p.name, word) { out.push(one) } } }
+        },
+    }
+    if out.is_empty() { fail wrong("argument.entity.notfound.player", "") }
+    out
+}
+
+/// A number of a place; `~` counts from where the player is.
+priv fn along(word: str, from: f64, middle: bool) -> f64 fails { Wrong } {
+    let n = word.clone()
+    let start = 0.0f64
+    if word.starts_with("~") {
+        n = (word.strip_prefix("~") ?? "").clone()
+        start = from
+        if n.is_empty() { return from }
+    }
+    let v = std.num.parse_f64(n) catch { _ => fail wrong("parsing.double.invalid", word) }
+    if !(v.abs() < 3.0e7) { fail wrong("argument.pos.outofbounds", "") }
+    if middle && start == 0.0 && !word.starts_with("~") && !word.contains(".") { v + 0.5 } else { v + start }
+}
+
+priv fn place_of(p: game.Player, words: [str], at: u64) -> wire.Block fails { Wrong } {
+    need(words, at + 3)?
+    let y = along(words[at + 1], p.y, false)?.floor().to_i32()
+    if y < chunk.MIN_Y || y >= chunk.MAX_Y { fail wrong("argument.pos.outofworld", "") }
+    wire.Block { x: along(words[at], p.x, false)?.floor().to_i32(), y, z: along(words[at + 2], p.z, false)?.floor().to_i32() }
+}
+
+priv fn state_of(g: game.Game, word: str) -> u16 fails { Wrong } {
+    let full = if word.contains(":") { word.clone() } else { "minecraft:$word" }
+    let name = full.split("[")[0].clone()
+    let .Some(state) = g.table.id(name) else { fail wrong("argument.block.id.invalid", name) }
+    if !full.contains("[") { return state }
+    let inside = full.split("[")[1].clone()
+    for pair in (inside.strip_suffix("]") ?? inside).split(",") {
+        let half = pair.split("=")
+        if half.len() == 2 { state = g.table.with(state, half[0], half[1]) }
+    }
+    state
+}
+
+priv fn one_of(fd: i32) -> Vec<i32> { [fd] }
+
+priv fn name_of(g: game.Game, fd: i32) -> str {
+    let .Some(p) = g.players.get_view(fd) else { return "" }
+    p.name.clone()
+}
+
+/// What anybody may use.
+priv fn for_all(name: str) -> bool {
+    match name {
+        "help" | "list" | "me" | "msg" | "tell" | "w" => true,
+        _ => false,
+    }
+}
+
+priv fn run(mut g: game.Game, fd: i32, text: str, words: [str]) fails { Wrong } {
+    let .Some(p) = g.players.lookup(fd) else { return }
+    let name = words[0].clone()
+    if !for_all(name) && !p.steers { fail wrong("command.unknown.command", "") }
+    let tell: Vec<(str, Vec<str>)> = []
+    match name {
+        "help" => { for c in commands() { if for_all(c.name) || p.steers { tell.push(("/${c.name}", [])) } } },
+        "list" => {
+            let names = ""
+            for one in g.players.keys() { names = if names.is_empty() { name_of(g, one) } else { "$names, ${name_of(g, one)}" } }
+            tell.push(("commands.list.players", ["${g.players.len()}", "${g.info.max_players}", names]))
+        },
+        "seed" => tell.push(("commands.seed.success", ["${g.info.seed}"])),
+        "me" => {
+            need(words, 2)?
+            say(mut g, g.players.keys(), after(words, 1), "emote_command", p.name, "")
+        },
+        "say" => {
+            need(words, 2)?
+            say(mut g, g.players.keys(), after(words, 1), "say_command", p.name, "")
+        },
+        "msg" | "tell" | "w" => {
+            need(words, 3)?
+            for one in who(mut g, fd, words[1])? {
+                let to = name_of(g, one)
+                say(mut g, [fd], after(words, 2), "msg_command_outgoing", p.name, to)
+                say(mut g, [one], after(words, 2), "msg_command_incoming", p.name, "")
+            }
+        },
+        "gamemode" => {
+            need(words, 2)?
+            let mode = 4u8
+            for i in 0..4u64 { if MODES[i] == words[1] { mode = i.to_u8() } }
+            if mode > 3 { fail wrong("argument.gamemode.invalid", words[1]) }
+            for one in if words.len() > 2 { who(mut g, fd, words[2])? } else { one_of(fd) } {
+                set_mode(mut g, one, mode)
+                if one == fd { tell.push(("commands.gamemode.success.self", ["${MODES[mode.to_u64()]}"])) } else { tell.push(("commands.gamemode.success.other", [name_of(g, one), MODES[mode.to_u64()].clone()])) }
+            }
+        },
+        "tp" | "teleport" => {
+            need(words, 2)?
+            // Place; player; players and place; players and player.
+            let moves = one_of(fd)
+            let first = 1u64
+            if words.len() == 3 || words.len() >= 5 {
+                moves = who(mut g, fd, words[1])?
+                first = 2
+            }
+            let x = p.x
+            let y = p.y
+            let z = p.z
+            if words.len() - first == 1 {
+                let to = who(mut g, fd, words[first])?
+                let .Some(o) = g.players.lookup(to[0]) else { return }
+                x = o.x
+                y = o.y
+                z = o.z
+            } else {
+                need(words, first + 3)?
+                x = along(words[first], p.x, true)?
+                y = along(words[first + 1], p.y, false)?
+                z = along(words[first + 2], p.z, true)?
+            }
+            for one in moves {
+                move_to(mut g, one, x, y, z)
+                tell.push(("commands.teleport.success.location.single", [name_of(g, one), "$x", "$y", "$z"]))
+            }
+        },
+        "give" => {
+            need(words, 3)?
+            let item = if words[2].contains(":") { words[2].clone() } else { "minecraft:${words[2]}" }
+            let .Some(id) = g.items.id(item) else { fail wrong("argument.item.id.invalid", item) }
+            let count = if words.len() > 3 { std.num.parse_u32(words[3]) catch { _ => fail wrong("parsing.int.invalid", words[3]) } } else { 1 }
+            if count == 0 || count > MOST_GIVEN { fail wrong("parsing.int.invalid", words[3]) }
+            for one in who(mut g, fd, words[1])? {
+                let most = g.items.kinds[id.to_u64()].stack.to_u32()
+                let left = count
+                while left > 0 {
+                    let n = if left > most { most } else { left }
+                    left -= n
+                    let s = items.Stack { item: id, count: n.to_u8(), damage: 0 }
+                    let over = g.give(one, s)
+                    if over > 0 { things.throw(mut g, one, items.Stack { item: id, count: over, damage: 0 }) }
+                }
+                tell.push(("commands.give.success.single", ["$count", "[${item.strip_prefix("minecraft:") ?? item}]", name_of(g, one)]))
+            }
+        },
+        "clear" => {
+            for one in if words.len() > 1 { who(mut g, fd, words[1])? } else { one_of(fd) } {
+                let .Some(i) = g.players.index_of_opt(one) else { continue }
+                let count = 0u64
+                for s in g.players.values_view()[i].slots { count += s.count.to_u64() }
+                g.players.with_value_mut(i) { mut q => q.slots = Vec.filled<items.Stack>(game.SLOTS, items.NOTHING) }
+                windows.show(mut g, one)
+                if count == 0 { fail wrong("clear.failed.single", name_of(g, one)) }
+                tell.push(("commands.clear.success.single", ["$count", name_of(g, one)]))
+            }
+        },
+        "kill" => {
+            for one in if words.len() > 1 { who(mut g, fd, words[1])? } else { one_of(fd) } {
+                let _ = health.hurt(mut g, one, 1.0e9, "generic_kill", "death.attack.genericKill")
+                tell.push(("commands.kill.success.single", [name_of(g, one)]))
+            }
+        },
+        "time" => {
+            need(words, 3)?
+            let amount = match words[2] {
+                "day" => 1_000u64,
+                "noon" => 6_000u64,
+                "night" => 13_000u64,
+                "midnight" => 18_000u64,
+                "daytime" => g.time % 24_000,
+                "gametime" => g.tick,
+                _ => std.num.parse_u64(words[2]) catch { _ => fail wrong("parsing.int.invalid", words[2]) },
+            }
+            match words[1] {
+                "set" => { g.time = amount },
+                "add" => { g.time += amount % 2_147_483_647 },
+                "query" => (),
+                _ => fail wrong("command.unknown.argument", ""),
+            }
+            if words[1] == "query" {
+                tell.push(("commands.time.query", ["$amount"]))
+            } else {
+                g.tell(ids.PLAY_OUT_SET_TIME, join.clock(g.info, g.tick, g.time), -1)
+                tell.push(("commands.time.set", ["${g.time}"]))
+            }
+        },
+        "setblock" => {
+            need(words, 5)?
+            let at = place_of(p, words, 1)?
+            let state = state_of(g, words[4])?
+            if !g.change(at, state) { fail wrong("commands.setblock.failed", "") }
+            g.settle([at])
+            tell.push(("commands.setblock.success", ["${at.x}", "${at.y}", "${at.z}"]))
+        },
+        "fill" => {
+            need(words, 8)?
+            let a = place_of(p, words, 1)?
+            let b = place_of(p, words, 4)?
+            let state = state_of(g, words[7])?
+            let (x0, x1) = if a.x < b.x { (a.x, b.x) } else { (b.x, a.x) }
+            let (y0, y1) = if a.y < b.y { (a.y, b.y) } else { (b.y, a.y) }
+            let (z0, z1) = if a.z < b.z { (a.z, b.z) } else { (b.z, a.z) }
+            let size = (x1 - x0 + 1).to_i64() * (y1 - y0 + 1).to_i64() * (z1 - z0 + 1).to_i64()
+            if size > MOST_FILLED { fail Wrong { key: "commands.fill.toobig", parts: ["$MOST_FILLED", "$size"] } }
+            let done: Vec<wire.Block> = []
+            for y in y0..y1 + 1 {
+                for z in z0..z1 + 1 {
+                    for x in x0..x1 + 1 {
+                        let at = wire.Block { x, y, z }
+                        if g.change(at, state) { done.push(at) }
+                    }
+                }
+            }
+            if done.is_empty() { fail wrong("commands.fill.failed", "") }
+            g.settle(done)
+            tell.push(("commands.fill.success", ["${done.len()}"]))
+        },
+        _ => fail wrong("command.unknown.command", ""),
+    }
+    for one in tell { g.send(fd, ids.PLAY_OUT_SYSTEM_CHAT, line(one.0, one.1, "")) }
+}
+
+/// Another mode of play for a player.
+pub fn set_mode(mut g: game.Game, fd: i32, mode: u8) {
+    let .Some(i) = g.players.index_of_opt(fd) else { return }
+    g.players.with_value_mut(i) { mut p =>
+        p.mode = mode
+        p.flies = false
+        p.eats = .None
+    }
+    g.send(fd, ids.PLAY_OUT_GAME_EVENT, join.event(3, mode.to_f32()))
+    g.send(fd, ids.PLAY_OUT_PLAYER_ABILITIES, join.abilities(mode))
+    let b = std.bytes.Bytes.new()
+    // Only the mode of one player.
+    b.push_byte(4)
+    wire.put_varint(mut b, 1)
+    b.push_bytes(g.players.values_view()[i].uuid)
+    wire.put_varint(mut b, mode.to_u32())
+    g.tell(ids.PLAY_OUT_PLAYER_INFO_UPDATE, b, -1)
+}
+
+pub fn move_to(mut g: game.Game, fd: i32, x: f64, y: f64, z: f64) {
+    windows.leave(mut g, fd)
+    let .Some(i) = g.players.index_of_opt(fd) else { return }
+    g.players.with_value_mut(i) { mut p =>
+        p.x = x
+        p.y = y
+        p.z = z
+        p.moved = true
+        p.health.land()
+    }
+    g.place(fd)
+    g.recentre(fd)
+}
+
+/// How the client reads one word of a command.
+priv enum Shape {
+    Exact
+    Number { low: i32, high: i32 }
+    Players
+    Place
+    Rest
+    Item
+    State
+    Mode
+    Text
+}
+
+/// A word of a command, and what may follow it.
+priv struct Node {
+    name: str
+    shape: Shape
+    /// Whether the command may end here.
+    ends: bool
+    next: Vec<Node>
+}
+
+priv fn word(name: str, move next: Vec<Node>) -> Node { Node { name: name.clone(), shape: .Exact, ends: next.is_empty(), next: move next } }
+
+priv fn part(name: str, move shape: Shape, move next: Vec<Node>) -> Node { Node { name: name.clone(), shape: move shape, ends: next.is_empty(), next: move next } }
+
+priv fn Node.or_end(move n: Node) -> Node {
+    let out = move n
+    out.ends = true
+    out
+}
+
+priv fn commands() -> Vec<Node> {
+    let out: Vec<Node> = [word("help", []), word("list", []), word("seed", []), word("me", [part("action", .Rest, [])]), word("say", [part("message", .Rest, [])])]
+    for name in ["msg", "tell", "w"] { out.push(word(name, [part("targets", .Players, [part("message", .Rest, [])])])) }
+    out.push(word("gamemode", [part("gamemode", .Mode, [part("target", .Players, [])]).or_end()]))
+    for name in ["tp", "teleport"] {
+        out.push(word(name, [part("location", .Place, []), part("destination", .Players, []), part("targets", .Players, [part("location", .Place, []), part("destination", .Players, [])])]))
+    }
+    out.push(word("give", [part("targets", .Players, [part("item", .Item, [part("count", .Number { low: 1, high: 6_400 }, [])]).or_end()])]))
+    out.push(word("clear", [part("targets", .Players, [])]).or_end())
+    out.push(word("kill", [part("targets", .Players, [])]).or_end())
+    let times: Vec<Node> = []
+    for name in ["day", "noon", "night", "midnight"] { times.push(word(name, [])) }
+    times.push(part("time", .Number { low: 0, high: 2_147_483_647 }, []))
+    let add: Vec<Node> = [part("time", .Number { low: 0, high: 2_147_483_647 }, [])]
+    out.push(word("time", [word("set", move times), word("add", move add), word("query", [word("daytime", []), word("gametime", [])])]))
+    out.push(word("setblock", [part("pos", .Place, [part("block", .State, [])])]))
+    out.push(word("fill", [part("from", .Place, [part("to", .Place, [part("block", .State, [])])])]))
+    out
+}
+
+/// Writes a node after all that follow it, and returns its number.
+priv fn Node.put(n: Node, mut out: std.bytes.Bytes, mut count: u32) -> u32 {
+    let next: Vec<u32> = []
+    for one in n.next { next.push(one.put(mut out, mut count)) }
+    let kind = if n.shape is .Exact { 1u8 } else { 2u8 }
+    out.push_byte(kind | (if n.ends { 4u8 } else { 0u8 }))
+    wire.put_varint(mut out, next.len().to_u32())
+    for one in next { wire.put_varint(mut out, one) }
+    wire.put_text(mut out, n.name)
+    match n.shape {
+        .Exact => (),
+        .Number { low, high } => {
+            wire.put_varint(mut out, 3)
+            // Both ends are given.
+            out.push_byte(3)
+            wire.put_i32(mut out, low)
+            wire.put_i32(mut out, high)
+        },
+        .Players => {
+            wire.put_varint(mut out, 6)
+            // Players only, any number of them.
+            out.push_byte(2)
+        },
+        .Place => wire.put_varint(mut out, 10),
+        .Rest => wire.put_varint(mut out, 20),
+        .Item => wire.put_varint(mut out, 14),
+        .State => wire.put_varint(mut out, 12),
+        .Mode => wire.put_varint(mut out, 42),
+        .Text => {
+            wire.put_varint(mut out, 5)
+            out.push_byte(0)
+        },
+    }
+    count += 1
+    count - 1
+}
+
+/// Tells a client the commands that its player may use.
+pub fn show(mut g: game.Game, fd: i32) {
+    let .Some(p) = g.players.lookup(fd) else { return }
+    let nodes = std.bytes.Bytes.new()
+    let count = 0u32
+    let roots: Vec<u32> = []
+    for c in commands() { if p.steers || for_all(c.name) { roots.push(c.put(mut nodes, mut count)) } }
+    let b = std.bytes.Bytes.new()
+    wire.put_varint(mut b, count + 1)
+    b.push_bytes(nodes)
+    b.push_byte(0)
+    wire.put_varint(mut b, roots.len().to_u32())
+    for one in roots { wire.put_varint(mut b, one) }
+    wire.put_varint(mut b, count)
+    g.send(fd, ids.PLAY_OUT_COMMANDS, b)
+    if p.steers {
+        // Level 4, which also opens the key for the mode of play.
+        let level = std.bytes.Bytes.new()
+        level.push_u32_be(p.entity)
+        level.push_byte(28)
+        g.send(fd, ids.PLAY_OUT_ENTITY_EVENT, level)
+    }
+}

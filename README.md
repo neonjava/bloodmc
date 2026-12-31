@@ -29,6 +29,7 @@ server.
 | Items | works: blocks drop what the official tables say, items lie around, join, float and are picked up, throwing, tool wear; not yet: enchantments, names |
 | Health and food | works: falls, drowning, lava, fire, suffocating, the void, hunger, healing, eating, armor, death messages, respawning; not yet: effects such as poison, freezing, beds, experience, difficulties |
 | Crafting and containers | works: inventory clicks and dragging, crafting in the inventory and at the table, chests of one and two blocks, barrels, furnaces, smokers and blast furnaces, contents saved; not yet: recipe book, recipes for dyes, maps, books and repairs, experience, other workstations |
+| Chat and commands | works: chat, `/me /say /msg /list /help /seed /gamemode /tp /give /clear /kill /time /setblock /fill`, for players named with `--op`; not yet: signed chat, other commands, the console |
 | Animals, monsters, fighting | not started |
 | Land like the official server's | partly: hills, seas, noise caves, biomes, ground, ores, trees and plants from a seed; in 64 chunks compared with the official server with the same seed 98.5 % of all blocks and 99.99 % of biomes were the same; not yet: carved caves, water in caves, geodes, dungeons, sea plants, structures |
 | Bedrock Edition | not started |
@@ -57,7 +58,7 @@ are Mojang's data and not part of this repository:
   official `server.jar`.
 
 Other options: `--port`, `--players`, `--motd`, `--view`, `--seed`, `--land
-normal|flat`, `--world DIR`, `--mode survival|creative`. Stop it with Ctrl+C;
+normal|flat`, `--world DIR`, `--mode survival|creative`, `--op NAME`. Stop it with Ctrl+C;
 it saves the world first.
 
 ## Known limits of the language
