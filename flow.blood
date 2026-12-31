@@ -27,14 +27,14 @@ pub fn none() -> Waiting { Waiting { due: Map.new(), known: std.Set.new() } }
 
 /// Water or lava in a block, and how much.
 @derive(Copy, Eq)
-priv struct Fluid {
-    lava: bool
-    amount: u8
-    falls: bool
-    source: bool
+pub struct Fluid {
+    pub lava: bool
+    pub amount: u8
+    pub falls: bool
+    pub source: bool
 }
 
-priv fn fluid_of(t: blocks.Table, state: u16) -> Option<Fluid> {
+pub fn fluid_of(t: blocks.Table, state: u16) -> Option<Fluid> {
     let lava = t.has(state, blocks.HAS_LAVA)
     if !lava && !t.has(state, blocks.HAS_WATER) { return .None }
     let source = Fluid { lava, amount: FULL, falls: false, source: true }
@@ -82,7 +82,7 @@ priv fn closes(t: blocks.Table, state: u16, side: u32) -> bool {
 }
 
 /// Whether a fluid can take the place of a block.
-priv fn takes(t: blocks.Table, state: u16) -> bool {
+pub fn takes(t: blocks.Table, state: u16) -> bool {
     if t.has(state, blocks.LIQUID | blocks.IS_AIR) { return true }
     if !t.value(state, "waterlogged").is_empty() { return false }
     t.is(state, "washed_away_by_fluids") && !t.is(state, "blocks_fluid_flow")
@@ -230,7 +230,7 @@ priv fn edge(g: game.Game, from: wire.Block, start: wire.Block, lava: bool) -> O
     .None
 }
 
-priv fn put(mut g: game.Game, at: wire.Block, f: Fluid) {
+pub fn put(mut g: game.Game, at: wire.Block, f: Fluid) {
     let state = g.world.block(at) ?? return
     let washed = !g.table.has(state, blocks.IS_AIR | blocks.LIQUID)
     if washed {

@@ -3,7 +3,7 @@
 /// Why: doors, lamps, traps and machines work by it.
 /// Done: levers, buttons, pressure plates, redstone blocks, torches, wire, repeaters; lamps,
 /// doors, trapdoors, gates, TNT, hoppers, droppers, observers, pistons (`piston`), comparators.
-/// TODO: rails, note blocks, what dispensers do, locked
+/// TODO: rails, note blocks, dispensers with bone meal, armor, boats and shears, locked
 /// repeaters, torches that burn out.
 /// Sources: minecraft.wiki `Redstone mechanics`, `Redstone Dust`, `Redstone Repeater`.
 namespace spark
@@ -396,6 +396,22 @@ priv fn throw(mut g: game.Game, at: wire.Block, state: u16, name: str) {
     let i = full[g.dice.below(full.len().to_u32()).to_u64()]
     let one = items.Stack { item: slots[i].item, count: 1, damage: slots[i].damage, magic: slots[i].magic }
     let side = face.named(g.table.value(state, "facing")) ?? face.NORTH
+    if name == "dispenser" && uses(mut g, face.step(at, side), side, one) is .Some(rest) {
+        slots[i] = if slots[i].count == 1 { rest } else { items.Stack { item: one.item, count: slots[i].count - 1, damage: one.damage, magic: one.magic } }
+        // What is left over from one of several needs another slot.
+        if slots[i] != rest && !rest.is_empty() {
+            let put = false
+            for k in 0..9u64 {
+                if put || !slots[k].is_empty() { continue }
+                slots[k] = rest
+                put = true
+            }
+            if !put { things.pop(mut g, face.step(at, side), rest) }
+        }
+        windows.keep(mut g, at, slots)
+        windows.refresh(mut g, at)
+        return
+    }
     if name == "dropper" && hoppers.pass(mut g, face.step(at, side), side, one) is .Some(done) {
         if !done { return }
     } else {
@@ -408,6 +424,54 @@ priv fn throw(mut g: game.Game, at: wire.Block, state: u16, name: str) {
     slots[i] = if slots[i].count == 1 { items.NOTHING } else { items.Stack { item: one.item, count: slots[i].count - 1, damage: one.damage, magic: one.magic } }
     windows.keep(mut g, at, slots)
     windows.refresh(mut g, at)
+}
+
+/// What a dispenser does with an item: what is left of it, or nothing if it only throws it out.
+priv fn uses(mut g: game.Game, to: wire.Block, side: u32, s: items.Stack) -> Option<items.Stack> {
+    let name = (g.items.kind(s).name.strip_prefix("minecraft:") ?? "").clone()
+    let out = face.step(wire.Block { x: 0, y: 0, z: 0 }, side)
+    let mid = middle(to)
+    let from = body.Place { x: mid.x - out.x.to_f64() * 0.3, y: mid.y - out.y.to_f64() * 0.3, z: mid.z - out.z.to_f64() * 0.3 }
+    let me = fight.Striker { entity: g.new_entity(), name: "", at: from }
+    let there = g.world.block(to) ?? return .None
+    match name {
+        "arrow" => {
+            let way = body.Place { x: out.x.to_f64(), y: out.y.to_f64() + 0.1, z: out.z.to_f64() }
+            let long = (way.x * way.x + way.y * way.y + way.z * way.z).sqrt()
+            let v = body.Place { x: (way.x / long + shots.chance(mut g) * shots.SPREAD * 6.0) * 1.1, y: (way.y / long + shots.chance(mut g) * shots.SPREAD * 6.0) * 1.1, z: (way.z / long + shots.chance(mut g) * shots.SPREAD * 6.0) * 1.1 }
+            shots.shoot(mut g, me, from, v, 2.0, false, s.item, shots.EVERYBODY)
+            g.noise("minecraft:block.dispenser.launch", mid, 4, 1.0, 1.2, -1)
+            return .Some(items.NOTHING)
+        },
+        "tnt" => {
+            tnt.light(mut g, to, 80, .None)
+            return .Some(items.NOTHING)
+        },
+        "water_bucket" | "lava_bucket" => {
+            if !flow.takes(g.table, there) { return .None }
+            flow.put(mut g, to, flow.Fluid { lava: name == "lava_bucket", amount: 8, falls: false, source: true })
+            return .Some(items.Stack { item: g.items.id("minecraft:bucket") ?? 0, count: 1, damage: 0, magic: 0 })
+        },
+        "bucket" => {
+            let f = flow.fluid_of(g.table, there) ?? return .None
+            if !f.source || !g.table.has(there, blocks.LIQUID) { return .None }
+            let _ = g.change(to, blocks.AIR)
+            g.settle([to])
+            return .Some(items.Stack { item: g.items.id(if f.lava { "minecraft:lava_bucket" } else { "minecraft:water_bucket" }) ?? 0, count: 1, damage: 0, magic: 0 })
+        },
+        "flint_and_steel" => {
+            if there == blocks.AIR { let _ = fire.set(mut g, to, 0) } else { return .Some(s) }
+            let worn = s.damage + magic.worn_by(s, 1, false, mut g.dice)
+            return .Some(if worn >= g.items.kind(s).max_damage { items.NOTHING } else { items.Stack { item: s.item, count: 1, damage: worn, magic: s.magic } })
+        },
+        _ => (),
+    }
+    let what = throws.of(g, s) ?? return .None
+    if what == throws.What.Pearl { return .None }
+    let far = what != throws.What.Snowball && what != throws.What.Egg
+    throws.launch(mut g, me, .None, what, s, from, body.Place { x: out.x.to_f64(), y: out.y.to_f64() + 0.1, z: out.z.to_f64() }, if far { 1.375 } else { 1.1 }, if far { 3.0 } else { 6.0 })
+    g.noise("minecraft:block.dispenser.launch", mid, 4, 1.0, 1.2, -1)
+    .Some(items.NOTHING)
 }
 
 /// Sets a plate by what stands on it.
