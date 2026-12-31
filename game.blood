@@ -72,7 +72,14 @@ pub struct Player {
     /// The items they carry, by the slots of their own window, and which of the bar is held.
     pub slots: Vec<items.Stack>
     pub held: u64
-    window_state: u32
+    pub window_state: u32
+    /// The window they look into, its number, what the mouse holds and what lies in the grid of a
+    /// crafting table.
+    pub open: windows.Open
+    pub window: u32
+    pub cursor: items.Stack
+    pub bench: Vec<items.Stack>
+    pub drag: windows.Drag
     pub dig: Option<hands.Dig>
     /// Their file as it was, for the tags that are not known here.
     file: nbt.Tag
@@ -100,6 +107,10 @@ pub struct Game {
     pub table: blocks.Table
     pub items: items.Items
     pub loot: loot.Loot
+    pub book: recipes.Book
+    sounds: Map<str, u32>
+    /// The places of furnaces that have something to do.
+    pub ovens: std.Set<u64>
     /// The items that lie around, and the number of their kind of entity.
     pub lying: Vec<things.Item>
     pub item_type: u32
@@ -180,7 +191,7 @@ pub fn Game.save_players(mut g: Game) {
     }
 }
 
-pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.Table, move kinds: items.Items, move drops: loot.Loot, item_type: u32, seed: i64) -> Game {
+pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.Table, move kinds: items.Items, move drops: loot.Loot, move book: recipes.Book, move sounds: Map<str, u32>, item_type: u32, seed: i64) -> Game {
     Game {
         conns: Map.new(),
         players: Map.new(),
@@ -193,6 +204,9 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         player_type,
         table: table.clone(),
         loot: move drops,
+        book: move book,
+        sounds: move sounds,
+        ovens: std.Set.new(),
         lying: [],
         item_type,
         dice: rng.of_seed(seed),
@@ -302,6 +316,11 @@ pub fn Game.join(mut g: Game, fd: i32, move file: Option<nbt.Tag>) {
         slots: Vec.filled<items.Stack>(SLOTS, items.NOTHING),
         held: 0,
         window_state: 0,
+        open: .Own,
+        window: 0,
+        cursor: items.NOTHING,
+        bench: Vec.filled<items.Stack>(10, items.NOTHING),
+        drag: windows.no_drag(),
         dig: .None,
         file: .Group([]),
     }
@@ -337,6 +356,7 @@ pub fn Game.place(mut g: Game, fd: i32) {
 
 /// A client is gone.
 pub fn Game.leave(mut g: Game, fd: i32) {
+    windows.leave(mut g, fd)
     let .Some(p) = g.players.remove(fd) else { return }
     let file = g.file_of(p)
     g.files.push((p.uuid.clone(), move file))
@@ -383,6 +403,8 @@ pub fn Game.packet(mut g: Game, fd: i32, packet: framing.Packet) fails { wire.Ma
             g.recentre(fd)
         },
         ids.PLAY_IN_PLAYER_ACTION => hands.action(mut g, fd, mut r)?,
+        ids.PLAY_IN_CONTAINER_CLICK => windows.click(mut g, fd, mut r)?,
+        ids.PLAY_IN_CONTAINER_CLOSE => windows.closed(mut g, fd, mut r)?,
         ids.PLAY_IN_USE_ITEM_ON => hands.use_on(mut g, fd, mut r)?,
         ids.PLAY_IN_SET_CARRIED_ITEM => hands.hold(mut g, fd, mut r)?,
         ids.PLAY_IN_SET_CREATIVE_MODE_SLOT => hands.creative_slot(mut g, fd, mut r)?,
@@ -536,6 +558,20 @@ pub fn Game.left_behind(g: Game, state: u16) -> u16 {
     }
 }
 
+/// Lets those around hear a sound from the middle of a block.
+pub fn Game.sound(mut g: Game, name: str, at: wire.Block, volume: f32, pitch: f32) {
+    let .Some(id) = g.sounds.lookup_str(name) else { return }
+    let b = std.bytes.Bytes.new()
+    wire.put_varint(mut b, id + 1)
+    // The volume slider of blocks.
+    wire.put_varint(mut b, 4)
+    for v in [at.x, at.y, at.z] { wire.put_i32(mut b, v * 8 + 4) }
+    wire.put_f32(mut b, volume)
+    wire.put_f32(mut b, pitch)
+    b.push_u64_be(g.dice.long())
+    g.tell_near(at.x >> 4, at.z >> 4, ids.PLAY_OUT_SOUND, b, -1)
+}
+
 /// A number for something new in the world.
 pub fn Game.new_entity(mut g: Game) -> u32 {
     let id = g.next_entity
@@ -585,7 +621,7 @@ pub fn Game.harvest(mut g: Game, at: wire.Block, except: i32, tool: items.Stack)
     let name = g.table.name(state)
     let block = g.table.block_name(state)
     g.shatter(at, except)
-    for one in g.loot.block(block, name, tool, mut g.dice) { things.pop(mut g, at, one.0, one.1) }
+    for one in g.loot.block(block, name, tool, mut g.dice) { things.pop(mut g, at, items.Stack { item: one.0, count: one.1.to_u8(), damage: 0 }) }
 }
 
 /// Breaks a block, with what others see and hear of it. `except` breaks it themself and knows.
@@ -598,6 +634,7 @@ pub fn Game.shatter(mut g: Game, at: wire.Block, except: i32) {
     b.push_u32_be(state.to_u32())
     b.push_byte(0)
     g.tell_near(at.x >> 4, at.z >> 4, ids.PLAY_OUT_LEVEL_EVENT, b, except)
+    windows.spill(mut g, at)
     let left = g.left_behind(state)
     let _ = g.change(at, left)
 }
@@ -713,6 +750,7 @@ pub fn Game.step(mut g: Game) {
         g.show_move(fd)
         g.stream(fd)
     }
+    windows.tick(mut g)
     things.tick(mut g)
     if g.tick % TIME_TICKS == 0 {
         let now = join.clock(g.info, g.tick, g.time)

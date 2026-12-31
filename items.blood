@@ -37,6 +37,11 @@ pub struct Kind {
     default_speed: f32
     /// Damage the tool takes for each block.
     pub wear: u16
+    /// The slot of the player's window where it is worn, or 0.
+    pub worn: u8
+    /// How many ticks it burns in a furnace; `fuel` names the file that says so.
+    pub burn: u32
+    fuel: str
 }
 
 pub struct Items {
@@ -113,8 +118,17 @@ priv fn block_name(item: str) -> str {
     }
 }
 
-/// Reads the reports of all items in `dir`.
-pub fn load(dir: str, r: registry.Registries, b: blocks.Table) -> Items needs { std.sys.Fs } fails { registry.Problem } {
+/// The ticks that a fuel burns, from its file in `times`.
+priv fn burns(times: str, name: str) -> u32 needs { std.sys.Fs } fails { registry.Problem } {
+    let file = "$times/${name.strip_prefix("minecraft:") ?? ""}.json"
+    let v = std.json.Value.parse_bytes(registry.read(file)?) catch { _ => fail registry.Problem { what: "$file is not JSON" } }
+    // The file divides the ticks for faster furnaces.
+    let ticks = v.as_f64() ?? (v.get("left") catch { _ => .Null }).as_f64() ?? 0.0
+    ticks.to_u32()
+}
+
+/// Reads the reports of all items in `dir`, and how long they burn from `times`.
+pub fn load(dir: str, times: str, r: registry.Registries, b: blocks.Table) -> Items needs { std.sys.Fs } fails { registry.Problem } {
     let kinds: Vec<Kind> = []
     let ids: Map<str, u16> = Map.new()
     for name in r.names("minecraft:item") {
@@ -123,6 +137,7 @@ pub fn load(dir: str, r: registry.Registries, b: blocks.Table) -> Items needs { 
         if text.len() > MAX_REPORT_BYTES { fail registry.Problem { what: "$short.json is too large" } }
         let kind = parse(name, text) catch { _ => fail registry.Problem { what: "$short.json is not valid" } }
         kind.block = b.id(block_name(name))
+        if !kind.fuel.is_empty() { kind.burn = burns(times, kind.fuel)? }
         ids.insert(name.clone(), kinds.len().to_u16())
         kinds.push(move kind)
     }
@@ -143,6 +158,9 @@ pub fn parse(name: str, text: [u8]) -> Kind fails { std.json.Bad, std.Malformed 
         rules: [],
         default_speed: 1.0,
         wear: 1,
+        worn: 0,
+        burn: 0,
+        fuel: "",
     }
     let parts = std.json.Cursor.new(text).field("components")?
     while parts.next_field()? is .Some(part) {
@@ -157,6 +175,26 @@ pub fn parse(name: str, text: [u8]) -> Kind fails { std.json.Bad, std.Malformed 
                         "saturation" => { k.saturation = f.value.as_f64()?.to_f32() },
                         _ => (),
                     }
+                }
+            },
+            "minecraft:equippable" => {
+                let worn = part.value
+                while worn.next_field()? is .Some(f) {
+                    if std.bytes.to_str(f.key_raw)? != "slot" { continue }
+                    k.worn = match f.value.as_str()? {
+                        "head" => 5,
+                        "chest" => 6,
+                        "legs" => 7,
+                        "feet" => 8,
+                        "offhand" => 45,
+                        _ => 0,
+                    }
+                }
+            },
+            "minecraft:cooking_fuel" => {
+                let fuel = part.value
+                while fuel.next_field()? is .Some(f) {
+                    if std.bytes.to_str(f.key_raw)? == "burn_time" { k.fuel = f.value.as_str()? }
                 }
             },
             "minecraft:attribute_modifiers" => {

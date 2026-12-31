@@ -25,8 +25,9 @@ server.
 | Online mode (encryption, account check) | not started |
 | World a player can walk in | works: a flat world, seen with the official client; several players see each other |
 | Breaking and placing blocks | works: digging times, directions, slabs, doors, beds, fences, walls, stairs, and blocks that fall off; not yet: water and lava, falling sand, redstone |
-| Saving the world | works: changed chunks, players, the clock; opens worlds of the official 26.3 server; not yet: creatures, contents of chests |
-| Items, crafting, containers | not started |
+| Saving the world | works: changed chunks, players, the clock; opens worlds of the official 26.3 server; contents of chests and furnaces; not yet: creatures |
+| Items | works: blocks drop what the official tables say, items lie around, join, float and are picked up, throwing, tool wear; not yet: enchantments, names, eating |
+| Crafting and containers | works: inventory clicks and dragging, crafting in the inventory and at the table, chests of one and two blocks, barrels, furnaces, smokers and blast furnaces, contents saved; not yet: recipe book, recipes for dyes, maps, books and repairs, experience, other workstations |
 | Animals, monsters, fighting | not started |
 | Land like the official server's | partly: hills, seas, noise caves, biomes, ground, ores, trees and plants from a seed; in 64 chunks compared with the official server with the same seed 98.5 % of all blocks and 99.99 % of biomes were the same; not yet: carved caves, water in caves, geodes, dungeons, sea plants, structures |
 | Bedrock Edition | not started |

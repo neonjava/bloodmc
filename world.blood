@@ -33,9 +33,10 @@ pub struct World {
     making: std.Set<u64>
     /// Work for the threads that was not handed out yet.
     pub jobs: Vec<workers.Job>
+    burning: Vec<wire.Block>
 }
 
-pub fn World.new() -> World { World { chunks: Map.new(), making: std.Set.new(), jobs: [] } }
+pub fn World.new() -> World { World { chunks: Map.new(), making: std.Set.new(), jobs: [], burning: [] } }
 
 /// One number for a chunk's place.
 pub fn key(x: i32, z: i32) -> u64 { x.cast_unsigned().to_u64() << 32 | z.cast_unsigned().to_u64() }
@@ -83,6 +84,10 @@ pub fn World.take(mut w: World, move done: workers.Done, t: blocks.Table) {
             let x = one.x
             let z = one.z
             let k = key(x, z)
+            for tag in one.tags {
+                if ((tag.at("lit_time_remaining") ?? .Int(0)).whole() ?? 0) == 0 { continue }
+                w.burning.push(wire.Block { x: ((tag.at("x") ?? .Int(0)).whole() ?? 0).to_i32(), y: ((tag.at("y") ?? .Int(0)).whole() ?? 0).to_i32(), z: ((tag.at("z") ?? .Int(0)).whole() ?? 0).to_i32() })
+            }
             let _ = w.making.remove(k)
             w.chunks.insert(k, Loaded { one: move one, shade: move shade, version: 0, packet: std.bytes.Bytes.new(), dressing: false, edits: 0, saved: 0, saving: false, broken, spill: move spill, fresh, poured: 0 })
             for dz in -1i32..2 {
@@ -166,6 +171,52 @@ pub fn World.set(mut w: World, at: wire.Block, state: u16, t: blocks.Table) -> b
         }
     }
     true
+}
+
+priv fn is_at(tag: nbt.Tag, at: wire.Block) -> bool {
+    let x = (tag.at("x") ?? .Int(0)).whole()
+    let y = (tag.at("y") ?? .Int(0)).whole()
+    let z = (tag.at("z") ?? .Int(0)).whole()
+    x == .Some(at.x.to_i64()) && y == .Some(at.y.to_i64()) && z == .Some(at.z.to_i64())
+}
+
+/// What a block keeps inside.
+pub fn World.tag(w: World, at: wire.Block) -> Option<nbt.Tag> {
+    let .Some(c) = w.chunks.get_view(key(at.x >> 4, at.z >> 4)) else { return .None }
+    for tag in c.one.tags { if is_at(tag, at) { return .Some(tag.clone()) } }
+    .None
+}
+
+pub fn World.put_tag(mut w: World, at: wire.Block, tag: nbt.Tag) {
+    let .Some(i) = w.chunks.index_of_opt(key(at.x >> 4, at.z >> 4)) else { return }
+    w.chunks.with_value_mut(i) { mut v =>
+        v.edits = v.edits.wrapping_add(1)
+        let found = false
+        for k in 0..v.one.tags.len() {
+            if is_at(v.one.tags[k], at) {
+                v.one.tags[k] = tag.clone()
+                found = true
+            }
+        }
+        if !found { v.one.tags.push(tag.clone()) }
+    }
+}
+
+pub fn World.drop_tag(mut w: World, at: wire.Block) {
+    let .Some(i) = w.chunks.index_of_opt(key(at.x >> 4, at.z >> 4)) else { return }
+    w.chunks.with_value_mut(i) { mut v =>
+        v.edits = v.edits.wrapping_add(1)
+        let kept: Vec<nbt.Tag> = []
+        for tag in v.one.tags { if !is_at(tag, at) { kept.push(tag.clone()) } }
+        v.one.tags = kept
+    }
+}
+
+/// The furnaces that burned when their chunk was saved, once after it was read.
+pub fn World.wake(mut w: World) -> Vec<wire.Block> {
+    let out = w.burning.clone()
+    w.burning.clear()
+    out
 }
 
 /// Orders that a chunk is saved, if it has to be. True if it is not in its file yet.

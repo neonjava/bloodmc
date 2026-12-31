@@ -276,6 +276,7 @@ pub fn load(root: str, x: i32, z: i32, t: blocks.Table, biomes: Vec<str>) -> Opt
             }
         }
     } catch { nbt.Damaged { what } => fail damaged(region_path(root, x, z), what) }
+    c.tags = (tag.at("block_entities") ?? .List([])).list()
     c.compact()
     .Some(move c)
 }
@@ -301,6 +302,7 @@ pub fn store(root: str, c: chunk.Chunk, t: blocks.Table, biomes: Vec<str>) needs
     tag = tag.put("yPos", .Int(LOWEST_SECTION))
     tag = tag.put("Status", .Text("minecraft:full"))
     tag = tag.put("isLightOn", .Byte(0))
+    tag = tag.put("block_entities", .List(c.tags.clone()))
     tag = tag.put("sections", .List(move sections))
     write_tag(root, c.x, c.z, tag)?
 }

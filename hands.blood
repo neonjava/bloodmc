@@ -291,7 +291,7 @@ pub fn use_on(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.M
     for c in [cx, cy, cz] { near = near && c >= -CLICK_ROOM && c <= 1.0 + CLICK_ROOM }
     if near && reaches(p, at) && p.mode != join.SPECTATOR {
         let state = g.world.block(at) ?? blocks.AIR
-        let used = !(p.sneaks && !p.hand().is_empty()) && hand == 0 && open(mut g, at, state)
+        let used = !(p.sneaks && !p.hand().is_empty()) && hand == 0 && (open(mut g, at, state) || windows.open(mut g, fd, at, state))
         if !used { put_down(mut g, fd, p, hand, place.Click { at, side, cx, cy, cz, yaw: p.yaw, pitch: p.pitch, sneaks: p.sneaks }) }
     }
     show(mut g, fd, at)

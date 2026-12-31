@@ -150,3 +150,14 @@ pub fn unpack(value: u64) -> Block {
         z: signed(value >> HEIGHT_BITS, SIDE_BITS),
     }
 }
+
+/// A text that the client puts into its own language: a group with the one entry `translate`.
+pub fn put_translated(mut out: std.bytes.Bytes, key: str) {
+    out.push_byte(10)
+    out.push_byte(NBT_STRING)
+    for text in ["translate", key.clone()] {
+        out.push_u16_be(text.len().to_u16())
+        out.push_str(text)
+    }
+    out.push_byte(0)
+}

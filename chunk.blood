@@ -47,13 +47,15 @@ pub struct Chunk {
     pub sections: Vec<Section>
     /// A biome for each cube of 4 blocks, by row, z and x, from the bottom up.
     pub biomes: Vec<u8>
+    /// What blocks keep inside, as in the files.
+    pub tags: Vec<nbt.Tag>
 }
 
 /// A chunk without blocks.
 pub fn Chunk.empty(x: i32, z: i32) -> Chunk {
     let sections: Vec<Section> = []
     for _ in 0..SECTIONS { sections.push(Section { all: blocks.AIR, cells: [] }) }
-    Chunk { x, z, sections: move sections, biomes: Vec.filled<u8>(SECTIONS * SECTION_BIOMES, 0) }
+    Chunk { x, z, sections: move sections, biomes: Vec.filled<u8>(SECTIONS * SECTION_BIOMES, 0), tags: [] }
 }
 
 /// Where a block is in its section. `x` and `z` may be of the whole world.

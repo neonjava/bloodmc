@@ -85,7 +85,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Poll
         registries.add_builtin(registry.read("${o.data}/generated/reports/registries.json")?)?
         let table = blocks.parse(registry.read("${o.data}/blocks.json")?, registries)?
         std.sys.Stdio.eprintln("BloodMC for Minecraft ${ids.VERSION}: ${table.count()} blocks, ${registries.count("minecraft:worldgen/biome")} biomes")
-        let kinds = items.load("${o.data}/generated/reports/minecraft/components/item", registries, table)?
+        let kinds = items.load("${o.data}/generated/reports/minecraft/components/item", "${o.data}/generated/data/minecraft/context_int_provider", registries, table)?
+        let book = recipes.load(o.data, registries)?
+        let sounds: Map<str, u32> = Map.new()
+        for name in registries.names("minecraft:sound_event") { if registries.number("minecraft:sound_event", name) is .Some(id) { sounds.insert(name.clone(), id) } }
         let drops = loot.load(o.data, registries)?
         saves.prepare(o.world)?
         let level = saves.level(o.world, o.seed)?
@@ -97,7 +100,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Poll
         let s = server.Server.new(
             server.Settings { port: o.port.to_u16(), motd: o.motd.clone(), max_players: o.players, threshold: .Some(DEFAULT_THRESHOLD), root: o.world.clone() },
             move registries,
-            game.Game.new(move info, o.mode, player_type, known.table, move kinds, move drops, item_type, level.seed.wrapping_add(level.age.to_i64())),
+            game.Game.new(move info, o.mode, player_type, known.table, move kinds, move drops, move book, move sounds, item_type, level.seed.wrapping_add(level.age.to_i64())),
         )
         s.set_clock(level.age, level.time)
         std.sys.Stdio.eprintln("Done (listening on port ${o.port})")
