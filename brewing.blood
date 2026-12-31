@@ -2,7 +2,7 @@
 ///
 /// Why: this is how players make potions themselves.
 /// Done: all official brewing recipes, fuel, the 400 ticks, bottles seen on the stand, saving.
-/// TODO: hoppers.
+/// TODO: the bubbles and smoke of a working stand.
 /// Sources: minecraft.wiki `Brewing`; the official recipe files.
 namespace brewing
 

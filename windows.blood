@@ -423,7 +423,7 @@ priv fn pane(g: game.Game, p: game.Player) -> Pane {
         .Oven { at } => { out.slots = stored(g, at, OVEN) },
         .Stand { at } => { out.slots = stored(g, at, brewing.SLOTS) },
         .Box { at, other } => {
-            out.slots = stored(g, at, BOX)
+            out.slots = stored(g, at, room(g, at))
             if other is .Some(half) { for s in stored(g, half, BOX) { out.slots.push(s) } }
         },
     }
@@ -446,7 +446,8 @@ priv fn put_back(mut g: game.Game, fd: i32, p: Pane) {
     }
     match p.open {
         .Box { at, other } => {
-            keep(mut g, at, p.slots[0..BOX])
+            let size = p.front / (if other is .Some(_) { 2u64 } else { 1u64 })
+            keep(mut g, at, p.slots[0..size])
             if other is .Some(half) { keep(mut g, half, p.slots[BOX..BOX * 2]) }
             show_others(mut g, fd, p.open)
         },
@@ -462,6 +463,28 @@ priv fn put_back(mut g: game.Game, fd: i32, p: Pane) {
             show_others(mut g, fd, p.open)
         },
         _ => (),
+    }
+}
+
+/// How many slots the container here has.
+priv fn room(g: game.Game, at: wire.Block) -> u64 {
+    let n = hoppers.size(support.short(g.table, g.world.block(at) ?? blocks.AIR))
+    if n == 0 { BOX } else { n }
+}
+
+/// Shows a container anew to all who look into it.
+pub fn refresh(mut g: game.Game, at: wire.Block) {
+    for fd in g.players.keys() {
+        let looks = match g.players.get_view(fd) {
+            .Some(p) => match p.open {
+                .Own | .Bench { .. } => false,
+                .Oven { at: there } => there == at,
+                .Stand { at: there } => there == at,
+                .Box { at: there, other } => there == at || other == .Some(at),
+            },
+            .None => false,
+        }
+        if looks { show(mut g, fd) }
     }
 }
 
@@ -662,6 +685,9 @@ pub fn open(mut g: game.Game, fd: i32, at: wire.Block, state: u16) -> bool {
         "blast_furnace" => (.Oven { at }, 10, "container.blast_furnace"),
         "smoker" => (.Oven { at }, 22, "container.smoker"),
         "brewing_stand" => (.Stand { at }, 11, "container.brewing"),
+        "hopper" => (.Box { at, other: .None }, 16, "container.hopper"),
+        "dispenser" => (.Box { at, other: .None }, 6, "container.dispenser"),
+        "dropper" => (.Box { at, other: .None }, 6, "container.dropper"),
         "barrel" => (.Box { at, other: .None }, 2, "container.barrel"),
         "chest" | "trapped_chest" => {
             let half = other_half(g, at, state)
@@ -677,7 +703,8 @@ pub fn open(mut g: game.Game, fd: i32, at: wire.Block, state: u16) -> bool {
         _ => return false,
     }
     if plan.0 is .Box { at: first, other } {
-        cages.fill(mut g, first, BOX)
+        let size = room(g, first)
+        cages.fill(mut g, first, size)
         if other is .Some(half) { cages.fill(mut g, half, BOX) }
     }
     leave(mut g, fd)
@@ -711,7 +738,7 @@ pub fn open(mut g: game.Game, fd: i32, at: wire.Block, state: u16) -> bool {
 priv fn covered(g: game.Game, at: wire.Block) -> bool { g.table.has(g.world.block(face.step(at, face.UP)) ?? blocks.AIR, blocks.OPAQUE) }
 
 /// The other half of a large chest.
-priv fn other_half(g: game.Game, at: wire.Block, state: u16) -> Option<wire.Block> {
+pub fn other_half(g: game.Game, at: wire.Block, state: u16) -> Option<wire.Block> {
     let kind = g.table.value(state, "type")
     if kind != "left" && kind != "right" { return .None }
     let turn = match g.table.value(state, "facing") {
@@ -892,7 +919,7 @@ pub fn tick(mut g: game.Game) {
 
 priv fn has_window(name: str) -> bool {
     match name {
-        "crafting_table" | "furnace" | "blast_furnace" | "smoker" | "barrel" | "chest" | "trapped_chest" | "brewing_stand" => true,
+        "crafting_table" | "furnace" | "blast_furnace" | "smoker" | "barrel" | "chest" | "trapped_chest" | "brewing_stand" | "hopper" | "dispenser" | "dropper" => true,
         _ => false,
     }
 }

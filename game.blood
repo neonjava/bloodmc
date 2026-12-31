@@ -162,6 +162,8 @@ pub struct Game {
     /// The places of furnaces that have something to do.
     pub ovens: std.Set<u64>
     pub cages: Map<u64, cages.Cage>
+    /// When each hopper works next.
+    pub hoppers: Map<u64, u64>
     /// Who writes on which sign.
     pub writers: Map<u64, i32>
     /// The items that lie around, and the number of their kind of entity.
@@ -295,6 +297,7 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         ops: move ops,
         ovens: std.Set.new(),
         cages: Map.new(),
+        hoppers: Map.new(),
         writers: Map.new(),
         lying: [],
         item_type,
@@ -702,6 +705,7 @@ pub fn Game.change(mut g: Game, at: wire.Block, state: u16) -> bool {
     wire.put_varint(mut b, state.to_u32())
     g.tell_near(at.x >> 4, at.z >> 4, ids.PLAY_OUT_BLOCK_UPDATE, b, -1)
     flow.wake(mut g, at)
+    if support.short(g.table, state) == "hopper" { hoppers.know(mut g, at) }
     true
 }
 
@@ -959,6 +963,7 @@ pub fn Game.step(mut g: Game) {
     phantom.tick(mut g)
     hard.soothe(mut g)
     cages.tick(mut g)
+    hoppers.tick(mut g)
     orbs.tick(mut g)
     sleep.tick(mut g)
     if g.tick % TIME_TICKS == 0 {

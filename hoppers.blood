@@ -1,0 +1,187 @@
+/// Hoppers: they take items from above and hand them on.
+///
+/// Why: they are what sorts, fills and empties containers without a player.
+/// Done: picking up items, taking out of and putting into chests, furnaces, stands and hoppers.
+/// TODO: hoppers that redstone stops, carts with hoppers, composters.
+/// Sources: minecraft.wiki `Hopper`.
+namespace hoppers
+
+pub const SIZE: u64 = 5
+/// Ticks between two items.
+const PAUSE: u64 = 8
+/// Ticks until one that had nothing to do looks again.
+const IDLE: u64 = 4
+
+/// How many slots a container has; 0 if the block is none.
+pub fn size(name: str) -> u64 {
+    match name {
+        "chest" | "trapped_chest" | "barrel" => 27,
+        "dispenser" | "dropper" => 9,
+        "hopper" => SIZE,
+        "furnace" | "smoker" | "blast_furnace" => 3,
+        "brewing_stand" => brewing.SLOTS,
+        _ => 0,
+    }
+}
+
+/// The slots that a hopper fills, from above or from a side.
+fn fills(name: str, above: bool) -> (u64, u64) {
+    match name {
+        "furnace" | "smoker" | "blast_furnace" => if above { (0, 1) } else { (1, 2) },
+        "brewing_stand" => if above { (3, 4) } else { (0, 5) },
+        _ => (0, size(name)),
+    }
+}
+
+/// Whether a container takes an item in a slot from a hopper.
+priv fn takes(g: game.Game, name: str, slot: u64, s: items.Stack) -> bool {
+    let item = g.items.kind(s).name.clone()
+    match name {
+        "furnace" | "smoker" | "blast_furnace" => slot != 1 || g.items.kind(s).burn > 0,
+        "brewing_stand" => if slot == 3 { brewing.is_reagent(g.book, s.item) } else if slot == 4 { item == "minecraft:blaze_powder" } else { brewing.is_bottle(item) },
+        _ => true,
+    }
+}
+
+/// Whether a hopper below may take this out.
+priv fn gives(g: game.Game, name: str, slot: u64, s: items.Stack) -> bool {
+    match name {
+        "furnace" | "smoker" | "blast_furnace" => slot == 2 || slot == 1 && g.items.kind(s).burn == 0,
+        "brewing_stand" => slot < 3,
+        _ => true,
+    }
+}
+
+/// Puts one of a stack into the first slot with room. False if there is none.
+pub fn drop_in(mut slots: Vec<items.Stack>, from: u64, to: u64, s: items.Stack, most: u8, single: bool) -> bool {
+    for i in from..to {
+        if slots[i].is_empty() {
+            slots[i] = items.Stack { item: s.item, count: 1, damage: s.damage }
+            return true
+        }
+        if !single && slots[i].fits(s) && slots[i].count < most {
+            slots[i].count += 1
+            return true
+        }
+    }
+    false
+}
+
+fn one_less(s: items.Stack) -> items.Stack { if s.count < 2 { items.NOTHING } else { items.Stack { item: s.item, count: s.count - 1, damage: s.damage } } }
+
+priv fn name_at(g: game.Game, at: wire.Block) -> str { support.short(g.table, g.world.block(at) ?? blocks.AIR) }
+
+/// A container and, if it is a large chest, its other half.
+priv fn parts(g: game.Game, at: wire.Block, name: str) -> Vec<wire.Block> {
+    let out: Vec<wire.Block> = [at]
+    if name == "chest" || name == "trapped_chest" { if windows.other_half(g, at, g.world.block(at) ?? blocks.AIR) is .Some(half) { out.push(half) } }
+    out
+}
+
+/// Keeps what changed in a container and shows it to those who look into it.
+priv fn put(mut g: game.Game, at: wire.Block, name: str, slots: Vec<items.Stack>) {
+    windows.keep(mut g, at, slots)
+    if name == "brewing_stand" { brewing.dress(mut g, at, slots) }
+    if name == "brewing_stand" || name.ends_with("furnace") || name == "smoker" { let _ = g.ovens.insert(wire.pack(at)) }
+    windows.refresh(mut g, at)
+}
+
+/// Remembers a hopper.
+pub fn know(mut g: game.Game, at: wire.Block) {
+    if g.hoppers.contains(wire.pack(at)) { return }
+    // Its tag makes it known again when the chunk comes back.
+    if g.world.tag(at) is .None { windows.keep(mut g, at, windows.stored(g, at, SIZE)) }
+    g.hoppers.insert(wire.pack(at), g.tick + IDLE)
+}
+
+pub fn tick(mut g: game.Game) {
+    let due: Vec<u64> = []
+    let now = g.tick
+    for i in 0..g.hoppers.len() { if g.hoppers.values_view()[i] <= now { due.push(g.hoppers.keys()[i]) } }
+    for packed in due {
+        let at = wire.unpack(packed)
+        let state = g.world.block(at) ?? blocks.AIR
+        if support.short(g.table, state) != "hopper" {
+            let _ = g.hoppers.remove(packed)
+            continue
+        }
+        let worked = g.table.value(state, "enabled") != "false" && work(mut g, at, state)
+        g.hoppers.insert(packed, now + (if worked { PAUSE } else { IDLE }))
+    }
+}
+
+priv fn work(mut g: game.Game, at: wire.Block, state: u16) -> bool {
+    let own = windows.stored(g, at, SIZE)
+    let before = own.clone()
+    let gave = hand_on(mut g, at, state, mut own)
+    let got = take(mut g, at, mut own)
+    if own != before { put(mut g, at, "hopper", own) }
+    gave || got
+}
+
+/// Gives one item to the container that it points to.
+priv fn hand_on(mut g: game.Game, at: wire.Block, state: u16, mut own: Vec<items.Stack>) -> bool {
+    let side = match g.table.value(state, "facing") {
+        "north" => face.NORTH,
+        "south" => face.SOUTH,
+        "west" => face.WEST,
+        "east" => face.EAST,
+        _ => face.DOWN,
+    }
+    let to = face.step(at, side)
+    let name = name_at(g, to)
+    if size(name) == 0 { return false }
+    let (from, end) = fills(name, side == face.DOWN)
+    for place in parts(g, to, name) {
+        cages.fill(mut g, place, size(name))
+        let slots = windows.stored(g, place, size(name))
+        for i in 0..SIZE {
+            let s = own[i]
+            if s.is_empty() { continue }
+            for k in from..end {
+                if !takes(g, name, k, s) { continue }
+                if !drop_in(mut slots, k, k + 1, s, g.items.kind(s).stack, name == "brewing_stand" && k < 3) { continue }
+                own[i] = one_less(s)
+                put(mut g, place, name, slots)
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Takes one item from the container above, or what lies on the hopper.
+priv fn take(mut g: game.Game, at: wire.Block, mut own: Vec<items.Stack>) -> bool {
+    let above = face.step(at, face.UP)
+    let name = name_at(g, above)
+    if size(name) > 0 {
+        for place in parts(g, above, name) {
+            cages.fill(mut g, place, size(name))
+            let slots = windows.stored(g, place, size(name))
+            for i in 0..slots.len() {
+                let s = slots[i]
+                if s.is_empty() || !gives(g, name, i, s) { continue }
+                if !drop_in(mut own, 0, SIZE, s, g.items.kind(s).stack, false) { continue }
+                slots[i] = one_less(s)
+                put(mut g, place, name, slots)
+                return true
+            }
+        }
+        return false
+    }
+    // A full block above keeps items away.
+    if g.table.has(g.world.block(above) ?? blocks.AIR, blocks.OPAQUE) { return false }
+    let x = at.x.to_f64()
+    let y = at.y.to_f64()
+    let z = at.z.to_f64()
+    for i in 0..g.lying.len() {
+        let one = g.lying[i].clone()
+        if one.stack.is_empty() || one.at.x < x || one.at.x > x + 1.0 || one.at.z < z || one.at.z > z + 1.0 || one.at.y < y + 0.6 || one.at.y > y + 2.0 { continue }
+        let left = one.stack
+        while !left.is_empty() && drop_in(mut own, 0, SIZE, left, g.items.kind(left).stack, false) { left = one_less(left) }
+        if left.count == one.stack.count { continue }
+        things.shrink(mut g, i, left)
+        return true
+    }
+    false
+}

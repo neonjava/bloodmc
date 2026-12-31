@@ -125,6 +125,10 @@ pub fn sends(tag: nbt.Tag) -> str {
 /// One tick of all spawners.
 pub fn tick(mut g: game.Game) {
     for at in g.world.found() {
+        if support.short(g.table, g.world.block(at) ?? blocks.AIR) == "hopper" {
+            hoppers.know(mut g, at)
+            continue
+        }
         let .Some(tag) = g.world.tag(at) else { continue }
         g.cages.insert(wire.pack(at), Cage { kind: sends(tag), wait: 20 })
     }

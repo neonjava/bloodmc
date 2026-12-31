@@ -57,6 +57,21 @@ pub struct Item {
     seen: std.Set<i32>
 }
 
+/// Leaves less of a stack that lies there; nothing of it is gone with the next tick.
+pub fn shrink(mut g: game.Game, i: u64, left: items.Stack) {
+    let one = g.lying[i].clone()
+    if left.is_empty() {
+        one.stack = left
+        one.age = LASTS
+        one.delay = 10
+    } else {
+        one.stack = left
+        one.seen = std.Set.new()
+        for fd in g.lying[i].seen.items_view().to_vec() { g.send(fd, ids.PLAY_OUT_REMOVE_ENTITIES, gone(one.id)) }
+    }
+    g.lying[i] = move one
+}
+
 /// Puts items into the world, in stacks as large as they may be.
 priv fn add(mut g: game.Game, stack: items.Stack, at: body.Place, v: body.Place, delay: u32) {
     if stack.is_empty() { return }
