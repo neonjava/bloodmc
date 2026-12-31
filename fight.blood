@@ -98,6 +98,7 @@ pub fn attack(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.M
     let sound = if !landed { "nodamage" } else if rams { "knockback" } else if critical { "crit" } else if strong && sword && p.ground { "sweep" } else if strong { "strong" } else { "weak" }
     g.noise("minecraft:entity.player.attack.$sound", me.at, game.PLAYERS, 1.0, 1.0, -1)
     if !landed { return }
+    pets.call(mut g, p.uuid, struck)
     if critical {
         let b = std.bytes.Bytes.new()
         wire.put_varint(mut b, struck)

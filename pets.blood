@@ -1,0 +1,210 @@
+/// Animals that belong to a player, and animals that hunt other animals.
+///
+/// Why: a tamed wolf, cat or parrot follows its owner, sits when told to, and wolves fight for them.
+/// Done: taming, sitting, following and jumping to the owner, collars, healing by food, wolves
+/// that help, wolves, foxes, cats and ocelots that hunt, creatures that fight each other.
+/// TODO: parrots on shoulders, wolf armor, cats that bring gifts, ocelots that trust.
+/// Sources: minecraft.wiki `Taming`, `Wolf`, `Cat`, `Parrot`, `Fox`; RustMC.
+namespace pets
+
+const FOLLOWS_FROM: f64 = 10.0
+const JUMPS_FROM: f64 = 12.0
+const TAMED_WOLF: f32 = 40.0
+const HUNTS_WITHIN: f64 = 16.0
+const EVENT_TAMED: u8 = 7
+const EVENT_REFUSES: u8 = 6
+
+pub fn tames(name: str) -> bool { name == "wolf" || name == "cat" || name == "parrot" }
+
+/// The most health this one can have.
+pub fn full(b: beasts.Beast, g: game.Game) -> f32 {
+    let k = g.herd.kinds[b.kind]
+    if k.name == "wolf" && !b.owner.is_empty() { TAMED_WOLF } else { k.health }
+}
+
+/// What one in how many tries tames, with this item. Nothing if it does not help.
+priv fn odds(name: str, item: str) -> u32 {
+    match name {
+        "wolf" => if item == "minecraft:bone" { 3 } else { 0 },
+        "cat" => if item == "minecraft:cod" || item == "minecraft:salmon" { 3 } else { 0 },
+        "parrot" => if item.ends_with("_seeds") || item == "minecraft:torchflower_seeds" || item == "minecraft:pitcher_pod" { 10 } else { 0 },
+        _ => 0,
+    }
+}
+
+/// A player clicks a pet, or one that may become theirs. True if that did something.
+pub fn touch(mut g: game.Game, fd: i32, p: game.Player, mut b: beasts.Beast, slot: u64) -> bool {
+    let k = g.herd.kinds[b.kind]
+    if !tames(k.name) { return false }
+    let s = p.slots[slot]
+    let used = if s.is_empty() { "" } else { g.items.kind(s).name.clone() }
+    if b.owner.is_empty() {
+        let luck = odds(k.name, used)
+        if luck == 0 || b.prey is .Some(_) { return false }
+        hands.use_up(mut g, fd, slot, items.NOTHING)
+        if g.dice.below(luck) != 0 {
+            b.event(mut g, EVENT_REFUSES)
+            return true
+        }
+        b.owner = p.uuid.clone()
+        b.sits = true
+        b.path.clear()
+        b.health = full(b, g)
+        b.event(mut g, EVENT_TAMED)
+        return true
+    }
+    let food = k.food.contains(s.item) && !s.is_empty()
+    if food && b.health < full(b, g) {
+        b.health += g.items.kind(s).nutrition.to_f32() * (if k.name == "wolf" { 2.0f32 } else { 1.0f32 })
+        if b.health > full(b, g) { b.health = full(b, g) }
+        hands.use_up(mut g, fd, slot, items.NOTHING)
+        return true
+    }
+    if b.owner != p.uuid { return false }
+    if used.ends_with("_dye") {
+        let color = used.strip_suffix("_dye") ?? ""
+        if k.name == "parrot" { return false }
+        for i in 0..beasts.COLORS.len {
+            if color != "minecraft:${beasts.COLORS[i]}" || b.collar == i.to_u8() { continue }
+            b.collar = i.to_u8()
+            hands.use_up(mut g, fd, slot, items.NOTHING)
+            return true
+        }
+        return false
+    }
+    if food && k.name != "parrot" && (b.grown < 0 || b.love == 0 && b.rests == 0) { return false }
+    if slot >= game.SLOTS - 1 { return false }
+    b.sits = !b.sits
+    b.path.clear()
+    b.foe = .None
+    true
+}
+
+/// What a pet does for its owner. True if it has nothing else in mind.
+pub fn serve(mut b: beasts.Beast, mut g: game.Game) -> bool {
+    if b.owner.is_empty() { return false }
+    if b.sits {
+        b.path.clear()
+        return true
+    }
+    let there = Option<body.Place>.None
+    for p in g.players.values_view() { if p.uuid == b.owner && p.alive() && p.mode != join.SPECTATOR { there = .Some(beasts.place_of(p)) } }
+    let .Some(to) = there else { return false }
+    let far = beasts.away(b.at, to)
+    if far >= JUMPS_FROM {
+        jump(mut b, mut g, to)
+        b.follows = false
+        return true
+    }
+    let flies = g.herd.kinds[b.kind].gait == .Flies
+    let near = if g.herd.kinds[b.kind].name == "wolf" { 2.0f64 } else { 5.0 }
+    b.follows = far > (if flies { 5.0 } else { FOLLOWS_FROM }) || b.follows && far > near
+    if !b.follows { return false }
+    b.foe = .None
+    if flies {
+        b.way = body.Place { x: to.x, y: to.y + 1.5, z: to.z }
+        b.turns = 20
+    } else if b.age % 10 == 0 || b.path.is_empty() {
+        b.walk_to(g, wire.Block { x: to.x.floor().to_i32(), y: (to.y + 0.2).floor().to_i32(), z: to.z.floor().to_i32() }, 1.0)
+    }
+    true
+}
+
+/// Puts a pet on solid ground beside its owner.
+priv fn jump(mut b: beasts.Beast, mut g: game.Game, to: body.Place) {
+    for _ in 0..10 {
+        let dx = g.dice.below(7).to_i32() - 3
+        let dy = g.dice.below(3).to_i32() - 1
+        let dz = g.dice.below(7).to_i32() - 3
+        if dx.abs() < 2 && dz.abs() < 2 { continue }
+        let at = wire.Block { x: to.x.floor().to_i32() + dx, y: to.y.floor().to_i32() + dy, z: to.z.floor().to_i32() + dz }
+        let state = g.world.block(at) ?? blocks.AIR
+        let ground = g.world.block(face.step(at, face.DOWN)) ?? blocks.AIR
+        if g.table.has(state, blocks.HAS_WATER) || g.table.is(ground, "leaves") || !paths.stands(g, at.x, at.y, at.z, 1) { continue }
+        b.at = body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64(), z: at.z.to_f64() + 0.5 }
+        b.v = body.Place { x: 0.0, y: 0.0, z: 0.0 }
+        b.peak = b.at.y
+        b.path.clear()
+        return
+    }
+}
+
+/// A player hit a creature, or was hit by one: their wolves go after it.
+pub fn call(mut g: game.Game, uuid: Vec<u8>, foe: u32) {
+    let .Some(i) = beasts.number(g, foe) else { return }
+    if g.beasts[i].owner == uuid || g.herd.kinds[g.beasts[i].kind].bursts { return }
+    for n in 0..g.beasts.len() {
+        let one = g.beasts[n]
+        if one.owner != uuid || one.sits || one.grown < 0 || one.id == foe || g.herd.kinds[one.kind].name != "wolf" || beasts.away(one.at, g.beasts[i].at) > 24.0 { continue }
+        let b = one.clone()
+        b.foe = .Some(foe)
+        b.path.clear()
+        g.beasts[n] = move b
+    }
+}
+
+priv fn hunts(name: str, other: str) -> bool {
+    match name {
+        "wolf" => other == "sheep" || other == "rabbit" || other == "fox" || other == "skeleton" || other == "stray",
+        "fox" => other == "chicken" || other == "rabbit" || other == "cod" || other == "salmon" || other == "tropical_fish",
+        "cat" => other == "rabbit",
+        "ocelot" => other == "chicken",
+        "axolotl" => other == "cod" || other == "salmon" || other == "tropical_fish" || other == "pufferfish" || other == "squid" || other == "glow_squid" || other == "drowned" || other == "guardian",
+        _ => false,
+    }
+}
+
+/// Looks for an animal to hunt now and then.
+pub fn seek(mut b: beasts.Beast, mut g: game.Game) {
+    if b.foe is .Some(_) || b.grown < 0 || b.sits || (b.age + b.id) % 20 != 0 || g.dice.below(10) != 0 { return }
+    let own = g.herd.kinds[b.kind].name.clone()
+    if own != "wolf" && own != "fox" && own != "cat" && own != "ocelot" && own != "axolotl" { return }
+    if !b.owner.is_empty() { return }
+    let best = HUNTS_WITHIN
+    for other in g.beasts {
+        if other.id == b.id || other.dying > 0 || !hunts(own, g.herd.kinds[other.kind].name) { continue }
+        let far = beasts.away(b.at, other.at)
+        if far < best {
+            best = far
+            b.foe = .Some(other.id)
+        }
+    }
+}
+
+/// Runs after another creature and bites it. False once that is over.
+pub fn fight_on(mut b: beasts.Beast, mut g: game.Game) -> bool {
+    let .Some(id) = b.foe else { return false }
+    let found = beasts.number(g, id)
+    let .Some(i) = found else {
+        b.foe = .None
+        return false
+    }
+    let other = g.beasts[i].clone()
+    let far = beasts.away(b.at, other.at)
+    if other.dying > 0 || far > 24.0 || b.sits {
+        b.foe = .None
+        b.path.clear()
+        return false
+    }
+    let k = g.herd.kinds[b.kind]
+    let harm = if k.harm > 0.0 { k.harm } else { 2.0 }
+    let name = k.name.clone()
+    let gait = k.gait
+    if b.bites > 0 { b.bites -= 1 }
+    let eyes = body.Place { x: b.at.x, y: b.at.y + b.tall(g) * 0.85, z: b.at.z }
+    b.face(body.Place { x: other.at.x, y: other.at.y + other.tall(g) * 0.85, z: other.at.z }, eyes)
+    if gait == .Swims || gait == .Both {
+        b.way = other.at
+        b.turns = 10
+    }
+    if (gait == .Walks || gait == .Both) && (b.path.is_empty() || (b.age + b.id) % 8 == 0) {
+        b.walk_to(g, wire.Block { x: other.at.x.floor().to_i32(), y: (other.at.y + 0.2).floor().to_i32(), z: other.at.z.floor().to_i32() }, 1.2)
+    }
+    let wide = b.half(g) + other.half(g) + 0.83
+    if b.bites == 0 && (b.at.x - other.at.x).abs() < wide && (b.at.z - other.at.z).abs() < wide && other.at.y < b.at.y + b.tall(g) + 0.3 && other.at.y + other.tall(g) > b.at.y {
+        b.bites = 20
+        b.tell(mut g, ids.PLAY_OUT_SWING_ANIMATION, fight.swinging(b.id))
+        let _ = beasts.hurt(mut g, i, harm, "mob_attack", .Some(fight.Striker { entity: b.id, name: "entity.minecraft.$name", at: b.at }))
+    }
+    true
+}

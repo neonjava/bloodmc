@@ -328,6 +328,10 @@ pub fn struck(mut g: game.Game, fd: i32, harm: f32, kind: str, words: str, by: O
         }
     }
     if fresh {
+        if by is .Some(who) {
+            let mine = g.players.values_view()[i].uuid.clone()
+            pets.call(mut g, mine, who.entity)
+        }
         let b = std.bytes.Bytes.new()
         wire.put_varint(mut b, entity)
         wire.put_varint(mut b, g.harms.lookup("minecraft:$kind") ?? 0)

@@ -4,7 +4,7 @@
 /// Done: all kinds of `roster`: appearing by the official spawn lists, wandering, swimming, flying,
 /// fleeing, following food, breeding, growing, wool, milk, eggs, hunting players, fighting back,
 /// burning in the sun, falling, drowning in lava, drops, saving.
-/// TODO: taming, riding, doors, armor and weapons of monsters, variants by climate, difficulty,
+/// TODO: riding, doors, armor and weapons of monsters, variants by climate, difficulty,
 /// experience, packs that help each other, poison, villages.
 /// Sources: minecraft.wiki `Mob`, `Spawn`, `Breeding` and the page of each creature; the official
 /// data files; RustMC's tests against the official server.
@@ -58,6 +58,8 @@ pub struct Book {
     pub arrow: u32
     pub faller: u32
     pub charge: u32
+    /// The names of the coats of cats.
+    cats: Vec<str>
     pub burst: u32
     pub poof: u32
     pub smoke: u32
@@ -110,6 +112,15 @@ pub struct Beast {
     turns: u32
     dry: u32
     stared: u32
+    /// Whose pet it is, whether it was told to sit, whether it runs after its owner, its collar.
+    owner: Vec<u8>
+    sits: bool
+    follows: bool
+    collar: u8
+    /// The creature it fights.
+    foe: Option<u32>
+    /// Which look of its kind it has.
+    coat: u32
     seen: std.Set<i32>
     /// What was told last: the place, the turn of body and head, and the looks.
     told: body.Place
@@ -118,7 +129,7 @@ pub struct Beast {
 }
 
 const SHEEP: str = "sheep"
-const COLORS: [str; 16] = ["white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray", "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black"]
+pub const COLORS: [str; 16] = ["white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray", "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black"]
 
 const GRAVITY: f64 = 0.08
 const DRAG: f64 = 0.98
@@ -170,7 +181,7 @@ priv fn chances(list: std.json.Value) -> Vec<Chance> {
 }
 
 pub fn load(data: str, r: registry.Registries) -> Book needs { std.sys.Fs } fails { registry.Problem } {
-    let b = Book { kinds: [], wild: [], arrow: r.number("minecraft:entity_type", "minecraft:arrow") ?? 0, faller: r.number("minecraft:entity_type", "minecraft:falling_block") ?? 0, charge: r.number("minecraft:entity_type", "minecraft:tnt") ?? 0, burst: r.number("minecraft:particle_type", "minecraft:explosion_emitter") ?? 0, poof: r.number("minecraft:particle_type", "minecraft:poof") ?? 0, smoke: r.number("minecraft:particle_type", "minecraft:smoke") ?? 0 }
+    let b = Book { cats: r.names("minecraft:cat_variant"), kinds: [], wild: [], arrow: r.number("minecraft:entity_type", "minecraft:arrow") ?? 0, faller: r.number("minecraft:entity_type", "minecraft:falling_block") ?? 0, charge: r.number("minecraft:entity_type", "minecraft:tnt") ?? 0, burst: r.number("minecraft:particle_type", "minecraft:explosion_emitter") ?? 0, poof: r.number("minecraft:particle_type", "minecraft:poof") ?? 0, smoke: r.number("minecraft:particle_type", "minecraft:smoke") ?? 0 }
     for row in 0..roster.ALL.len { b.kinds.push(kind_of(row, r)) }
     for name in r.names("minecraft:worldgen/biome") {
         let file = "$data/generated/data/minecraft/worldgen/biome/${name.strip_prefix("minecraft:") ?? name}.json"
@@ -213,6 +224,8 @@ pub fn add(mut g: game.Game, kind: u64, at: body.Place, calf: bool) -> u32 {
         let luck = g.dice.below(100)
         color = if luck < 5 { 15 } else if luck < 10 { 7 } else if luck < 15 { 8 } else if luck < 18 { 12 } else if g.dice.below(500) == 0 { 6 } else { 0 }
     }
+    let coats = roster.coats(g.herd.kinds[kind].name)
+    let coat = if coats > 1 { g.dice.below(coats) } else { 0 }
     let yaw = g.dice.part() * 360.0
     let hops = g.herd.kinds[kind].gait == .Hops
     let b = Beast {
@@ -255,6 +268,12 @@ pub fn add(mut g: game.Game, kind: u64, at: body.Place, calf: bool) -> u32 {
         turns: 0,
         dry: 0,
         stared: 0,
+        owner: [],
+        sits: false,
+        follows: false,
+        collar: 14,
+        foe: .None,
+        coat,
         seen: std.Set.new(),
         told: at,
         told_turn: (yaw, 0.0, yaw),
@@ -298,6 +317,8 @@ priv fn Beast.state(b: Beast) -> u32 {
     if b.aims > 0 { n = n | 1 }
     if b.swells { n = n | 2 }
     if b.stared > 0 { n = n | 4 }
+    if b.sits { n = n | 1 << 20 }
+    if !b.owner.is_empty() { n = n | 1 << 21 | b.collar.to_u32() << 22 }
     n
 }
 
@@ -317,6 +338,23 @@ priv fn Beast.looks(b: Beast, g: game.Game) -> std.bytes.Bytes {
     if k.breeds { out.push_bytes([16u8, 8u8, if b.grown < 0 { 1u8 } else { 0u8 }]) }
     if k.ender { out.push_bytes([17u8, 8u8, if b.prey is .Some(_) { 1u8 } else { 0u8 }, 18u8, 8u8, if b.stared > 0 { 1u8 } else { 0u8 }]) }
     if k.gait == .Hops { out.push_bytes([18u8, 1u8, b.size]) }
+    if pets.tames(k.name) {
+        out.push_bytes([18u8, 0u8, (if b.sits { 1u8 } else { 0u8 }) | (if b.owner.is_empty() { 0u8 } else { 4u8 }), 19u8, 13u8])
+        if b.owner.is_empty() { out.push_byte(0) } else {
+            out.push_byte(1)
+            out.push_bytes(b.owner)
+        }
+    }
+    match k.name {
+        "wolf" => {
+            out.push_bytes([21u8, 1u8, b.collar, 22u8, 2u8])
+            wire.put_varint(mut out, if b.prey is .Some(_) { (g.tick + 400).to_u32() } else { 0 })
+        },
+        "cat" => out.push_bytes([20u8, 21u8, b.coat.to_u8(), 23u8, 1u8, b.collar]),
+        "parrot" => out.push_bytes([20u8, 1u8, b.coat.to_u8()]),
+        "rabbit" | "axolotl" => out.push_bytes([18u8, 1u8, b.coat.to_u8()]),
+        _ => (),
+    }
     // A bat that does not hang.
     if k.name == "bat" { out.push_bytes([16u8, 0u8, 0u8]) }
     if k.name == SHEEP { out.push_bytes([18u8, 0u8, b.color | (if b.shorn { 16u8 } else { 0u8 })]) }
@@ -324,9 +362,9 @@ priv fn Beast.looks(b: Beast, g: game.Game) -> std.bytes.Bytes {
     out
 }
 
-priv fn Beast.tell(b: Beast, mut g: game.Game, id: u32, what: [u8]) { for fd in b.seen.items_view() { g.send(fd, id, what) } }
+fn Beast.tell(b: Beast, mut g: game.Game, id: u32, what: [u8]) { for fd in b.seen.items_view() { g.send(fd, id, what) } }
 
-priv fn Beast.event(b: Beast, mut g: game.Game, what: u8) {
+fn Beast.event(b: Beast, mut g: game.Game, what: u8) {
     let out = std.bytes.Bytes.new()
     out.push_u32_be(b.id)
     out.push_byte(what)
@@ -375,7 +413,9 @@ pub fn hurt(mut g: game.Game, i: u64, harm: f32, kind: str, by: Option<fight.Str
             body.put_speed(mut m, b.v)
             b.tell(mut g, ids.PLAY_OUT_SET_ENTITY_MOTION, m)
             if g.herd.kinds[b.kind].hunts || g.herd.kinds[b.kind].angers {
-                for fd in g.players.keys() { if g.players.get_view(fd) is .Some(p) { if p.entity == who.entity && health.hurts(p.mode) { b.prey = .Some(fd) } } }
+                for fd in g.players.keys() { if g.players.get_view(fd) is .Some(p) { if p.entity == who.entity && health.hurts(p.mode) && b.owner != p.uuid { b.prey = .Some(fd) } } }
+                // Hit by another creature, it fights that one.
+                if who.entity != b.id && number(g, who.entity) is .Some(_) { b.foe = .Some(who.entity) }
             }
         }
         if !g.herd.kinds[b.kind].hunts && !g.herd.kinds[b.kind].angers {
@@ -383,6 +423,7 @@ pub fn hurt(mut g: game.Game, i: u64, harm: f32, kind: str, by: Option<fight.Str
             b.path.clear()
             b.love = 0
         }
+        b.sits = false
     }
     if b.health <= 0.0 {
         b.health = 0.0
@@ -556,9 +597,9 @@ pub fn sees(g: game.Game, from: body.Place, to: body.Place) -> bool {
     true
 }
 
-priv fn away(a: body.Place, b: body.Place) -> f64 { ((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z)).sqrt() }
+fn away(a: body.Place, b: body.Place) -> f64 { ((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z)).sqrt() }
 
-priv fn place_of(p: game.Player) -> body.Place { body.Place { x: p.x, y: p.y, z: p.z } }
+fn place_of(p: game.Player) -> body.Place { body.Place { x: p.x, y: p.y, z: p.z } }
 
 /// The nearest player within some blocks that `fits`.
 priv fn nearest(g: game.Game, at: body.Place, within: f64, fits: game.Player -> bool) -> Option<i32> {
@@ -576,7 +617,7 @@ priv fn nearest(g: game.Game, at: body.Place, within: f64, fits: game.Player -> 
     out
 }
 
-priv fn Beast.walk_to(mut b: Beast, g: game.Game, to: wire.Block, haste: f64) {
+fn Beast.walk_to(mut b: Beast, g: game.Game, to: wire.Block, haste: f64) {
     let tall = b.tall(g).ceil().to_i32()
     b.path = paths.find(g, block(b), to, tall)
     b.haste = haste
@@ -615,7 +656,11 @@ priv fn is_open(g: game.Game, at: wire.Block) -> bool {
 /// What it does of its own will.
 priv fn Beast.think(mut b: Beast, mut g: game.Game) {
     let k = g.herd.kinds[b.kind]
-    if (k.gait == .Swims || k.gait == .Flies) && b.prey is .None { return }
+    pets.seek(mut b, mut g)
+    if b.foe is .Some(_) && pets.fight_on(mut b, mut g) { return }
+    let serves = pets.serve(mut b, mut g)
+    let k = g.herd.kinds[b.kind]
+    if serves && !b.sits || (k.gait == .Swims || k.gait == .Flies) && b.prey is .None { return }
     let eyes = body.Place { x: b.at.x, y: b.at.y + b.tall(g) * 0.85, z: b.at.z }
     if k.ender && b.prey is .None && b.age % 2 == 0 {
         let looked = nearest(g, b.at, 64.0) { p => health.hurts(p.mode) && stares(g, p, eyes) }
@@ -658,8 +703,9 @@ priv fn Beast.think(mut b: Beast, mut g: game.Game) {
             }
         }
     }
+    if b.sits { b.path.clear() }
     if k.name == SHEEP && b.landed && g.dice.below(if b.grown < 0 { 50 } else { 1_000 }) == 0 { b.graze(mut g) }
-    if b.path.is_empty() && g.dice.below(120) == 0 { b.roam(mut g, 10, 1.0) }
+    if b.path.is_empty() && !b.sits && g.dice.below(120) == 0 { b.roam(mut g, 10, 1.0) }
     if b.looks_at is .Some(fd) {
         let there = match g.players.get_view(fd) {
             .Some(p) => Option.Some(body.Place { x: p.x, y: p.y + 1.62, z: p.z }),
@@ -673,7 +719,7 @@ priv fn Beast.think(mut b: Beast, mut g: game.Game) {
 }
 
 /// Turns the head towards a place.
-priv fn Beast.face(mut b: Beast, to: body.Place, eyes: body.Place) {
+fn Beast.face(mut b: Beast, to: body.Place, eyes: body.Place) {
     let dx = to.x - eyes.x
     let dz = to.z - eyes.z
     b.head = (std.f64.atan2(-dx, dz) * 180.0 / std.f64.PI).to_f32()
@@ -725,7 +771,11 @@ priv fn Beast.mate(mut b: Beast, mut g: game.Game) -> bool {
     // They need a while together; the one with the lower number has the calf.
     if b.love > LOVES - 60 || other.love > LOVES - 60 || b.id > other.id { return true }
     let calf = add(mut g, b.kind, b.at, true)
-    if number(g, calf) is .Some(i) { g.beasts[i].color = if g.dice.coin() { b.color } else { other.color } }
+    if number(g, calf) is .Some(i) {
+        g.beasts[i].color = if g.dice.coin() { b.color } else { other.color }
+        g.beasts[i].coat = if g.dice.coin() { b.coat } else { other.coat }
+        g.beasts[i].owner = b.owner.clone()
+    }
     if number(g, other.id) is .Some(i) {
         g.beasts[i].love = 0
         g.beasts[i].rests = RESTS
@@ -847,7 +897,7 @@ priv fn Beast.move_freely(mut b: Beast, mut g: game.Game) -> bool {
     let gait = k.gait
     let here = g.world.block(block(b)) ?? blocks.AIR
     let wet = g.table.has(here, blocks.HAS_WATER)
-    if gait == .Walks || gait == .Both && !wet || g.table.has(here, blocks.HAS_LAVA) { return false }
+    if b.sits || gait == .Walks || gait == .Both && !wet || g.table.has(here, blocks.HAS_LAVA) { return false }
     if gait == .Hops {
         if b.landed {
             if b.turns > 0 { b.turns -= 1 }
@@ -1262,6 +1312,11 @@ pub fn interact(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire
     if b.dying > 0 || p.mode == join.SPECTATOR || away(place_of(p), b.at) > 6.0 { return }
     let slot = if hand == 0 { game.BAR + p.held } else { game.SLOTS - 1 }
     let s = p.slots[slot]
+    if pets.touch(mut g, fd, p, mut b, slot) {
+        fight.swing(mut g, fd)
+        if number(g, id) is .Some(n) { g.beasts[n] = move b }
+        return
+    }
     if s.is_empty() { return }
     let k = g.herd.kinds[b.kind]
     let used = g.items.kind(s).name.clone()
@@ -1273,6 +1328,8 @@ pub fn interact(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire
         return
     }
     if k.food.contains(s.item) {
+        // Only those that belong to somebody have young.
+        if pets.tames(k.name) && b.owner.is_empty() { return }
         if b.grown < 0 {
             // A tenth of what is left.
             b.grown = b.grown - b.grown / 10
@@ -1321,6 +1378,16 @@ priv fn Beast.saved(b: Beast, g: game.Game) -> nbt.Tag {
         out.push(nbt.field("Color", .Byte(b.color)))
         out.push(nbt.field("Sheared", .Byte(if b.shorn { 1 } else { 0 })))
     }
+    if !b.owner.is_empty() {
+        let parts: Vec<u32> = []
+        for i in 0..4u64 { parts.push(b.owner[i * 4].to_u32() << 24 | b.owner[i * 4 + 1].to_u32() << 16 | b.owner[i * 4 + 2].to_u32() << 8 | b.owner[i * 4 + 3].to_u32()) }
+        out.push(nbt.field("Owner", .Ints(move parts)))
+        out.push(nbt.field("Sitting", .Byte(if b.sits { 1 } else { 0 })))
+        out.push(nbt.field("CollarColor", .Byte(b.collar)))
+    }
+    if roster.coats(k.name) > 1 {
+        if k.name == "cat" { out.push(nbt.field("variant", .Text(g.herd.cats[b.coat.to_u64()].clone()))) } else { out.push(nbt.field(if k.name == "rabbit" { "RabbitType" } else { "Variant" }, .Int(b.coat.to_i32()))) }
+    }
     if k.gait == .Hops { out.push(nbt.field("Size", .Int(b.size.to_i32() - 1))) }
     if k.lays { out.push(nbt.field("EggLayTime", .Int(b.egg.to_i32()))) }
     .Group(move out)
@@ -1344,6 +1411,16 @@ priv fn restore(mut g: game.Game, tag: nbt.Tag) {
     b.rests = if age > 0 && age < 100_000 { age.to_u32() } else { 0 }
     b.color = (whole(tag, "Color") & 15).to_u8()
     b.shorn = whole(tag, "Sheared") != 0
+    if (tag.at("Owner") ?? .Ints([])) is .Ints(parts) {
+        if parts.len() == 4 { for one in parts { b.owner.push_u32_be(one) } }
+    }
+    b.sits = whole(tag, "Sitting") != 0
+    if tag.at("CollarColor") is .Some(_) { b.collar = (whole(tag, "CollarColor") & 15).to_u8() }
+    let coats = roster.coats(g.herd.kinds[kind].name)
+    let coat = whole(tag, "Variant") + whole(tag, "RabbitType")
+    if coat >= 0 && coat < coats.to_i64() && coats > 1 { b.coat = coat.to_u32() }
+    let look = (tag.at("variant") ?? .Text("")).text()
+    for i in 0..g.herd.cats.len() { if g.herd.kinds[kind].name == "cat" && g.herd.cats[i] == look { b.coat = i.to_u32() } }
     let turned = (tag.at("Rotation") ?? .List([])).list()
     if turned.len() == 2 { b.yaw = turned[0].real_or(0.0).to_f32() }
     g.beasts[i] = move b

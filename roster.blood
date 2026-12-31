@@ -42,9 +42,9 @@ pub const ALL: [(str, f64, f64, f32, f64, f32, str); 45] = [
     ("mooshroom", 0.45, 1.4, 10.0, 0.2, 0.0, "young"),
     ("rabbit", 0.245, 0.6, 3.0, 0.3, 0.0, "young"),
     ("wolf", 0.3, 0.85, 8.0, 0.3, 4.0, "young anger"),
-    ("ocelot", 0.3, 0.7, 10.0, 0.3, 0.0, "young glide"),
-    ("cat", 0.3, 0.7, 10.0, 0.3, 0.0, "young glide"),
-    ("fox", 0.3, 0.7, 10.0, 0.3, 0.0, "young"),
+    ("ocelot", 0.3, 0.7, 10.0, 0.3, 3.0, "young glide"),
+    ("cat", 0.3, 0.7, 10.0, 0.3, 3.0, "young glide"),
+    ("fox", 0.3, 0.7, 10.0, 0.3, 2.0, "young"),
     ("goat", 0.45, 1.3, 10.0, 0.2, 0.0, "young"),
     ("armadillo", 0.35, 0.65, 12.0, 0.14, 0.0, "young"),
     ("horse", 0.698, 1.6, 22.0, 0.225, 0.0, "young"),
@@ -128,5 +128,16 @@ pub fn suits(g: game.Game, name: str, group: u32, at: wire.Block, mut r: rng.Rng
             own.below(10) == 0
         },
         _ => group == MONSTER && !in_water,
+    }
+}
+
+/// How many looks a kind has that are chosen when it appears.
+pub fn coats(name: str) -> u32 {
+    match name {
+        "cat" => 11,
+        "parrot" => 5,
+        "rabbit" => 6,
+        "axolotl" => 4,
+        _ => 1,
     }
 }
