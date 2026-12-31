@@ -100,8 +100,8 @@ priv fn Land.find_start(l: Land, t: blocks.Table) -> wire.Block {
             let z = if side == 2 { ring } else if side == 3 { -ring } else { 0 }
             let c = l.make(x, z, t)
             let y = chunk.MAX_Y - 1
-            while y > SEA && !t.has(c.get(8, y, 8), blocks.SOLID) { y -= 1 }
-            if y >= SEA { return wire.Block { x: x * 16 + 8, y: y + 1, z: z * 16 + 8 } }
+            while y >= SEA && !t.has(c.get(8, y, 8), blocks.SOLID) { y -= 1 }
+            if t.has(c.get(8, y, 8), blocks.SOLID) { return wire.Block { x: x * 16 + 8, y: y + 1, z: z * 16 + 8 } }
         }
     }
     wire.Block { x: 8, y: SEA + 1, z: 8 }
