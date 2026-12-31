@@ -1,0 +1,15 @@
+namespace signs
+
+test "a sign on a wall has its front away from the wall" {
+    // It hangs on the block in the south, and is read from the north.
+    assert in_front("north", 0.0, false, 0.0, -2.0)
+    assert !in_front("north", 0.0, false, 0.0, 0.45)
+}
+
+test "a standing sign turns with its number" {
+    assert in_front("", 0.0, false, 0.0, 2.0)
+    assert in_front("", 8.0, false, 0.0, -2.0)
+    assert !in_front("", 8.0, false, 0.0, 2.0)
+}
+
+test "colors cannot be written" { assert plain("a§cb") == "ab" }

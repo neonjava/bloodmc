@@ -74,6 +74,7 @@ pub const PLAY_IN_PLAYER_LOADED: u32 = 44
 pub const PLAY_IN_PUNCH: u32 = 46
 pub const PLAY_IN_SET_CARRIED_ITEM: u32 = 54
 pub const PLAY_IN_SET_CREATIVE_MODE_SLOT: u32 = 57
+pub const PLAY_IN_SIGN_UPDATE: u32 = 62
 pub const PLAY_IN_USE_ITEM_ON: u32 = 66
 pub const PLAY_IN_USE_ITEM: u32 = 67
 
@@ -83,6 +84,8 @@ pub const PLAY_OUT_ANIMATE: u32 = 2
 pub const PLAY_OUT_EXPLODE: u32 = 36
 pub const PLAY_OUT_BLOCK_CHANGED_ACK: u32 = 4
 pub const PLAY_OUT_BLOCK_DESTRUCTION: u32 = 5
+pub const PLAY_OUT_BLOCK_ENTITY_DATA: u32 = 6
+pub const PLAY_OUT_OPEN_SIGN_EDITOR: u32 = 61
 pub const PLAY_OUT_BLOCK_EVENT: u32 = 7
 pub const PLAY_OUT_BLOCK_UPDATE: u32 = 8
 pub const PLAY_OUT_CHANGE_DIFFICULTY: u32 = 10

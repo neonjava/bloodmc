@@ -1,0 +1,161 @@
+/// Signs that players write on.
+///
+/// Why: text in the world is how players tell others what a place is.
+/// Done: both sides of all signs, dyes, glowing ink, honeycomb, texts that last.
+/// TODO: commands on signs, filtered words.
+/// Sources: minecraft.wiki `Sign`, `Block entity format`; RustMC.
+namespace signs
+
+const LONGEST: u64 = 384
+const WAXED: u32 = 3003
+/// How far the front of a sign on a wall is behind the middle of its block.
+const DEPTH: f64 = 0.4375
+
+pub fn is_sign(name: str) -> bool { name.ends_with("_sign") }
+
+priv fn blank_side() -> nbt.Tag {
+    .Group([nbt.field("messages", .List([.Text(""), .Text(""), .Text(""), .Text("")])), nbt.field("color", .Text("black")), nbt.field("has_glowing_text", .Byte(0))])
+}
+
+priv fn tag_at(g: game.Game, at: wire.Block, name: str) -> nbt.Tag {
+    if g.world.tag(at) is .Some(old) { if old.at("front_text") is .Some(_) { return old } }
+    let kind = if name.ends_with("_hanging_sign") { "minecraft:hanging_sign" } else { "minecraft:sign" }
+    .Group([nbt.field("id", .Text(kind)), nbt.field("x", .Int(at.x)), nbt.field("y", .Int(at.y)), nbt.field("z", .Int(at.z)), nbt.field("keepPacked", .Byte(0)), nbt.field("front_text", blank_side()), nbt.field("back_text", blank_side()), nbt.field("is_waxed", .Byte(0))])
+}
+
+/// Whether a player stands before the front of a sign.
+fn in_front(facing: str, turn: f64, hangs: bool, dx: f64, dz: f64) -> bool {
+    let x = 0.0f64
+    let z = 0.0f64
+    let depth = if hangs { 0.0 } else { DEPTH }
+    match facing {
+        "north" => { z = -1.0 },
+        "south" => { z = 1.0 },
+        "west" => { x = -1.0 },
+        "east" => { x = 1.0 },
+        _ => {
+            let yaw = turn * 22.5 * std.f64.PI / 180.0
+            x = -yaw.sin()
+            z = yaw.cos()
+            depth = 0.0
+        },
+    }
+    (dx + x * depth) * x + (dz + z * depth) * z >= 0.0
+}
+
+/// Lets a player write.
+pub fn edit(mut g: game.Game, fd: i32, at: wire.Block, front: bool) {
+    let name = support.short(g.table, g.world.block(at) ?? blocks.AIR)
+    if !is_sign(name) { return }
+    // One writer at a time, unless the other has gone.
+    if g.writers.lookup(wire.pack(at)) is .Some(who) { if who != fd && g.players.contains(who) { return } }
+    let old: Vec<u64> = []
+    for k in g.writers.keys() { if (g.writers.lookup(k) ?? -1) == fd { old.push(k) } }
+    for k in old { let _ = g.writers.remove(k) }
+    g.writers.insert(wire.pack(at), fd)
+    let tag = tag_at(g, at, name)
+    g.world.put_tag(at, tag)
+    hands.show(mut g, fd, at)
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(wire.pack(at))
+    b.push_byte(if front { 1 } else { 0 })
+    g.send(fd, ids.PLAY_OUT_OPEN_SIGN_EDITOR, b)
+}
+
+/// A click on a sign. False if it is none.
+pub fn touch(mut g: game.Game, fd: i32, p: game.Player, at: wire.Block, state: u16) -> bool {
+    let name = support.short(g.table, state)
+    if !is_sign(name) || p.mode == join.ADVENTURE { return false }
+    let hangs = name.ends_with("_hanging_sign")
+    let held = g.items.kind(p.hand()).name.clone()
+    if hangs && held.ends_with("_hanging_sign") { return false }
+    let mid = body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 }
+    let front = in_front(g.table.value(state, "facing"), std.num.parse_f64(g.table.value(state, "rotation")) ?? 0.0, hangs, p.x - mid.x, p.z - mid.z)
+    let tag = tag_at(g, at, name)
+    if ((tag.at("is_waxed") ?? .Byte(0)).whole() ?? 0) != 0 {
+        g.noise("minecraft:block.sign.waxed_interact_fail", mid, 4, 1.0, 1.0, -1)
+        return true
+    }
+    let key = if front { "front_text" } else { "back_text" }
+    let side = tag.at(key) ?? blank_side()
+    let written = false
+    for line in (side.at("messages") ?? .List([])).list() { written = written || !line.text().is_empty() }
+    let color = (side.at("color") ?? .Text("black")).text()
+    let glows = ((side.at("has_glowing_text") ?? .Byte(0)).whole() ?? 0) != 0
+    let sound = ""
+    let next = side.clone()
+    let dye = (held.strip_suffix("_dye") ?? "").strip_prefix("minecraft:") ?? ""
+    if held == "minecraft:honeycomb" {
+        sound = "minecraft:item.honeycomb.wax_on"
+    } else if written && !dye.is_empty() && dye != color {
+        sound = "minecraft:item.dye.use"
+        next = next.put("color", .Text(dye.clone()))
+    } else if written && held == "minecraft:glow_ink_sac" && !glows {
+        sound = "minecraft:item.glow_ink_sac.use"
+        next = next.put("has_glowing_text", .Byte(1))
+    } else if written && held == "minecraft:ink_sac" && glows {
+        sound = "minecraft:item.ink_sac.use"
+        next = next.put("has_glowing_text", .Byte(0))
+    }
+    if sound.is_empty() {
+        edit(mut g, fd, at, front)
+        return true
+    }
+    let now = tag.put(key, next)
+    if held == "minecraft:honeycomb" {
+        now = now.put("is_waxed", .Byte(1))
+        let b = std.bytes.Bytes.new()
+        b.push_u32_be(WAXED)
+        b.push_u64_be(wire.pack(at))
+        b.push_u32_be(0)
+        b.push_byte(0)
+        g.tell_near(at.x >> 4, at.z >> 4, ids.PLAY_OUT_LEVEL_EVENT, b, -1)
+    }
+    store(mut g, at, now)
+    g.noise(sound, mid, 4, 1.0, 1.0, -1)
+    hands.use_up(mut g, fd, game.BAR + p.held, items.NOTHING)
+    true
+}
+
+/// Keeps a text and shows it to all around.
+priv fn store(mut g: game.Game, at: wire.Block, tag: nbt.Tag) {
+    g.world.put_tag(at, tag)
+    let state = g.world.block(at) ?? return
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(wire.pack(at))
+    wire.put_varint(mut b, g.table.entity(state) ?? return)
+    let raw = nbt.write(tag)
+    // Without the empty name that files have.
+    b.push_byte(raw.byte(0))
+    for i in 3..raw.len() { b.push_byte(raw.byte(i)) }
+    g.tell_near(at.x >> 4, at.z >> 4, ids.PLAY_OUT_BLOCK_ENTITY_DATA, b, -1)
+}
+
+/// A line without the signs that would change its looks.
+fn plain(line: str) -> str {
+    let out = line.clone()
+    for code in ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f", "k", "l", "m", "n", "o", "r", "A", "B", "C", "D", "E", "F", "K", "L", "M", "N", "O", "R"] {
+        out = out.replace("§$code", "")
+    }
+    out
+}
+
+/// What a player wrote.
+pub fn written(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.Malformed } {
+    let .Some(packed) = r.u64_be() else { fail wire.Malformed {} }
+    let lines: Vec<nbt.Tag> = []
+    for _ in 0..4 { lines.push(.Text(plain(wire.text(mut r, LONGEST)?))) }
+    let front = wire.byte(mut r)? != 0
+    wire.finish(r)?
+    if (g.writers.lookup(packed) ?? -1) != fd { return }
+    let _ = g.writers.remove(packed)
+    let at = wire.unpack(packed)
+    let .Some(p) = g.players.lookup(fd) else { return }
+    let name = support.short(g.table, g.world.block(at) ?? blocks.AIR)
+    if !is_sign(name) || (p.x - at.x.to_f64()).abs() > 9.0 || (p.y - at.y.to_f64()).abs() > 9.0 || (p.z - at.z.to_f64()).abs() > 9.0 { return }
+    let tag = tag_at(g, at, name)
+    if ((tag.at("is_waxed") ?? .Byte(0)).whole() ?? 0) != 0 { return }
+    let key = if front { "front_text" } else { "back_text" }
+    let side = (tag.at(key) ?? blank_side()).put("messages", .List(move lines))
+    store(mut g, at, tag.put(key, side))
+}

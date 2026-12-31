@@ -289,6 +289,11 @@ pub fn World.put_tag(mut w: World, at: wire.Block, tag: nbt.Tag) {
     let .Some(i) = w.chunks.index_of_opt(key(at.x >> 4, at.z >> 4)) else { return }
     w.chunks.with_value_mut(i) { mut v =>
         v.edits = v.edits.wrapping_add(1)
+        // The text of a sign is part of what new viewers get.
+        if tag.at("front_text") is .Some(_) {
+            v.version = v.version.wrapping_add(1)
+            v.packet.clear()
+        }
         let found = false
         for k in 0..v.one.tags.len() {
             if is_at(v.one.tags[k], at) {

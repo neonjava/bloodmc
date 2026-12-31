@@ -162,6 +162,8 @@ pub struct Game {
     /// The places of furnaces that have something to do.
     pub ovens: std.Set<u64>
     pub cages: Map<u64, cages.Cage>
+    /// Who writes on which sign.
+    pub writers: Map<u64, i32>
     /// The items that lie around, and the number of their kind of entity.
     pub lying: Vec<things.Item>
     pub item_type: u32
@@ -293,6 +295,7 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         ops: move ops,
         ovens: std.Set.new(),
         cages: Map.new(),
+        writers: Map.new(),
         lying: [],
         item_type,
         dice: rng.of_seed(seed),
@@ -524,6 +527,7 @@ pub fn Game.packet(mut g: Game, fd: i32, packet: framing.Packet) fails { wire.Ma
         ids.PLAY_IN_PLAYER_ACTION => hands.action(mut g, fd, mut r)?,
         ids.PLAY_IN_CONTAINER_CLICK => windows.click(mut g, fd, mut r)?,
         ids.PLAY_IN_CONTAINER_CLOSE => windows.closed(mut g, fd, mut r)?,
+        ids.PLAY_IN_SIGN_UPDATE => signs.written(mut g, fd, mut r)?,
         ids.PLAY_IN_CHAT => talk.chat(mut g, fd, mut r)?,
         ids.PLAY_IN_CHAT_COMMAND | ids.PLAY_IN_CHAT_COMMAND_SIGNED => talk.command(mut g, fd, mut r)?,
         ids.PLAY_IN_ATTACK => fight.attack(mut g, fd, mut r)?,
