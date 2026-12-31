@@ -411,6 +411,7 @@ pub fn keep(mut g: game.Game, at: wire.Block, slots: [items.Stack]) {
     }
     let tag = blank(g, at).put("Items", .List(move list))
     g.world.put_tag(at, tag)
+    spark.count(mut g, at)
 }
 
 /// The tag of a block, made anew if it has none.

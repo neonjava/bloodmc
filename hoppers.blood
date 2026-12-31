@@ -72,7 +72,7 @@ fn one_less(s: items.Stack) -> items.Stack { if s.count < 2 { items.NOTHING } el
 priv fn name_at(g: game.Game, at: wire.Block) -> str { support.short(g.table, g.world.block(at) ?? blocks.AIR) }
 
 /// A container and, if it is a large chest, its other half.
-priv fn parts(g: game.Game, at: wire.Block, name: str) -> Vec<wire.Block> {
+pub fn parts(g: game.Game, at: wire.Block, name: str) -> Vec<wire.Block> {
     let out: Vec<wire.Block> = [at]
     if name == "chest" || name == "trapped_chest" { if windows.other_half(g, at, g.world.block(at) ?? blocks.AIR) is .Some(half) { out.push(half) } }
     out

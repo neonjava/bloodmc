@@ -2,8 +2,8 @@
 ///
 /// Why: doors, lamps, traps and machines work by it.
 /// Done: levers, buttons, pressure plates, redstone blocks, torches, wire, repeaters; lamps,
-/// doors, trapdoors, gates, TNT, hoppers, droppers, observers, pistons (`piston`).
-/// TODO: comparators, rails, note blocks, what dispensers do, locked
+/// doors, trapdoors, gates, TNT, hoppers, droppers, observers, pistons (`piston`), comparators.
+/// TODO: rails, note blocks, what dispensers do, locked
 /// repeaters, torches that burn out.
 /// Sources: minecraft.wiki `Redstone mechanics`, `Redstone Dust`, `Redstone Repeater`.
 namespace spark
@@ -26,7 +26,7 @@ fn is_button(name: str) -> bool { name.ends_with("_button") }
 /// Whether anything here has to do with power.
 fn is_part(name: str) -> bool {
     match name {
-        "redstone_wire" | "redstone_torch" | "redstone_wall_torch" | "repeater" | "redstone_lamp" | "tnt" | "hopper" | "dropper" | "dispenser" | "piston" | "sticky_piston" | "piston_head" => true,
+        "redstone_wire" | "redstone_torch" | "redstone_wall_torch" | "repeater" | "comparator" | "redstone_lamp" | "tnt" | "hopper" | "dropper" | "dispenser" | "piston" | "sticky_piston" | "piston_head" => true,
         _ => name.ends_with("_door") || name.ends_with("_trapdoor") || name.ends_with("_fence_gate"),
     }
 }
@@ -63,6 +63,7 @@ priv fn gives(g: game.Game, at: wire.Block, side: u32, strong: bool, wires: bool
         if strong { return if side == face.UP { FULL } else { 0 } }
         return if side == held(g, state) { 0 } else { FULL }
     }
+    if name == "comparator" { return if side == held(g, state) { signal(g, at) } else { 0 } }
     if name == "repeater" || name == "observer" {
         if g.table.value(state, "powered") != "true" { return 0 }
         return if side == held(g, state) { FULL } else { 0 }
@@ -153,6 +154,59 @@ priv fn laid(g: game.Game, at: wire.Block, state: u16) -> u16 {
     now
 }
 
+/// What a comparator gives.
+priv fn signal(g: game.Game, at: wire.Block) -> u8 {
+    let tag = g.world.tag(at) ?? return 0
+    (((tag.at("OutputSignal") ?? .Int(0)).whole() ?? 0) & 15).to_u8()
+}
+
+/// How full something is, from 0 to 15. Nothing if it cannot be measured.
+priv fn fullness(g: game.Game, at: wire.Block) -> Option<u8> {
+    let (name, state) = name_at(g, at)
+    if name == "composter" { return .Some((std.num.parse_u32(g.table.value(state, "level")) ?? 0).to_u8()) }
+    if name == "cake" { return .Some((14 - 2 * (std.num.parse_u32(g.table.value(state, "bites")) ?? 0)).to_u8()) }
+    let size = hoppers.size(name)
+    if size == 0 { return .None }
+    let part = 0.0f64
+    let slots = 0u64
+    for place in hoppers.parts(g, at, name) {
+        for s in windows.stored(g, place, size) { if !s.is_empty() { part += s.count.to_f64() / g.items.kind(s).stack.to_f64() } }
+        slots += size
+    }
+    .Some(if part == 0.0 { 0u8 } else { (1.0 + part / slots.to_f64() * 14.0).floor().to_u8() })
+}
+
+/// What a comparator should give: what is behind it, less or not by what comes from its sides.
+priv fn compared(g: game.Game, at: wire.Block, state: u16) -> u8 {
+    let front = held(g, state)
+    let back = face.opposite(front)
+    let behind = face.step(at, back)
+    let main = from_side(g, at, back, true)
+    if fullness(g, behind) is .Some(n) {
+        main = n
+    } else if main < FULL && carries(g, behind) {
+        if fullness(g, face.step(behind, back)) is .Some(n) { main = n }
+    }
+    let beside = 0u8
+    for side in [face.left(front), face.right(front)] {
+        let next = face.step(at, side)
+        let name = name_at(g, next).0
+        if name != "redstone_wire" && name != "redstone_block" && name != "repeater" && name != "comparator" { continue }
+        let n = gives(g, next, face.opposite(side), false, true)
+        if n > beside { beside = n }
+    }
+    if g.table.value(state, "mode") == "subtract" { return if main > beside { main - beside } else { 0 } }
+    if main >= beside { main } else { 0 }
+}
+
+/// Tells the comparators at a container that something in it changed.
+pub fn count(mut g: game.Game, at: wire.Block) {
+    for side in [face.NORTH, face.SOUTH, face.WEST, face.EAST] {
+        let near = face.step(at, side)
+        for place in [near, face.step(near, side)] { if name_at(g, place).0 == "comparator" { react(mut g, place) } }
+    }
+}
+
 /// Remembers that a block changed.
 pub fn stir(mut g: game.Game, at: wire.Block) { g.sparks.push(at) }
 
@@ -177,6 +231,9 @@ priv fn react(mut g: game.Game, at: wire.Block) {
         },
         "redstone_torch" | "redstone_wall_torch" => {
             if (g.table.value(state, "lit") == "true") != should(g, at, name, state) { later(mut g, at, 2) }
+        },
+        "comparator" => {
+            if compared(g, at, state) != signal(g, at) { later(mut g, at, 2) }
         },
         "repeater" => {
             let wait = (std.num.parse_u64(g.table.value(state, "delay")) ?? 1) * 2
@@ -270,6 +327,12 @@ pub fn touch(mut g: game.Game, at: wire.Block, state: u16) -> bool {
         later(mut g, at, if name.starts_with("stone") || name.starts_with("polished") { 20 } else { 30 })
         return true
     }
+    if name == "comparator" {
+        let less = g.table.value(state, "mode") == "compare"
+        let _ = g.change(at, g.table.with(state, "mode", if less { "subtract" } else { "compare" }))
+        g.noise("minecraft:block.comparator.click", middle(at), 4, 0.3, if less { 0.55 } else { 0.5 }, -1)
+        return true
+    }
     if name == "repeater" {
         let delay = std.num.parse_u32(g.table.value(state, "delay")) ?? 1
         let _ = g.change(at, g.table.with(state, "delay", "${delay % 4 + 1}"))
@@ -289,6 +352,17 @@ priv fn act(mut g: game.Game, at: wire.Block) {
             // A short pulse still goes through.
             let _ = g.change(at, g.table.with(state, "powered", if was { if on { "true" } else { "false" } } else { "true" }))
             if !was && !on { later(mut g, at, (std.num.parse_u64(g.table.value(state, "delay")) ?? 1) * 2) }
+        },
+        "comparator" => {
+            let now = compared(g, at, state)
+            if now == signal(g, at) { return }
+            let next = g.table.with(state, "powered", if now > 0 { "true" } else { "false" })
+            if next != state { let _ = g.change(at, next) }
+            g.world.put_tag(at, .Group([nbt.field("id", .Text("minecraft:comparator")), nbt.field("x", .Int(at.x)), nbt.field("y", .Int(at.y)), nbt.field("z", .Int(at.z)), nbt.field("OutputSignal", .Int(now.to_i32()))]))
+            // Its look may be the same, so what is before it has to be told.
+            let front = face.step(at, held(g, state))
+            react(mut g, front)
+            for side in face.ALL { react(mut g, face.step(front, side)) }
         },
         "redstone_lamp" => { if comes(g, at, true) == 0 { let _ = g.change(at, g.table.with(state, "lit", "false")) } },
         "dropper" | "dispenser" => throw(mut g, at, state, name),
