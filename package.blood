@@ -2,4 +2,6 @@ Package {
     name: "bloodmc"
     version: "0.1.0"
     entry: "bloodmc.main"
+    toolchain: "0.0.28"
+    deps: [Dep { name: "toml", source: .Blood }]
 }

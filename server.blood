@@ -1,0 +1,210 @@
+/// The loop that runs the server: sockets, and 20 ticks a second.
+///
+/// Why: one thread owns every player and the world, so changes happen in one order and need no
+/// locks. Sockets never make it wait.
+/// Done: accepting, reading, writing, slow and silent clients, ticks.
+/// TODO: stopping on a signal; work on several threads.
+namespace server
+
+/// The listener's token. The others are their descriptor plus one, which is far smaller.
+const LISTENER: u64 = 9_223_372_036_854_775_808
+
+/// Length of a tick: 50 milliseconds.
+const TICK_NS: u64 = 50_000_000
+
+/// After a pause this many ticks are made up for, not more.
+const MAX_LATE_TICKS: u64 = 40
+
+/// Bytes read from a socket at once.
+const READ_BYTES: u64 = 65_536
+
+/// Connections at the same time, players or not.
+const MAX_CONNECTIONS: u64 = 1_024
+
+/// Ticks a client has to get through the login.
+const LOGIN_TICKS: u64 = 600
+
+pub struct Settings {
+    pub port: u16
+    pub motd: str
+    pub max_players: u64
+    pub threshold: Option<u64>
+}
+
+pub struct Server {
+    settings: Settings
+    registries: registry.Registries
+    conns: Map<i32, conn.Conn>
+    /// How many are in the world.
+    online: u64
+    tick: u64
+}
+
+pub fn Server.new(move settings: Settings, move registries: registry.Registries) -> Server {
+    Server { settings: move settings, registries: move registries, conns: Map.new(), online: 0, tick: 0 }
+}
+
+/// What came of one call on a socket.
+priv enum Step {
+    Moved { n: u64 }
+    /// Nothing can be moved now.
+    Later
+    Gone
+}
+
+priv fn step_of(e: std.sys.IoError) -> Step {
+    match e.kind {
+        .WouldBlock => .Later,
+        .Other(code) if code == std.os.EINTR => .Later,
+        _ => .Gone,
+    }
+}
+
+priv fn read_some(fd: i32, mut into: std.bytes.Bytes) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: Step = try {
+        let n = std.sys.Net.recv_upto(f, mut into, READ_BYTES)?
+        if n == 0 { .Gone } else { .Moved(n) }
+    } catch { e => step_of(e) }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+priv fn write_some(fd: i32, from: std.bytes.Bytes, at: u64) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let put: Step = try { .Moved(std.sys.Net.send_from(f, from, at)?) } catch { e => step_of(e) }
+    let _ = std.os.into_raw(move f)
+    put
+}
+
+priv fn close_fd(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+priv fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener: i32) needs { std.sys.Poll, std.sys.Net } {
+    loop {
+        let l = std.os.from_raw(listener)
+        let next: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(l)?) } catch { std.sys.IoError { .. } => .None }
+        let _ = std.os.into_raw(move l)
+        match move next {
+            .None => break,
+            .Some(client) => {
+                let fd = std.os.into_raw(move client)
+                let token = std.sys.Token { raw: fd.to_u64() + 1 }
+                let room = s.conns.len() < MAX_CONNECTIONS
+                if room && (try std.sys.Poll.register(mut poll, fd, token, std.sys.Interest.of(.Readable))).is_ok() {
+                    s.conns.insert(fd, conn.Conn.new(s.tick))
+                } else {
+                    close_fd(fd)
+                }
+                continue
+            },
+        }
+    }
+}
+
+/// Reads what a client sent and acts on every whole packet. False if it has to go.
+priv fn read_client(mut s: Server, fd: i32, mut c: conn.Conn) -> bool needs { std.sys.Net, std.sys.Random } {
+    match read_some(fd, mut c.inbox) {
+        .Later => return true,
+        .Gone => return false,
+        .Moved(_) => (),
+    }
+    try {
+        while !c.closing {
+            let .Some(p) = framing.next(mut c.inbox, c.threshold)? else { break }
+            if c.stage is .Play {
+                ()
+            } else {
+                let around = login.Around {
+                    motd: s.settings.motd.clone(),
+                    online: s.online,
+                    max_players: s.settings.max_players,
+                    threshold: s.settings.threshold,
+                    session: std.sys.Random.bytes(16) catch { _ => login.offline_uuid(c.name) },
+                }
+                if login.handle(mut c, p, around, s.registries)? { s.online += 1 }
+            }
+        }
+        true
+    } catch {
+        wire.Malformed {} => false,
+    }
+}
+
+/// Sends what the socket takes. False if the client is gone or everything was said.
+priv fn write_client(fd: i32, mut c: conn.Conn) -> bool needs { std.sys.Net } {
+    let sent = 0u64
+    let open = true
+    while open && sent < c.outbox.len() {
+        match write_some(fd, c.outbox, sent) {
+            .Moved(n) => { sent += n },
+            .Later => break,
+            .Gone => { open = false },
+        }
+    }
+    c.outbox.consume(sent)
+    open && !(c.closing && c.outbox.is_empty())
+}
+
+/// Forgets a client. `c` was already taken out of the list.
+priv fn drop_client(mut s: Server, mut poll: std.sys.Poller, fd: i32, c: conn.Conn) needs { std.sys.Poll, std.sys.Net } {
+    if c.stage is .Play { s.online -= 1 }
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    close_fd(fd)
+}
+
+priv fn on_client(mut s: Server, mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll, std.sys.Net, std.sys.Random } {
+    let .Some(c) = s.conns.remove(fd) else { return }
+    if read_client(mut s, fd, mut c) && write_client(fd, mut c) {
+        s.conns.insert(fd, move c)
+    } else {
+        drop_client(mut s, mut poll, fd, c)
+    }
+}
+
+/// One twentieth of a second.
+priv fn tick(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
+    s.tick += 1
+    for fd in s.conns.keys() {
+        let .Some(c) = s.conns.remove(fd) else { continue }
+        let late = !(c.stage is .Play) && s.tick - c.since > LOGIN_TICKS
+        if !late && write_client(fd, mut c) {
+            s.conns.insert(fd, move c)
+        } else {
+            drop_client(mut s, mut poll, fd, c)
+        }
+    }
+}
+
+/// Runs until the sockets fail.
+pub fn run(mut s: Server) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.unspecified(s.settings.port), std.sys.ListenOptions {})?
+    let set = try std.sys.Net.set_nonblocking(listener, true)
+    let raw = std.os.into_raw(move listener)
+    defer close_fd(raw)
+    set?
+    let poll = std.sys.Poll.open()?
+    std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    let ready: Vec<std.sys.PollEvent> = []
+    let next = std.sys.Clock.now() + TICK_NS
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= next {
+            tick(mut s, mut poll)
+            next += TICK_NS
+            if now > next + TICK_NS * MAX_LATE_TICKS { next = now }
+            continue
+        }
+        let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(next - now))?
+        for i in 0..ready.len() {
+            let event = ready[i]
+            if event.token.raw == LISTENER {
+                accept_all(mut s, mut poll, raw)
+            } else {
+                on_client(mut s, mut poll, (event.token.raw - 1).to_i32())
+            }
+        }
+    }
+}

@@ -1,0 +1,143 @@
+/// The registries and block numbers of the official 26.3 server.
+///
+/// Why: a client is told every registry entry and tag by name, and blocks travel as numbers. Both
+/// belong to Mojang's data, so they are read from files prepared on the operator's own computer
+/// and never shipped here.
+/// Done: the configuration packets, built once; block numbers by name and back; registry numbers.
+/// TODO: preparing the files without RustMC.
+/// Sources: the layout RustMC writes (`registries.toml`, `blocks.json`).
+namespace registry
+
+/// Largest file that is read.
+const MAX_FILE_BYTES: u64 = 16_777_216
+
+pub struct Problem { what: str }
+
+pub struct Registries {
+    /// Every packet of the configuration phase after the known packs, in order.
+    pub packets: Vec<framing.Packet>
+    /// Names of the entries of each registry, in the order of their numbers.
+    entries: Map<str, Vec<str>>
+}
+
+/// None at all.
+pub fn Registries.empty() -> Registries { Registries { packets: [], entries: Map.new() } }
+
+/// The number of `entry` in `registry`: its place in the list the client was sent.
+pub fn Registries.id(r: Registries, registry: str, entry: str) -> u32 fails { Problem } {
+    let .Some(names) = r.entries.get_view_str(registry) else { fail Problem { what: "no registry $registry" } }
+    for i in 0..names.len() {
+        if names[i] == entry { return i.to_u32() }
+    }
+    fail Problem { what: "no $entry in $registry" }
+}
+
+pub fn Registries.count(r: Registries, registry: str) -> u64 {
+    match r.entries.get_view_str(registry) {
+        .Some(names) => names.len(),
+        .None => 0,
+    }
+}
+
+priv fn table(v: toml.Value, key: str) -> toml.Value fails { Problem } {
+    let .Some(found) = v.get_table(key) else { fail Problem { what: "registries.toml has no [$key]" } }
+    found
+}
+
+/// Reads the manifest and builds the packets.
+pub fn parse(text: str) -> Registries fails { Problem } {
+    let all = toml.parse(text) catch { toml.Error { line, msg, .. } => fail Problem { what: "registries.toml line $line: $msg" } }
+    if (all.get_str("version") ?? "") != ids.VERSION { fail Problem { what: "registries.toml is not for ${ids.VERSION}" } }
+    let packets: Vec<framing.Packet> = []
+    let entries: Map<str, Vec<str>> = Map.new()
+
+    let features = std.bytes.Bytes.new()
+    wire.put_varint(mut features, 1)
+    wire.put_text(mut features, "minecraft:vanilla")
+    packets.push(framing.Packet { id: ids.CONFIGURATION_OUT_UPDATE_ENABLED_FEATURES, body: move features })
+
+    if table(all, "registries")? is .Table(rows) {
+        for row in rows {
+            let names: Vec<str> = []
+            if row.value is .Array(items) {
+                for item in items {
+                    if item is .Str(name) { names.push(name.clone()) }
+                }
+            }
+            let body = std.bytes.Bytes.new()
+            wire.put_text(mut body, row.key)
+            wire.put_varint(mut body, names.len().to_u32())
+            for name in names {
+                wire.put_text(mut body, name)
+                // No definition: the client takes it from its own core pack.
+                wire.put_bool(mut body, false)
+            }
+            packets.push(framing.Packet { id: ids.CONFIGURATION_OUT_REGISTRY_DATA, body: move body })
+            entries.insert(row.key.clone(), move names)
+        }
+    }
+
+    let tags = std.bytes.Bytes.new()
+    if table(all, "tags")? is .Table(rows) {
+        wire.put_varint(mut tags, rows.len().to_u32())
+        for row in rows {
+            wire.put_text(mut tags, row.key)
+            if row.value is .Table(kinds) {
+                wire.put_varint(mut tags, kinds.len().to_u32())
+                for kind in kinds {
+                    wire.put_text(mut tags, kind.key)
+                    if kind.value is .Array(numbers) {
+                        wire.put_varint(mut tags, numbers.len().to_u32())
+                        for number in numbers {
+                            if number is .Int(n) { wire.put_varint(mut tags, n.to_u32()) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    packets.push(framing.Packet { id: ids.CONFIGURATION_OUT_UPDATE_TAGS, body: move tags })
+    packets.push(framing.Packet { id: ids.CONFIGURATION_OUT_FINISH_CONFIGURATION, body: std.bytes.Bytes.new() })
+    Registries { packets: move packets, entries: move entries }
+}
+
+/// Block numbers by name, such as `minecraft:oak_stairs[facing=east,...]`; a name alone is the
+/// block as it is placed by default.
+pub struct Blocks {
+    ids: Map<str, u16>
+    /// The full name of each number.
+    names: Vec<str>
+}
+
+pub fn Blocks.id(b: Blocks, name: str) -> Option<u16> { b.ids.lookup_str(name) }
+
+pub fn Blocks.count(b: Blocks) -> u64 { b.names.len() }
+
+/// The full name of a block, empty for a number that is none.
+pub fn Blocks.name(b: Blocks, id: u16) -> str { b.names.get_cloned(id.to_u64()) ?? "" }
+
+pub fn parse_blocks(text: [u8]) -> Blocks fails { Problem } {
+    try {
+        let c = std.json.Cursor.new(text)
+        let count = c.field("block_state_count")?.as_u64()?
+        if count == 0 || count > std.u16.MAX.to_u64() + 1 { fail Problem { what: "blocks.json counts $count blocks" } }
+        let numbers: Map<str, u16> = Map.with_capacity(count * 2)
+        let names: Vec<str> = Vec.filled(count, "")
+        let rows = c.field("block_states")?
+        while rows.next_field()? is .Some(row) {
+            let name = std.bytes.to_str(row.key_raw)?
+            let id = row.value.as_u64()?
+            if id >= count { fail Problem { what: "blocks.json: $name has number $id" } }
+            if name.ends_with("]") || names[id].is_empty() { names[id] = name.clone() }
+            numbers.insert(move name, id.to_u16())
+        }
+        Blocks { ids: move numbers, names: move names }
+    } catch {
+        Problem { what } => fail Problem { what },
+        _ => fail Problem { what: "blocks.json is not valid" },
+    }
+}
+
+pub fn read(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.read_regular_bounded(path, MAX_FILE_BYTES) catch { e => fail Problem { what: "cannot read $path: $e" } }
+}

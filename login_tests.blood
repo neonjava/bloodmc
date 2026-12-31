@@ -1,0 +1,58 @@
+namespace login
+
+priv fn around(online: u64) -> Around {
+    Around { motd: "a \"b\"", online, max_players: 2, threshold: .Some(256), session: Vec.filled<u8>(16, 0) }
+}
+
+priv fn nothing() -> registry.Registries {
+    let text = "version = \"26.3\"\n[registries]\n\"minecraft:x\" = [\"minecraft:a\", \"minecraft:b\"]\n[tags.\"minecraft:x\"]\n\"minecraft:t\" = [1]\n"
+    registry.parse(text) ?? registry.Registries.empty()
+}
+
+priv fn intention(version: u32, next: u32) -> framing.Packet {
+    let body = std.bytes.Bytes.new()
+    wire.put_varint(mut body, version)
+    wire.put_text(mut body, "localhost")
+    body.push_u16_be(25_565)
+    wire.put_varint(mut body, next)
+    framing.Packet { id: ids.HANDSHAKE_IN_INTENTION, body: move body }
+}
+
+priv fn hello(name: str) -> framing.Packet {
+    let body = std.bytes.Bytes.new()
+    wire.put_text(mut body, name)
+    body.push_bytes(Vec.filled<u8>(16, 0))
+    framing.Packet { id: ids.LOGIN_IN_HELLO, body: move body }
+}
+
+/// Whether a client with this version and name gets past the login on a server with `online` players.
+priv fn gets_in(version: u32, name: str, online: u64) -> bool fails { wire.Malformed } {
+    let c = conn.Conn.new(0)
+    let _ = handle(mut c, intention(version, 2), around(online), nothing())?
+    let _ = handle(mut c, hello(name), around(online), nothing())?
+    !c.closing && c.stage is .Acknowledge
+}
+
+test "the UUID of a name is the official one" {
+    assert std.enc.hex_str(offline_uuid("Notch")) == "b50ad385829d3141a2167e7d7539ba7f"
+}
+
+test "only the right version, a good name and a free place get in" {
+    assert gets_in(777, "Tester_1", 0)?
+    assert !gets_in(776, "Tester_1", 0)?
+    assert !gets_in(777, "bad name", 0)?
+    assert !gets_in(777, "", 0)?
+    assert !gets_in(777, "Tester_1", 2)?
+}
+
+test "a packet out of turn is refused" {
+    let c = conn.Conn.new(0)
+    assert (try handle(mut c, hello("Tester"), around(0), nothing())).is_err()
+}
+
+test "registries keep the order of the file" {
+    let r = nothing()
+    assert (r.id("minecraft:x", "minecraft:b")?) == 1
+    assert (try r.id("minecraft:x", "minecraft:c")).is_err()
+    assert r.count("minecraft:x") == 2
+}

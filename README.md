@@ -14,14 +14,14 @@ The aim is to find out how far a game server can go in a language this young.
 
 ## What works
 
-Nothing playable yet. This table changes with the code; a row says "works" only
+This table changes with the code; a row says "works" only
 after a program that speaks the Minecraft protocol has tried it on a running
 server.
 
 | Part | State |
 | --- | --- |
-| Server list (status and ping) | not started |
-| Login and joining (offline mode) | not started |
+| Server list (status and ping) | works |
+| Login (offline mode), registries and tags | works; joining the world is next |
 | Online mode (encryption, account check) | not started |
 | World a player can walk in | not started |
 | Breaking and placing blocks | not started |
@@ -40,8 +40,13 @@ not build this.
 ```sh
 blood test
 blood build bloodmc.main -o bloodmc-server
-./bloodmc-server
+./bloodmc-server --data official-26-3
 ```
+
+The folder given with `--data` needs two files made from the official server:
+`registries.toml` and `blocks.json`. RustMC writes both into its folder
+`official-26-3` on its first start. They are Mojang's data and not part of this
+repository.
 
 ## Known limits of the language
 

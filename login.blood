@@ -1,0 +1,179 @@
+/// What a client says before it is in the world: server list, login and configuration.
+///
+/// Why: none of it needs the world, so it is one function from a packet to answers.
+/// Done: server list and ping, offline login with the official UUIDs, compression, known packs,
+/// registries and tags, refusal of other versions, bad names and a full server.
+/// TODO: online mode; `server.properties` limits such as whitelist and bans.
+/// Sources: minecraft.wiki `Java Edition protocol/Packets`, through RustMC's `net::login`.
+namespace login
+
+/// Longest address a handshake may name.
+const MAX_HOST_BYTES: u64 = 255
+const MAX_NAME_BYTES: u64 = 16
+const UUID_BYTES: u64 = 16
+const PING_BYTES: u64 = 8
+
+/// Longest text in a known pack, and how many packs a client may list.
+const MAX_PACK_TEXT: u64 = 255
+const MAX_PACKS: u32 = 16
+
+/// What a handshake asks for.
+const WANTS_STATUS: u32 = 1
+const WANTS_LOGIN: u32 = 2
+
+/// The server's name on the client's debug screen.
+const BRAND: str = "BloodMC"
+
+/// What the answers depend on.
+pub struct Around {
+    pub motd: str
+    pub online: u64
+    pub max_players: u64
+    pub threshold: Option<u64>
+    /// A random id for this login.
+    pub session: Vec<u8>
+}
+
+/// The UUID of a player whose account nobody checks: made from the name, as the official server
+/// does it.
+pub fn offline_uuid(name: str) -> Vec<u8> {
+    let id = std.crypto.md5("OfflinePlayer:$name")
+    // Version 3, and the variant every UUID has.
+    id[6] = id[6] & 15 | 48
+    id[8] = id[8] & 63 | 128
+    id.to_vec()
+}
+
+priv fn is_name(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_NAME_BYTES { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let letter = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+        if !(letter || c >= '0' && c <= '9' || c == '_') { return false }
+    }
+    true
+}
+
+/// Acts on one packet of a client that is not in the world yet. True once it may enter.
+pub fn handle(mut c: conn.Conn, p: framing.Packet, a: Around, registries: registry.Registries) -> bool fails { wire.Malformed } {
+    let r = std.bytes.Reader.new(p.body)
+    let out = std.bytes.Bytes.new()
+    match c.stage {
+        .Handshake if p.id == ids.HANDSHAKE_IN_INTENTION => {
+            let version = wire.varint(mut r)?
+            let _ = wire.text(mut r, MAX_HOST_BYTES)?
+            if r.skip(2) is .None { fail wire.Malformed {} }
+            let next = wire.varint(mut r)?
+            wire.finish(r)?
+            c.stage = if next == WANTS_STATUS {
+                .Status
+            } else if next == WANTS_LOGIN {
+                .Start { outdated: version != ids.PROTOCOL }
+            } else {
+                fail wire.Malformed {}
+            }
+        },
+        .Status if p.id == ids.STATUS_IN_STATUS_REQUEST => {
+            wire.finish(r)?
+            let players = "{\"max\":${a.max_players},\"online\":${a.online}}"
+            let version = "{\"name\":\"${ids.VERSION}\",\"protocol\":${ids.PROTOCOL}}"
+            wire.put_text(mut out, "{\"version\":$version,\"players\":$players,\"description\":{\"text\":${std.json.encode(a.motd)}}}")
+            c.send(ids.STATUS_OUT_STATUS_RESPONSE, out)
+            c.stage = .Ping
+        },
+        .Ping if p.id == ids.STATUS_IN_PING_REQUEST => {
+            if p.body.len() != PING_BYTES { fail wire.Malformed {} }
+            c.send(ids.STATUS_OUT_PONG_RESPONSE, p.body)
+            c.closing = true
+        },
+        .Start { outdated } if p.id == ids.LOGIN_IN_HELLO => {
+            let name = wire.text(mut r, MAX_NAME_BYTES)?
+            if r.remaining() != UUID_BYTES { fail wire.Malformed {} }
+            if outdated {
+                c.refuse("This server runs Minecraft ${ids.VERSION}")
+            } else if !is_name(name) {
+                c.refuse("Invalid player name")
+            } else if a.online >= a.max_players {
+                c.refuse("The server is full")
+            } else {
+                if a.threshold is .Some(size) {
+                    wire.put_varint(mut out, size.to_u32())
+                    c.send(ids.LOGIN_OUT_LOGIN_COMPRESSION, out)
+                    c.threshold = a.threshold
+                }
+                c.uuid = offline_uuid(name)
+                let profile = std.bytes.Bytes.new()
+                profile.push_bytes(c.uuid)
+                wire.put_text(mut profile, name)
+                // No properties, such as a skin.
+                wire.put_varint(mut profile, 0)
+                profile.push_bytes(a.session)
+                c.send(ids.LOGIN_OUT_LOGIN_FINISHED, profile)
+                c.name = name
+                c.stage = .Acknowledge
+            }
+        },
+        .Acknowledge if p.id == ids.LOGIN_IN_LOGIN_ACKNOWLEDGED => {
+            wire.finish(r)?
+            c.stage = .Packs
+            wire.put_varint(mut out, 1)
+            wire.put_text(mut out, "minecraft")
+            wire.put_text(mut out, "core")
+            wire.put_text(mut out, ids.VERSION)
+            c.send(ids.CONFIGURATION_OUT_SELECT_KNOWN_PACKS, out)
+            let brand = std.bytes.Bytes.new()
+            wire.put_text(mut brand, "minecraft:brand")
+            wire.put_text(mut brand, BRAND)
+            c.send(ids.CONFIGURATION_OUT_CUSTOM_PAYLOAD, brand)
+        },
+        .Packs if p.id == ids.CONFIGURATION_IN_SELECT_KNOWN_PACKS => {
+            if knows_core(mut r)? {
+                for packet in registries.packets { c.send(packet.id, packet.body) }
+                c.stage = .Registries
+            } else {
+                c.refuse("This server needs the vanilla ${ids.VERSION} core pack")
+            }
+        },
+        .Packs | .Registries if p.id == ids.CONFIGURATION_IN_CLIENT_INFORMATION => {
+            c.view = view_of(mut r)?
+        },
+        .Packs | .Registries if p.id == ids.CONFIGURATION_IN_CUSTOM_PAYLOAD || p.id == ids.CONFIGURATION_IN_KEEP_ALIVE => (),
+        .Registries if p.id == ids.CONFIGURATION_IN_FINISH_CONFIGURATION => {
+            wire.finish(r)?
+            c.stage = .Play
+            return true
+        },
+        _ => fail wire.Malformed {},
+    }
+    false
+}
+
+/// Whether the client has the pack of this version, so that names are enough for it.
+priv fn knows_core(mut r: std.bytes.Reader) -> bool fails { wire.Malformed } {
+    let count = wire.varint(mut r)?
+    if count > MAX_PACKS { fail wire.Malformed {} }
+    let known = false
+    for _ in 0..count {
+        let space = wire.text(mut r, MAX_PACK_TEXT)?
+        let name = wire.text(mut r, MAX_PACK_TEXT)?
+        let version = wire.text(mut r, MAX_PACK_TEXT)?
+        known = known || space == "minecraft" && name == "core" && version == ids.VERSION
+    }
+    wire.finish(r)?
+    known
+}
+
+/// How far the client wants to see, from its settings.
+pub fn view_of(mut r: std.bytes.Reader) -> u32 fails { wire.Malformed } {
+    let _language = wire.text(mut r, MAX_NAME_BYTES)?
+    let view = wire.byte(mut r)?
+    let _chat_mode = wire.varint(mut r)?
+    let _chat_colors = wire.byte(mut r)?
+    let _skin = wire.byte(mut r)?
+    let _hand = wire.varint(mut r)?
+    let _filtering = wire.byte(mut r)?
+    let _listed = wire.byte(mut r)?
+    let _particles = wire.varint(mut r)?
+    wire.finish(r)?
+    view.to_u32()
+}

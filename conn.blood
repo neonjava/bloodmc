@@ -1,0 +1,86 @@
+/// One client connection: what arrived, what waits to be sent and how far the login got.
+///
+/// Why: a slow or silent client must not hold up the others, so nothing here waits for a socket.
+/// Done: bytes in and out, the login stage, a limit on what may wait for a client.
+namespace conn
+
+/// Most bytes that may wait for one client. More means that it no longer keeps up.
+const MAX_WAITING: u64 = 16_777_216
+
+pub enum Stage {
+    Handshake
+    Status
+    Ping
+    Start { outdated: bool }
+    Acknowledge
+    /// Waiting for the client's known packs.
+    Packs
+    /// The registries were sent.
+    Registries
+    Play
+}
+
+pub struct Conn {
+    pub inbox: std.bytes.Bytes
+    pub outbox: std.bytes.Bytes
+    /// Size from which packets are compressed, once that is agreed.
+    pub threshold: Option<u64>
+    pub stage: Stage
+    pub name: str
+    pub uuid: Vec<u8>
+    /// How far the client wants to see, in chunks.
+    pub view: u32
+    /// Close it as soon as everything is sent.
+    pub closing: bool
+    /// When it connected, in ticks of the server.
+    pub since: u64
+}
+
+pub fn Conn.new(tick: u64) -> Conn {
+    Conn {
+        inbox: std.bytes.Bytes.new(),
+        outbox: std.bytes.Bytes.new(),
+        threshold: .None,
+        stage: .Handshake,
+        name: "",
+        uuid: [],
+        view: 0,
+        closing: false,
+        since: tick,
+    }
+}
+
+/// Puts a packet in line for the client.
+pub fn Conn.send(mut c: Conn, id: u32, body: [u8]) {
+    if c.closing { return }
+    if c.outbox.len() + body.len > MAX_WAITING {
+        c.closing = true
+        c.outbox.clear()
+        return
+    }
+    framing.put(mut c.outbox, c.threshold, id, body)
+}
+
+/// Whether the player is in the world.
+pub fn Conn.plays(c: Conn) -> bool { !c.closing && c.stage is .Play }
+
+/// Tells the client why it has to go, in the way its stage allows, and closes after that.
+pub fn Conn.refuse(mut c: Conn, why: str) {
+    let body = std.bytes.Bytes.new()
+    match c.stage {
+        .Handshake | .Status | .Ping => (),
+        .Start { .. } | .Acknowledge => {
+            wire.put_text(mut body, "{\"text\":${std.json.encode(why)}}")
+            c.send(ids.LOGIN_OUT_LOGIN_DISCONNECT, body)
+        },
+        .Packs | .Registries => {
+            wire.put_component(mut body, why)
+            c.send(ids.CONFIGURATION_OUT_DISCONNECT, body)
+        },
+        .Play => {
+            wire.put_component(mut body, why)
+            c.send(ids.PLAY_OUT_DISCONNECT, body)
+        },
+    }
+    c.closing = true
+}

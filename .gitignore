@@ -7,3 +7,4 @@
 *.o
 *.obj
 /bloodmc
+/bloodmc-server

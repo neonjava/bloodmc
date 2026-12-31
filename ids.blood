@@ -1,0 +1,120 @@
+/// The numbers of the packets this server reads and writes, for Java Edition 26.3 (protocol 777).
+///
+/// Why: they change with every Minecraft version, so they stand in one place.
+/// Done: checked against the packet report of the official server's data generator.
+/// A number here does not claim that what the packet is for works.
+namespace ids
+
+/// The protocol number and name of the version.
+pub const PROTOCOL: u32 = 777
+pub const VERSION: str = "26.3"
+
+// handshake, from the client
+pub const HANDSHAKE_IN_INTENTION: u32 = 0
+
+// status, from the client
+pub const STATUS_IN_STATUS_REQUEST: u32 = 0
+pub const STATUS_IN_PING_REQUEST: u32 = 1
+
+// status, to the client
+pub const STATUS_OUT_STATUS_RESPONSE: u32 = 0
+pub const STATUS_OUT_PONG_RESPONSE: u32 = 1
+
+// login, from the client
+pub const LOGIN_IN_HELLO: u32 = 0
+pub const LOGIN_IN_LOGIN_ACKNOWLEDGED: u32 = 3
+
+// login, to the client
+pub const LOGIN_OUT_LOGIN_DISCONNECT: u32 = 0
+pub const LOGIN_OUT_LOGIN_FINISHED: u32 = 2
+pub const LOGIN_OUT_LOGIN_COMPRESSION: u32 = 3
+
+// configuration, from the client
+pub const CONFIGURATION_IN_CLIENT_INFORMATION: u32 = 0
+pub const CONFIGURATION_IN_CUSTOM_PAYLOAD: u32 = 2
+pub const CONFIGURATION_IN_FINISH_CONFIGURATION: u32 = 3
+pub const CONFIGURATION_IN_KEEP_ALIVE: u32 = 4
+pub const CONFIGURATION_IN_SELECT_KNOWN_PACKS: u32 = 7
+
+// configuration, to the client
+pub const CONFIGURATION_OUT_CUSTOM_PAYLOAD: u32 = 1
+pub const CONFIGURATION_OUT_DISCONNECT: u32 = 2
+pub const CONFIGURATION_OUT_FINISH_CONFIGURATION: u32 = 3
+pub const CONFIGURATION_OUT_REGISTRY_DATA: u32 = 7
+pub const CONFIGURATION_OUT_UPDATE_ENABLED_FEATURES: u32 = 13
+pub const CONFIGURATION_OUT_UPDATE_TAGS: u32 = 14
+pub const CONFIGURATION_OUT_SELECT_KNOWN_PACKS: u32 = 15
+
+// play, from the client
+pub const PLAY_IN_ACCEPT_TELEPORTATION: u32 = 0
+pub const PLAY_IN_ATTACK: u32 = 1
+pub const PLAY_IN_CHAT_COMMAND: u32 = 7
+pub const PLAY_IN_CHAT: u32 = 9
+pub const PLAY_IN_CHUNK_BATCH_RECEIVED: u32 = 11
+pub const PLAY_IN_CLIENT_COMMAND: u32 = 12
+pub const PLAY_IN_CLIENT_INFORMATION: u32 = 14
+pub const PLAY_IN_CLIENT_TICK_END: u32 = 13
+pub const PLAY_IN_CONTAINER_CLICK: u32 = 18
+pub const PLAY_IN_CONTAINER_CLOSE: u32 = 19
+pub const PLAY_IN_KEEP_ALIVE: u32 = 28
+pub const PLAY_IN_MOVE_PLAYER_POS: u32 = 30
+pub const PLAY_IN_MOVE_PLAYER_POS_ROT: u32 = 31
+pub const PLAY_IN_MOVE_PLAYER_ROT: u32 = 32
+pub const PLAY_IN_MOVE_PLAYER_STATUS_ONLY: u32 = 33
+pub const PLAY_IN_PICK_ITEM_FROM_BLOCK: u32 = 36
+pub const PLAY_IN_PLAYER_ABILITIES: u32 = 40
+pub const PLAY_IN_PLAYER_ACTION: u32 = 41
+pub const PLAY_IN_PLAYER_COMMAND: u32 = 42
+pub const PLAY_IN_PLAYER_INPUT: u32 = 43
+pub const PLAY_IN_PLAYER_LOADED: u32 = 44
+pub const PLAY_IN_PUNCH: u32 = 46
+pub const PLAY_IN_SET_CARRIED_ITEM: u32 = 54
+pub const PLAY_IN_SET_CREATIVE_MODE_SLOT: u32 = 57
+pub const PLAY_IN_USE_ITEM_ON: u32 = 66
+pub const PLAY_IN_USE_ITEM: u32 = 67
+
+// play, to the client
+pub const PLAY_OUT_ADD_ENTITY: u32 = 1
+pub const PLAY_OUT_ANIMATE: u32 = 2
+pub const PLAY_OUT_BLOCK_CHANGED_ACK: u32 = 4
+pub const PLAY_OUT_BLOCK_DESTRUCTION: u32 = 5
+pub const PLAY_OUT_BLOCK_UPDATE: u32 = 8
+pub const PLAY_OUT_CHANGE_DIFFICULTY: u32 = 10
+pub const PLAY_OUT_CHUNK_BATCH_FINISHED: u32 = 11
+pub const PLAY_OUT_CHUNK_BATCH_START: u32 = 12
+pub const PLAY_OUT_CONTAINER_SET_CONTENT: u32 = 18
+pub const PLAY_OUT_CONTAINER_SET_SLOT: u32 = 20
+pub const PLAY_OUT_DISCONNECT: u32 = 32
+pub const PLAY_OUT_ENTITY_EVENT: u32 = 34
+pub const PLAY_OUT_ENTITY_POSITION_SYNC: u32 = 35
+pub const PLAY_OUT_FORGET_LEVEL_CHUNK: u32 = 38
+pub const PLAY_OUT_GAME_EVENT: u32 = 39
+pub const PLAY_OUT_INITIALIZE_BORDER: u32 = 44
+pub const PLAY_OUT_KEEP_ALIVE: u32 = 45
+pub const PLAY_OUT_LEVEL_CHUNK_WITH_LIGHT: u32 = 46
+pub const PLAY_OUT_LEVEL_EVENT: u32 = 47
+pub const PLAY_OUT_LOGIN: u32 = 50
+pub const PLAY_OUT_MOVE_ENTITY_POS: u32 = 54
+pub const PLAY_OUT_MOVE_ENTITY_POS_ROT: u32 = 55
+pub const PLAY_OUT_MOVE_ENTITY_ROT: u32 = 57
+pub const PLAY_OUT_PLAYER_ABILITIES: u32 = 65
+pub const PLAY_OUT_PLAYER_INFO_REMOVE: u32 = 70
+pub const PLAY_OUT_PLAYER_INFO_UPDATE: u32 = 71
+pub const PLAY_OUT_PLAYER_POSITION: u32 = 73
+pub const PLAY_OUT_REMOVE_ENTITIES: u32 = 78
+pub const PLAY_OUT_RESPAWN: u32 = 84
+pub const PLAY_OUT_ROTATE_HEAD: u32 = 85
+pub const PLAY_OUT_SET_CHUNK_CACHE_CENTER: u32 = 96
+pub const PLAY_OUT_SET_DEFAULT_SPAWN_POSITION: u32 = 99
+pub const PLAY_OUT_SET_ENTITY_DATA: u32 = 101
+pub const PLAY_OUT_SET_ENTITY_MOTION: u32 = 103
+pub const PLAY_OUT_SET_EQUIPMENT: u32 = 104
+pub const PLAY_OUT_SET_EXPERIENCE: u32 = 105
+pub const PLAY_OUT_SET_HEALTH: u32 = 106
+pub const PLAY_OUT_SET_HELD_SLOT: u32 = 107
+pub const PLAY_OUT_SET_TIME: u32 = 115
+pub const PLAY_OUT_SOUND: u32 = 119
+pub const PLAY_OUT_SWING_ANIMATION: u32 = 123
+pub const PLAY_OUT_SYSTEM_CHAT: u32 = 124
+pub const PLAY_OUT_TICKING_STATE: u32 = 130
+pub const PLAY_OUT_TICKING_STEP: u32 = 131

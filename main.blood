@@ -1,13 +1,80 @@
+/// Starts the server.
+///
+/// Why: everything the operator chooses comes in here, and problems are said in plain words.
+/// Done: the options below.
+/// TODO: `server.properties`, console commands.
 namespace bloodmc
 
-pub fn greet() -> str {
-    "hello from bloodmc\n"
+const DEFAULT_PORT: u64 = 25_565
+const DEFAULT_PLAYERS: u64 = 20
+const DEFAULT_THRESHOLD: u64 = 256
+
+const USAGE: str = """
+usage: bloodmc-server [options]
+  --data DIR     folder with registries.toml and blocks.json (default: official-26-3)
+  --port N       port to listen on (default: 25565)
+  --players N    most players at the same time (default: 20)
+  --motd TEXT    text in the server list
+"""
+
+priv struct Options {
+    data: str = "official-26-3"
+    port: u64 = DEFAULT_PORT
+    players: u64 = DEFAULT_PLAYERS
+    motd: str = "A BloodMC server"
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
+priv struct BadOption { what: str }
+
+priv fn options(args: Vec<str>) -> Options fails { BadOption } {
+    let o = Options {}
+    let i = 0u64
+    while i < args.len() {
+        let name = args[i]
+        if i + 1 >= args.len() { fail BadOption { what: name.clone() } }
+        let value = args[i + 1].clone()
+        match name {
+            "--data" => { o.data = value },
+            "--motd" => { o.motd = value },
+            "--port" => { o.port = std.num.parse_u64(value) catch { _ => fail BadOption { what: "--port $value" } } },
+            "--players" => { o.players = std.num.parse_u64(value) catch { _ => fail BadOption { what: "--players $value" } } },
+            _ => fail BadOption { what: name.clone() },
+        }
+        i += 2
+    }
+    if o.port == 0 || o.port > std.u16.MAX.to_u64() { fail BadOption { what: "--port ${o.port}" } }
+    o
 }
 
-test "greets" {
-    assert greet() == "hello from bloodmc\n"
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    try {
+        let o = options(std.os.args())?
+        let registries = registry.parse(registry.read("${o.data}/registries.toml")?.to_str()?)?
+        let blocks = registry.parse_blocks(registry.read("${o.data}/blocks.json")?)?
+        std.sys.Stdio.eprintln("BloodMC for Minecraft ${ids.VERSION}: ${blocks.count()} blocks, ${registries.count("minecraft:worldgen/biome")} biomes")
+        let s = server.Server.new(
+            server.Settings { port: o.port.to_u16(), motd: o.motd.clone(), max_players: o.players, threshold: .Some(DEFAULT_THRESHOLD) },
+            move registries,
+        )
+        std.sys.Stdio.eprintln("Done (listening on port ${o.port})")
+        server.run(mut s)?
+        0
+    } catch {
+        BadOption { what } => {
+            std.sys.Stdio.eprintln("unknown or incomplete option: $what\n$USAGE")
+            2
+        },
+        registry.Problem { what } => {
+            std.sys.Stdio.eprintln(what)
+            1
+        },
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("stopped: ${kind.message()} $path")
+            1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("registries.toml is not text")
+            1
+        },
+    }
 }
