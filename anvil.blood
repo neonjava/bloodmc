@@ -1,0 +1,115 @@
+/// The anvil: it repairs things, and joins their enchantments, for levels.
+///
+/// Why: good tools are too dear to lose.
+/// Done: repair with material or with a second one, books, the official costs, the growing price
+/// of work done before, too expensive work, anvils that wear and break.
+/// TODO: names.
+/// Sources: minecraft.wiki `Anvil mechanics`; the official data files at run time.
+namespace anvil
+
+pub const TOO_MUCH: u32 = 40
+
+/// What comes out, what it costs in levels, and how many of the second thing it takes.
+@derive(Copy)
+pub struct Work { made: items.Stack, cost: u32, uses: u8 }
+
+const NONE: Work = Work { made: items.NOTHING, cost: 0, uses: 0 }
+
+/// Work done before doubles the price each time.
+priv fn earlier(s: items.Stack) -> u32 { (1u32 << (if s.work > 20 { 20u32 } else { s.work.to_u32() })) - 1 }
+
+pub fn make(g: game.Game, one: items.Stack, two: items.Stack, free: bool) -> Work {
+    if one.is_empty() || two.is_empty() { return NONE }
+    let kind = g.items.kind(one)
+    let made = one
+    let cost = 0u32
+    let uses = two.count
+    let most = kind.max_damage
+    let is_book = two.item == items.BOOK
+    if most > 0 && kind.repairs.contains(two.item.to_u32()) {
+        // Each piece of material repairs a quarter.
+        if one.damage == 0 { return NONE }
+        let used = 0u8
+        while used < two.count && made.damage > 0 {
+            let heals = if made.damage < most / 4 { made.damage } else { most / 4 }
+            made.damage -= heals
+            used += 1
+            cost += 1
+        }
+        uses = used
+    } else {
+        if !is_book && (two.item != one.item || most == 0) { return NONE }
+        if most > 0 && !is_book {
+            let left = (most - one.damage).to_u32() + (most - two.damage).to_u32() + most.to_u32() * 12 / 100
+            let damage = if left >= most.to_u32() { 0u16 } else { (most.to_u32() - left).to_u16() }
+            if damage < one.damage {
+                made.damage = damage
+                cost += 2
+            }
+        }
+        let good = false
+        let bad = false
+        for more in magic.all(two.magic) {
+            let rule = g.charms.list[more.0.to_u64()]
+            let has = magic.level(one, magic.NAMES[more.0.to_u64()])
+            let level = if has == more.1 { more.1 + 1 } else if has > more.1 { has } else { more.1 }
+            let fits = free || one.item == items.BOOK || rule.all.contains(one.item.to_u32())
+            for old in magic.all(made.magic) {
+                if old.0 != more.0 && (rule.apart.contains(old.0) || g.charms.list[old.0.to_u64()].apart.contains(more.0)) {
+                    fits = false
+                    cost += 1
+                }
+            }
+            if !fits {
+                bad = true
+                continue
+            }
+            good = true
+            if level > rule.most { level = rule.most }
+            made.magic = magic.with(made.magic, more.0, level)
+            let price = if is_book { if rule.price < 2 { 1u32 } else { rule.price / 2 } } else { rule.price }
+            cost += price * level
+        }
+        if bad && !good { return NONE }
+    }
+    if cost == 0 { return NONE }
+    made.work = (if one.work > two.work { one.work } else { two.work }) + 1
+    cost += earlier(one) + earlier(two)
+    if cost >= TOO_MUCH && !free { return Work { made: items.NOTHING, cost, uses } }
+    Work { made, cost, uses }
+}
+
+/// Tells the price to who looks into it.
+pub fn tell(mut g: game.Game, fd: i32) {
+    let .Some(p) = g.players.lookup(fd) else { return }
+    let b = std.bytes.Bytes.new()
+    wire.put_varint(mut b, p.window)
+    b.push_u16_be(0)
+    b.push_u16_be((make(g, p.bench[1], p.bench[2], p.mode == join.CREATIVE).cost & 32_767).to_u16())
+    g.send(fd, ids.PLAY_OUT_CONTAINER_SET_DATA, b)
+}
+
+/// The work was taken: it is paid, and the anvil may suffer.
+pub fn pay(mut g: game.Game, fd: i32, at: wire.Block, cost: u32) {
+    let .Some(i) = g.players.index_of_opt(fd) else { return }
+    let mid = body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 }
+    if g.players.values_view()[i].mode != join.CREATIVE {
+        g.players.with_value_mut(i) { mut q => q.xp.level = q.xp.level.saturating_sub(cost) }
+        orbs.tell(mut g, fd)
+        if g.dice.below(100) < 12 {
+            let state = g.world.block(at) ?? return
+            let next = match support.short(g.table, state) {
+                "anvil" => "minecraft:chipped_anvil",
+                "chipped_anvil" => "minecraft:damaged_anvil",
+                _ => "",
+            }
+            if next.is_empty() {
+                let _ = g.change(at, blocks.AIR)
+                g.noise("minecraft:block.anvil.destroy", mid, 4, 1.0, 1.0, -1)
+                return
+            }
+            if g.table.id(next) is .Some(worse) { let _ = g.change(at, g.table.with(worse, "facing", g.table.value(state, "facing"))) }
+        }
+    }
+    g.noise("minecraft:block.anvil.use", mid, 4, 1.0, g.dice.part() * 0.1 + 0.9, -1)
+}

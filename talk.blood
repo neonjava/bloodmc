@@ -238,9 +238,9 @@ priv fn run(mut g: game.Game, fd: i32, text: str, words: [str]) fails { Wrong } 
                 while left > 0 {
                     let n = if left > most { most } else { left }
                     left -= n
-                    let s = items.Stack { item: id, count: n.to_u8(), damage: brew, magic: charm }
+                    let s = items.Stack { item: id, count: n.to_u8(), damage: brew, magic: charm, work: 0 }
                     let over = g.give(one, s)
-                    if over > 0 { things.throw(mut g, one, items.Stack { item: id, count: over, damage: brew, magic: charm }) }
+                    if over > 0 { things.throw(mut g, one, items.Stack { item: id, count: over, damage: brew, magic: charm, work: 0 }) }
                 }
                 tell.push(("commands.give.success.single", ["$count", "[${item.strip_prefix("minecraft:") ?? item}]", name_of(g, one)]))
             }

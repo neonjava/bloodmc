@@ -36,7 +36,7 @@ pub fn read(v: std.json.Value, r: registry.Registries) -> Option<Brew> {
 priv fn bottle(r: registry.Registries, item: std.json.Value, potion: std.json.Value) -> Option<items.Stack> {
     let .Some(id) = r.number("minecraft:item", item.as_str() ?? "") else { return .None }
     let .Some(damage) = effects.potion_named(potion.as_str() ?? "") else { return .None }
-    .Some(items.Stack { item: id.to_u16(), count: 1, damage, magic: 0 })
+    .Some(items.Stack { item: id.to_u16(), count: 1, damage, magic: 0, work: 0 })
 }
 
 /// What a bottle becomes.
@@ -90,7 +90,7 @@ pub fn step(g: game.Game, mut slots: Vec<items.Stack>, mut left: i32, mut fuel: 
     false
 }
 
-priv fn less(s: items.Stack) -> items.Stack { if s.count < 2 { items.NOTHING } else { items.Stack { item: s.item, count: s.count - 1, damage: s.damage, magic: s.magic } } }
+priv fn less(s: items.Stack) -> items.Stack { if s.count < 2 { items.NOTHING } else { items.Stack { item: s.item, count: s.count - 1, damage: s.damage, magic: s.magic, work: s.work } } }
 
 /// Shows on the block which places hold a bottle.
 pub fn dress(mut g: game.Game, at: wire.Block, slots: [items.Stack]) {

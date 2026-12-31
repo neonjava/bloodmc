@@ -7,8 +7,8 @@
 namespace charms
 
 /// What the data files say about an enchantment.
-priv struct Rule {
-    most: u32
+pub struct Rule {
+    pub most: u32
     weight: u32
     low: (u32, u32)
     high: (u32, u32)
@@ -16,10 +16,13 @@ priv struct Rule {
     fits: std.Set<u32>
     offered: bool
     /// Those it does not go with.
-    apart: std.Set<u32>
+    pub apart: std.Set<u32>
+    /// All that can have it, and what it costs in an anvil.
+    pub all: std.Set<u32>
+    pub price: u32
 }
 
-pub struct Rules { list: Vec<Rule> }
+pub struct Rules { pub list: Vec<Rule> }
 
 /// Costs, and the shown enchantment and level of each. 0 is no offer.
 pub struct Offers { costs: [u32; 3], hints: [(u32, u32); 3] }
@@ -49,7 +52,11 @@ pub fn load(root: str, r: registry.Registries) -> Rules needs { std.sys.Fs } fai
         let set = part(v, "exclusive_set").as_str() ?? ""
         let group = set.replace("#", "")
         if set.starts_with("#") { for id in r.tag("minecraft:enchantment", group)? { apart.insert(id) } }
-        out.push(Rule { most: whole(part(v, "max_level")), weight: whole(part(v, "weight")), low: cost(part(v, "min_cost")), high: cost(part(v, "max_cost")), fits: move fits, offered: table.contains(i.to_u32()), apart: move apart })
+        let all: std.Set<u32> = std.Set.new()
+        let wide = part(v, "supported_items").as_str() ?? ""
+        let broad = wide.replace("#", "")
+        if wide.starts_with("#") { for id in r.tag("minecraft:item", broad)? { all.insert(id) } }
+        out.push(Rule { all: move all, price: whole(part(v, "anvil_cost")), most: whole(part(v, "max_level")), weight: whole(part(v, "weight")), low: cost(part(v, "min_cost")), high: cost(part(v, "max_cost")), fits: move fits, offered: table.contains(i.to_u32()), apart: move apart })
     }
     Rules { list: move out }
 }
@@ -191,7 +198,7 @@ pub fn press(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.Ma
     let cost = offers(g, at, s, p.charm).costs[i.to_u64()]
     let free = p.mode == join.CREATIVE
     if cost == 0 || !free && (lapis.count.to_u32() < price || p.xp.level < cost) { return }
-    let made = items.Stack { item: if is_book(g, s) { items.BOOK } else { s.item }, count: 1, damage: s.damage, magic: 0 }
+    let made = items.Stack { item: if is_book(g, s) { items.BOOK } else { s.item }, count: 1, damage: s.damage, magic: 0, work: s.work }
     for one in got(g, s, p.charm, i.to_u64(), cost) { made.magic = magic.with(made.magic, one.0, one.1) }
     let next = g.dice.long().cast_signed()
     let .Some(k) = g.players.index_of_opt(fd) else { return }
@@ -199,7 +206,7 @@ pub fn press(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.Ma
         q.bench[1] = made
         q.charm = next
         if !free {
-            q.bench[2] = if lapis.count.to_u32() == price { items.NOTHING } else { items.Stack { item: lapis.item, count: lapis.count - price.to_u8(), damage: 0, magic: 0 } }
+            q.bench[2] = if lapis.count.to_u32() == price { items.NOTHING } else { items.Stack { item: lapis.item, count: lapis.count - price.to_u8(), damage: 0, magic: 0, work: 0 } }
             q.xp.level -= price
         }
     }

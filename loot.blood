@@ -279,7 +279,7 @@ pub fn Loot.chest(l: Loot, name: str, mut r: rng.Rng) -> Vec<(u16, u32)> {
 /// What a creature drops. `facts` holds `burns` and `slain` if it does and was.
 pub fn Loot.beast(l: Loot, name: str, facts: str, looting: u32, mut r: rng.Rng) -> Vec<(u16, u32)> {
     // A thing that only stands for the looting of the blow.
-    let with = if looting == 0 { items.NOTHING } else { items.Stack { item: 0, count: 1, damage: 0, magic: magic.with(0, magic.number("looting") ?? 0, looting) } }
+    let with = if looting == 0 { items.NOTHING } else { items.Stack { item: 0, count: 1, damage: 0, magic: magic.with(0, magic.number("looting") ?? 0, looting), work: 0 } }
     match l.of_beast.get_view_str(name) {
         .Some(t) => t.draw(facts, with, mut r),
         .None => [],

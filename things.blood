@@ -95,7 +95,7 @@ pub fn pop(mut g: game.Game, at: wire.Block, stack: items.Stack) {
         let z = at.z.to_f64() + 0.5 + (g.dice.real() * 2.0 - 1.0) * POP_SPREAD
         let vx = (g.dice.real() * 2.0 - 1.0) * POP_SIDEWAYS
         let vz = (g.dice.real() * 2.0 - 1.0) * POP_SIDEWAYS
-        add(mut g, items.Stack { item: stack.item, count: some, damage: stack.damage, magic: stack.magic }, body.Place { x, y, z }, body.Place { x: vx, y: POP_UP, z: vz }, DELAY)
+        add(mut g, items.Stack { item: stack.item, count: some, damage: stack.damage, magic: stack.magic, work: stack.work }, body.Place { x, y, z }, body.Place { x: vx, y: POP_UP, z: vz }, DELAY)
     }
 }
 
@@ -276,7 +276,7 @@ priv fn taken(mut g: game.Game, mut i: Item) -> bool {
         wire.put_varint(mut b, entity)
         wire.put_varint(mut b, got.to_u32())
         for other in i.seen.items_view() { g.send(other, ids.PLAY_OUT_TAKE_ITEM_ENTITY, b) }
-        i.stack = items.Stack { item: i.stack.item, count: left, damage: i.stack.damage, magic: i.stack.magic }
+        i.stack = items.Stack { item: i.stack.item, count: left, damage: i.stack.damage, magic: i.stack.magic, work: i.stack.work }
         if left == 0 {
             for other in i.seen.items_view() { g.send(other, ids.PLAY_OUT_REMOVE_ENTITIES, gone(i.id)) }
             return true
@@ -298,7 +298,7 @@ priv fn join_up(mut g: game.Game) {
             if !near || (list[a].at.y - list[b].at.y).abs() >= TALL { continue }
             let sum = list[a].stack.count.to_u32() + list[b].stack.count.to_u32()
             if sum > g.items.kinds[list[a].stack.item.to_u64()].stack.to_u32() { continue }
-            list[a].stack = items.Stack { item: list[a].stack.item, count: sum.to_u8(), damage: list[a].stack.damage, magic: list[a].stack.magic }
+            list[a].stack = items.Stack { item: list[a].stack.item, count: sum.to_u8(), damage: list[a].stack.damage, magic: list[a].stack.magic, work: list[a].stack.work }
             if list[b].age < list[a].age { list[a].age = list[b].age }
             if list[b].delay > list[a].delay { list[a].delay = list[b].delay }
             dead.insert(b)

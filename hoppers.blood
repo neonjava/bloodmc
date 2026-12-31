@@ -56,7 +56,7 @@ priv fn gives(g: game.Game, name: str, slot: u64, s: items.Stack) -> bool {
 pub fn drop_in(mut slots: Vec<items.Stack>, from: u64, to: u64, s: items.Stack, most: u8, single: bool) -> bool {
     for i in from..to {
         if slots[i].is_empty() {
-            slots[i] = items.Stack { item: s.item, count: 1, damage: s.damage, magic: s.magic }
+            slots[i] = items.Stack { item: s.item, count: 1, damage: s.damage, magic: s.magic, work: s.work }
             return true
         }
         if !single && slots[i].fits(s) && slots[i].count < most {
@@ -67,7 +67,7 @@ pub fn drop_in(mut slots: Vec<items.Stack>, from: u64, to: u64, s: items.Stack, 
     false
 }
 
-fn one_less(s: items.Stack) -> items.Stack { if s.count < 2 { items.NOTHING } else { items.Stack { item: s.item, count: s.count - 1, damage: s.damage, magic: s.magic } } }
+fn one_less(s: items.Stack) -> items.Stack { if s.count < 2 { items.NOTHING } else { items.Stack { item: s.item, count: s.count - 1, damage: s.damage, magic: s.magic, work: s.work } } }
 
 priv fn name_at(g: game.Game, at: wire.Block) -> str { support.short(g.table, g.world.block(at) ?? blocks.AIR) }
 

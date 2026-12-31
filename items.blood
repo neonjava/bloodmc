@@ -41,6 +41,10 @@ pub struct Kind {
     pub worn: u8
     /// How well it takes enchantments. 0 is not at all.
     pub enchantable: u8
+    /// What repairs it in an anvil.
+    pub repairs: std.Set<u32>
+    /// The name of those, as the report has it.
+    repair: str
     /// How many ticks it burns in a furnace; `fuel` names the file that says so.
     pub burn: u32
     fuel: str
@@ -72,14 +76,16 @@ pub struct Stack {
     pub damage: u16
     /// Its enchantments (`magic`).
     pub magic: u64
+    /// How often an anvil has worked on it.
+    pub work: u8
 }
 
-pub const NOTHING: Stack = Stack { item: 0, count: 0, damage: 0, magic: 0 }
+pub const NOTHING: Stack = Stack { item: 0, count: 0, damage: 0, magic: 0, work: 0 }
 
 pub fn Stack.is_empty(s: Stack) -> bool { s.count == 0 }
 
 /// Whether two stacks may become one.
-pub fn Stack.fits(s: Stack, other: Stack) -> bool { s.item == other.item && s.damage == other.damage && s.magic == other.magic }
+pub fn Stack.fits(s: Stack, other: Stack) -> bool { s.item == other.item && s.damage == other.damage && s.magic == other.magic && s.work == other.work }
 
 pub fn Items.id(t: Items, name: str) -> Option<u16> { t.ids.lookup_str(name) }
 
@@ -154,6 +160,10 @@ pub fn load(dir: str, times: str, r: registry.Registries, b: blocks.Table) -> It
         let kind = parse(name, text) catch { _ => fail registry.Problem { what: "$short.json is not valid" } }
         kind.block = b.id(block_name(name))
         if !kind.fuel.is_empty() { kind.burn = burns(times, kind.fuel)? }
+        if kind.repair.starts_with("#") {
+            let tag = kind.repair.replace("#", "")
+            for id in r.tag("minecraft:item", tag)? { kind.repairs.insert(id) }
+        } else if r.number("minecraft:item", kind.repair) is .Some(id) { kind.repairs.insert(id) }
         ids.insert(name.clone(), kinds.len().to_u16())
         kinds.push(move kind)
     }
@@ -187,11 +197,14 @@ pub fn parse(name: str, text: [u8]) -> Kind fails { std.json.Bad, std.Malformed 
         wears: "minecraft:item.armor.equip_generic",
         blunts: 0,
         enchantable: 0,
+        repairs: std.Set.new(),
+        repair: "",
     }
     let parts = std.json.Cursor.new(text).field("components")?
     while parts.next_field()? is .Some(part) {
         match std.bytes.to_str(part.key_raw)? {
             "minecraft:max_stack_size" => { k.stack = part.value.as_u64()?.to_u8() },
+            "minecraft:repairable" => { k.repair = part.value.field("items")?.as_str()?.clone() },
             "minecraft:enchantable" => { k.enchantable = part.value.field("value")?.as_u64()?.to_u8() },
             "minecraft:max_damage" => { k.max_damage = part.value.as_u64()?.to_u16() },
             "minecraft:food" => {
@@ -332,12 +345,14 @@ pub fn read_stack(mut r: std.bytes.Reader, count_of_items: u64) -> Stack fails {
     if added > MOST_PARTS || removed > MOST_PARTS { fail wire.Malformed {} }
     let damage = 0u16
     let charm = 0u64
+    let work = 0u8
     for _ in 0..added {
         let kind = wire.varint(mut r)?
         let long = wire.varint(mut r)?
         let .Some(bytes) = r.take(long.to_u64()) else { fail wire.Malformed {} }
         let inside = std.bytes.Reader.new(bytes)
         if kind == DAMAGE { damage = (wire.varint(mut inside)? % effects.BREW.to_u32()).to_u16() }
+        if kind == WORK { work = worked(wire.varint(mut inside)?) }
         if kind == ENCHANTED || kind == STORED {
             let many = wire.varint(mut inside)?
             if many > MOST_PARTS { fail wire.Malformed {} }
@@ -352,12 +367,13 @@ pub fn read_stack(mut r: std.bytes.Reader, count_of_items: u64) -> Stack fails {
         }
     }
     for _ in 0..removed { let _ = wire.varint(mut r)? }
-    Stack { item: item.to_u16(), count: count.to_u8(), damage, magic: charm }
+    Stack { item: item.to_u16(), count: count.to_u8(), damage, magic: charm, work }
 }
 
 /// Number of the damage component.
 const DAMAGE: u32 = 3
 const ENCHANTED: u32 = 13
+const WORK: u32 = 19
 const STORED: u32 = 45
 /// The number of the enchanted book, which keeps its enchantments for others.
 pub const BOOK: u16 = 1_395
@@ -370,7 +386,7 @@ pub fn Stack.put(s: Stack, mut out: std.bytes.Bytes) {
     wire.put_varint(mut out, s.count.to_u32())
     if s.count == 0 { return }
     wire.put_varint(mut out, s.item.to_u32())
-    wire.put_varint(mut out, (if s.damage > 0 { 1u32 } else { 0u32 }) + (if s.magic > 0 { 1u32 } else { 0u32 }))
+    wire.put_varint(mut out, (if s.damage > 0 { 1u32 } else { 0u32 }) + (if s.magic > 0 { 1u32 } else { 0u32 }) + (if s.work > 0 { 1u32 } else { 0u32 }))
     wire.put_varint(mut out, 0)
     if effects.potion_of(s) is .Some(n) {
         wire.put_varint(mut out, POTION)
@@ -381,6 +397,10 @@ pub fn Stack.put(s: Stack, mut out: std.bytes.Bytes) {
     } else if s.damage > 0 {
         wire.put_varint(mut out, DAMAGE)
         wire.put_varint(mut out, s.damage.to_u32())
+    }
+    if s.work > 0 {
+        wire.put_varint(mut out, WORK)
+        wire.put_varint(mut out, (1u32 << (s.work & 15).to_u32()) - 1)
     }
     if s.magic > 0 {
         let list = magic.all(s.magic)
@@ -405,6 +425,7 @@ pub fn Items.saved(t: Items, s: Stack) -> Vec<nbt.Field> {
         for one in magic.all(s.magic) { list.push(nbt.field("minecraft:${magic.NAMES[one.0.to_u64()]}", .Int(one.1.to_i32()))) }
         more.push(nbt.field(if s.item == BOOK { "minecraft:stored_enchantments" } else { "minecraft:enchantments" }, .Group(move list)))
     }
+    if s.work > 0 { more.push(nbt.field("minecraft:repair_cost", .Int(((1u32 << (s.work & 15).to_u32()) - 1).to_i32()))) }
     if !more.is_empty() { out.push(nbt.field("components", .Group(move more))) }
     out
 }
@@ -415,7 +436,7 @@ pub fn Items.restored(t: Items, tag: nbt.Tag) -> Stack {
     let count = (tag.at("count") ?? .Int(1)).whole() ?? 0
     if count < 1 || count > 99 { return NOTHING }
     let brew = ((tag.at("components") ?? .Group([])).at("minecraft:potion_contents") ?? .Group([])).at("potion") ?? .Text("")
-    if effects.potion_named(brew.text()) is .Some(damage) { return Stack { item, count: count.to_u8(), damage, magic: 0 } }
+    if effects.potion_named(brew.text()) is .Some(damage) { return Stack { item, count: count.to_u8(), damage, magic: 0, work: 0 } }
     let parts = tag.at("components") ?? .Group([])
     let list = parts.at(if item == BOOK { "minecraft:stored_enchantments" } else { "minecraft:enchantments" }) ?? .Group([])
     let charm = 0u64
@@ -423,5 +444,12 @@ pub fn Items.restored(t: Items, tag: nbt.Tag) -> Stack {
         if list.at("minecraft:${magic.NAMES[i]}") is .Some(high) { charm = magic.with(charm, i.to_u32(), ((high.whole() ?? 0) & 7).to_u32()) }
     }
     let worn = ((tag.at("components") ?? .Int(0)).at("minecraft:damage") ?? .Int(0)).whole() ?? 0
-    Stack { item, count: count.to_u8(), damage: if worn > 0 && worn < effects.BREW.to_i64() { worn.to_u16() } else { 0 }, magic: charm }
+    Stack { item, count: count.to_u8(), damage: if worn > 0 && worn < effects.BREW.to_i64() { worn.to_u16() } else { 0 }, magic: charm, work: worked((((parts.at("minecraft:repair_cost") ?? .Int(0)).whole() ?? 0) & 65_535).to_u32()) }
+}
+
+/// How often something was worked on, from the price that this has: 1, 3, 7 and so on.
+priv fn worked(price: u32) -> u8 {
+    let n = 0u8
+    while n < 15 && (1u32 << n.to_u32()) - 1 < price { n += 1 }
+    n
 }

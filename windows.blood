@@ -19,6 +19,7 @@ pub enum Open {
     Stand { at: wire.Block }
     /// An enchanting table.
     Magic { at: wire.Block }
+    Anvil { at: wire.Block }
 }
 
 /// The items that are moved through several slots with a held button.
@@ -56,7 +57,7 @@ const MOST_CHANGED: u32 = 128
 const MOST_PARTS: u32 = 256
 
 priv fn some(s: items.Stack, count: u8) -> items.Stack {
-    if count == 0 { items.NOTHING } else { items.Stack { item: s.item, count, damage: s.damage, magic: s.magic } }
+    if count == 0 { items.NOTHING } else { items.Stack { item: s.item, count, damage: s.damage, magic: s.magic, work: s.work } }
 }
 
 priv fn Pane.most(p: Pane, t: items.Items, slot: u64, s: items.Stack) -> u8 {
@@ -68,7 +69,7 @@ priv fn Pane.most(p: Pane, t: items.Items, slot: u64, s: items.Stack) -> u8 {
 priv fn Pane.is_output(p: Pane, slot: u64) -> bool {
     match p.open {
         .Own | .Bench { .. } => slot == 0,
-        .Oven { .. } => slot == 2,
+        .Oven { .. } | .Anvil { .. } => slot == 2,
         .Box { .. } | .Stand { .. } | .Magic { .. } => false,
     }
 }
@@ -149,6 +150,7 @@ priv fn Pane.route(p: Pane, g: game.Game, slot: u64, s: items.Stack) -> (u64, u6
             if g.items.kind(s).burn > 0 { return (1, 2, false) }
             next
         },
+        .Anvil { .. } => if slot == 2 { (start, end, true) } else if slot < start { (start, end, false) } else { (0, 2, false) },
         .Magic { .. } => {
             if slot < start { return (start, end, true) }
             if g.items.kind(s).name == "minecraft:lapis_lazuli" { return (1, 2, false) }
@@ -297,7 +299,7 @@ priv fn Pane.use_up(mut p: Pane, g: game.Game) {
         if there.is_empty() { continue }
         p.slots[i] = some(there, there.count - 1)
         if recipes.remains(g.items, there.item) is .Some(rest) {
-            let left = items.Stack { item: rest, count: 1, damage: 0, magic: 0 }
+            let left = items.Stack { item: rest, count: 1, damage: 0, magic: 0, work: 0 }
             if p.slots[i].is_empty() {
                 p.slots[i] = left
             } else {
@@ -432,6 +434,7 @@ priv fn pane(g: game.Game, p: game.Player) -> Pane {
         },
         .Bench { .. } => { out.slots = p.bench.clone() },
         .Magic { .. } => { out.slots = p.bench[1..3].to_vec() },
+        .Anvil { .. } => { out.slots = [p.bench[1], p.bench[2], anvil.make(g, p.bench[1], p.bench[2], p.mode == join.CREATIVE).made] },
         .Oven { at } => { out.slots = stored(g, at, OVEN) },
         .Stand { at } => { out.slots = stored(g, at, brewing.SLOTS) },
         .Box { at, other } => {
@@ -454,7 +457,7 @@ priv fn put_back(mut g: game.Game, fd: i32, p: Pane) {
         } else {
             for k in 0..CARRIED { q.slots[9 + k] = p.slots[p.front + k] }
         }
-        if p.open is .Magic { .. } { for k in 0..2u64 { q.bench[k + 1] = p.slots[k] } }
+        if p.open is .Magic { .. } || p.open is .Anvil { .. } { for k in 0..2u64 { q.bench[k + 1] = p.slots[k] } }
         if p.open is .Bench { .. } { q.bench = p.slots[0..BENCH].to_vec() }
     }
     match p.open {
@@ -476,6 +479,10 @@ priv fn put_back(mut g: game.Game, fd: i32, p: Pane) {
             show_others(mut g, fd, p.open)
         },
         .Magic { at } => charms.tell(mut g, fd, at),
+        .Anvil { .. } => {
+            show(mut g, fd)
+            anvil.tell(mut g, fd)
+        },
         _ => (),
     }
 }
@@ -491,7 +498,7 @@ pub fn refresh(mut g: game.Game, at: wire.Block) {
     for fd in g.players.keys() {
         let looks = match g.players.get_view(fd) {
             .Some(p) => match p.open {
-                .Own | .Bench { .. } | .Magic { .. } => false,
+                .Own | .Bench { .. } | .Magic { .. } | .Anvil { .. } => false,
                 .Oven { at: there } => there == at,
                 .Stand { at: there } => there == at,
                 .Box { at: there, other } => there == at || other == .Some(at),
@@ -584,6 +591,11 @@ pub fn click(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.Ma
     }
     let w = pane(g, p)
     let before = w.slots.clone()
+    let work = anvil.make(g, p.bench[1], p.bench[2], p.mode == join.CREATIVE)
+    if p.open is .Anvil { .. } && at == 2 && p.mode != join.CREATIVE && p.xp.level < work.cost {
+        show(mut g, fd)
+        return
+    }
     let d = Drag { kind: p.drag.kind, slots: p.drag.slots.clone() }
     w.click(g, mut d, at, button, mode)
     if g.players.index_of_opt(fd) is .Some(i) {
@@ -600,6 +612,11 @@ pub fn click(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.Ma
     }
     let taken = before.len() > 2 && p.open is .Oven { .. } && !before[2].is_empty()
     if taken && (w.slots[2].is_empty() || w.slots[2].count < before[2].count) { reward(mut g, fd, before[2].item, before[2].count - w.slots[2].count) }
+    if p.open is .Anvil { at: place } && !before[2].is_empty() && w.slots[2].is_empty() {
+        w.slots[0] = items.NOTHING
+        w.slots[1] = some(before[1], before[1].count - work.uses)
+        anvil.pay(mut g, fd, place, work.cost)
+    }
     put_back(mut g, fd, w)
     if !right { show(mut g, fd) }
     for s in w.thrown { things.throw(mut g, fd, s) }
@@ -700,6 +717,7 @@ pub fn open(mut g: game.Game, fd: i32, at: wire.Block, state: u16) -> bool {
         "smoker" => (.Oven { at }, 22, "container.smoker"),
         "brewing_stand" => (.Stand { at }, 11, "container.brewing"),
         "enchanting_table" => (.Magic { at }, 13, "container.enchant"),
+        "anvil" | "chipped_anvil" | "damaged_anvil" => (.Anvil { at }, 8, "container.repair"),
         "hopper" => (.Box { at, other: .None }, 16, "container.hopper"),
         "dispenser" => (.Box { at, other: .None }, 6, "container.dispenser"),
         "dropper" => (.Box { at, other: .None }, 6, "container.dropper"),
@@ -872,7 +890,7 @@ priv fn burn(mut g: game.Game, at: wire.Block) -> bool {
         if ticks > 0 {
             let rest = recipes.remains(g.items, slots[1].item)
             slots[1] = some(slots[1], slots[1].count - 1)
-            if slots[1].is_empty() && rest is .Some(item) { slots[1] = items.Stack { item, count: 1, damage: 0, magic: 0 } }
+            if slots[1].is_empty() && rest is .Some(item) { slots[1] = items.Stack { item, count: 1, damage: 0, magic: 0, work: 0 } }
             o.lit = ticks
             o.lit_total = ticks
         }
@@ -925,6 +943,7 @@ pub fn tick(mut g: game.Game) {
             .Oven { at } => at,
             .Stand { at } => at,
             .Magic { at } => at,
+            .Anvil { at } => at,
         }
         let dx = p.x - place.x.to_f64() - 0.5
         let dy = p.y + 1.6 - place.y.to_f64() - 0.5
@@ -936,7 +955,7 @@ pub fn tick(mut g: game.Game) {
 
 priv fn has_window(name: str) -> bool {
     match name {
-        "crafting_table" | "furnace" | "blast_furnace" | "smoker" | "barrel" | "chest" | "trapped_chest" | "brewing_stand" | "hopper" | "dispenser" | "dropper" | "enchanting_table" => true,
+        "crafting_table" | "furnace" | "blast_furnace" | "smoker" | "barrel" | "chest" | "trapped_chest" | "brewing_stand" | "hopper" | "dispenser" | "dropper" | "enchanting_table" | "anvil" | "chipped_anvil" | "damaged_anvil" => true,
         _ => false,
     }
 }

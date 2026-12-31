@@ -209,8 +209,8 @@ pub fn put_on(mut g: game.Game, fd: i32, slot: u64) -> bool {
     // Several, such as heads, leave the rest in the hand.
     if s.count > 1 && !old.is_empty() { return false }
     g.players.with_value_mut(i) { mut q =>
-        q.slots[worn] = items.Stack { item: s.item, count: 1, damage: s.damage, magic: s.magic }
-        q.slots[slot] = if s.count > 1 { items.Stack { item: s.item, count: s.count - 1, damage: s.damage, magic: s.magic } } else { old }
+        q.slots[worn] = items.Stack { item: s.item, count: 1, damage: s.damage, magic: s.magic, work: s.work }
+        q.slots[slot] = if s.count > 1 { items.Stack { item: s.item, count: s.count - 1, damage: s.damage, magic: s.magic, work: s.work } } else { old }
     }
     g.show_slot(fd, worn)
     g.show_slot(fd, slot)

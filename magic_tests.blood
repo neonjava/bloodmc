@@ -5,7 +5,7 @@ test "an item keeps its enchantments in order" {
     let b = with(with(0, 8, 3), 33, 5)
     assert a == b
     assert all(a).len() == 2
-    let s = items.Stack { item: 1, count: 1, damage: 0, magic: a }
+    let s = items.Stack { item: 1, count: 1, damage: 0, magic: a, work: 0 }
     assert level(s, "sharpness") == 5
     assert level(s, "efficiency") == 3
     assert level(s, "looting") == 0
