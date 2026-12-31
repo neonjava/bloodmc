@@ -1,0 +1,73 @@
+/// Shields: they stop blows and arrows from the front.
+///
+/// Why: a raised shield decides whether a hit counts at all.
+/// Done: raising with either hand, the short delay, wear, axes that knock it down.
+/// TODO: patterns on shields, attackers that stumble back.
+/// Sources: minecraft.wiki `Shield`; the item's official data (delay, wear).
+namespace shield
+
+/// Ticks until a raised shield stops anything.
+const DELAY: u64 = 5
+/// Weaker blows do not wear it.
+const WEARS_FROM: f32 = 3.0
+/// How long an axe knocks it down.
+const DOWN: u64 = 100
+
+/// A player raises what is in a slot. False if it is no shield.
+pub fn raise(mut g: game.Game, fd: i32, slot: u64) -> bool {
+    let .Some(i) = g.players.index_of_opt(fd) else { return false }
+    let p = g.players.values_view()[i]
+    if g.items.kind(p.slots[slot]).name != "minecraft:shield" { return false }
+    if g.tick < p.shield { return true }
+    let now = g.tick
+    g.players.with_value_mut(i) { mut q => q.draws = .Some((slot, now)) }
+    true
+}
+
+/// Whether something at `from` is in front of a player.
+pub fn faces(yaw: f32, x: f64, z: f64) -> bool {
+    let turn = yaw.to_f64() * std.f64.PI / 180.0
+    x * -turn.sin() + z * turn.cos() >= 0.0
+}
+
+/// Lets a shield take a blow. False if it does not.
+pub fn stops(mut g: game.Game, fd: i32, harm: f32, kind: str, by: fight.Striker) -> bool {
+    if kind != "player_attack" && kind != "mob_attack" && kind != "arrow" && kind != "explosion" { return false }
+    let .Some(p) = g.players.lookup(fd) else { return false }
+    if !p.alive() || harm <= 0.0 { return false }
+    let .Some(d) = p.draws else { return false }
+    if d.0 != game.SLOTS - 1 && d.0 != game.BAR + p.held { return false }
+    let s = p.slots[d.0]
+    if s.is_empty() || g.items.kind(s).name != "minecraft:shield" || g.tick < d.1 + DELAY || !faces(p.yaw, by.at.x - p.x, by.at.z - p.z) { return false }
+    let at = body.Place { x: p.x, y: p.y, z: p.z }
+    let broken = false
+    if harm >= WEARS_FROM && p.mode != join.CREATIVE {
+        s.damage += 1 + harm.floor().to_u16()
+        broken = s.damage >= g.items.kind(s).max_damage
+        if broken { s = items.NOTHING }
+        if g.players.index_of_opt(fd) is .Some(i) { g.players.with_value_mut(i) { mut q => q.slots[d.0] = s } }
+        g.show_slot(fd, d.0)
+    }
+    let pitch = 0.8 + g.dice.part() * 0.4
+    let axe = false
+    for other in g.players.keys() { if g.players.get_view(other) is .Some(o) { if o.entity == by.entity && kind == "player_attack" && !o.hand().is_empty() { axe = g.items.kind(o.hand()).name.ends_with("_axe") } } }
+    if broken || axe {
+        g.noise("minecraft:item.shield.break", at, game.PLAYERS, 0.8, pitch, -1)
+        let until = g.tick + (if axe { DOWN } else { 0 })
+        if g.players.index_of_opt(fd) is .Some(i) {
+            g.players.with_value_mut(i) { mut q =>
+                q.draws = .None
+                q.shield = until
+            }
+        }
+        if axe {
+            let b = std.bytes.Bytes.new()
+            wire.put_text(mut b, "minecraft:shield")
+            wire.put_varint(mut b, DOWN.to_u32())
+            g.send(fd, ids.PLAY_OUT_COOLDOWN, b)
+        }
+    } else {
+        g.noise("minecraft:item.shield.block", at, game.PLAYERS, 1.0, pitch, -1)
+    }
+    true
+}

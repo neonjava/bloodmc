@@ -85,6 +85,8 @@ pub struct Player {
     pub sprints: bool
     /// When the next ender pearl may fly.
     pub pearl: u64
+    /// Until when an axe keeps the shield down.
+    pub shield: u64
     pub xp: orbs.Points
     pub effects: Vec<effects.Effect>
     /// The bed they come back to, and the one they sleep in.
@@ -390,6 +392,7 @@ pub fn Game.join(mut g: Game, fd: i32, move file: Option<nbt.Tag>) {
         drag: windows.no_drag(),
         health: health.new(),
         pearl: 0,
+        shield: 0,
         xp: orbs.none(),
         effects: [],
         home: .None,

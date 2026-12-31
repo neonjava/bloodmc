@@ -1,0 +1,10 @@
+namespace shield
+
+test "a shield covers the front only" {
+    // Yaw 0 looks along z.
+    assert faces(0.0, 0.0, 5.0)
+    assert faces(0.0, 5.0, 1.0)
+    assert !faces(0.0, 0.0, -5.0)
+    assert faces(90.0, -5.0, 0.0)
+    assert !faces(90.0, 5.0, 0.0)
+}
