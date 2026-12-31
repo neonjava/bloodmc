@@ -78,6 +78,12 @@ pub struct Player {
     file: nbt.Tag
 }
 
+/// Whether a player has a chunk.
+pub fn Player.sees(p: Player, place: u64) -> bool { p.sent.contains(place) }
+
+/// TODO: players cannot die yet.
+pub fn Player.alive(_p: Player) -> bool { true }
+
 /// The item in the hand.
 pub fn Player.hand(p: Player) -> items.Stack { p.slots[BAR + p.held] }
 
@@ -93,6 +99,11 @@ pub struct Game {
     player_type: u32
     pub table: blocks.Table
     pub items: items.Items
+    pub loot: loot.Loot
+    /// The items that lie around, and the number of their kind of entity.
+    pub lying: Vec<things.Item>
+    pub item_type: u32
+    pub dice: rng.Rng
     /// Files of players that have to be written: their number and what goes in.
     pub files: Vec<(Vec<u8>, nbt.Tag)>
 }
@@ -169,7 +180,7 @@ pub fn Game.save_players(mut g: Game) {
     }
 }
 
-pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.Table, move kinds: items.Items) -> Game {
+pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.Table, move kinds: items.Items, move drops: loot.Loot, item_type: u32, seed: i64) -> Game {
     Game {
         conns: Map.new(),
         players: Map.new(),
@@ -181,6 +192,10 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         next_entity: 1,
         player_type,
         table: table.clone(),
+        loot: move drops,
+        lying: [],
+        item_type,
+        dice: rng.of_seed(seed),
         items: move kinds,
         files: [],
     }
@@ -521,6 +536,58 @@ pub fn Game.left_behind(g: Game, state: u16) -> u16 {
     }
 }
 
+/// A number for something new in the world.
+pub fn Game.new_entity(mut g: Game) -> u32 {
+    let id = g.next_entity
+    g.next_entity += 1
+    id
+}
+
+priv fn is_in(list: Vec<(u64, u8)>, slot: u64) -> bool {
+    for one in list { if one.0 == slot { return true } }
+    false
+}
+
+/// Gives a player items: to equal ones first, then into free slots, the bar before the rest.
+/// Returns how many did not fit.
+pub fn Game.give(mut g: Game, fd: i32, stack: items.Stack) -> u8 {
+    let .Some(i) = g.players.index_of_opt(fd) else { return stack.count }
+    let most = g.items.kind(stack).stack
+    let p = g.players.values_view()[i]
+    let order: Vec<u64> = [BAR + p.held, SLOTS - 1]
+    for slot in BAR..SLOTS - 1 { order.push(slot) }
+    for slot in 9..BAR { order.push(slot) }
+    let left = stack.count
+    let changed: Vec<(u64, u8)> = []
+    for slot in order {
+        let there = p.slots[slot]
+        if left == 0 || there.is_empty() || !there.fits(stack) || there.count >= most || is_in(changed, slot) { continue }
+        let some = if most - there.count < left { most - there.count } else { left }
+        changed.push((slot, there.count + some))
+        left -= some
+    }
+    for slot in order {
+        if left == 0 || slot == SLOTS - 1 || !p.slots[slot].is_empty() || is_in(changed, slot) { continue }
+        let some = if most < left { most } else { left }
+        changed.push((slot, some))
+        left -= some
+    }
+    for c in changed {
+        g.players.with_value_mut(i) { mut q => q.slots[c.0] = items.Stack { item: stack.item, count: c.1, damage: stack.damage } }
+        g.show_slot(fd, c.0)
+    }
+    left
+}
+
+/// Breaks a block and lets it drop what it does for this tool.
+pub fn Game.harvest(mut g: Game, at: wire.Block, except: i32, tool: items.Stack) {
+    let state = g.world.block(at) ?? blocks.AIR
+    let name = g.table.name(state)
+    let block = g.table.block_name(state)
+    g.shatter(at, except)
+    for one in g.loot.block(block, name, tool, mut g.dice) { things.pop(mut g, at, one.0, one.1) }
+}
+
 /// Breaks a block, with what others see and hear of it. `except` breaks it themself and knows.
 pub fn Game.shatter(mut g: Game, at: wire.Block, except: i32) {
     let .Some(state) = g.world.block(at) else { return }
@@ -555,7 +622,7 @@ pub fn Game.settle(mut g: Game, changed: [wire.Block]) {
             .None => false,
         }
         if alone || !support.stays(g.table, g.world, at, state) {
-            g.shatter(at, -1)
+            g.harvest(at, -1, items.NOTHING)
         } else {
             let next = shape.fit(g.table, g.world, at, state)
             if next == state { continue }
@@ -646,6 +713,7 @@ pub fn Game.step(mut g: Game) {
         g.show_move(fd)
         g.stream(fd)
     }
+    things.tick(mut g)
     if g.tick % TIME_TICKS == 0 {
         let now = join.clock(g.info, g.tick, g.time)
         g.tell(ids.PLAY_OUT_SET_TIME, now, -1)

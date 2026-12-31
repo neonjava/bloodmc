@@ -1,0 +1,129 @@
+/// How things with a size move among blocks.
+///
+/// Why: items and mobs fall, stop at walls and stand on the ground.
+/// Done: moving a box one axis after the other; blocks count as full or, if they are lower, by
+/// their height.
+/// TODO: blocks that are narrower than one, such as fences and doors.
+/// Sources: minecraft.wiki `Entity` and `Hitbox`.
+namespace body
+
+@derive(Copy)
+pub struct Place {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+/// What became of a move.
+@derive(Copy)
+pub struct Moved {
+    pub at: Place
+    /// It was stopped by the ground, or by a wall.
+    pub landed: bool
+    pub hit_wall: bool
+    pub hit_head: bool
+}
+
+/// A little less than touching, against rounding.
+const SKIN: f64 = 0.000_000_1
+
+/// The height of a block that things can stand on; 0 for one they fall through.
+pub fn height(t: blocks.Table, state: u16) -> f64 {
+    if !t.has(state, blocks.SOLID) { return 0.0 }
+    let name = support.short(t, state)
+    if name.ends_with("_slab") { return if t.value(state, "type") == "bottom" { 0.5 } else { 1.0 } }
+    if name.ends_with("_fence") || name.ends_with("_wall") { return 1.5 }
+    if name.ends_with("_fence_gate") { return if t.value(state, "open") == "true" { 0.0 } else { 1.5 } }
+    if name.ends_with("_door") { return if t.value(state, "open") == "true" { 0.0 } else { 1.0 } }
+    if name.ends_with("_trapdoor") { return if t.value(state, "open") == "true" { 0.0 } else if t.value(state, "half") == "bottom" { 0.1875 } else { 1.0 } }
+    if name.ends_with("_bed") { return 0.5625 }
+    if name.ends_with("_carpet") { return 0.0625 }
+    match name {
+        "snow" => ((std.num.parse_i64(t.value(state, "layers")) ?? 1) - 1).to_f64() / 8.0,
+        "farmland" | "dirt_path" => 0.9375,
+        "chest" | "trapped_chest" | "ender_chest" | "soul_sand" | "mud" => 0.875,
+        "enchanting_table" => 0.75,
+        _ => 1.0,
+    }
+}
+
+/// Whether a box is free of blocks. `at` is the middle of its lower side.
+pub fn free(t: blocks.Table, w: world.World, at: Place, half: f64, tall: f64) -> bool { reach(t, w, at, half, tall, 0, 0.0) != .None }
+
+/// How far a box gets along an axis, or none if it is in a block already.
+priv fn reach(t: blocks.Table, w: world.World, at: Place, half: f64, tall: f64, axis: u8, way: f64) -> Option<f64> {
+    let low = [at.x - half + SKIN, at.y + SKIN, at.z - half + SKIN]
+    let high = [at.x + half - SKIN, at.y + tall - SKIN, at.z + half - SKIN]
+    let from = low
+    let to = high
+    let a = axis.to_u64()
+    if way < 0.0 { from[a] += way } else { to[a] += way }
+    let left = way
+    for by in from[1].floor().to_i32() - 1..to[1].floor().to_i32() + 1 {
+        for bz in from[2].floor().to_i32()..to[2].floor().to_i32() + 1 {
+            for bx in from[0].floor().to_i32()..to[0].floor().to_i32() + 1 {
+                // Where nothing is loaded nothing moves.
+                let state = if chunk.in_height(by) { w.block(wire.Block { x: bx, y: by, z: bz }) ?? return .Some(0.0) } else { blocks.AIR }
+                let up = height(t, state)
+                if up <= 0.0 { continue }
+                let block_low = [bx.to_f64(), by.to_f64(), bz.to_f64()]
+                let block_high = [bx.to_f64() + 1.0, by.to_f64() + up, bz.to_f64() + 1.0]
+                let beside = false
+                for k in 0..3u64 {
+                    if k != a && (high[k] <= block_low[k] || low[k] >= block_high[k]) { beside = true }
+                }
+                if beside { continue }
+                if way > 0.0 {
+                    let gap = block_low[a] - high[a]
+                    if gap >= -0.01 && gap < left { left = if gap < 0.0 { 0.0 } else { gap } }
+                } else if way < 0.0 {
+                    let gap = block_high[a] - low[a]
+                    if gap <= 0.01 && gap > left { left = if gap > 0.0 { 0.0 } else { gap } }
+                } else if high[a] > block_low[a] && low[a] < block_high[a] {
+                    return .None
+                }
+            }
+        }
+    }
+    .Some(left)
+}
+
+/// Moves a box as far as blocks let it.
+pub fn go(t: blocks.Table, w: world.World, from: Place, half: f64, tall: f64, way: Place) -> Moved {
+    let at = from
+    let dy = reach(t, w, at, half, tall, 1, way.y) ?? way.y
+    at.y += dy
+    let dx = reach(t, w, at, half, tall, 0, way.x) ?? way.x
+    at.x += dx
+    let dz = reach(t, w, at, half, tall, 2, way.z) ?? way.z
+    at.z += dz
+    Moved { at, landed: way.y < 0.0 && dy > way.y, hit_wall: dx != way.x || dz != way.z, hit_head: way.y > 0.0 && dy < way.y }
+}
+
+/// The largest part of a packed speed, and the scale from which more bits are needed.
+const PART_MOST: f64 = 32_766.0
+const SMALLEST: f64 = 0.000_030_518_509
+
+/// Writes a speed the way the protocol packs it.
+pub fn put_speed(mut out: std.bytes.Bytes, v: Place) {
+    let most = v.x.abs()
+    if v.y.abs() > most { most = v.y.abs() }
+    if v.z.abs() > most { most = v.z.abs() }
+    if most < SMALLEST {
+        out.push_byte(0)
+        return
+    }
+    let whole = most.ceil().to_u64()
+    let bits = whole & 3
+    if whole != bits { bits = bits | 4 }
+    let shift = 3u64
+    for one in [v.x, v.y, v.z] {
+        let part = ((one / whole.to_f64() * 0.5 + 0.5) * PART_MOST).round().to_u64()
+        bits = bits | part << shift
+        shift += 15
+    }
+    out.push_byte((bits & 255).to_u8())
+    out.push_byte((bits >> 8 & 255).to_u8())
+    out.push_u32_be((bits >> 16 & 0xFFFF_FFFF).to_u32())
+    if whole > 3 { wire.put_varint(mut out, (whole >> 2).to_u32()) }
+}

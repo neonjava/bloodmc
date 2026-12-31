@@ -1,0 +1,280 @@
+/// Things that lie or move in the world and are not players.
+///
+/// Why: broken blocks and dead mobs leave items that players pick up.
+/// Done: items that pop out, fly, fall, float, join, vanish after five minutes and are picked up;
+/// showing things to the players near them.
+/// TODO: keeping them in the save files, burning in lava.
+/// Sources: minecraft.wiki `Item (entity)`; RustMC's measurements on the official server.
+namespace things
+
+const GRAVITY: f64 = 0.04
+const DRAG: f64 = 0.98
+/// What the ground leaves of a speed sideways.
+const SLIDES: f64 = 0.588
+const POP_UP: f64 = 0.2
+const POP_SIDEWAYS: f64 = 0.1
+const POP_SPREAD: f64 = 0.25
+const THROW_SPEED: f64 = 0.3
+const THROW_LIFT: f64 = 0.1
+const THROW_BELOW_EYES: f64 = 0.3
+const EYES: f64 = 1.62
+
+/// Ticks until an item can be picked up: a dropped and a thrown one.
+const DELAY: u32 = 10
+const THROWN_DELAY: u32 = 40
+/// Ticks until an item vanishes.
+const LASTS: u32 = 6_000
+
+/// How near an item must be to a player's box.
+const NEAR_SIDEWAYS: f64 = 1.0
+const NEAR_UP: f64 = 0.5
+
+const HALF: f64 = 0.125
+const TALL: f64 = 0.25
+/// Items this near to each other become one.
+const JOIN_WITHIN: f64 = 0.5
+const JOIN_EVERY: u32 = 40
+const TELL_EVERY: u32 = 20
+
+const PLAYER_HALF: f64 = 0.3
+const PLAYER_TALL: f64 = 1.8
+
+/// Metadata of an item entity: its stack, and the number of the type `slot`.
+const STACK_AT: u8 = 8
+const TYPE_SLOT: u32 = 7
+const END: u8 = 255
+
+pub struct Item {
+    pub id: u32
+    uuid: (u64, u64)
+    stack: items.Stack
+    at: body.Place
+    v: body.Place
+    age: u32
+    delay: u32
+    lies: bool
+    /// The connections that were told of it.
+    seen: std.Set<i32>
+}
+
+/// Puts items into the world, in stacks as large as they may be.
+priv fn add(mut g: game.Game, stack: items.Stack, at: body.Place, v: body.Place, delay: u32) {
+    if stack.is_empty() { return }
+    let uuid = (g.dice.long() & 0xFFFF_FFFF_FFFF_0FFF | 0x4000, g.dice.long() >> 2 | 1u64 << 63)
+    let id = g.new_entity()
+    g.lying.push(Item { id, uuid, stack, at, v, age: 0, delay, lies: false, seen: std.Set.new() })
+}
+
+/// Items pop out of a block.
+pub fn pop(mut g: game.Game, at: wire.Block, item: u16, count: u32) {
+    let left = count
+    let most = g.items.kinds[item.to_u64()].stack.to_u32()
+    while left > 0 {
+        let some = if left > most { most } else { left }
+        left -= some
+        let x = at.x.to_f64() + 0.5 + (g.dice.real() * 2.0 - 1.0) * POP_SPREAD
+        let y = at.y.to_f64() + 0.5 + (g.dice.real() * 2.0 - 1.0) * POP_SPREAD - HALF
+        let z = at.z.to_f64() + 0.5 + (g.dice.real() * 2.0 - 1.0) * POP_SPREAD
+        let vx = (g.dice.real() * 2.0 - 1.0) * POP_SIDEWAYS
+        let vz = (g.dice.real() * 2.0 - 1.0) * POP_SIDEWAYS
+        add(mut g, items.Stack { item, count: some.to_u8(), damage: 0 }, body.Place { x, y, z }, body.Place { x: vx, y: POP_UP, z: vz }, DELAY)
+    }
+}
+
+/// A player throws items away.
+pub fn throw(mut g: game.Game, fd: i32, stack: items.Stack) {
+    let .Some(p) = g.players.get_view(fd) else { return }
+    let at = body.Place { x: p.x, y: p.y + EYES - THROW_BELOW_EYES, z: p.z }
+    let yaw = p.yaw.to_f64() * std.f64.PI / 180.0
+    let pitch = p.pitch.to_f64() * std.f64.PI / 180.0
+    let turn = g.dice.real() * std.f64.PI * 2.0
+    let off = g.dice.real() * 0.02
+    let v = body.Place {
+        x: -yaw.sin() * pitch.cos() * THROW_SPEED + turn.cos() * off,
+        y: -pitch.sin() * THROW_SPEED + THROW_LIFT + (g.dice.real() - g.dice.real()) * 0.1,
+        z: yaw.cos() * pitch.cos() * THROW_SPEED + turn.sin() * off,
+    }
+    add(mut g, stack, at, v, THROWN_DELAY)
+}
+
+/// Items fly out to all sides, as from a dead player.
+pub fn scatter(mut g: game.Game, at: body.Place, stack: items.Stack) {
+    let speed = g.dice.real() * 0.5
+    let turn = g.dice.real() * std.f64.PI * 2.0
+    add(mut g, stack, at, body.Place { x: -turn.sin() * speed, y: POP_UP, z: turn.cos() * speed }, THROWN_DELAY)
+}
+
+priv fn Item.appearance(i: Item, kind: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    wire.put_varint(mut b, i.id)
+    b.push_u64_be(i.uuid.0)
+    b.push_u64_be(i.uuid.1)
+    wire.put_varint(mut b, kind)
+    for v in [i.at.x, i.at.y, i.at.z] { wire.put_f64(mut b, v) }
+    body.put_speed(mut b, i.v)
+    for _ in 0..3 { b.push_byte(0) }
+    wire.put_varint(mut b, 0)
+    b
+}
+
+priv fn Item.looks(i: Item) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    wire.put_varint(mut b, i.id)
+    b.push_byte(STACK_AT)
+    wire.put_varint(mut b, TYPE_SLOT)
+    i.stack.put(mut b)
+    b.push_byte(END)
+    b
+}
+
+/// The packet that takes a thing away.
+pub fn gone(id: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    wire.put_varint(mut b, 1)
+    wire.put_varint(mut b, id)
+    b
+}
+
+/// Where a thing is and how fast it goes.
+priv fn Item.tell(i: Item, mut g: game.Game) {
+    let b = std.bytes.Bytes.new()
+    wire.put_varint(mut b, i.id)
+    wire.put_varint(mut b, 0)
+    for v in [i.at.x, i.at.y, i.at.z] { wire.put_f64(mut b, v) }
+    wire.put_f32(mut b, 0.0)
+    wire.put_f32(mut b, 0.0)
+    wire.put_bool(mut b, i.lies)
+    let m = std.bytes.Bytes.new()
+    wire.put_varint(mut m, i.id)
+    body.put_speed(mut m, i.v)
+    for fd in i.seen.items_view() {
+        g.send(fd, ids.PLAY_OUT_ENTITY_POSITION_SYNC, b)
+        g.send(fd, ids.PLAY_OUT_SET_ENTITY_MOTION, m)
+    }
+}
+
+/// Shows a thing to those whose view it entered, and takes it from those whose view it left.
+priv fn Item.show(mut i: Item, mut g: game.Game) {
+    let place = world.key(i.at.x.floor().to_i32() >> 4, i.at.z.floor().to_i32() >> 4)
+    for fd in g.players.keys() {
+        let sees = match g.players.get_view(fd) {
+            .Some(p) => p.sees(place),
+            .None => false,
+        }
+        if sees && i.seen.insert(fd) {
+            g.send(fd, ids.PLAY_OUT_ADD_ENTITY, i.appearance(g.item_type))
+            g.send(fd, ids.PLAY_OUT_SET_ENTITY_DATA, i.looks())
+        } else if !sees && i.seen.remove(fd) {
+            g.send(fd, ids.PLAY_OUT_REMOVE_ENTITIES, gone(i.id))
+        }
+    }
+    for fd in i.seen.items_view().to_vec() { if !g.players.contains(fd) { let _ = i.seen.remove(fd) } }
+}
+
+priv fn Item.move_on(mut i: Item, g: game.Game) {
+    let here = wire.Block { x: i.at.x.floor().to_i32(), y: (i.at.y + 0.1).floor().to_i32(), z: i.at.z.floor().to_i32() }
+    let wet = g.table.has(g.world.block(here) ?? blocks.AIR, blocks.HAS_WATER)
+    if wet {
+        i.v.x *= 0.99
+        i.v.z *= 0.99
+        if i.v.y < 0.06 { i.v.y += 0.0005 }
+    } else {
+        i.v.y -= GRAVITY
+    }
+    let m = body.go(g.table, g.world, i.at, HALF, TALL, i.v)
+    i.at = m.at
+    i.lies = m.landed
+    let keeps = if m.landed { SLIDES } else { DRAG }
+    if m.hit_wall {
+        i.v.x = 0.0
+        i.v.z = 0.0
+    }
+    i.v.x *= keeps
+    i.v.z *= keeps
+    i.v.y = if m.landed || m.hit_head { 0.0 } else { i.v.y * DRAG }
+}
+
+/// One tick for all items.
+pub fn tick(mut g: game.Game) {
+    let list = g.lying.clone()
+    g.lying.clear()
+    let kept: Vec<Item> = []
+    for one in list {
+        let i = one.clone()
+        if g.world.block(wire.Block { x: i.at.x.floor().to_i32(), y: 0, z: i.at.z.floor().to_i32() }) is .None {
+            // Its chunk is not loaded: time stands still for it.
+            i.show(mut g)
+            kept.push(i)
+            continue
+        }
+        i.age += 1
+        if i.delay > 0 { i.delay -= 1 }
+        // One that lies still looks for its ground only now and then.
+        if !i.lies || i.v.x.abs() > 0.003 || i.v.z.abs() > 0.003 || (i.age + i.id) % 4 == 0 { i.move_on(g) }
+        if i.age > LASTS || i.at.y < chunk.MIN_Y.to_f64() - 64.0 {
+            for fd in i.seen.items_view() { g.send(fd, ids.PLAY_OUT_REMOVE_ENTITIES, gone(i.id)) }
+            continue
+        }
+        i.show(mut g)
+        if i.age % TELL_EVERY == 0 { i.tell(mut g) }
+        if i.delay == 0 && taken(mut g, mut i) { continue }
+        kept.push(i)
+    }
+    // What was thrown meanwhile comes last.
+    let new = g.lying.clone()
+    g.lying = kept
+    for i in new { g.lying.push(i.clone()) }
+    if g.tick % JOIN_EVERY.to_u64() == 0 { join_up(mut g) }
+}
+
+/// Lets players near an item pick it up. True if nothing is left of it.
+priv fn taken(mut g: game.Game, mut i: Item) -> bool {
+    for fd in g.players.keys() {
+        let .Some(p) = g.players.get_view(fd) else { continue }
+        if p.mode == join.SPECTATOR || !p.alive() { continue }
+        let side = PLAYER_HALF + NEAR_SIDEWAYS + HALF
+        if (p.x - i.at.x).abs() >= side || (p.z - i.at.z).abs() >= side { continue }
+        if i.at.y >= p.y + PLAYER_TALL + NEAR_UP || i.at.y + TALL <= p.y - NEAR_UP { continue }
+        let entity = p.entity
+        let left = g.give(fd, i.stack)
+        let got = i.stack.count - left
+        if got == 0 { continue }
+        let b = std.bytes.Bytes.new()
+        wire.put_varint(mut b, i.id)
+        wire.put_varint(mut b, entity)
+        wire.put_varint(mut b, got.to_u32())
+        for other in i.seen.items_view() { g.send(other, ids.PLAY_OUT_TAKE_ITEM_ENTITY, b) }
+        i.stack = items.Stack { item: i.stack.item, count: left, damage: i.stack.damage }
+        if left == 0 {
+            for other in i.seen.items_view() { g.send(other, ids.PLAY_OUT_REMOVE_ENTITIES, gone(i.id)) }
+            return true
+        }
+        for other in i.seen.items_view() { g.send(other, ids.PLAY_OUT_SET_ENTITY_DATA, i.looks()) }
+    }
+    false
+}
+
+/// Makes one item of those that lie together.
+priv fn join_up(mut g: game.Game) {
+    let list = g.lying.clone()
+    let dead: std.Set<u64> = std.Set.new()
+    for a in 0..list.len() {
+        if dead.contains(a) { continue }
+        for b in a + 1..list.len() {
+            if dead.contains(b) || !list[a].stack.fits(list[b].stack) { continue }
+            let near = (list[a].at.x - list[b].at.x).abs() < JOIN_WITHIN + TALL && (list[a].at.z - list[b].at.z).abs() < JOIN_WITHIN + TALL
+            if !near || (list[a].at.y - list[b].at.y).abs() >= TALL { continue }
+            let sum = list[a].stack.count.to_u32() + list[b].stack.count.to_u32()
+            if sum > g.items.kinds[list[a].stack.item.to_u64()].stack.to_u32() { continue }
+            list[a].stack = items.Stack { item: list[a].stack.item, count: sum.to_u8(), damage: list[a].stack.damage }
+            if list[b].age < list[a].age { list[a].age = list[b].age }
+            if list[b].delay > list[a].delay { list[a].delay = list[b].delay }
+            dead.insert(b)
+            for fd in list[b].seen.items_view() { g.send(fd, ids.PLAY_OUT_REMOVE_ENTITIES, gone(list[b].id)) }
+            for fd in list[a].seen.items_view() { g.send(fd, ids.PLAY_OUT_SET_ENTITY_DATA, list[a].looks()) }
+        }
+    }
+    if dead.is_empty() { return }
+    g.lying.clear()
+    for i in 0..list.len() { if !dead.contains(i) { g.lying.push(list[i].clone()) } }
+}

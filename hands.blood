@@ -3,7 +3,7 @@
 /// Why: a client says what it does, and the server decides whether that may be.
 /// Done: digging in creative and survival with the official times, cracks for others, placing,
 /// doors, gates and trapdoors, the held slot, the creative inventory.
-/// TODO: wear of tools, dropping items, eating, buckets, containers.
+/// TODO: eating, buckets, containers.
 /// Sources: minecraft.wiki `Breaking`; RustMC's measurements on the official server.
 namespace hands
 
@@ -31,6 +31,12 @@ const START: u32 = 0
 const STOP: u32 = 1
 const CANCEL: u32 = 2
 const FINISH: u32 = 3
+const DROP_ALL: u32 = 4
+const DROP_ONE: u32 = 5
+const SWAP: u32 = 7
+
+/// The event of a breaking tool in the right hand.
+const TOOL_BROKE: u8 = 47
 
 /// A click may be this far outside of the block's own space.
 const CLICK_ROOM: f32 = 0.5
@@ -104,19 +110,67 @@ priv fn set_dig(mut g: game.Game, fd: i32, dig: Option<Dig>) {
 
 /// A player breaks a block.
 priv fn finish(mut g: game.Game, fd: i32, at: wire.Block) {
+    let .Some(p) = g.players.lookup(fd) else { return }
     let .Some(state) = g.world.block(at) else { return }
     let other = shape.partner(g.table, state, at)
     set_dig(mut g, fd, .None)
     show_cracks(mut g, fd, at, NO_CRACKS)
-    g.shatter(at, fd)
+    let tool = p.hand()
+    let drops = p.mode != join.CREATIVE && g.items.digs(tool, state, g.table).1
+    if drops { g.harvest(at, fd, tool) } else { g.shatter(at, fd) }
     let changed: Vec<wire.Block> = [at]
     if other is .Some(half) && g.world.block(half) is .Some(there) {
         if g.table.block(there) == g.table.block(state) {
-            g.shatter(half, -1)
+            if drops { g.harvest(half, -1, tool) } else { g.shatter(half, -1) }
             changed.push(half)
         }
     }
     g.settle(changed)
+    if p.mode != join.CREATIVE && g.table.hardness(state) > 0.0 { wear(mut g, fd, tool) }
+}
+
+/// A tool in the hand takes damage from a block, and breaks in the end.
+priv fn wear(mut g: game.Game, fd: i32, tool: items.Stack) {
+    if tool.is_empty() || g.items.kind(tool).max_damage == 0 || g.items.kind(tool).wear == 0 { return }
+    let damage = tool.damage + g.items.kind(tool).wear
+    let broken = damage >= g.items.kind(tool).max_damage
+    let .Some(i) = g.players.index_of_opt(fd) else { return }
+    let slot = game.BAR + g.players.values_view()[i].held
+    let entity = g.players.values_view()[i].entity
+    g.players.with_value_mut(i) { mut p => p.slots[slot] = if broken { items.NOTHING } else { items.Stack { item: tool.item, count: tool.count, damage } } }
+    g.show_slot(fd, slot)
+    if broken {
+        let b = std.bytes.Bytes.new()
+        wire.put_i32(mut b, entity.cast_signed())
+        b.push_byte(TOOL_BROKE)
+        g.tell(ids.PLAY_OUT_ENTITY_EVENT, b, -1)
+    }
+}
+
+/// Throws one item or all from the hand.
+priv fn drop(mut g: game.Game, fd: i32, all: bool) {
+    let .Some(i) = g.players.index_of_opt(fd) else { return }
+    let p = g.players.values_view()[i]
+    let stack = p.hand()
+    if stack.is_empty() || p.mode == join.SPECTATOR { return }
+    let slot = game.BAR + p.held
+    let count = if all { stack.count } else { 1u8 }
+    g.players.with_value_mut(i) { mut q => q.slots[slot] = if count == stack.count { items.NOTHING } else { items.Stack { item: stack.item, count: stack.count - count, damage: stack.damage } } }
+    things.throw(mut g, fd, items.Stack { item: stack.item, count, damage: stack.damage })
+}
+
+/// Swaps what is in the two hands.
+priv fn swap(mut g: game.Game, fd: i32) {
+    let .Some(i) = g.players.index_of_opt(fd) else { return }
+    let slot = game.BAR + g.players.values_view()[i].held
+    let a = g.players.values_view()[i].slots[slot]
+    let b = g.players.values_view()[i].slots[game.SLOTS - 1]
+    g.players.with_value_mut(i) { mut p =>
+        p.slots[slot] = b
+        p.slots[game.SLOTS - 1] = a
+    }
+    g.show_slot(fd, slot)
+    g.show_slot(fd, game.SLOTS - 1)
 }
 
 /// The dig packet, which also drops and swaps items.
@@ -128,6 +182,12 @@ pub fn action(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.M
     let sequence = wire.varint(mut r)?
     wire.finish(r)?
     if what > 8 || side > 5 { fail wire.Malformed {} }
+    match what {
+        DROP_ALL => drop(mut g, fd, true),
+        DROP_ONE => drop(mut g, fd, false),
+        SWAP => swap(mut g, fd),
+        _ => (),
+    }
     if what > FINISH { return }
     let .Some(p) = g.players.lookup(fd) else { return }
     if what == START || what == FINISH {

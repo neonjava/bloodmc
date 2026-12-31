@@ -1,0 +1,278 @@
+/// What blocks and mobs leave behind.
+///
+/// Why: the official drop tables say it for every block, with chances and with what the tool
+/// has to be.
+/// Done: the tables of blocks: choices, counts, chances, tools and the state of the block.
+/// TODO: Fortune and Silk Touch, tables of mobs and chests, contents that are kept.
+/// Sources: minecraft.wiki `Loot table`; the official data files.
+namespace loot
+
+/// A condition.
+priv enum When {
+    Never
+    Always
+    Chance { part: f32 }
+    Tool { items: Vec<u16> }
+    Block { state: Vec<(str, str)> }
+    Any { of: Vec<When> }
+    All { of: Vec<When> }
+    Not { of: Vec<When> }
+}
+
+priv enum Many {
+    Fixed { n: f32 }
+    Even { low: f32, high: f32 }
+    Tries { n: u32, part: f32 }
+}
+
+/// Changes how many there are.
+priv enum Change {
+    Set { many: Many, add: bool }
+    Limit { low: i32, high: i32 }
+}
+
+priv struct Entry {
+    when: Vec<When>
+    /// Nothing for an entry that drops nothing.
+    item: Option<u16>
+    /// The first of these that may drop does, if there are any.
+    either: Vec<Entry>
+    changes: Vec<Change>
+    weight: u32
+}
+
+priv struct Pool {
+    when: Vec<When>
+    rolls: Many
+    entries: Vec<Entry>
+}
+
+pub struct Table { pools: Vec<Pool> }
+
+pub struct Loot { of_block: Map<str, Table> }
+
+pub const EMPTY: str = ""
+
+priv fn part(v: std.json.Value, key: str) -> std.json.Value { v.get(key) catch { _ => .Null } }
+
+priv fn many(v: std.json.Value) -> Many {
+    if v.as_f64() is .Some(n) { return .Fixed(n.to_f32()) }
+    match part(v, "type").as_str() ?? "" {
+        "minecraft:uniform" => .Even { low: (part(v, "min").as_f64() ?? 0.0).to_f32(), high: (part(v, "max").as_f64() ?? 0.0).to_f32() },
+        "minecraft:binomial" => .Tries { n: (part(v, "n").as_f64() ?? 0.0).to_u32(), part: (part(v, "p").as_f64() ?? 0.0).to_f32() },
+        "minecraft:constant" => .Fixed((part(v, "value").as_f64() ?? 0.0).to_f32()),
+        _ => .Fixed(1.0),
+    }
+}
+
+priv fn roll(m: Many, mut r: rng.Rng) -> i32 {
+    match m {
+        .Fixed(n) => n.to_i32(),
+        .Even { low, high } => low.to_i32() + r.below((high - low).to_u32() + 1).to_i32(),
+        .Tries { n, part } => {
+            let hits = 0i32
+            for _ in 0..n { if r.part() < part { hits += 1 } }
+            hits
+        },
+    }
+}
+
+/// The items that a text or a list names; `#` stands before a group.
+pub fn items_of(v: std.json.Value, r: registry.Registries) -> Vec<u16> {
+    let out: Vec<u16> = []
+    if v.as_str() is .Some(name) {
+        if name.starts_with("#") {
+            for id in r.tag("minecraft:item", name[1..]) catch { _ => [] } { out.push(id.to_u16()) }
+        } else if r.number("minecraft:item", name) is .Some(id) {
+            out.push(id.to_u16())
+        }
+        return out
+    }
+    for i in 0..v.len() {
+        let one = v.at(i) catch { _ => .Null }
+        for id in items_of(one, r) { out.push(id) }
+    }
+    out
+}
+
+priv fn list_of(v: std.json.Value) -> Vec<std.json.Value> {
+    if v.is_null() { return [] }
+    if !v.is_array() { return [v.clone()] }
+    let out: Vec<std.json.Value> = []
+    for i in 0..v.len() { out.push(v.at(i) catch { _ => .Null }) }
+    out
+}
+
+priv fn conditions(v: std.json.Value, r: registry.Registries) -> Vec<When> {
+    let out: Vec<When> = []
+    for one in list_of(v) { out.push(when(one, r)) }
+    out
+}
+
+priv fn when(v: std.json.Value, r: registry.Registries) -> When {
+    if v.as_str() is .Some(name) {
+        return match name {
+            "minecraft:tool/can_shear" => .Tool(items_of(.Str("minecraft:shears"), r)),
+            // There are no enchantments yet.
+            _ => .Never,
+        }
+    }
+    match part(v, "type").as_str() ?? "" {
+        "minecraft:survives_explosion" | "minecraft:entity_properties" => .Always,
+        "minecraft:random_chance" => .Chance((part(v, "chance").as_f64() ?? 0.0).to_f32()),
+        "minecraft:table_bonus" => .Chance(((part(v, "chances").at(0) catch { _ => .Null }).as_f64() ?? 0.0).to_f32()),
+        "minecraft:match_tool" => .Tool(items_of(part(part(v, "predicate"), "items"), r)),
+        "minecraft:match_block" => {
+            let state = part(v, "state")
+            let out: Vec<(str, str)> = []
+            for key in ["age", "half", "part", "type", "layers", "candles", "eggs", "pickles", "berries", "flower_amount", "segment_amount", "north", "south", "east", "west", "up", "down", "cracked", "hatch", "level", "charges", "thickness", "bloom", "lit"] {
+                if state.get_view(key) is .Some(value) { out.push((key.clone(), (value.as_str() ?? "").clone())) }
+            }
+            .Block(move out)
+        },
+        // The other half of a tall plant; only the lower one drops.
+        "minecraft:location_check" => if (part(v, "offsetY").as_f64() ?? 0.0) > 0.0 { .Always } else { .Never },
+        "minecraft:inverted" => .Not(conditions(part(v, "term"), r)),
+        "minecraft:any_of" => .Any(conditions(part(v, "terms"), r)),
+        "minecraft:all_of" => .All(conditions(part(v, "terms"), r)),
+        _ => .Never,
+    }
+}
+
+priv fn changes(v: std.json.Value) -> Vec<Change> {
+    let out: Vec<Change> = []
+    for one in list_of(v) {
+        match part(one, "type").as_str() ?? "" {
+            "minecraft:set_count" => out.push(.Set { many: many(part(one, "count")), add: part(one, "add").as_bool() ?? false }),
+            "minecraft:apply_bonus" => {
+                if part(one, "formula").as_str() == .Some("minecraft:binomial_with_bonus_count") {
+                    let p = part(one, "parameters")
+                    out.push(.Set { many: .Tries { n: (part(p, "extra").as_f64() ?? 0.0).to_u32(), part: (part(p, "probability").as_f64() ?? 0.0).to_f32() }, add: true })
+                }
+            },
+            "minecraft:limit_count" => {
+                let limit = part(one, "limit")
+                out.push(.Limit { low: (part(limit, "min").as_f64() ?? 0.0).to_i32(), high: (part(limit, "max").as_f64() ?? 64.0).to_i32() })
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+priv fn entry(v: std.json.Value, r: registry.Registries) -> Entry {
+    let kind = part(v, "type").as_str() ?? ""
+    let either: Vec<Entry> = []
+    for one in list_of(part(v, "children")) { either.push(entry(one, r)) }
+    let item = if kind == "minecraft:item" { r.number("minecraft:item", part(v, "name").as_str() ?? "") } else { Option<u32>.None }
+    Entry {
+        when: conditions(part(v, "condition"), r),
+        item: match item {
+            .Some(id) => .Some(id.to_u16()),
+            .None => .None,
+        },
+        either: move either,
+        changes: changes(part(v, "modifier")),
+        weight: (part(v, "weight").as_f64() ?? 1.0).to_u32(),
+    }
+}
+
+pub fn parse(v: std.json.Value, r: registry.Registries) -> Table {
+    let t = Table { pools: [] }
+    for one in list_of(part(v, "pools")) {
+        let entries: Vec<Entry> = []
+        for e in list_of(part(one, "entries")) { entries.push(entry(e, r)) }
+        t.pools.push(Pool { when: conditions(part(one, "condition"), r), rolls: many(part(one, "rolls")), entries: move entries })
+    }
+    t
+}
+
+/// Reads the tables of all blocks.
+pub fn load(data: str, r: registry.Registries) -> Loot needs { std.sys.Fs } fails { registry.Problem } {
+    let l = Loot { of_block: Map.new() }
+    for name in r.names("minecraft:block") {
+        let short = name.strip_prefix("minecraft:") ?? ""
+        // Blocks that never drop anything have no table.
+        let text = registry.read("$data/generated/data/minecraft/loot_table/blocks/$short.json") catch { _ => continue }
+        let file = std.json.Value.parse_bytes(text) catch { _ => fail registry.Problem { what: "the drops of $short are not JSON" } }
+        l.of_block.insert(name.clone(), parse(file, r))
+    }
+    l
+}
+
+/// The items that a block drops. `name` is its full name with its state.
+pub fn Loot.block(l: Loot, block: str, name: str, tool: items.Stack, mut r: rng.Rng) -> Vec<(u16, u32)> {
+    match l.of_block.get_view_str(block) {
+        .Some(t) => t.draw(name, tool, mut r),
+        .None => [],
+    }
+}
+
+pub fn Table.draw(t: Table, name: str, tool: items.Stack, mut r: rng.Rng) -> Vec<(u16, u32)> {
+    let out: Vec<(u16, u32)> = []
+    for pool in t.pools {
+        if !holds(pool.when, name, tool, mut r) { continue }
+        for _ in 0..roll(pool.rolls, mut r) {
+            let sum = 0u32
+            for e in pool.entries { sum += e.weight }
+            if sum == 0 { continue }
+            let at = r.below(sum)
+            for e in pool.entries {
+                if at < e.weight {
+                    let _ = give(e, name, tool, mut r, mut out)
+                    break
+                }
+                at -= e.weight
+            }
+        }
+    }
+    out
+}
+
+/// Adds what an entry drops. False if it may not drop now.
+priv fn give(e: Entry, name: str, tool: items.Stack, mut r: rng.Rng, mut out: Vec<(u16, u32)>) -> bool {
+    if !holds(e.when, name, tool, mut r) { return false }
+    for one in e.either {
+        if give(one, name, tool, mut r, mut out) { return true }
+    }
+    let .Some(item) = e.item else { return e.either.is_empty() }
+    let count = 1i32
+    for c in e.changes {
+        match c {
+            .Set { many, add } => { count = if add { count + roll(many, mut r) } else { roll(many, mut r) } },
+            .Limit { low, high } => { count = if count < low { low } else if count > high { high } else { count } },
+        }
+    }
+    if count > 0 { out.push((item, count.to_u32())) }
+    true
+}
+
+priv fn holds(list: Vec<When>, name: str, tool: items.Stack, mut r: rng.Rng) -> bool {
+    for w in list {
+        if !passes(w, name, tool, mut r) { return false }
+    }
+    true
+}
+
+priv fn passes(w: When, name: str, tool: items.Stack, mut r: rng.Rng) -> bool {
+    match w {
+        .Never => false,
+        .Always => true,
+        .Chance(part) => r.part() < part,
+        .Tool(list) => !tool.is_empty() && list.contains(tool.item),
+        .Block(state) => {
+            for pair in state {
+                if blocks.value_in(name, pair.0) != pair.1 { return false }
+            }
+            true
+        },
+        .Any(of) => {
+            for one in of {
+                if passes(one, name, tool, mut r) { return true }
+            }
+            false
+        },
+        .All(of) => holds(of, name, tool, mut r),
+        .Not(of) => !holds(of, name, tool, mut r),
+    }
+}
