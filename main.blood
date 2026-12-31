@@ -98,6 +98,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Poll
         for name in registries.names("minecraft:chat_type") { lines.insert(name.clone(), registries.id("minecraft:chat_type", name)?) }
         let herd = beasts.load(o.data, registries)?
         let drops = loot.load(o.data, registries)?
+        let rules = charms.load(o.data, registries)?
         saves.prepare(o.world)?
         let level = saves.level(o.world, o.seed)?
         let ground = land.Land.new(o.data, level.seed, o.flat, table, registries)?
@@ -108,7 +109,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Poll
         let s = server.Server.new(
             server.Settings { port: o.port.to_u16(), motd: o.motd.clone(), max_players: o.players, threshold: .Some(DEFAULT_THRESHOLD), root: o.world.clone() },
             move registries,
-            game.Game.new(move info, o.mode, player_type, known.table, move kinds, move drops, move herd, move book, move sounds, move harms, move lines, o.ops.clone(), item_type, level.seed.wrapping_add(level.age.to_i64())),
+            game.Game.new(move info, o.mode, player_type, known.table, move kinds, move drops, move herd, move book, move sounds, move harms, move lines, move rules, o.ops.clone(), item_type, level.seed.wrapping_add(level.age.to_i64())),
         )
         s.set_clock(level.age, level.time, level.sky)
         s.g.hard = level.hard

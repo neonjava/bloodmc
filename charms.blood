@@ -1,0 +1,210 @@
+/// The enchanting table: three offers for some levels and lapis lazuli.
+///
+/// Why: it is how players get enchantments.
+/// Done: bookshelves around it, the official costs, the shown hint, several at once, books.
+/// TODO: what decides the offers is not saved, `/enchant`, anvils, grindstones.
+/// Sources: minecraft.wiki `Enchanting mechanics`; the official data files at run time.
+namespace charms
+
+/// What the data files say about an enchantment.
+priv struct Rule {
+    most: u32
+    weight: u32
+    low: (u32, u32)
+    high: (u32, u32)
+    /// Items that get it at a table.
+    fits: std.Set<u32>
+    offered: bool
+    /// Those it does not go with.
+    apart: std.Set<u32>
+}
+
+pub struct Rules { list: Vec<Rule> }
+
+/// Costs, and the shown enchantment and level of each. 0 is no offer.
+pub struct Offers { costs: [u32; 3], hints: [(u32, u32); 3] }
+
+const SHELVES: u32 = 15
+const FACTS: u64 = 10
+
+priv fn part(v: std.json.Value, key: str) -> std.json.Value { v.get(key) catch { _ => .Null } }
+
+priv fn whole(v: std.json.Value) -> u32 { (v.as_f64() ?? 0.0).to_u32() }
+
+priv fn cost(v: std.json.Value) -> (u32, u32) { (whole(part(v, "base")), whole(part(v, "per_level_above_first"))) }
+
+pub fn load(root: str, r: registry.Registries) -> Rules needs { std.sys.Fs } fails { registry.Problem } {
+    let out: Vec<Rule> = []
+    let table = r.tag("minecraft:enchantment", "minecraft:in_enchanting_table")?
+    for i in 0..magic.NAMES.len {
+        let name = magic.NAMES[i]
+        // Clients know them by number, so the order has to be the same.
+        if r.id("minecraft:enchantment", "minecraft:$name")? != i.to_u32() { fail registry.Problem { what: "$name has another number" } }
+        let v = std.json.decode<std.json.Value>(registry.read("$root/generated/data/minecraft/enchantment/$name.json")?.to_str() catch { _ => fail registry.Problem { what: "$name is no text" } }) catch { _ => fail registry.Problem { what: "$name cannot be read" } }
+        let what = part(v, "primary_items").as_str() ?? part(v, "supported_items").as_str() ?? ""
+        let fits: std.Set<u32> = std.Set.new()
+        let tag = what.replace("#", "")
+        if what.starts_with("#") { for id in r.tag("minecraft:item", tag)? { fits.insert(id) } }
+        let apart: std.Set<u32> = std.Set.new()
+        let set = part(v, "exclusive_set").as_str() ?? ""
+        let group = set.replace("#", "")
+        if set.starts_with("#") { for id in r.tag("minecraft:enchantment", group)? { apart.insert(id) } }
+        out.push(Rule { most: whole(part(v, "max_level")), weight: whole(part(v, "weight")), low: cost(part(v, "min_cost")), high: cost(part(v, "max_cost")), fits: move fits, offered: table.contains(i.to_u32()), apart: move apart })
+    }
+    Rules { list: move out }
+}
+
+/// Bookshelves two blocks away, with nothing between.
+fn shelves(g: game.Game, at: wire.Block) -> u32 {
+    let n = 0u32
+    for dx in -2i32..3 {
+        for dz in -2i32..3 {
+            if dx.abs() < 2 && dz.abs() < 2 { continue }
+            for dy in 0i32..2 {
+                let there = g.world.block(wire.Block { x: at.x + dx, y: at.y + dy, z: at.z + dz }) ?? blocks.AIR
+                let between = g.world.block(wire.Block { x: at.x + dx / 2, y: at.y + dy, z: at.z + dz / 2 }) ?? blocks.AIR
+                if support.short(g.table, there) == "bookshelf" && g.table.has(between, blocks.IS_AIR | blocks.REPLACEABLE) { n += 1 }
+            }
+        }
+    }
+    if n > SHELVES { SHELVES } else { n }
+}
+
+/// All that an item may get at some power, each at its best level.
+priv fn able(all: Rules, item: u16, book: bool, power: u32) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for i in 0..all.list.len() {
+        let r = all.list[i]
+        if !r.offered || !book && !r.fits.contains(item.to_u32()) { continue }
+        let level = r.most
+        while level > 0 {
+            if power >= r.low.0 + r.low.1 * (level - 1) && power <= r.high.0 + r.high.1 * (level - 1) {
+                out.push((i.to_u32(), level))
+                break
+            }
+            level -= 1
+        }
+    }
+    out
+}
+
+priv fn pick(all: Rules, from: Vec<(u32, u32)>, mut r: rng.Rng) -> (u32, u32) {
+    let sum = 0u32
+    for one in from { sum += all.list[one.0.to_u64()].weight }
+    let at = r.below(sum)
+    for one in from {
+        let w = all.list[one.0.to_u64()].weight
+        if at < w { return one }
+        at -= w
+    }
+    from[0]
+}
+
+/// What an item gets for some levels.
+fn draw(all: Rules, item: u16, book: bool, worth: u32, cost: u32, mut r: rng.Rng) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    if worth == 0 { return out }
+    let base = cost + 1 + r.below(worth / 4 + 1) + r.below(worth / 4 + 1)
+    let bend = (r.part() + r.part() - 1.0) * 0.15
+    let power = (base.to_f32() * (1.0 + bend) + 0.5).floor().to_u32()
+    if power < 1 { power = 1 }
+    let left = able(all, item, book, power)
+    if left.is_empty() { return out }
+    let got = pick(all, left, mut r)
+    out.push(got)
+    while r.below(50) <= power {
+        let still: Vec<(u32, u32)> = []
+        for one in left {
+            if one.0 == got.0 || all.list[one.0.to_u64()].apart.contains(got.0) || all.list[got.0.to_u64()].apart.contains(one.0) { continue }
+            still.push(one)
+        }
+        left = move still
+        if left.is_empty() { break }
+        got = pick(all, left, mut r)
+        out.push(got)
+        power = power / 2
+    }
+    if book && out.len() > 1 {
+        let gone = r.below(out.len().to_u32()).to_u64()
+        let _ = out.remove(gone) catch { _ => (0u32, 0u32) }
+    }
+    out
+}
+
+priv fn is_book(g: game.Game, s: items.Stack) -> bool { g.items.kind(s).name == "minecraft:book" }
+
+pub fn offers(g: game.Game, at: wire.Block, s: items.Stack, seed: i64) -> Offers {
+    let out = Offers { costs: [0, 0, 0], hints: [(0, 0), (0, 0), (0, 0)] }
+    if s.is_empty() || s.magic != 0 || g.items.kind(s).enchantable == 0 { return out }
+    let near = shelves(g, at)
+    let r = rng.of_seed(seed)
+    for i in 0..3u64 {
+        let base = 1 + r.below(8) + near / 2 + r.below(near + 1)
+        let cost = match i {
+            0 => if base < 3 { 1u32 } else { base / 3 },
+            1 => base * 2 / 3 + 1,
+            _ => if base > near * 2 { base } else { near * 2 },
+        }
+        if cost < i.to_u32() + 1 { continue }
+        let list = got(g, s, seed, i, cost)
+        if list.is_empty() { continue }
+        out.costs[i] = cost
+        out.hints[i] = list[r.below(list.len().to_u32()).to_u64()]
+    }
+    out
+}
+
+/// The same for the same seed, so that the hint tells the truth.
+priv fn got(g: game.Game, s: items.Stack, seed: i64, i: u64, cost: u32) -> Vec<(u32, u32)> {
+    let r = rng.of_seed(seed.wrapping_add(i.to_i64() + 1))
+    draw(g.charms, s.item, is_book(g, s), g.items.kind(s).enchantable.to_u32(), cost, mut r)
+}
+
+/// Shows the offers to who looks into the table.
+pub fn tell(mut g: game.Game, fd: i32, at: wire.Block) {
+    let .Some(p) = g.players.lookup(fd) else { return }
+    let now = offers(g, at, p.bench[1], p.charm)
+    let values: Vec<u16> = []
+    for c in now.costs { values.push(c.to_u16()) }
+    values.push((p.charm & 32_752).to_u16())
+    for i in 0..3u64 { values.push(if now.costs[i] == 0 { 65_535 } else { now.hints[i].0.to_u16() }) }
+    for i in 0..3u64 { values.push(if now.costs[i] == 0 { 65_535 } else { now.hints[i].1.to_u16() }) }
+    for i in 0..FACTS {
+        let b = std.bytes.Bytes.new()
+        wire.put_varint(mut b, p.window)
+        b.push_u16_be(i.to_u16())
+        b.push_u16_be(values[i])
+        g.send(fd, ids.PLAY_OUT_CONTAINER_SET_DATA, b)
+    }
+}
+
+/// A click on one of the offers.
+pub fn press(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.Malformed } {
+    let window = wire.varint(mut r)?
+    let i = wire.varint(mut r)?
+    let .Some(p) = g.players.lookup(fd) else { return }
+    let .Magic(at) = p.open else { return }
+    if window != p.window || i > 2 || !p.alive() || p.mode == join.SPECTATOR { return }
+    let s = p.bench[1]
+    let lapis = p.bench[2]
+    let price = i + 1
+    let cost = offers(g, at, s, p.charm).costs[i.to_u64()]
+    let free = p.mode == join.CREATIVE
+    if cost == 0 || !free && (lapis.count.to_u32() < price || p.xp.level < cost) { return }
+    let made = items.Stack { item: if is_book(g, s) { items.BOOK } else { s.item }, count: 1, damage: s.damage, magic: 0 }
+    for one in got(g, s, p.charm, i.to_u64(), cost) { made.magic = magic.with(made.magic, one.0, one.1) }
+    let next = g.dice.long().cast_signed()
+    let .Some(k) = g.players.index_of_opt(fd) else { return }
+    g.players.with_value_mut(k) { mut q =>
+        q.bench[1] = made
+        q.charm = next
+        if !free {
+            q.bench[2] = if lapis.count.to_u32() == price { items.NOTHING } else { items.Stack { item: lapis.item, count: lapis.count - price.to_u8(), damage: 0, magic: 0 } }
+            q.xp.level -= price
+        }
+    }
+    orbs.tell(mut g, fd)
+    windows.show(mut g, fd)
+    tell(mut g, fd, at)
+    g.noise("minecraft:block.enchantment_table.use", body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 }, 4, 1.0, g.dice.part() * 0.1 + 0.9, -1)
+}

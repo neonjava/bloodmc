@@ -95,6 +95,8 @@ pub struct Player {
     pub awake: u32
     /// How fast the client was told that its tool digs.
     pub digs: f64
+    /// What decides the offers of enchanting tables.
+    pub charm: i64
     pub nap: Option<sleep.Nap>
     pub flies: bool
     /// Whether the player may use all commands.
@@ -170,6 +172,7 @@ pub struct Game {
     pub sparks: Vec<wire.Block>
     /// The looting of the blow that is dealt now.
     pub looting: u32
+    pub charms: charms.Rules
     pub clicks: Map<u64, u64>
     /// Who writes on which sign.
     pub writers: Map<u64, i32>
@@ -269,7 +272,7 @@ pub fn Game.save_players(mut g: Game) {
     }
 }
 
-pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.Table, move kinds: items.Items, move drops: loot.Loot, move herd: beasts.Book, move book: recipes.Book, move sounds: Map<str, u32>, move harms: Map<str, u32>, move lines: Map<str, u32>, move ops: Vec<str>, item_type: u32, seed: i64) -> Game {
+pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.Table, move kinds: items.Items, move drops: loot.Loot, move herd: beasts.Book, move book: recipes.Book, move sounds: Map<str, u32>, move harms: Map<str, u32>, move lines: Map<str, u32>, move rules: charms.Rules, move ops: Vec<str>, item_type: u32, seed: i64) -> Game {
     Game {
         conns: Map.new(),
         players: Map.new(),
@@ -307,6 +310,7 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         hoppers: Map.new(),
         sparks: [],
         looting: 0,
+        charms: move rules,
         clicks: Map.new(),
         writers: Map.new(),
         lying: [],
@@ -432,6 +436,7 @@ pub fn Game.join(mut g: Game, fd: i32, move file: Option<nbt.Tag>) {
         home: .None,
         awake: 0,
         digs: 0.0,
+        charm: g.dice.long().cast_signed(),
         nap: .None,
         eats: .None,
         sprints: false,
@@ -539,6 +544,7 @@ pub fn Game.packet(mut g: Game, fd: i32, packet: framing.Packet) fails { wire.Ma
             g.recentre(fd)
         },
         ids.PLAY_IN_PLAYER_ACTION => hands.action(mut g, fd, mut r)?,
+        ids.PLAY_IN_CONTAINER_BUTTON_CLICK => charms.press(mut g, fd, mut r)?,
         ids.PLAY_IN_CONTAINER_CLICK => windows.click(mut g, fd, mut r)?,
         ids.PLAY_IN_CONTAINER_CLOSE => windows.closed(mut g, fd, mut r)?,
         ids.PLAY_IN_SIGN_UPDATE => signs.written(mut g, fd, mut r)?,

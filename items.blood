@@ -39,6 +39,8 @@ pub struct Kind {
     pub wear: u16
     /// The slot of the player's window where it is worn, or 0.
     pub worn: u8
+    /// How well it takes enchantments. 0 is not at all.
+    pub enchantable: u8
     /// How many ticks it burns in a furnace; `fuel` names the file that says so.
     pub burn: u32
     fuel: str
@@ -184,11 +186,13 @@ pub fn parse(name: str, text: [u8]) -> Kind fails { std.json.Bad, std.Malformed 
         rest: "",
         wears: "minecraft:item.armor.equip_generic",
         blunts: 0,
+        enchantable: 0,
     }
     let parts = std.json.Cursor.new(text).field("components")?
     while parts.next_field()? is .Some(part) {
         match std.bytes.to_str(part.key_raw)? {
             "minecraft:max_stack_size" => { k.stack = part.value.as_u64()?.to_u8() },
+            "minecraft:enchantable" => { k.enchantable = part.value.field("value")?.as_u64()?.to_u8() },
             "minecraft:max_damage" => { k.max_damage = part.value.as_u64()?.to_u16() },
             "minecraft:food" => {
                 let food = part.value

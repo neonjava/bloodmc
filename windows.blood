@@ -17,6 +17,8 @@ pub enum Open {
     Box { at: wire.Block, other: Option<wire.Block> }
     Oven { at: wire.Block }
     Stand { at: wire.Block }
+    /// An enchanting table.
+    Magic { at: wire.Block }
 }
 
 /// The items that are moved through several slots with a held button.
@@ -58,6 +60,7 @@ priv fn some(s: items.Stack, count: u8) -> items.Stack {
 }
 
 priv fn Pane.most(p: Pane, t: items.Items, slot: u64, s: items.Stack) -> u8 {
+    if p.open is .Magic { .. } && slot == 0 { return 1 }
     if p.open is .Own && slot >= 5 && slot < 9 || p.open is .Stand { .. } && slot < brewing.REAGENT { return 1 }
     t.kind(s).stack
 }
@@ -66,13 +69,14 @@ priv fn Pane.is_output(p: Pane, slot: u64) -> bool {
     match p.open {
         .Own | .Bench { .. } => slot == 0,
         .Oven { .. } => slot == 2,
-        .Box { .. } | .Stand { .. } => false,
+        .Box { .. } | .Stand { .. } | .Magic { .. } => false,
     }
 }
 
 priv fn Pane.takes(p: Pane, t: items.Items, slot: u64, s: items.Stack) -> bool {
     if p.is_output(slot) { return false }
     if p.open is .Own && slot >= 5 && slot < 9 { return t.kind(s).worn.to_u64() == slot }
+    if p.open is .Magic { .. } && slot == 1 { return t.kind(s).name == "minecraft:lapis_lazuli" }
     if p.open is .Stand { .. } && slot < brewing.REAGENT { return brewing.is_bottle(t.kind(s).name) }
     if p.open is .Stand { .. } && slot == brewing.FUEL { return t.kind(s).name == "minecraft:blaze_powder" }
     if p.open is .Oven { .. } && slot == 1 { return t.kind(s).burn > 0 || t.kind(s).name == "minecraft:bucket" }
@@ -143,6 +147,12 @@ priv fn Pane.route(p: Pane, g: game.Game, slot: u64, s: items.Stack) -> (u64, u6
             if slot < start { return (start, end, false) }
             if smelts(g, at, s) is .Some(_) { return (0, 1, false) }
             if g.items.kind(s).burn > 0 { return (1, 2, false) }
+            next
+        },
+        .Magic { .. } => {
+            if slot < start { return (start, end, true) }
+            if g.items.kind(s).name == "minecraft:lapis_lazuli" { return (1, 2, false) }
+            if p.slots[0].is_empty() { return (0, 1, false) }
             next
         },
         .Stand { .. } => {
@@ -420,6 +430,7 @@ priv fn pane(g: game.Game, p: game.Player) -> Pane {
             return out
         },
         .Bench { .. } => { out.slots = p.bench.clone() },
+        .Magic { .. } => { out.slots = p.bench[1..3].to_vec() },
         .Oven { at } => { out.slots = stored(g, at, OVEN) },
         .Stand { at } => { out.slots = stored(g, at, brewing.SLOTS) },
         .Box { at, other } => {
@@ -442,6 +453,7 @@ priv fn put_back(mut g: game.Game, fd: i32, p: Pane) {
         } else {
             for k in 0..CARRIED { q.slots[9 + k] = p.slots[p.front + k] }
         }
+        if p.open is .Magic { .. } { for k in 0..2u64 { q.bench[k + 1] = p.slots[k] } }
         if p.open is .Bench { .. } { q.bench = p.slots[0..BENCH].to_vec() }
     }
     match p.open {
@@ -462,6 +474,7 @@ priv fn put_back(mut g: game.Game, fd: i32, p: Pane) {
             let _ = g.ovens.insert(wire.pack(at))
             show_others(mut g, fd, p.open)
         },
+        .Magic { at } => charms.tell(mut g, fd, at),
         _ => (),
     }
 }
@@ -477,7 +490,7 @@ pub fn refresh(mut g: game.Game, at: wire.Block) {
     for fd in g.players.keys() {
         let looks = match g.players.get_view(fd) {
             .Some(p) => match p.open {
-                .Own | .Bench { .. } => false,
+                .Own | .Bench { .. } | .Magic { .. } => false,
                 .Oven { at: there } => there == at,
                 .Stand { at: there } => there == at,
                 .Box { at: there, other } => there == at || other == .Some(at),
@@ -685,6 +698,7 @@ pub fn open(mut g: game.Game, fd: i32, at: wire.Block, state: u16) -> bool {
         "blast_furnace" => (.Oven { at }, 10, "container.blast_furnace"),
         "smoker" => (.Oven { at }, 22, "container.smoker"),
         "brewing_stand" => (.Stand { at }, 11, "container.brewing"),
+        "enchanting_table" => (.Magic { at }, 13, "container.enchant"),
         "hopper" => (.Box { at, other: .None }, 16, "container.hopper"),
         "dispenser" => (.Box { at, other: .None }, 6, "container.dispenser"),
         "dropper" => (.Box { at, other: .None }, 6, "container.dropper"),
@@ -726,6 +740,7 @@ pub fn open(mut g: game.Game, fd: i32, at: wire.Block, state: u16) -> bool {
             let _ = g.ovens.insert(wire.pack(at))
             tell_oven(mut g, fd, read_oven(g, at))
         },
+        .Magic { .. } => charms.tell(mut g, fd, at),
         .Stand { .. } => {
             let _ = g.ovens.insert(wire.pack(at))
             tell_stand(mut g, fd, brewing.clocks(g.world.tag(at)))
@@ -908,6 +923,7 @@ pub fn tick(mut g: game.Game) {
             .Box { at, .. } => at,
             .Oven { at } => at,
             .Stand { at } => at,
+            .Magic { at } => at,
         }
         let dx = p.x - place.x.to_f64() - 0.5
         let dy = p.y + 1.6 - place.y.to_f64() - 0.5
@@ -919,7 +935,7 @@ pub fn tick(mut g: game.Game) {
 
 priv fn has_window(name: str) -> bool {
     match name {
-        "crafting_table" | "furnace" | "blast_furnace" | "smoker" | "barrel" | "chest" | "trapped_chest" | "brewing_stand" | "hopper" | "dispenser" | "dropper" => true,
+        "crafting_table" | "furnace" | "blast_furnace" | "smoker" | "barrel" | "chest" | "trapped_chest" | "brewing_stand" | "hopper" | "dispenser" | "dropper" | "enchanting_table" => true,
         _ => false,
     }
 }
