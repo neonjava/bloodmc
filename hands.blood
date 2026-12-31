@@ -33,6 +33,8 @@ const CANCEL: u32 = 2
 const FINISH: u32 = 3
 const DROP_ALL: u32 = 4
 const DROP_ONE: u32 = 5
+/// Lets go of an item in use.
+const LET_GO: u32 = 6
 const SWAP: u32 = 7
 
 /// The event of a breaking tool in the right hand.
@@ -67,7 +69,7 @@ priv fn reaches(p: game.Player, at: wire.Block) -> bool {
     far <= limit * limit
 }
 
-priv fn ack(mut g: game.Game, fd: i32, sequence: u32) {
+pub fn ack(mut g: game.Game, fd: i32, sequence: u32) {
     let b = std.bytes.Bytes.new()
     wire.put_varint(mut b, sequence)
     g.send(fd, ids.PLAY_OUT_BLOCK_CHANGED_ACK, b)
@@ -115,6 +117,7 @@ priv fn finish(mut g: game.Game, fd: i32, at: wire.Block) {
     let other = shape.partner(g.table, state, at)
     set_dig(mut g, fd, .None)
     show_cracks(mut g, fd, at, NO_CRACKS)
+    if p.mode == join.SURVIVAL { if g.players.index_of_opt(fd) is .Some(i) { g.players.with_value_mut(i) { mut q => q.health.tire(0.005) } } }
     let tool = p.hand()
     let drops = p.mode != join.CREATIVE && g.items.digs(tool, state, g.table).1
     if drops { g.harvest(at, fd, tool) } else { g.shatter(at, fd) }
@@ -186,6 +189,7 @@ pub fn action(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.M
         DROP_ALL => drop(mut g, fd, true),
         DROP_ONE => drop(mut g, fd, false),
         SWAP => swap(mut g, fd),
+        LET_GO => health.stop(mut g, fd),
         _ => (),
     }
     if what > FINISH { return }

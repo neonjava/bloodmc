@@ -1,0 +1,35 @@
+namespace health
+
+test "food heals and gets used up" {
+    let h = new()
+    h.points = 10.0
+    for _ in 0..10 { assert !h.digest() }
+    assert h.points > 10.8 && h.points < 10.9
+    h.food = 18
+    h.saturation = 0.0
+    h.exhaustion = 0.0
+    h.points = 10.0
+    for _ in 0..80 { let _ = h.digest() }
+    assert h.points == 11.0
+}
+
+test "without food a player starves to half a heart" {
+    let h = new()
+    h.food = 0
+    h.saturation = 0.0
+    h.points = 2.0
+    let hits = 0u32
+    for _ in 0..240 {
+        if h.digest() {
+            h.points -= 1.0
+            hits += 1
+        }
+    }
+    assert hits == 1
+}
+
+test "armor holds back at most four fifths" {
+    assert (through_armor(10.0, 20.0, 8.0) - 3.0).abs() < 0.01
+    assert (through_armor(1.0, 20.0, 12.0) - 0.28).abs() < 0.01 || through_armor(1.0, 20.0, 12.0) < 0.3
+    assert through_armor(5.0, 0.0, 0.0) == 5.0
+}

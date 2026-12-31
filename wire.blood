@@ -151,6 +151,27 @@ pub fn unpack(value: u64) -> Block {
     }
 }
 
+/// A translated text with names in it.
+pub fn put_filled(mut out: std.bytes.Bytes, key: str, names: [str]) {
+    out.push_byte(10)
+    out.push_byte(NBT_STRING)
+    for text in ["translate", key.clone()] {
+        out.push_u16_be(text.len().to_u16())
+        out.push_str(text)
+    }
+    // A list of texts.
+    out.push_byte(9)
+    out.push_u16_be(4)
+    out.push_str("with")
+    out.push_byte(NBT_STRING)
+    out.push_u32_be(names.len().to_u32())
+    for name in names {
+        out.push_u16_be(name.len().to_u16())
+        out.push_str(name)
+    }
+    out.push_byte(0)
+}
+
 /// A text that the client puts into its own language: a group with the one entry `translate`.
 pub fn put_translated(mut out: std.bytes.Bytes, key: str) {
     out.push_byte(10)

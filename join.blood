@@ -30,7 +30,7 @@ const WARNING_BLOCKS: u32 = 5
 const WARNING_TICKS: u32 = 300
 
 /// The game event that lets the client wait for the chunks around it.
-const WAIT_FOR_CHUNKS: u8 = 13
+pub const WAIT_FOR_CHUNKS: u8 = 13
 
 const TICKS_PER_SECOND: f32 = 20.0
 
@@ -65,6 +65,21 @@ pub fn info(r: registry.Registries, seed: i64, max_players: u64, view: u32, simu
     }
 }
 
+/// The world a player comes into.
+pub fn put_place(mut b: std.bytes.Bytes, i: Info, mode: u8) {
+    wire.put_varint(mut b, i.dimension)
+    wire.put_text(mut b, OVERWORLD)
+    b.push_u64_be(i.seed_hash)
+    wire.put_varint(mut b, mode.to_u32())
+    // No mode before this; not a debug and not a flat world; never died.
+    wire.put_varint(mut b, 0)
+    b.push_byte(0)
+    b.push_byte(0)
+    b.push_byte(0)
+    wire.put_varint(mut b, 0)
+    wire.put_varint(mut b, SEA_LEVEL)
+}
+
 /// The packets before the player's own place, for the player with this entity number.
 pub fn enter(mut c: conn.Conn, i: Info, entity: u32, mode: u8, age: u64, time: u64) {
     let b = std.bytes.Bytes.new()
@@ -80,17 +95,7 @@ pub fn enter(mut c: conn.Conn, i: Info, entity: u32, mode: u8, age: u64, time: u
     b.push_byte(0)
     b.push_byte(1)
     b.push_byte(0)
-    wire.put_varint(mut b, i.dimension)
-    wire.put_text(mut b, OVERWORLD)
-    b.push_u64_be(i.seed_hash)
-    wire.put_varint(mut b, mode.to_u32())
-    // No mode before this; not a debug and not a flat world; never died.
-    wire.put_varint(mut b, 0)
-    b.push_byte(0)
-    b.push_byte(0)
-    b.push_byte(0)
-    wire.put_varint(mut b, 0)
-    wire.put_varint(mut b, SEA_LEVEL)
+    put_place(mut b, i, mode)
     // Accounts are not checked and chat need not be signed.
     b.push_byte(0)
     b.push_byte(0)

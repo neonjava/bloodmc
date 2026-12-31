@@ -89,6 +89,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Poll
         let book = recipes.load(o.data, registries)?
         let sounds: Map<str, u32> = Map.new()
         for name in registries.names("minecraft:sound_event") { if registries.number("minecraft:sound_event", name) is .Some(id) { sounds.insert(name.clone(), id) } }
+        let harms: Map<str, u32> = Map.new()
+        for name in registries.names("minecraft:damage_type") { if registries.number("minecraft:damage_type", name) is .Some(id) { harms.insert(name.clone(), id) } }
         let drops = loot.load(o.data, registries)?
         saves.prepare(o.world)?
         let level = saves.level(o.world, o.seed)?
@@ -100,7 +102,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Poll
         let s = server.Server.new(
             server.Settings { port: o.port.to_u16(), motd: o.motd.clone(), max_players: o.players, threshold: .Some(DEFAULT_THRESHOLD), root: o.world.clone() },
             move registries,
-            game.Game.new(move info, o.mode, player_type, known.table, move kinds, move drops, move book, move sounds, item_type, level.seed.wrapping_add(level.age.to_i64())),
+            game.Game.new(move info, o.mode, player_type, known.table, move kinds, move drops, move book, move sounds, move harms, item_type, level.seed.wrapping_add(level.age.to_i64())),
         )
         s.set_clock(level.age, level.time)
         std.sys.Stdio.eprintln("Done (listening on port ${o.port})")

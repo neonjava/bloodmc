@@ -80,6 +80,12 @@ pub fn Tag.real(t: Tag) -> Option<f64> {
     }
 }
 
+/// The number in a tag, or another one if there is none.
+pub fn Tag.real_or(t: Tag, other: f64) -> f64 {
+    if t.whole() is .Some(n) { return n.to_f64() }
+    t.real() ?? other
+}
+
 pub fn Tag.text(t: Tag) -> str {
     match t {
         .Text(v) => v.clone(),

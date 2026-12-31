@@ -42,6 +42,15 @@ pub struct Kind {
     /// How many ticks it burns in a furnace; `fuel` names the file that says so.
     pub burn: u32
     fuel: str
+    /// What it holds back when worn.
+    pub armor: f32
+    pub tough: f32
+    /// Ticks to eat or drink it, or 0; its sound, and the item that remains.
+    pub eats: u32
+    pub always: bool
+    pub drinks: bool
+    pub sound: str
+    pub rest: str
 }
 
 pub struct Items {
@@ -161,6 +170,13 @@ pub fn parse(name: str, text: [u8]) -> Kind fails { std.json.Bad, std.Malformed 
         worn: 0,
         burn: 0,
         fuel: "",
+        armor: 0.0,
+        tough: 0.0,
+        eats: 0,
+        always: false,
+        drinks: false,
+        sound: "minecraft:entity.generic.eat",
+        rest: "",
     }
     let parts = std.json.Cursor.new(text).field("components")?
     while parts.next_field()? is .Some(part) {
@@ -172,9 +188,28 @@ pub fn parse(name: str, text: [u8]) -> Kind fails { std.json.Bad, std.Malformed 
                 while food.next_field()? is .Some(f) {
                     match std.bytes.to_str(f.key_raw)? {
                         "nutrition" => { k.nutrition = f.value.as_u64()?.to_u8() },
+                        "can_always_eat" => { k.always = f.value.as_bool()? },
                         "saturation" => { k.saturation = f.value.as_f64()?.to_f32() },
                         _ => (),
                     }
+                }
+            },
+            "minecraft:consumable" => {
+                let meal = part.value
+                k.eats = 32
+                while meal.next_field()? is .Some(f) {
+                    match std.bytes.to_str(f.key_raw)? {
+                        "consume_seconds" => { k.eats = (f.value.as_f64()? * 20.0).to_u32() },
+                        "animation" => { k.drinks = f.value.as_str()? == "drink" },
+                        "sound" => { k.sound = f.value.as_str()? },
+                        _ => (),
+                    }
+                }
+            },
+            "minecraft:use_remainder" => {
+                let rest = part.value
+                while rest.next_field()? is .Some(f) {
+                    if std.bytes.to_str(f.key_raw)? == "id" { k.rest = f.value.as_str()? }
                 }
             },
             "minecraft:equippable" => {
@@ -210,6 +245,8 @@ pub fn parse(name: str, text: [u8]) -> Kind fails { std.json.Bad, std.Malformed 
                             _ => (),
                         }
                     }
+                    if kind == "minecraft:armor" { k.armor += amount.to_f32() }
+                    if kind == "minecraft:armor_toughness" { k.tough += amount.to_f32() }
                     if kind == "minecraft:attack_damage" { k.damage += amount }
                     if kind == "minecraft:attack_speed" { k.speed += amount }
                 }

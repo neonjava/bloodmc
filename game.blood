@@ -80,6 +80,10 @@ pub struct Player {
     pub cursor: items.Stack
     pub bench: Vec<items.Stack>
     pub drag: windows.Drag
+    pub health: health.Health
+    pub eats: Option<health.Meal>
+    pub sprints: bool
+    pub flies: bool
     pub dig: Option<hands.Dig>
     /// Their file as it was, for the tags that are not known here.
     file: nbt.Tag
@@ -88,8 +92,7 @@ pub struct Player {
 /// Whether a player has a chunk.
 pub fn Player.sees(p: Player, place: u64) -> bool { p.sent.contains(place) }
 
-/// TODO: players cannot die yet.
-pub fn Player.alive(_p: Player) -> bool { true }
+pub fn Player.alive(p: Player) -> bool { p.health.points > 0.0 }
 
 /// The item in the hand.
 pub fn Player.hand(p: Player) -> items.Stack { p.slots[BAR + p.held] }
@@ -109,6 +112,8 @@ pub struct Game {
     pub loot: loot.Loot
     pub book: recipes.Book
     sounds: Map<str, u32>
+    /// The numbers of the kinds of damage.
+    pub harms: Map<str, u32>
     /// The places of furnaces that have something to do.
     pub ovens: std.Set<u64>
     /// The items that lie around, and the number of their kind of entity.
@@ -138,7 +143,7 @@ priv fn Game.file_of(g: Game, p: Player) -> nbt.Tag {
     for pair in WORN {
         if !p.slots[pair.0].is_empty() { worn.push(nbt.field(pair.1, .Group(g.items.saved(p.slots[pair.0])))) }
     }
-    let t = p.file.clone()
+    let t = p.health.write(p.file.clone())
     t = t.put("Pos", .List([.Double(p.x), .Double(p.y), .Double(p.z)]))
     t = t.put("Rotation", .List([.Float(p.yaw), .Float(p.pitch)]))
     t = t.put("Dimension", .Text("minecraft:overworld"))
@@ -177,6 +182,7 @@ priv fn restore(mut p: Player, kinds: items.Items, move file: nbt.Tag) {
     for pair in WORN {
         if worn.at(pair.1) is .Some(entry) { p.slots[pair.0] = kinds.restored(entry) }
     }
+    p.health = health.read(file)
     p.cx = chunk_of(p.x)
     p.cz = chunk_of(p.z)
     p.file = move file
@@ -191,7 +197,7 @@ pub fn Game.save_players(mut g: Game) {
     }
 }
 
-pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.Table, move kinds: items.Items, move drops: loot.Loot, move book: recipes.Book, move sounds: Map<str, u32>, item_type: u32, seed: i64) -> Game {
+pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.Table, move kinds: items.Items, move drops: loot.Loot, move book: recipes.Book, move sounds: Map<str, u32>, move harms: Map<str, u32>, item_type: u32, seed: i64) -> Game {
     Game {
         conns: Map.new(),
         players: Map.new(),
@@ -206,6 +212,7 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         loot: move drops,
         book: move book,
         sounds: move sounds,
+        harms: move harms,
         ovens: std.Set.new(),
         lying: [],
         item_type,
@@ -321,6 +328,10 @@ pub fn Game.join(mut g: Game, fd: i32, move file: Option<nbt.Tag>) {
         cursor: items.NOTHING,
         bench: Vec.filled<items.Stack>(10, items.NOTHING),
         drag: windows.no_drag(),
+        health: health.new(),
+        eats: .None,
+        sprints: false,
+        flies: false,
         dig: .None,
         file: .Group([]),
     }
@@ -330,16 +341,14 @@ pub fn Game.join(mut g: Game, fd: i32, move file: Option<nbt.Tag>) {
     // Everybody learns of the new one, who learns of everybody.
     for other in g.players.keys() {
         g.send(other, ids.PLAY_OUT_PLAYER_INFO_UPDATE, entry)
-        g.send(other, ids.PLAY_OUT_ADD_ENTITY, body)
     }
     g.send(fd, ids.PLAY_OUT_PLAYER_INFO_UPDATE, entry)
     for other in g.players.keys() {
         let .Some(o) = g.players.lookup(other) else { continue }
         g.send(fd, ids.PLAY_OUT_PLAYER_INFO_UPDATE, listed(o))
-        let there = g.appearance(o)
-        g.send(fd, ids.PLAY_OUT_ADD_ENTITY, there)
     }
     g.players.insert(fd, move p)
+    g.meet(fd)
     g.place(fd)
     g.recentre(fd)
     g.show_all_slots(fd)
@@ -371,8 +380,17 @@ pub fn Game.leave(mut g: Game, fd: i32) {
 }
 
 /// Acts on one packet of a player.
+/// What a dead player may still send.
+priv fn for_dead(id: u32) -> bool {
+    match id {
+        ids.PLAY_IN_ACCEPT_TELEPORTATION | ids.PLAY_IN_KEEP_ALIVE | ids.PLAY_IN_CHUNK_BATCH_RECEIVED | ids.PLAY_IN_CLIENT_INFORMATION | ids.PLAY_IN_CLIENT_COMMAND => true,
+        _ => false,
+    }
+}
+
 pub fn Game.packet(mut g: Game, fd: i32, packet: framing.Packet) fails { wire.Malformed } {
     let r = std.bytes.Reader.new(packet.body)
+    if g.players.get_view(fd) is .Some(p) { if !p.alive() && !for_dead(packet.id) { return } }
     match packet.id {
         ids.PLAY_IN_ACCEPT_TELEPORTATION => {
             let id = wire.varint(mut r)?
@@ -405,6 +423,14 @@ pub fn Game.packet(mut g: Game, fd: i32, packet: framing.Packet) fails { wire.Ma
         ids.PLAY_IN_PLAYER_ACTION => hands.action(mut g, fd, mut r)?,
         ids.PLAY_IN_CONTAINER_CLICK => windows.click(mut g, fd, mut r)?,
         ids.PLAY_IN_CONTAINER_CLOSE => windows.closed(mut g, fd, mut r)?,
+        ids.PLAY_IN_USE_ITEM => health.use_item(mut g, fd, mut r)?,
+        ids.PLAY_IN_CLIENT_COMMAND => { if wire.varint(mut r)? == 0 { health.respawn(mut g, fd) } },
+        ids.PLAY_IN_PLAYER_COMMAND => {
+            let _ = wire.varint(mut r)?
+            let what = wire.varint(mut r)?
+            let .Some(i) = g.players.index_of_opt(fd) else { return }
+            g.players.with_value_mut(i) { mut p => if what == 1 || what == 2 { p.sprints = what == 1 && (p.health.food > 6 || p.mode == join.CREATIVE) } }
+        },
         ids.PLAY_IN_USE_ITEM_ON => hands.use_on(mut g, fd, mut r)?,
         ids.PLAY_IN_SET_CARRIED_ITEM => hands.hold(mut g, fd, mut r)?,
         ids.PLAY_IN_SET_CREATIVE_MODE_SLOT => hands.creative_slot(mut g, fd, mut r)?,
@@ -461,6 +487,10 @@ priv fn Game.walk(mut g: Game, fd: i32, id: u32, mut r: std.bytes.Reader) fails 
         g.place(fd)
         return
     }
+    let from = p.y
+    let jumps = p.ground && flags & 1 == 0 && y > from
+    if jumps { p.health.tire(if p.sprints { 0.2 } else { 0.05 }) }
+    if p.sprints && flags & 1 != 0 { p.health.tire((((x - p.x) * (x - p.x) + (z - p.z) * (z - p.z)).sqrt() * 0.1).to_f32()) }
     p.moved = p.moved || far > 0.0 || yaw != p.yaw || pitch != p.pitch
     p.x = x
     p.y = y
@@ -470,11 +500,12 @@ priv fn Game.walk(mut g: Game, fd: i32, id: u32, mut r: std.bytes.Reader) fails 
     p.ground = flags & 1 != 0
     let crossed = chunk_of(x) != p.cx || chunk_of(z) != p.cz
     g.players.insert(fd, move p)
+    health.fell(mut g, fd, from)
     if crossed { g.recentre(fd) }
 }
 
 /// Brings the list of chunks a player gets in line with where they are.
-priv fn Game.recentre(mut g: Game, fd: i32) {
+pub fn Game.recentre(mut g: Game, fd: i32) {
     let .Some(p) = g.players.remove(fd) else { return }
     p.cx = chunk_of(p.x)
     p.cz = chunk_of(p.z)
@@ -555,6 +586,39 @@ pub fn Game.left_behind(g: Game, state: u16) -> u16 {
         g.table.id("minecraft:water") ?? blocks.AIR
     } else {
         blocks.AIR
+    }
+}
+
+/// The volume sliders of sounds.
+pub const PLAYERS: u32 = 7
+
+/// Lets those around hear a sound.
+pub fn Game.noise(mut g: Game, name: str, at: body.Place, slider: u32, volume: f32, pitch: f32, except: i32) {
+    let .Some(id) = g.sounds.lookup_str(name) else { return }
+    let b = std.bytes.Bytes.new()
+    wire.put_varint(mut b, id + 1)
+    wire.put_varint(mut b, slider)
+    for v in [at.x, at.y, at.z] { wire.put_i32(mut b, (v * 8.0).to_i32()) }
+    wire.put_f32(mut b, volume)
+    wire.put_f32(mut b, pitch)
+    b.push_u64_be(g.dice.long())
+    g.tell_near(chunk_of(at.x), chunk_of(at.z), ids.PLAY_OUT_SOUND, b, except)
+}
+
+/// Shows a player to all others and all others to them.
+pub fn Game.meet(mut g: Game, fd: i32) {
+    let .Some(p) = g.players.lookup(fd) else { return }
+    let body = g.appearance(p)
+    let looks = health.looks(p)
+    for other in g.players.keys() {
+        if other == fd { continue }
+        g.send(other, ids.PLAY_OUT_ADD_ENTITY, body)
+        g.send(other, ids.PLAY_OUT_SET_ENTITY_DATA, looks)
+        let .Some(o) = g.players.lookup(other) else { continue }
+        if !o.alive() { continue }
+        let there = g.appearance(o)
+        g.send(fd, ids.PLAY_OUT_ADD_ENTITY, there)
+        g.send(fd, ids.PLAY_OUT_SET_ENTITY_DATA, health.looks(o))
     }
 }
 
@@ -746,6 +810,7 @@ pub fn Game.step(mut g: Game) {
     g.time += 1
     for fd in g.players.keys() {
         g.ask_alive(fd)
+        health.tick(mut g, fd)
         hands.tick(mut g, fd)
         g.show_move(fd)
         g.stream(fd)

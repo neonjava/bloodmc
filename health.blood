@@ -1,0 +1,622 @@
+/// Hearts, food, breath and fire of players, eating, dying and coming back.
+///
+/// Why: in survival a player can be hurt by the world and has to eat.
+/// Done: falls and what softens them, drowning, lava, fire, cactus, bushes, magma, campfires,
+/// suffocating, the void, hunger, healing, starving, armor, eating and drinking, death messages,
+/// dropping everything, respawning.
+/// TODO: effects such as poison, freezing, beds as a home, experience, enchantments, difficulty
+/// other than normal, game rules.
+/// Sources: minecraft.wiki `Damage`, `Hunger`, `Armor` and `Java Edition protocol`; RustMC's tests
+/// against the official server.
+namespace health
+
+pub struct Health {
+    pub points: f32
+    pub food: u32
+    pub saturation: f32
+    exhaustion: f32
+    /// Ticks towards the next healing or starving.
+    clock: u32
+    air: i32
+    /// Ticks that the player still burns.
+    fire: i32
+    /// The highest place since the player left the ground.
+    peak: Option<f64>
+    /// Ticks in which only a harder hit counts, and how hard the last one was.
+    safe: u32
+    last: f32
+    /// When the body of the dead vanishes.
+    lies: Option<u64>
+    /// What the client knows.
+    told: (f32, u32, f32)
+    told_looks: (u8, i32, u8)
+}
+
+/// Eating or drinking.
+@derive(Copy)
+pub struct Meal {
+    slot: u64
+    item: u16
+    left: u32
+}
+
+pub const MOST: f32 = 20.0
+const FULL: u32 = 20
+const AIR: i32 = 300
+const SAFE_TICKS: u32 = 10
+const EYES: f64 = 1.62
+const HALF: f64 = 0.3
+const TALL: f64 = 1.8
+/// How much smaller than its cell a touched block is taken.
+const TOUCH: f64 = 1.0e-5
+const SAFE_FALL: f64 = 3.0
+const VOID: f64 = -128.0
+const LIES: u64 = 20
+const WEAR_FROM: f32 = 4.0
+const HIGH: f64 = 5.0
+
+const EVENT_DIES: u8 = 3
+const EVENT_ATE: u8 = 9
+const EVENT_SMOKE: u8 = 60
+const EVENT_DROWNS: u8 = 67
+
+pub fn new() -> Health {
+    Health { points: MOST, food: FULL, saturation: 5.0, exhaustion: 0.0, clock: 0, air: AIR, fire: 0, peak: .None, safe: 0, last: 0.0, lies: .None, told: (0.0, 0, 0.0), told_looks: (0, AIR, 0) }
+}
+
+/// Reads the health of a player's file.
+pub fn read(file: nbt.Tag) -> Health {
+    let h = new()
+    h.points = (file.at("Health") ?? .Float(MOST)).real_or(20.0).to_f32().clamp(0.0, MOST)
+    h.food = (file.at("foodLevel") ?? .Int(20)).real_or(20.0).clamp(0.0, 20.0).to_u32()
+    h.saturation = (file.at("foodSaturationLevel") ?? .Float(5.0)).real_or(5.0).to_f32().clamp(0.0, 20.0)
+    h.exhaustion = (file.at("foodExhaustionLevel") ?? .Float(0.0)).real_or(0.0).to_f32().clamp(0.0, 40.0)
+    h.air = (file.at("Air") ?? .Short(300)).real_or(300.0).clamp(-20.0, 300.0).to_i32()
+    h
+}
+
+pub fn Health.write(h: Health, move file: nbt.Tag) -> nbt.Tag {
+    let t = file.put("Health", .Float(h.points)).put("foodLevel", .Int(h.food.to_i32())).put("foodSaturationLevel", .Float(h.saturation))
+    t.put("foodExhaustionLevel", .Float(h.exhaustion)).put("Air", .Short(if h.air < 0 { 0 } else { h.air.to_u16() }))
+}
+
+pub fn Health.tire(mut h: Health, by: f32) {
+    h.exhaustion += by
+    if h.exhaustion > 40.0 { h.exhaustion = 40.0 }
+}
+
+/// Damage that armor lets through.
+pub fn through_armor(damage: f32, armor: f32, tough: f32) -> f32 {
+    let works = armor - damage / (2.0 + tough / 4.0)
+    if works < armor * 0.2 { works = armor * 0.2 }
+    if works > 20.0 { works = 20.0 }
+    damage * (1.0 - works / 25.0)
+}
+
+/// Healing and hunger of one tick. True if the player starves.
+pub fn Health.digest(mut h: Health) -> bool {
+    if h.exhaustion > 4.0 {
+        h.exhaustion -= 4.0
+        if h.saturation > 0.0 {
+            h.saturation = if h.saturation > 1.0 { h.saturation - 1.0 } else { 0.0 }
+        } else if h.food > 0 {
+            h.food -= 1
+        }
+    }
+    let hurt = h.points > 0.0 && h.points < MOST
+    let quick = hurt && h.food >= FULL && h.saturation > 0.0
+    if quick || hurt && h.food >= 18 {
+        h.clock += 1
+        if quick && h.clock >= 10 {
+            let used = if h.saturation > 6.0 { 6.0 } else { h.saturation }
+            h.points = (h.points + used / 6.0).clamp(0.0, MOST)
+            h.tire(used)
+            h.clock = 0
+        } else if !quick && h.clock >= 80 {
+            h.points = (h.points + 1.0).clamp(0.0, MOST)
+            h.tire(6.0)
+            h.clock = 0
+        }
+        return false
+    }
+    if h.food > 0 {
+        h.clock = 0
+        return false
+    }
+    h.clock += 1
+    if h.clock < 80 { return false }
+    h.clock = 0
+    h.points > 1.0
+}
+
+/// Whether the world can hurt somebody in this mode.
+pub fn hurts(mode: u8) -> bool { mode == join.SURVIVAL || mode == join.ADVENTURE }
+
+priv fn low(v: f64) -> i32 { v.floor().to_i32() }
+
+priv enum Fluid { None, Water, Lava }
+
+/// What flows in a block, and how high it stands.
+priv fn fluid(g: game.Game, x: i32, y: i32, z: i32) -> (Fluid, f64) {
+    let state = g.world.block(wire.Block { x, y, z }) ?? blocks.AIR
+    if state == blocks.AIR { return (.None, 0.0) }
+    let name = support.short(g.table, state)
+    let level = 0u32
+    let kind: Fluid = match name {
+        "water" | "lava" => {
+            level = std.num.parse_u32(g.table.value(state, "level")) ?? 0
+            if name == "lava" { .Lava } else { .Water }
+        },
+        "bubble_column" | "kelp" | "kelp_plant" | "seagrass" | "tall_seagrass" => .Water,
+        _ => if g.table.value(state, "waterlogged") == "true" { .Water } else { .None },
+    }
+    let high = if level == 0 || level >= 8 { 8.0 / 9.0 } else { (8 - level).to_f64() / 9.0 }
+    (kind, high)
+}
+
+/// What touches a player.
+priv struct Around {
+    water: bool
+    lava: bool
+    drowns: bool
+    wall: bool
+    /// Hits of blocks: how hard, and the kind of damage.
+    hits: Vec<(f32, str)>
+    fire: bool
+    web: bool
+}
+
+priv fn look(g: game.Game, p: game.Player) -> Around {
+    let a = Around { water: false, lava: false, drowns: false, wall: false, hits: [], fire: false, web: false }
+    let tall = if p.sneaks { 1.5 } else { TALL }
+    for x in low(p.x - HALF + TOUCH)..low(p.x + HALF - TOUCH) + 1 {
+        for z in low(p.z - HALF + TOUCH)..low(p.z + HALF - TOUCH) + 1 {
+            for y in low(p.y + TOUCH)..low(p.y + tall - TOUCH) + 1 {
+                let state = g.world.block(wire.Block { x, y, z }) ?? blocks.AIR
+                if state == blocks.AIR { continue }
+                let name = support.short(g.table, state)
+                match name {
+                    "fire" => {
+                        a.hits.push((1.0, "in_fire"))
+                        a.fire = true
+                    },
+                    "soul_fire" => {
+                        a.hits.push((2.0, "in_fire"))
+                        a.fire = true
+                    },
+                    "cactus" => a.hits.push((1.0, "cactus")),
+                    "sweet_berry_bush" => {
+                        a.web = true
+                        if p.moved && g.table.value(state, "age") != "0" { a.hits.push((1.0, "sweet_berry_bush")) }
+                    },
+                    "cobweb" => { a.web = true },
+                    "campfire" => { if g.table.value(state, "lit") == "true" { a.hits.push((1.0, "campfire")) } },
+                    "soul_campfire" => { if g.table.value(state, "lit") == "true" { a.hits.push((2.0, "campfire")) } },
+                    _ => (),
+                }
+                let (kind, high) = fluid(g, x, y, z)
+                if kind is .None { continue }
+                if p.y >= y.to_f64() + high && fluid(g, x, y + 1, z).0 is .None { continue }
+                if kind is .Water { a.water = true } else { a.lava = true }
+            }
+        }
+    }
+    let eye = p.y + (if p.sneaks { 1.27 } else { EYES })
+    let (there, high) = fluid(g, low(p.x), low(eye), low(p.z))
+    a.drowns = there is .Water && (eye < eye.floor() + high || fluid(g, low(p.x), low(eye) + 1, low(p.z)).0 is .Water)
+    for x in low(p.x - HALF * 0.8)..low(p.x + HALF * 0.8) + 1 {
+        for z in low(p.z - HALF * 0.8)..low(p.z + HALF * 0.8) + 1 {
+            let state = g.world.block(wire.Block { x, y: low(eye), z }) ?? blocks.AIR
+            a.wall = a.wall || g.table.has(state, blocks.OPAQUE) && g.table.has(state, blocks.SOLID)
+        }
+    }
+    if p.ground && !p.sneaks {
+        if support.short(g.table, g.world.block(wire.Block { x: low(p.x), y: low(p.y - 0.2), z: low(p.z) }) ?? blocks.AIR) == "magma_block" { a.hits.push((1.0, "hot_floor")) }
+    }
+    a
+}
+
+/// A player moved from the height `from`: counts how far they fall.
+pub fn fell(mut g: game.Game, fd: i32, from: f64) {
+    let .Some(p) = g.players.lookup(fd) else { return }
+    let state = g.world.block(wire.Block { x: low(p.x), y: low(p.y), z: low(p.z) }) ?? blocks.AIR
+    let name = support.short(g.table, state)
+    let held = name == "powder_snow" || name == "cobweb" || name == "sweet_berry_bush" || g.table.is(state, "fall_damage_resetting") || p.mode == join.SPECTATOR || p.flies
+    // Whoever falls fast passes some blocks between two packets.
+    if !held && from > p.y {
+        for y in low(p.y)..low(from) + 1 { held = held || fluid(g, low(p.x), y, low(p.z)).0 is .Water }
+    }
+    let far = 0.0f64
+    let .Some(i) = g.players.index_of_opt(fd) else { return }
+    g.players.with_value_mut(i) { mut q =>
+        let peak = q.health.peak ?? from
+        if q.y > peak { peak = q.y }
+        if held { peak = q.y }
+        if q.ground {
+            far = peak - q.y
+            q.health.peak = .None
+        } else {
+            q.health.peak = .Some(peak)
+        }
+    }
+    if far <= 0.0 || !hurts(p.mode) { return }
+    let floor = support.short(g.table, g.world.block(wire.Block { x: low(p.x), y: low(p.y - 0.2), z: low(p.z) }) ?? blocks.AIR)
+    let harm = (far + 1.0e-6 - SAFE_FALL).floor()
+    if floor == "hay_block" || floor == "honey_block" {
+        harm = ((far + 1.0e-6 - SAFE_FALL) * 0.2).floor()
+    } else if floor.ends_with("_bed") {
+        harm = (far * 0.5 + 1.0e-6 - SAFE_FALL).floor()
+    } else if floor == "slime_block" {
+        return
+    } else if floor == "pointed_dripstone" {
+        harm = ((far + 2.5 + 1.0e-6 - SAFE_FALL) * 2.0).floor()
+    }
+    if harm <= 0.0 { return }
+    let kind = if floor == "pointed_dripstone" { "stalagmite" } else { "fall" }
+    let at = body.Place { x: p.x, y: p.y, z: p.z }
+    g.noise(if harm > 4.0 { "minecraft:entity.player.big_fall" } else { "minecraft:entity.player.small_fall" }, at, game.PLAYERS, 1.0, 1.0, fd)
+    let words = if kind == "stalagmite" { "death.attack.stalagmite" } else if far > HIGH { "death.fell.accident.generic" } else { "death.attack.fall" }
+    let _ = hurt(mut g, fd, harm.to_f32(), kind, words)
+}
+
+/// Whether armor holds this kind of damage back.
+priv fn armor_helps(kind: str) -> bool {
+    match kind {
+        "lava" | "in_fire" | "hot_floor" | "campfire" | "cactus" | "sweet_berry_bush" | "player_attack" | "mob_attack" | "arrow" | "explosion" => true,
+        _ => false,
+    }
+}
+
+/// The words for a death by a kind of damage.
+priv fn words_of(kind: str) -> str {
+    let word = match kind {
+        "in_fire" | "campfire" => "inFire",
+        "on_fire" => "onFire",
+        "in_wall" => "inWall",
+        "hot_floor" => "hotFloor",
+        "sweet_berry_bush" => "sweetBerryBush",
+        "out_of_world" => "outOfWorld",
+        _ => kind.clone(),
+    }
+    "death.attack.$word"
+}
+
+/// Hurts a player. True if it counted.
+pub fn hurt(mut g: game.Game, fd: i32, harm: f32, kind: str, words: str) -> bool {
+    let .Some(i) = g.players.index_of_opt(fd) else { return false }
+    let p = g.players.values_view()[i]
+    if !p.alive() || harm <= 0.0 { return false }
+    let fresh = p.health.safe == 0
+    let counts = if fresh { harm } else { harm - p.health.last }
+    if counts <= 0.0 { return false }
+    let dealt = counts
+    let entity = p.entity
+    let at = body.Place { x: p.x, y: p.y, z: p.z }
+    if armor_helps(kind) {
+        let armor = 0.0f32
+        let tough = 0.0f32
+        for slot in 5..9u64 {
+            if p.slots[slot].is_empty() { continue }
+            armor += g.items.kind(p.slots[slot]).armor
+            tough += g.items.kind(p.slots[slot]).tough
+        }
+        if armor > 0.0 {
+            dealt = through_armor(counts, armor, tough)
+            wear(mut g, fd, counts)
+        }
+    }
+    let dead = false
+    g.players.with_value_mut(i) { mut q =>
+        q.health.last = harm
+        if fresh { q.health.safe = SAFE_TICKS }
+        if armor_helps(kind) { q.health.tire(0.1) }
+        q.health.points -= dealt
+        if q.health.points <= 0.0 {
+            q.health.points = 0.0
+            dead = true
+        }
+    }
+    if fresh {
+        let b = std.bytes.Bytes.new()
+        wire.put_varint(mut b, entity)
+        wire.put_varint(mut b, g.harms.lookup("minecraft:$kind") ?? 0)
+        for _ in 0..3 { b.push_byte(0) }
+        g.tell_near(low(at.x) >> 4, low(at.z) >> 4, ids.PLAY_OUT_DAMAGE_EVENT, b, -1)
+        let cry = match kind {
+            "drown" => "hurt_drown",
+            "in_fire" | "on_fire" | "lava" | "hot_floor" | "campfire" => "hurt_on_fire",
+            "sweet_berry_bush" => "hurt_sweet_berry_bush",
+            _ => "hurt",
+        }
+        let pitch = 1.0 + (g.dice.part() - g.dice.part()) * 0.2
+        g.noise("minecraft:entity.player.${if dead { "death" } else { cry }}", at, game.PLAYERS, 1.0, pitch, fd)
+    }
+    if dead { die(mut g, fd, words) }
+    tell(mut g, fd)
+    true
+}
+
+/// Armor takes a quarter of the damage, at least one.
+priv fn wear(mut g: game.Game, fd: i32, harm: f32) {
+    let by = if harm < WEAR_FROM { 1u16 } else { (harm / 4.0).to_u16() }
+    for slot in 5..9u64 {
+        let .Some(p) = g.players.get_view(fd) else { return }
+        let s = p.slots[slot]
+        let most = g.items.kinds[s.item.to_u64()].max_damage
+        if s.is_empty() || most == 0 || p.mode == join.CREATIVE { continue }
+        s.damage += by
+        if s.damage >= most { s = items.NOTHING }
+        if g.players.index_of_opt(fd) is .Some(i) { g.players.with_value_mut(i) { mut q => q.slots[slot] = s } }
+        g.show_slot(fd, slot)
+    }
+}
+
+priv fn die(mut g: game.Game, fd: i32, words: str) {
+    windows.leave(mut g, fd)
+    let .Some(i) = g.players.index_of_opt(fd) else { return }
+    let lies = g.tick + LIES
+    g.players.with_value_mut(i) { mut q =>
+        q.health.lies = .Some(lies)
+        q.health.peak = .None
+        q.eats = .None
+        q.dig = .None
+    }
+    let p = g.players.values_view()[i]
+    let entity = p.entity
+    let name = p.name.clone()
+    let at = body.Place { x: p.x, y: p.y + 1.32, z: p.z }
+    let all = p.slots.clone()
+    let kill = std.bytes.Bytes.new()
+    wire.put_varint(mut kill, entity)
+    wire.put_filled(mut kill, words, [name.clone()])
+    g.send(fd, ids.PLAY_OUT_PLAYER_COMBAT_KILL, kill)
+    let said = std.bytes.Bytes.new()
+    wire.put_filled(mut said, words, [name])
+    // In the chat, not above the bar.
+    said.push_byte(0)
+    g.tell(ids.PLAY_OUT_SYSTEM_CHAT, said, -1)
+    for s in all { if !s.is_empty() { things.scatter(mut g, at, s) } }
+    if g.players.index_of_opt(fd) is .Some(k) { g.players.with_value_mut(k) { mut q => q.slots = Vec.filled<items.Stack>(game.SLOTS, items.NOTHING) } }
+    windows.show(mut g, fd)
+    event(mut g, entity, at, EVENT_DIES, -1)
+}
+
+priv fn event(mut g: game.Game, entity: u32, at: body.Place, what: u8, except: i32) {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(entity)
+    b.push_byte(what)
+    g.tell_near(low(at.x) >> 4, low(at.z) >> 4, ids.PLAY_OUT_ENTITY_EVENT, b, except)
+}
+
+/// The body of a dead player vanishes for the others.
+priv fn bury(mut g: game.Game, fd: i32) {
+    let .Some(i) = g.players.index_of_opt(fd) else { return }
+    if g.players.values_view()[i].health.lies is .None { return }
+    g.players.with_value_mut(i) { mut q => q.health.lies = .None }
+    let p = g.players.values_view()[i]
+    let entity = p.entity
+    event(mut g, entity, body.Place { x: p.x, y: p.y, z: p.z }, EVENT_SMOKE, fd)
+    g.tell(ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(entity), fd)
+}
+
+/// A dead player comes back at the start of the world.
+pub fn respawn(mut g: game.Game, fd: i32) {
+    let .Some(p) = g.players.lookup(fd) else { return }
+    if p.alive() { return }
+    bury(mut g, fd)
+    let spawn = g.info.spawn
+    let .Some(i) = g.players.index_of_opt(fd) else { return }
+    g.players.with_value_mut(i) { mut q =>
+        q.health = new()
+        q.x = spawn.x.to_f64() + 0.5
+        q.y = spawn.y.to_f64()
+        q.z = spawn.z.to_f64() + 0.5
+        q.sent = std.Set.new()
+        q.queue.clear()
+        q.sprints = false
+        q.sneaks = false
+        q.moved = true
+    }
+    let b = std.bytes.Bytes.new()
+    join.put_place(mut b, g.info, p.mode)
+    // Nothing of the old life is kept.
+    b.push_byte(0)
+    g.send(fd, ids.PLAY_OUT_RESPAWN, b)
+    g.send(fd, ids.PLAY_OUT_PLAYER_ABILITIES, join.abilities(p.mode))
+    g.place(fd)
+    g.send(fd, ids.PLAY_OUT_SET_TIME, join.clock(g.info, g.tick, g.time))
+    g.send(fd, ids.PLAY_OUT_GAME_EVENT, join.event(join.WAIT_FOR_CHUNKS, 0.0))
+    g.recentre(fd)
+    windows.show(mut g, fd)
+    // The client forgot everybody, and everybody saw the body vanish.
+    g.meet(fd)
+    tell(mut g, fd)
+}
+
+/// Tells a client its hearts and food if they changed.
+pub fn tell(mut g: game.Game, fd: i32) {
+    let .Some(i) = g.players.index_of_opt(fd) else { return }
+    let h = g.players.values_view()[i].health
+    let now = (h.points, h.food, h.saturation)
+    // Only that some saturation is left can be seen.
+    if h.told.0 == now.0 && h.told.1 == now.1 && (h.told.2 > 0.0) == (now.2 > 0.0) { return }
+    g.players.with_value_mut(i) { mut q => q.health.told = now }
+    let b = std.bytes.Bytes.new()
+    wire.put_f32(mut b, now.0)
+    wire.put_varint(mut b, now.1)
+    wire.put_f32(mut b, now.2)
+    g.send(fd, ids.PLAY_OUT_SET_HEALTH, b)
+}
+
+/// How a player looks: burning, sneaking, sprinting, eating.
+pub fn looks(p: game.Player) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    wire.put_varint(mut b, p.entity)
+    let flags = (if p.health.fire > 0 { 1u8 } else { 0u8 }) | (if p.sneaks { 2u8 } else { 0u8 }) | (if p.sprints { 8u8 } else { 0u8 })
+    b.push_bytes([0u8, 0u8, flags])
+    b.push_bytes([1u8, 1u8])
+    wire.put_varint(mut b, (if p.health.air < 0 { 0i32 } else { p.health.air }).to_u32())
+    b.push_bytes([6u8, 20u8, if p.sneaks { 5u8 } else { 0u8 }])
+    let hand = if p.eats is .Some(m) { if m.slot == game.SLOTS - 1 { 3u8 } else { 1u8 } } else { 0u8 }
+    b.push_bytes([8u8, 0u8, hand])
+    b.push_bytes([9u8, 3u8])
+    wire.put_f32(mut b, p.health.points)
+    // All layers of the skin.
+    b.push_bytes([16u8, 0u8, 127u8])
+    b.push_byte(255)
+    b
+}
+
+priv fn show_looks(mut g: game.Game, fd: i32) {
+    let .Some(i) = g.players.index_of_opt(fd) else { return }
+    let p = g.players.values_view()[i]
+    let hand = if p.eats is .Some(_) { 16u8 } else { 0u8 }
+    let flags = (if p.health.fire > 0 { 1u8 } else { 0u8 }) | (if p.sneaks { 2u8 } else { 0u8 }) | (if p.sprints { 8u8 } else { 0u8 }) | hand
+    let now = (flags, p.health.air, p.health.points.to_u8())
+    if now == p.health.told_looks { return }
+    let b = looks(p)
+    let x = p.cx
+    let z = p.cz
+    g.players.with_value_mut(i) { mut q => q.health.told_looks = now }
+    g.tell_near(x, z, ids.PLAY_OUT_SET_ENTITY_DATA, b, -1)
+}
+
+/// The packet of an item that is used in the air: food and drinks.
+pub fn use_item(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.Malformed } {
+    let hand = wire.varint(mut r)?
+    let sequence = wire.varint(mut r)?
+    let _ = game.f32_of(mut r)?
+    let _ = game.f32_of(mut r)?
+    wire.finish(r)?
+    if hand > 1 { fail wire.Malformed {} }
+    hands.ack(mut g, fd, sequence)
+    let .Some(p) = g.players.lookup(fd) else { return }
+    if p.eats is .Some(_) || p.mode == join.SPECTATOR { return }
+    let slot = if hand == 0 { game.BAR + p.held } else { game.SLOTS - 1 }
+    let s = p.slots[slot]
+    if s.is_empty() { return }
+    let k = g.items.kind(s)
+    if k.eats == 0 || k.nutrition > 0 && !k.always && p.health.food >= FULL && p.mode != join.CREATIVE { return }
+    let meal = Meal { slot, item: s.item, left: k.eats }
+    let .Some(i) = g.players.index_of_opt(fd) else { return }
+    g.players.with_value_mut(i) { mut q => q.eats = .Some(meal) }
+}
+
+/// The player let go of the item.
+pub fn stop(mut g: game.Game, fd: i32) {
+    if g.players.index_of_opt(fd) is .Some(i) { g.players.with_value_mut(i) { mut q => q.eats = .None } }
+}
+
+priv fn chew(mut g: game.Game, fd: i32) {
+    let .Some(p) = g.players.lookup(fd) else { return }
+    let .Some(m) = p.eats else { return }
+    let s = p.slots[m.slot]
+    let other_hand = m.slot != game.SLOTS - 1 && m.slot != game.BAR + p.held
+    if s.is_empty() || s.item != m.item || other_hand {
+        stop(mut g, fd)
+        return
+    }
+    let k = g.items.kind(s)
+    let total = k.eats
+    let sound = k.sound.clone()
+    let drinks = k.drinks
+    let left = m.left - 1
+    let at = body.Place { x: p.x, y: p.y, z: p.z }
+    let done = total - left - 1
+    if left == 0 || done % 4 == 0 && done.to_f32() > total.to_f32() * 0.21875 {
+        let volume = if drinks { 0.5f32 } else { 0.5 + 0.5 * g.dice.below(2).to_f32() }
+        let pitch = if drinks { 0.9 + g.dice.part() * 0.1 } else { 1.0 + (g.dice.part() - g.dice.part()) * 0.2 }
+        g.noise(sound, at, game.PLAYERS, volume, pitch, fd)
+    }
+    let .Some(i) = g.players.index_of_opt(fd) else { return }
+    if left > 0 {
+        g.players.with_value_mut(i) { mut q => q.eats = .Some(Meal { slot: m.slot, item: m.item, left }) }
+        return
+    }
+    let food = k.nutrition.to_u32()
+    let more = k.saturation
+    let rest = k.rest.clone()
+    g.players.with_value_mut(i) { mut q =>
+        q.eats = .None
+        q.health.food = if q.health.food + food > FULL { FULL } else { q.health.food + food }
+        q.health.saturation = (q.health.saturation + more).clamp(0.0, q.health.food.to_f32())
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(p.entity)
+    b.push_byte(EVENT_ATE)
+    g.send(fd, ids.PLAY_OUT_ENTITY_EVENT, b)
+    if food > 0 {
+        let pitch = 0.9 + g.dice.part() * 0.1
+        g.noise("minecraft:entity.player.burp", at, game.PLAYERS, 0.5, pitch, -1)
+    }
+    if p.mode != join.CREATIVE {
+        let empty = if g.items.id(rest) is .Some(item) { items.Stack { item, count: 1, damage: 0 } } else { items.NOTHING }
+        let now = if s.count == 1 { empty } else { items.Stack { item: s.item, count: s.count - 1, damage: s.damage } }
+        g.players.with_value_mut(i) { mut q => q.slots[m.slot] = now }
+        g.show_slot(fd, m.slot)
+        if s.count > 1 && !empty.is_empty() && g.give(fd, empty) > 0 { things.throw(mut g, fd, empty) }
+    }
+    tell(mut g, fd)
+}
+
+/// One tick of a player.
+pub fn tick(mut g: game.Game, fd: i32) {
+    let .Some(p) = g.players.lookup(fd) else { return }
+    let .Some(i) = g.players.index_of_opt(fd) else { return }
+    if !p.alive() {
+        if p.health.lies is .Some(until) { if g.tick >= until { bury(mut g, fd) } }
+        // Somebody may join dead.
+        tell(mut g, fd)
+        return
+    }
+    g.players.with_value_mut(i) { mut q => if q.health.safe > 0 { q.health.safe -= 1 } }
+    chew(mut g, fd)
+    let hits: Vec<(f32, str)> = []
+    if p.mode != join.SPECTATOR {
+        let a = look(g, p)
+        let harmed = hurts(p.mode)
+        let starves = false
+        let flicker = g.dice.below(2).to_i32()
+        g.players.with_value_mut(i) { mut q =>
+            let h = q.health
+            if a.water || a.web { h.peak = .None }
+            if a.lava && h.peak is .Some(peak) { h.peak = .Some(q.y + (peak - q.y) / 2.0) }
+            if a.water { h.fire = 0 }
+            if h.fire > 0 {
+                if h.fire % 20 == 0 && !a.lava && harmed { hits.push((1.0, "on_fire")) }
+                h.fire -= 1
+            }
+            if !harmed {
+                h.fire = 0
+                h.air = AIR
+            } else {
+                if a.drowns {
+                    h.air -= 1
+                    if h.air <= -20 {
+                        h.air = 0
+                        hits.push((2.0, "drown"))
+                    }
+                } else {
+                    h.air = if h.air + 4 > AIR { AIR } else { h.air + 4 }
+                }
+                if a.wall { hits.push((1.0, "in_wall")) }
+                for one in a.hits { hits.push((one.0, one.1.clone())) }
+                if a.fire { h.fire = if h.fire + flicker > 160 { h.fire + flicker } else { 160 } }
+                if a.lava {
+                    if h.fire < 300 { h.fire = 300 }
+                    hits.push((4.0, "lava"))
+                }
+                starves = h.digest()
+            }
+            q.health = h
+        }
+        if starves { hits.push((1.0, "starve")) }
+        if harmed && p.y < VOID && g.tick % 10 == 0 { hits.push((4.0, "out_of_world")) }
+    }
+    for one in hits {
+        if one.1 == "drown" { event(mut g, p.entity, body.Place { x: p.x, y: p.y, z: p.z }, EVENT_DROWNS, -1) }
+        let _ = hurt(mut g, fd, one.0, one.1, words_of(one.1))
+    }
+    tell(mut g, fd)
+    show_looks(mut g, fd)
+}
