@@ -193,7 +193,12 @@ priv fn seen(g: game.Game, at: body.Place, feet: body.Place, half: f64, tall: f6
             while z <= 1.0 {
                 let from = body.Place { x: feet.x + (x - 0.5) * half * 2.0 + shift, y: feet.y + y * tall, z: feet.z + (z - 0.5) * half * 2.0 + shift }
                 all += 1.0
-                if shots.wall(g, from, at) is .None { free += 1.0 }
+                // A wall that the line only touches at its end hides nothing.
+                let hidden = match shots.wall(g, from, body.Place { x: at.x, y: at.y + 0.000_001, z: at.z }) {
+                    .Some(found) => found.0 < 0.999_999,
+                    .None => false,
+                }
+                if !hidden { free += 1.0 }
                 z += wide
             }
             y += up
