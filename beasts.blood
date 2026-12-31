@@ -985,6 +985,7 @@ priv fn settle(mut g: game.Game) {
     for place in g.world.born() {
         for tag in g.world.mobs(place.0, place.1) { restore(mut g, tag) }
         if !place.2 { continue }
+        for at in g.world.stirs(place.0, place.1) { flow.wake(mut g, at) }
         // The same land gets the same animals, so land without any need not be saved.
         let dice = rng.of_seed(rng.growth_seed(g.info.seed, place.0, place.1))
         let some = false

@@ -149,6 +149,9 @@ pub fn Table.block_name(t: Table, state: u16) -> str { t.block_names[t.owner[sta
 /// The number of the block in the block registry.
 pub fn Table.block(t: Table, state: u16) -> u16 { t.owner[state.to_u64()] }
 
+/// The name of a block by its number.
+pub fn Table.block_name_of(t: Table, block: u16) -> str { t.block_names[block.to_u64()].clone() }
+
 pub fn Table.default_of(t: Table, state: u16) -> u16 { t.defaults[t.owner[state.to_u64()].to_u64()] }
 
 /// Whether any of `flags` holds.

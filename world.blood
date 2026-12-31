@@ -190,6 +190,14 @@ pub fn World.born(mut w: World) -> Vec<(i32, i32, bool)> {
     out
 }
 
+/// The springs of a chunk, once.
+pub fn World.stirs(mut w: World, x: i32, z: i32) -> Vec<wire.Block> {
+    let .Some(i) = w.chunks.index_of_opt(key(x, z)) else { return [] }
+    let out = w.chunks.values_view()[i].one.stirs.clone()
+    if !out.is_empty() { w.chunks.with_value_mut(i) { mut v => v.one.stirs.clear() } }
+    out
+}
+
 /// Hands the creatures of a chunk to the game, once.
 pub fn World.mobs(mut w: World, x: i32, z: i32) -> Vec<nbt.Tag> {
     let .Some(i) = w.chunks.index_of_opt(key(x, z)) else { return [] }

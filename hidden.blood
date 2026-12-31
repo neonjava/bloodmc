@@ -1,0 +1,593 @@
+/// What lies in caves, in the sea and under the ground: dripstone, geodes, springs, lava pools,
+/// moss, lichen, magma and vines.
+///
+/// Why: the files about land name these by kind and give their sizes; the shapes are made here.
+/// Done: all kinds that the Overworld uses but those below.
+/// TODO: dungeons, fossils, icebergs, coral, sculk patches, azalea roots. The places are not those
+/// of the official game, only how often and where in general.
+/// Sources: minecraft.wiki `Feature` and the pages of the blocks; the official data files.
+namespace hidden
+
+const AIR: u16 = blocks.AIR
+
+/// A question about a place.
+pub enum Ask {
+    Yes
+    Blocks { of: Vec<u16>, by: wire.Block }
+    Tag { tag: str, by: wire.Block }
+    Wet { by: wire.Block }
+    Solid { by: wire.Block }
+    Survives { state: u16, by: wire.Block }
+    All { of: Vec<Ask> }
+    Any { of: Vec<Ask> }
+    Not { of: Vec<Ask> }
+}
+
+/// A part of a column: what it is made of and how long it is.
+pub struct Piece {
+    states: Vec<(u16, u32)>
+    long: growth.Number
+    /// The ages it may have, if it has one.
+    ages: Option<(i32, i32)>
+}
+
+@derive(Copy)
+pub struct Range { low: f32, high: f32 }
+
+/// The two blocks of dripstone, and what turns into it.
+pub struct Stone {
+    base: u16
+    tip: u16
+    onto: str
+}
+
+pub enum Kind {
+    Spring { state: u16, rock: Vec<u16> }
+    Pool { fluid: u16, rim: u16 }
+    Geode { shell: u16, middle: u16, inner: u16, budding: u16, buds: Vec<u16>, wide: growth.Number }
+    Magma { state: u16 }
+    /// Lichen: a thin layer on the faces of blocks.
+    Faces { state: u16, onto: Vec<u16>, far: u32 }
+    Spike { of: Stone }
+    Cluster { of: Stone, radius: growth.Number, high: growth.Number, thick: growth.Number, dense: Range }
+    Cone { of: Stone, radius: growth.Number, scale: Range, share: f32 }
+    Boulder { state: u16, onto: Ask }
+    Vines { state: u16 }
+    Bamboo { state: u16, podzol: u16, chance: f32 }
+    /// Moss or clay on the ground of a cave, with plants on it. `up` for the ceiling.
+    Patch { state: u16, onto: str, plant: u32, chance: f32, wide: growth.Number, tall: i32, up: bool, wet: bool }
+    Column { pieces: Vec<Piece>, onto: Ask, up: bool, tip: bool }
+}
+
+/// The numbers `[x, y, z]` that a question is moved by.
+priv fn by(v: std.json.Value) -> wire.Block {
+    let o = growth.view_or(v, "offset")
+    let n: Vec<i32> = [0, 0, 0]
+    for i in 0..o.len() { if i < 3 { n[i] = ((o.at(i) catch { _ => .Null }).as_f64() ?? 0.0).to_i32() } }
+    wire.Block { x: n[0], y: n[1], z: n[2] }
+}
+
+priv fn least(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+
+priv fn most_of(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+
+priv fn moved(a: wire.Block, b: wire.Block) -> wire.Block { wire.Block { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+
+/// The blocks of a name or a list of names.
+pub fn list_of(v: std.json.Value, t: blocks.Table) -> Vec<u16> {
+    let out: Vec<u16> = []
+    if v.as_str() is .Some(name) {
+        if t.id(name) is .Some(state) { out.push(t.block(state)) }
+        return out
+    }
+    for i in 0..v.len() {
+        let one = v.at(i) catch { _ => .Null }
+        if t.id(one.as_str() ?? "") is .Some(state) { out.push(t.block(state)) }
+    }
+    out
+}
+
+pub fn tag_of(v: std.json.Value, key: str) -> str {
+    let text = (growth.view_or(v, key).as_str() ?? "").clone()
+    let plain = (text.strip_prefix("#") ?? text).clone()
+    (plain.strip_prefix("minecraft:") ?? plain).clone()
+}
+
+/// Reads a question. An unknown one is answered with no.
+pub fn ask(v: std.json.Value, t: blocks.Table) -> Ask {
+    let kind = growth.view_or(v, "type").as_str() ?? ""
+    match kind {
+        "minecraft:true" => .Yes,
+        "minecraft:matching_blocks" => .Blocks { of: list_of(growth.view_or(v, "blocks"), t), by: by(v) },
+        "minecraft:matching_block_tag" => .Tag { tag: tag_of(v, "tag"), by: by(v) },
+        "minecraft:matching_fluids" => .Wet(by(v)),
+        "minecraft:solid" | "minecraft:has_sturdy_face" => .Solid(by(v)),
+        "minecraft:would_survive" => match growth.state_of(growth.view_or(v, "state"), t) {
+            .Some(state) => .Survives { state, by: by(v) },
+            .None => .Any([]),
+        },
+        "minecraft:not" => .Not([ask(growth.view_or(v, "predicate"), t)]),
+        "minecraft:all_of" | "minecraft:any_of" => {
+            let of: Vec<Ask> = []
+            let list = growth.view_or(v, "predicates")
+            for i in 0..list.len() { of.push(ask(list.at(i) catch { _ => .Null }, t)) }
+            if kind == "minecraft:all_of" { .All(move of) } else { .Any(move of) }
+        },
+        _ => .Any([]),
+    }
+}
+
+pub fn Ask.holds(a: Ask, s: growth.Site, t: blocks.Table, at: wire.Block) -> bool {
+    match a {
+        .Yes => true,
+        .Blocks { of, by } => of.contains(t.block(s.look(moved(at, by)))),
+        .Tag { tag, by } => t.is(s.look(moved(at, by)), tag),
+        .Wet(by) => t.has(s.look(moved(at, by)), blocks.HAS_WATER),
+        .Solid(by) => t.has(s.look(moved(at, by)), blocks.SOLID),
+        .Survives { state, by } => {
+            let place = moved(at, by)
+            s.inside(place.x, place.z) && s.stands(t, place.x, place.y, place.z, state)
+        },
+        .All(of) => {
+            for one in of { if !one.holds(s, t, at) { return false } }
+            true
+        },
+        .Any(of) => {
+            for one in of { if one.holds(s, t, at) { return true } }
+            false
+        },
+        .Not(of) => !of[0].holds(s, t, at),
+    }
+}
+
+/// A number with a part, from a range.
+pub fn range(v: std.json.Value, key: str, other: f32) -> Range {
+    let one = growth.view_or(v, key)
+    if one.as_f64() is .Some(n) { return Range { low: n.to_f32(), high: n.to_f32() } }
+    let low = growth.view_or(one, "min_inclusive").as_f64() ?? other.to_f64()
+    let high = growth.view_or(one, "max_exclusive").as_f64() ?? other.to_f64()
+    Range { low: low.to_f32(), high: high.to_f32() }
+}
+
+priv fn Range.draw(v: Range, mut r: rng.Rng) -> f32 { v.low + r.part() * (v.high - v.low) }
+
+/// The two blocks that dripstone, or its like, is made of.
+pub fn stone(v: std.json.Value, t: blocks.Table) -> Option<Stone> {
+    let base = t.id(growth.view_or(v, "base_block").as_str() ?? "minecraft:dripstone_block") ?? return .None
+    let tip = t.id(growth.view_or(v, "pointed_block").as_str() ?? "minecraft:pointed_dripstone") ?? return .None
+    .Some(Stone { base, tip, onto: tag_of(v, "replaceable_blocks") })
+}
+
+priv fn open(t: blocks.Table, state: u16) -> bool { t.has(state, blocks.IS_AIR) || t.block(state) == t.block(t.id("minecraft:water") ?? AIR) }
+
+priv fn at_up(at: wire.Block, by: i32) -> wire.Block { wire.Block { x: at.x, y: at.y + by, z: at.z } }
+
+/// Puts pointed stone from its foot at `at` on, `long` blocks up or down, as far as there is room.
+priv fn point(mut s: growth.Site, t: blocks.Table, of: Stone, at: wire.Block, up: bool, long: i32) {
+    let way = if up { 1i32 } else { -1i32 }
+    let foot = at_up(at, -way)
+    if !s.inside(at.x, at.z) { return }
+    let ground = s.look(foot)
+    if !t.is(ground, of.onto) && t.block(ground) != t.block(of.base) { return }
+    let room = 0i32
+    while room < long && chunk.in_height(at.y + room * way) && open(t, s.look(at_up(at, room * way))) { room += 1 }
+    if room == 0 { return }
+    s.put(foot, of.base)
+    for i in 0..room {
+        let place = at_up(at, i * way)
+        let left = room - 1 - i
+        let shape = if left == 0 { "tip" } else if left == 1 { "frustum" } else if i == 0 { "base" } else { "middle" }
+        let state = t.with(t.with(of.tip, "vertical_direction", if up { "up" } else { "down" }), "thickness", shape)
+        let wet = t.has(s.look(place), blocks.HAS_WATER)
+        s.put(place, t.with(state, "waterlogged", if wet { "true" } else { "false" }))
+    }
+}
+
+/// The floor and the ceiling of the cave at a place: the rows of the last free blocks.
+priv fn cave(s: growth.Site, t: blocks.Table, at: wire.Block, far: i32) -> Option<(i32, i32)> {
+    if !s.inside(at.x, at.z) || !open(t, s.look(at)) { return .None }
+    let low = at.y
+    while open(t, s.look(at_up(wire.Block { x: at.x, y: low, z: at.z }, -1))) {
+        low -= 1
+        if at.y - low > far || low <= chunk.MIN_Y { return .None }
+    }
+    let high = at.y
+    while open(t, s.look(at_up(wire.Block { x: at.x, y: high, z: at.z }, 1))) {
+        high += 1
+        if high - at.y > far || high >= chunk.MAX_Y { return .None }
+    }
+    .Some((low, high))
+}
+
+/// Puts a feature of the kinds above at a place. The number of a plant feature and the places for
+/// it are returned, as the caller knows the other features.
+pub fn Kind.put(k: Kind, mut s: growth.Site, t: blocks.Table, at: wire.Block, mut r: rng.Rng) -> Vec<wire.Block> {
+    match k {
+        .Spring { state, rock } => {
+            if (at.x & 15) == 0 || (at.x & 15) == 15 || (at.z & 15) == 0 || (at.z & 15) == 15 { return [] }
+            let here = s.look(at)
+            if !rock.contains(t.block(s.look(at_up(at, 1)))) || !rock.contains(t.block(s.look(at_up(at, -1)))) { return [] }
+            if here != AIR && !rock.contains(t.block(here)) { return [] }
+            let walls = 0u32
+            let holes = 0u32
+            for side in face.SIDES {
+                let next = s.look(face.step(at, side))
+                if rock.contains(t.block(next)) { walls += 1 }
+                if next == AIR { holes += 1 }
+            }
+            if walls == 3 && holes == 1 {
+                s.put(at, state)
+                s.c.stirs.push(at)
+            }
+        },
+        .Pool { fluid, rim } => pool(mut s, t, fluid, rim, at, mut r),
+        .Geode { shell, middle, inner, budding, buds, wide } => geode(mut s, t, at, [shell, middle, inner, budding], buds, growth.draw(wide, mut r), mut r),
+        .Magma(state) => {
+            if !s.inside(at.x, at.z) || !t.has(s.look(at), blocks.HAS_WATER) { return [] }
+            let y = at.y
+            while at.y - y < 5 && t.has(s.look(wire.Block { x: at.x, y, z: at.z }), blocks.HAS_WATER) { y -= 1 }
+            for dx in -1i32..2 {
+                for dz in -1i32..2 {
+                    for dy in -1i32..2 {
+                        let place = wire.Block { x: at.x + dx, y: y + dy, z: at.z + dz }
+                        if r.part() >= 0.5 || !s.inside(place.x, place.z) { continue }
+                        if t.has(s.look(place), blocks.OPAQUE) && t.has(s.look(at_up(place, 1)), blocks.HAS_WATER) && t.has(s.look(at_up(place, -1)), blocks.OPAQUE) { s.put(place, state) }
+                    }
+                }
+            }
+        },
+        .Faces { state, onto, far } => {
+            if !open(t, s.look(at)) || !s.inside(at.x, at.z) { return [] }
+            let place = at
+            let way = face.ALL[r.below(6).to_u64()]
+            for _ in 0..far {
+                if cling(mut s, t, state, onto, place, mut r) {
+                    if r.coin() {
+                        let next = face.step(place, face.ALL[r.below(6).to_u64()])
+                        let _ = cling(mut s, t, state, onto, next, mut r)
+                    }
+                    return []
+                }
+                place = face.step(place, way)
+                if !s.inside(place.x, place.z) || !open(t, s.look(place)) { return [] }
+            }
+        },
+        .Spike(of) => {
+            if !s.inside(at.x, at.z) || !open(t, s.look(at)) { return [] }
+            let down = t.is(s.look(at_up(at, 1)), of.onto) || t.block(s.look(at_up(at, 1))) == t.block(of.base)
+            let up = t.is(s.look(at_up(at, -1)), of.onto) || t.block(s.look(at_up(at, -1))) == t.block(of.base)
+            if !down && !up { return [] }
+            let rises = if down && up { r.coin() } else { up }
+            // The stone around the foot becomes dripstone too.
+            let foot = at_up(at, if rises { -1 } else { 1 })
+            for side in face.SIDES {
+                let next = face.step(foot, side)
+                if r.part() < 0.7 && s.inside(next.x, next.z) && t.is(s.look(next), of.onto) { s.put(next, of.base) }
+            }
+            point(mut s, t, of, at, rises, if r.part() < 0.2 { 2 } else { 1 })
+        },
+        .Cluster { of, radius, high, thick, dense } => {
+            let rx = growth.draw(radius, mut r)
+            let rz = growth.draw(radius, mut r)
+            let most = growth.draw(high, mut r)
+            let share = dense.draw(mut r)
+            if cave(s, t, at, 12) is .None { return [] }
+            for dx in -rx..rx + 1 {
+                for dz in -rz..rz + 1 {
+                    let edge = least(rx - dx.abs(), rz - dz.abs())
+                    let chance = share * (if edge >= 3 { 1.0 } else { 0.1 + 0.3 * edge.to_f32() })
+                    let place = wire.Block { x: at.x + dx, y: at.y, z: at.z + dz }
+                    let .Some(rows) = cave(s, t, place, 12) else { continue }
+                    let deep = growth.draw(thick, mut r)
+                    for i in 1..deep + 1 {
+                        let low = wire.Block { x: place.x, y: rows.0 - i, z: place.z }
+                        let top = wire.Block { x: place.x, y: rows.1 + i, z: place.z }
+                        if t.is(s.look(low), of.onto) { s.put(low, of.base) }
+                        if t.is(s.look(top), of.onto) { s.put(top, of.base) }
+                    }
+                    if r.part() >= chance { continue }
+                    let off = dx.abs() + dz.abs()
+                    let long = most_of(most - off * most / 20 - r.below(2).cast_signed(), 1)
+                    let other = most_of(long + r.below(3).cast_signed() - 1, 1)
+                    let room = rows.1 - rows.0 + 1
+                    if long + other > room {
+                        long = room / 2
+                        other = room - long
+                        if long < 1 { continue }
+                    }
+                    point(mut s, t, of, wire.Block { x: place.x, y: rows.1, z: place.z }, false, long)
+                    point(mut s, t, of, wire.Block { x: place.x, y: rows.0, z: place.z }, true, other)
+                }
+            }
+        },
+        .Cone { of, radius, scale, share } => {
+            let .Some(rows) = cave(s, t, at, 30) else { return [] }
+            let room = rows.1 - rows.0 + 1
+            if room < 4 { return [] }
+            let wide = growth.draw(radius, mut r)
+            let most = most_of((room.to_f32() * share).to_i32(), 3)
+            if wide > most { wide = most }
+            for up in [true, false] {
+                let tall = scale.draw(mut r) * wide.to_f32() * 2.0
+                let round = 1.2 + r.part()
+                for dx in -wide..wide + 1 {
+                    for dz in -wide..wide + 1 {
+                        let off = (dx * dx + dz * dz).to_f32().sqrt() / wide.to_f32()
+                        if off > 1.0 { continue }
+                        let long = least((tall * (1.0 - off).pow(round)).to_i32(), room)
+                        // The foot reaches into the rock, as floors are not even.
+                        for i in -3i32..long {
+                            let y = if up { rows.0 + i } else { rows.1 - i }
+                            let place = wire.Block { x: at.x + dx, y, z: at.z + dz }
+                            if s.inside(place.x, place.z) {
+                                let there = s.look(place)
+                                if open(t, there) || t.is(there, of.onto) { s.put(place, of.base) }
+                            } else { s.pass(t, place, of.base) }
+                        }
+                    }
+                }
+            }
+        },
+        .Boulder { state, onto } => {
+            let place = at
+            while place.y > chunk.MIN_Y + 3 && !onto.holds(s, t, at_up(place, -1)) {
+                if t.has(s.look(at_up(place, -1)), blocks.SOLID) || at.y - place.y > 8 { return [] }
+                place = at_up(place, -1)
+            }
+            for _ in 0..3 {
+                let x = r.below(2).to_i32()
+                let y = r.below(2).to_i32()
+                let z = r.below(2).to_i32()
+                let far = (x + y + z).to_f32() * 0.333 + 0.5
+                for dx in -x..x + 1 {
+                    for dy in -y..y + 1 {
+                        for dz in -z..z + 1 {
+                            if (dx * dx + dy * dy + dz * dz).to_f32() <= far * far { s.pass(t, wire.Block { x: place.x + dx, y: place.y + dy, z: place.z + dz }, state) }
+                        }
+                    }
+                }
+                place = wire.Block { x: place.x - 1 + r.below(2).to_i32(), y: place.y - r.below(2).to_i32(), z: place.z - 1 + r.below(2).to_i32() }
+            }
+        },
+        .Vines(state) => {
+            if !s.inside(at.x, at.z) || s.look(at) != AIR { return [] }
+            for side in face.ALL {
+                if side == face.DOWN { continue }
+                let next = face.step(at, side)
+                if s.inside(next.x, next.z) && support.holds(t, s.look(next), face.opposite(side), .Whole) {
+                    s.put(at, t.with(state, face.name(side), "true"))
+                    return []
+                }
+            }
+        },
+        .Bamboo { state, podzol, chance } => {
+            if !s.inside(at.x, at.z) || s.look(at) != AIR || !s.stands(t, at.x, at.y, at.z, state) { return [] }
+            let long = r.below(12).to_i32() + 5
+            if r.part() < chance {
+                let far = r.below(4).to_i32() + 1
+                for dx in -far..far + 1 {
+                    for dz in -far..far + 1 {
+                        if dx * dx + dz * dz > far * far || !s.inside(at.x + dx, at.z + dz) { continue }
+                        let ground = wire.Block { x: at.x + dx, y: s.top(t, at.x + dx, at.z + dz, false) - 1, z: at.z + dz }
+                        if t.is(s.look(ground), "dirt") || t.is(s.look(ground), "grass_blocks") { s.put(ground, podzol) }
+                    }
+                }
+            }
+            let room = 0i32
+            while room < long && s.look(at_up(at, room)) == AIR { room += 1 }
+            let stem = t.with(t.with(t.with(state, "age", "1"), "leaves", "none"), "stage", "0")
+            for i in 0..room {
+                let left = room - 1 - i
+                let leaves = if room < 3 || left > 2 { "none" } else if left == 2 { "small" } else { "large" }
+                let made = t.with(stem, "leaves", leaves)
+                s.put(at_up(at, i), if left == 0 { t.with(made, "stage", "1") } else { made })
+            }
+        },
+        .Patch { state, onto, chance, wide, tall, up, wet, .. } => {
+            let rx = growth.draw(wide, mut r) + 1
+            let rz = growth.draw(wide, mut r) + 1
+            let out: Vec<wire.Block> = []
+            let way = if up { 1i32 } else { -1i32 }
+            let water = t.id("minecraft:water") ?? AIR
+            for dx in -rx..rx + 1 {
+                for dz in -rz..rz + 1 {
+                    let at_x = dx.abs() == rx
+                    let at_z = dz.abs() == rz
+                    if at_x && at_z || (at_x || at_z) && r.part() >= 0.3 { continue }
+                    let place = wire.Block { x: at.x + dx, y: at.y, z: at.z + dz }
+                    if !s.inside(place.x, place.z) { continue }
+                    // To the ground: down through air, or up out of rock.
+                    let steps = tall
+                    while steps > 0 && t.has(s.look(place), blocks.IS_AIR) {
+                        place = at_up(place, way)
+                        steps -= 1
+                    }
+                    steps = tall
+                    while steps > 0 && !t.has(s.look(place), blocks.IS_AIR) {
+                        place = at_up(place, -way)
+                        steps -= 1
+                    }
+                    let ground = at_up(place, way)
+                    if !t.has(s.look(place), blocks.IS_AIR) || !t.is(s.look(ground), onto) { continue }
+                    s.put(ground, state)
+                    if wet && walled(s, t, ground) {
+                        s.put(ground, water)
+                        if r.part() < chance { out.push(ground) }
+                    } else if r.part() < chance { out.push(place) }
+                }
+            }
+            return out
+        },
+        .Column { pieces, onto, up, tip } => {
+            let way = if up { 1i32 } else { -1i32 }
+            let longs: Vec<i32> = []
+            let all = 0i32
+            for one in pieces {
+                let n = growth.draw(one.long, mut r)
+                longs.push(n)
+                all += n
+            }
+            if !s.inside(at.x, at.z) || all == 0 { return [] }
+            let room = 0i32
+            while room < all && onto.holds(s, t, at_up(at, room * way)) { room += 1 }
+            let less = all - room
+            for i in 0..longs.len() {
+                // The tip stays, or the foot.
+                let k = if tip { i } else { longs.len() - 1 - i }
+                let cut = least(longs[k], less)
+                longs[k] -= cut
+                less -= cut
+            }
+            let done = 0i32
+            for i in 0..pieces.len() {
+                for _ in 0..longs[i] {
+                    let state = growth.pick(pieces[i].states, mut r)
+                    if pieces[i].ages is .Some(ages) { state = t.with(state, "age", "${ages.0 + r.below((ages.1 - ages.0 + 1).to_u32()).to_i32()}") }
+                    let place = at_up(at, done * way)
+                    if done == 0 && up && !t.has(s.look(at), blocks.HAS_WATER) && !s.stands(t, at.x, at.y, at.z, state) { return [] }
+                    if t.value(state, "waterlogged") != "" { state = t.with(state, "waterlogged", if t.has(s.look(place), blocks.HAS_WATER) { "true" } else { "false" }) }
+                    s.put(place, state)
+                    done += 1
+                }
+            }
+        },
+    }
+    []
+}
+
+/// Whether something holds water at a place: rock on all sides and below.
+priv fn walled(s: growth.Site, t: blocks.Table, at: wire.Block) -> bool {
+    for side in face.ALL {
+        if side == face.UP { continue }
+        let next = face.step(at, side)
+        if !s.inside(next.x, next.z) { return false }
+        let there = s.look(next)
+        if !t.has(there, blocks.SOLID) && !t.has(there, blocks.HAS_WATER) { return false }
+    }
+    true
+}
+
+/// Puts a thin layer at a place on one of the faces around it.
+priv fn cling(mut s: growth.Site, t: blocks.Table, state: u16, onto: Vec<u16>, at: wire.Block, mut r: rng.Rng) -> bool {
+    if !s.inside(at.x, at.z) || !chunk.in_height(at.y) || !open(t, s.look(at)) { return false }
+    let first = r.below(6)
+    for i in 0..6u32 {
+        let side = face.ALL[((first + i) % 6).to_u64()]
+        if side == face.DOWN { continue }
+        let next = face.step(at, side)
+        if !s.inside(next.x, next.z) || !onto.contains(t.block(s.look(next))) { continue }
+        let wet = t.has(s.look(at), blocks.HAS_WATER)
+        s.put(at, t.with(t.with(state, face.name(side), "true"), "waterlogged", if wet { "true" } else { "false" }))
+        return true
+    }
+    false
+}
+
+/// Some round holes that touch, filled to the middle, with a rim of rock.
+priv fn pool(mut s: growth.Site, t: blocks.Table, fluid: u16, rim: u16, from: wire.Block, mut r: rng.Rng) {
+    if from.y <= chunk.MIN_Y + 5 { return }
+    let at = wire.Block { x: from.x - 8, y: from.y - 4, z: from.z - 8 }
+    let hole = Vec.filled<bool>(16 * 16 * 8, false)
+    for _ in 0..r.below(4) + 4 {
+        let wide = r.real() * 6.0 + 3.0
+        let tall = r.real() * 4.0 + 2.0
+        let deep = r.real() * 6.0 + 3.0
+        let cx = r.real() * (14.0 - wide) + 1.0 + wide / 2.0
+        let cy = r.real() * (4.0 - tall / 2.0) + 2.0 + tall / 2.0 - 1.0
+        let cz = r.real() * (14.0 - deep) + 1.0 + deep / 2.0
+        for x in 1i32..15 {
+            for y in 1i32..7 {
+                for z in 1i32..15 {
+                    let dx = (x.to_f64() - cx) / (wide / 2.0)
+                    let dy = (y.to_f64() - cy) / (tall / 2.0)
+                    let dz = (z.to_f64() - cz) / (deep / 2.0)
+                    if dx * dx + dy * dy + dz * dz < 1.0 { hole[cell(x, y, z)] = true }
+                }
+            }
+        }
+    }
+    // Every wall must hold: rock below the middle, no water above it.
+    for x in 0i32..16 {
+        for y in 0i32..8 {
+            for z in 0i32..16 {
+                if hole[cell(x, y, z)] || !beside(hole, x, y, z) { continue }
+                let place = wire.Block { x: at.x + x, y: at.y + y, z: at.z + z }
+                if !s.inside(place.x, place.z) { continue }
+                let there = s.look(place)
+                if y >= 4 && t.has(there, blocks.LIQUID) { return }
+                if y < 4 && !t.has(there, blocks.SOLID) && there != fluid { return }
+            }
+        }
+    }
+    for x in 0i32..16 {
+        for y in 0i32..8 {
+            for z in 0i32..16 {
+                let place = wire.Block { x: at.x + x, y: at.y + y, z: at.z + z }
+                if hole[cell(x, y, z)] {
+                    s.pass(t, place, if y < 4 { fluid } else { AIR })
+                } else if beside(hole, x, y, z) && (y < 4 || r.below(2) != 0) && t.has(s.look(place), blocks.SOLID) { s.pass(t, place, rim) }
+            }
+        }
+    }
+}
+
+priv fn cell(x: i32, y: i32, z: i32) -> u64 { ((x * 16 + z) * 8 + y).to_u64() }
+
+priv fn beside(hole: Vec<bool>, x: i32, y: i32, z: i32) -> bool {
+    x > 0 && hole[cell(x - 1, y, z)] || x < 15 && hole[cell(x + 1, y, z)] || z > 0 && hole[cell(x, y, z - 1)] || z < 15 && hole[cell(x, y, z + 1)] || y > 0 && hole[cell(x, y - 1, z)] || y < 7 && hole[cell(x, y + 1, z)]
+}
+
+/// A hollow ball of layers, dented, most with a crack.
+priv fn geode(mut s: growth.Site, t: blocks.Table, at: wire.Block, layers: [u16], buds: Vec<u16>, wide: i32, mut r: rng.Rng) {
+    let here = s.look(at)
+    if t.has(here, blocks.IS_AIR) || t.has(here, blocks.LIQUID) || t.is(here, "geode_invalid_blocks") { return }
+    let size = wide.to_f64()
+    // The middles of the balls it is made of.
+    let middles: Vec<(f64, f64, f64)> = []
+    for _ in 0..r.below(2) + 3 {
+        middles.push((r.real() * 3.0 - 1.5, r.real() * 3.0 - 1.5, r.real() * 3.0 - 1.5))
+    }
+    let crack = r.part() < 0.95
+    let angle = r.real() * std.f64.PI * 2.0
+    let rise = r.real() - 0.5
+    let way = (angle.cos(), rise, angle.sin())
+    let long = (1.0 + rise * rise).sqrt()
+    let far = wide + 3
+    let budding: Vec<wire.Block> = []
+    let has_buds = r.part() < 0.083 || buds.len() > 0
+    for dx in -far..far + 1 {
+        for dy in -far..far + 1 {
+            for dz in -far..far + 1 {
+                let x = dx.to_f64()
+                let y = dy.to_f64()
+                let z = dz.to_f64()
+                let near = 0.0f64
+                for m in middles { near += ((x - m.0) * (x - m.0) + (y - m.1) * (y - m.1) + (z - m.2) * (z - m.2)).sqrt() }
+                let off = near / middles.len().to_f64()
+                if off > size + 1.0 { continue }
+                let place = moved(at, wire.Block { x: dx, y: dy, z: dz })
+                // How far from the line of the crack.
+                let along = (x * way.0 + y * way.1 + z * way.2) / long
+                let split = crack && along > 0.0 && (x * x + y * y + z * z - along * along).abs().sqrt() < 1.8
+                if off < size - 2.0 || split {
+                    s.pass(t, place, AIR)
+                } else if off < size - 1.0 {
+                    let buds_here = has_buds && r.part() < 0.083
+                    s.pass(t, place, if buds_here { layers[3] } else { layers[2] })
+                    if buds_here { budding.push(place) }
+                } else if off < size {
+                    s.pass(t, place, layers[1])
+                } else {
+                    s.pass(t, place, layers[0])
+                }
+            }
+        }
+    }
+    for place in budding {
+        for side in face.ALL {
+            let next = face.step(place, side)
+            if r.part() >= 0.35 || !s.inside(next.x, next.z) || s.look(next) != AIR { continue }
+            s.put(next, t.with(buds[r.below(buds.len().to_u32()).to_u64()], "facing", face.name(side)))
+        }
+    }
+}

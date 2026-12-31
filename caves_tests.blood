@@ -1,0 +1,10 @@
+/// Tests of the older generator, with numbers that Java's own gives.
+namespace rng
+
+test "the older generator gives the known numbers" {
+    let a = old(0)
+    assert a.long() == -4_962_768_465_676_381_896
+    let b = old(42)
+    assert b.below(100) == 30
+    assert b.below(100) == 63
+}
