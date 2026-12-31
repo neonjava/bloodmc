@@ -50,6 +50,7 @@ pub struct Book {
     wild: Vec<Vec<Chance>>
     /// Numbers of the arrow and of what an explosion shows.
     pub arrow: u32
+    pub faller: u32
     pub burst: u32
     pub poof: u32
     pub smoke: u32
@@ -212,7 +213,7 @@ priv fn chances(list: std.json.Value) -> Vec<Chance> {
 }
 
 pub fn load(data: str, r: registry.Registries) -> Book needs { std.sys.Fs } fails { registry.Problem } {
-    let b = Book { kinds: [], calm: [], wild: [], arrow: r.number("minecraft:entity_type", "minecraft:arrow") ?? 0, burst: r.number("minecraft:particle_type", "minecraft:explosion_emitter") ?? 0, poof: r.number("minecraft:particle_type", "minecraft:poof") ?? 0, smoke: r.number("minecraft:particle_type", "minecraft:smoke") ?? 0 }
+    let b = Book { kinds: [], calm: [], wild: [], arrow: r.number("minecraft:entity_type", "minecraft:arrow") ?? 0, faller: r.number("minecraft:entity_type", "minecraft:falling_block") ?? 0, burst: r.number("minecraft:particle_type", "minecraft:explosion_emitter") ?? 0, poof: r.number("minecraft:particle_type", "minecraft:poof") ?? 0, smoke: r.number("minecraft:particle_type", "minecraft:smoke") ?? 0 }
     for name in NAMES { b.kinds.push(kind_of(name, r)) }
     for name in r.names("minecraft:worldgen/biome") {
         let file = "$data/generated/data/minecraft/worldgen/biome/${name.strip_prefix("minecraft:") ?? name}.json"

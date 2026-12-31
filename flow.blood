@@ -1,0 +1,392 @@
+/// Water, lava and blocks that fall.
+///
+/// Why: a change beside them sets them moving a few ticks later.
+/// Done: water and lava spreading to the nearest edge, sources from two sources, drying up,
+/// washing plants away, obsidian, cobblestone and stone, buckets, sand, gravel, concrete powder
+/// and anvils.
+/// TODO: what flowed is not pushed yet; anvils hurt nobody; fluid ticks are not saved.
+/// Sources: minecraft.wiki `Fluid`, `Water`, `Lava`, `Falling block`; RustMC's tests against the
+/// official server.
+namespace flow
+
+const WATER_WAITS: u64 = 5
+const LAVA_WAITS: u64 = 30
+const FALL_WAITS: u64 = 2
+const FULL: u8 = 8
+const FIZZ: u32 = 1501
+/// Most blocks that move in one tick; the rest waits for the next.
+const MOST: u64 = 4_000
+
+/// What waits to happen, by the tick when it is due.
+pub struct Waiting {
+    due: Map<u64, Vec<wire.Block>>
+    known: std.Set<u64>
+}
+
+pub fn none() -> Waiting { Waiting { due: Map.new(), known: std.Set.new() } }
+
+/// Water or lava in a block, and how much.
+@derive(Copy, Eq)
+priv struct Fluid {
+    lava: bool
+    amount: u8
+    falls: bool
+    source: bool
+}
+
+priv fn fluid_of(t: blocks.Table, state: u16) -> Option<Fluid> {
+    let lava = t.has(state, blocks.HAS_LAVA)
+    if !lava && !t.has(state, blocks.HAS_WATER) { return .None }
+    let source = Fluid { lava, amount: FULL, falls: false, source: true }
+    // Blocks with water inside, and plants of the sea.
+    if !t.has(state, blocks.LIQUID) { return .Some(source) }
+    let level = (std.num.parse_u32(t.value(state, "level")) ?? 0).to_u8()
+    if level == 0 { return .Some(source) }
+    if level < 8 { return .Some(Fluid { lava, amount: FULL - level, falls: false, source: false }) }
+    .Some(Fluid { lava, amount: FULL, falls: true, source: false })
+}
+
+priv fn Fluid.state(f: Fluid, t: blocks.Table) -> u16 {
+    let level = if f.source { 0u8 } else if f.falls { 8u8 } else { FULL - f.amount }
+    t.id("minecraft:${if f.lava { "lava" } else { "water" }}[level=$level]") ?? blocks.AIR
+}
+
+priv fn Fluid.thins(f: Fluid) -> u8 { if f.lava { 2 } else { 1 } }
+
+/// Whether a block closes one of its sides for fluids. Whole blocks are asked elsewhere.
+priv fn closes(t: blocks.Table, state: u16, side: u32) -> bool {
+    if state == blocks.AIR { return false }
+    let name = support.short(t, state)
+    if name.ends_with("_slab") {
+        return match t.value(state, "type") {
+            "bottom" => side == face.DOWN,
+            "top" => side == face.UP,
+            _ => true,
+        }
+    }
+    if name.ends_with("_trapdoor") {
+        if t.value(state, "open") == "true" { return face.named(t.value(state, "facing")) == .Some(face.opposite(side)) }
+        return side == (if t.value(state, "half") == "bottom" { face.DOWN } else { face.UP })
+    }
+    if name.ends_with("_stairs") {
+        if side == (if t.value(state, "half") == "bottom" { face.DOWN } else { face.UP }) { return true }
+        let ahead = face.named(t.value(state, "facing")) ?? face.NORTH
+        return match t.value(state, "shape") {
+            "straight" => side == ahead,
+            "inner_left" => side == ahead || side == face.left(ahead),
+            "inner_right" => side == ahead || side == face.right(ahead),
+            _ => false,
+        }
+    }
+    false
+}
+
+/// Whether a fluid can take the place of a block.
+priv fn takes(t: blocks.Table, state: u16) -> bool {
+    if t.has(state, blocks.LIQUID | blocks.IS_AIR) { return true }
+    if !t.value(state, "waterlogged").is_empty() { return false }
+    t.is(state, "washed_away_by_fluids") && !t.is(state, "blocks_fluid_flow")
+}
+
+pub fn falls(t: blocks.Table, state: u16) -> bool {
+    if t.has(state, blocks.IS_AIR | blocks.LIQUID) { return false }
+    let name = support.short(t, state)
+    if name.ends_with("_concrete_powder") { return true }
+    match name {
+        "sand" | "red_sand" | "gravel" | "suspicious_sand" | "suspicious_gravel" | "anvil" | "chipped_anvil" | "damaged_anvil" | "dragon_egg" => true,
+        _ => false,
+    }
+}
+
+priv fn Waiting.add(mut w: Waiting, at: wire.Block, tick: u64) {
+    if !w.known.insert(wire.pack(at)) { return }
+    if w.due.index_of_opt(tick) is .Some(i) {
+        w.due.with_value_mut(i) { mut v => v.push(at) }
+    } else {
+        w.due.insert(tick, [at])
+    }
+}
+
+/// A block changed: it and those around it may begin to move.
+pub fn wake(mut g: game.Game, at: wire.Block) {
+    stir(mut g, at)
+    for side in face.ALL { stir(mut g, face.step(at, side)) }
+}
+
+priv fn stir(mut g: game.Game, at: wire.Block) {
+    let state = g.world.block(at) ?? return
+    if state == blocks.AIR { return }
+    if g.table.has(state, blocks.HAS_LAVA) {
+        if cool(mut g, at, state) { return }
+        g.waits.add(at, g.tick + LAVA_WAITS)
+    } else if g.table.has(state, blocks.HAS_WATER) {
+        g.waits.add(at, g.tick + WATER_WAITS)
+    } else if falls(g.table, state) {
+        g.waits.add(at, g.tick + FALL_WAITS)
+    }
+}
+
+/// Something that all around see and hear.
+priv fn event(mut g: game.Game, at: wire.Block, what: u32) {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(what)
+    b.push_u64_be(wire.pack(at))
+    b.push_u32_be(0)
+    b.push_byte(0)
+    g.tell_near(at.x >> 4, at.z >> 4, ids.PLAY_OUT_LEVEL_EVENT, b, -1)
+}
+
+/// Lava beside water turns to stone.
+priv fn cool(mut g: game.Game, at: wire.Block, state: u16) -> bool {
+    for side in [face.NORTH, face.EAST, face.SOUTH, face.WEST, face.UP] {
+        if !g.table.has(g.world.block(face.step(at, side)) ?? blocks.AIR, blocks.HAS_WATER) { continue }
+        let source = match fluid_of(g.table, state) {
+            .Some(f) => f.source,
+            .None => false,
+        }
+        let to = g.table.id(if source { "minecraft:obsidian" } else { "minecraft:cobblestone" }) ?? blocks.AIR
+        g.change(at, to)
+        event(mut g, at, FIZZ)
+        return true
+    }
+    false
+}
+
+/// What a flowing block should be by those around it, or none if it dries up.
+priv fn level_at(g: game.Game, at: wire.Block, lava: bool) -> Option<Fluid> {
+    let own = g.world.block(at) ?? return .None
+    let most = 0u8
+    let sources = 0u32
+    for side in face.SIDES {
+        let there = g.world.block(face.step(at, side)) ?? continue
+        let .Some(f) = fluid_of(g.table, there) else { continue }
+        if f.lava != lava || closes(g.table, own, side) || closes(g.table, there, face.opposite(side)) { continue }
+        if f.source { sources += 1 }
+        if f.amount > most { most = f.amount }
+    }
+    if !lava && sources >= 2 {
+        let below = g.world.block(face.step(at, face.DOWN)) ?? blocks.AIR
+        let firm = g.table.is(below, "blocks_motion") && !g.table.has(below, blocks.LIQUID)
+        let same = match fluid_of(g.table, below) {
+            .Some(f) => !f.lava && f.source,
+            .None => false,
+        }
+        if firm || same { return .Some(Fluid { lava, amount: FULL, falls: false, source: true }) }
+    }
+    let above = g.world.block(face.step(at, face.UP)) ?? blocks.AIR
+    if fluid_of(g.table, above) is .Some(f) { if f.lava == lava && !closes(g.table, above, face.DOWN) && !closes(g.table, own, face.UP) { return .Some(Fluid { lava, amount: FULL, falls: true, source: false }) } }
+    let thins = if lava { 2u8 } else { 1u8 }
+    if most <= thins { return .None }
+    .Some(Fluid { lava, amount: most - thins, falls: false, source: false })
+}
+
+/// Whether a fluid may flow into a block.
+priv fn enters(t: blocks.Table, state: u16, f: Fluid) -> bool {
+    if fluid_of(t, state) is .Some(old) {
+        if old.lava != f.lava || old.source || old.falls && f.falls || !f.falls && old.amount >= f.amount { return false }
+        return t.has(state, blocks.LIQUID)
+    }
+    takes(t, state)
+}
+
+/// Whether there is an edge below a block.
+priv fn drops(g: game.Game, at: wire.Block, lava: bool) -> bool {
+    let own = g.world.block(at) ?? return false
+    let below = g.world.block(face.step(at, face.DOWN)) ?? return false
+    if closes(g.table, own, face.DOWN) || closes(g.table, below, face.UP) { return false }
+    if fluid_of(g.table, below) is .Some(f) { if f.lava == lava { return true } }
+    takes(g.table, below)
+}
+
+priv fn passes(g: game.Game, at: wire.Block, lava: bool) -> bool {
+    let state = g.world.block(at) ?? return false
+    if fluid_of(g.table, state) is .Some(f) { if f.lava == lava && f.source { return false } }
+    takes(g.table, state)
+}
+
+/// How far the next edge is, if there is one near.
+priv fn edge(g: game.Game, from: wire.Block, start: wire.Block, lava: bool) -> Option<u32> {
+    let seen: std.Set<u64> = std.Set.new()
+    let _ = seen.insert(wire.pack(from))
+    let _ = seen.insert(wire.pack(start))
+    let ring: Vec<wire.Block> = [start]
+    for far in 0u32..(if lava { 3u32 } else { 5u32 }) {
+        let next: Vec<wire.Block> = []
+        for at in ring { if drops(g, at, lava) { return .Some(far) } }
+        for at in ring {
+            let own = g.world.block(at) ?? continue
+            for side in face.SIDES {
+                let to = face.step(at, side)
+                let there = g.world.block(to) ?? continue
+                if closes(g.table, own, side) || closes(g.table, there, face.opposite(side)) || !passes(g, to, lava) { continue }
+                if seen.insert(wire.pack(to)) { next.push(to) }
+            }
+        }
+        ring = move next
+    }
+    .None
+}
+
+priv fn put(mut g: game.Game, at: wire.Block, f: Fluid) {
+    let state = g.world.block(at) ?? return
+    let washed = !g.table.has(state, blocks.IS_AIR | blocks.LIQUID)
+    if washed {
+        if f.lava {
+            event(mut g, at, FIZZ)
+        } else {
+            for one in g.loot.block(g.table.block_name(state), g.table.name(state), items.NOTHING, mut g.dice) { things.pop(mut g, at, items.Stack { item: one.0, count: one.1.to_u8(), damage: 0 }) }
+        }
+    }
+    g.change(at, f.state(g.table))
+    if washed { g.settle([at]) }
+}
+
+priv fn spread(mut g: game.Game, at: wire.Block, f: Fluid) {
+    let own = g.world.block(at) ?? return
+    let under = face.step(at, face.DOWN)
+    let below = g.world.block(under) ?? return
+    let open = !closes(g.table, own, face.DOWN) && !closes(g.table, below, face.UP)
+    if f.lava && open && g.table.has(below, blocks.HAS_WATER) && g.table.has(below, blocks.LIQUID) {
+        g.change(under, g.table.id("minecraft:stone") ?? blocks.AIR)
+        event(mut g, under, FIZZ)
+        return
+    }
+    let down = Fluid { lava: f.lava, amount: FULL, falls: true, source: false }
+    if open && enters(g.table, below, down) {
+        put(mut g, under, down)
+        let sources = 0u32
+        for side in face.SIDES { if fluid_of(g.table, g.world.block(face.step(at, side)) ?? blocks.AIR) is .Some(n) { if n.lava == f.lava && n.source { sources += 1 } } }
+        if sources < 3 { return }
+    } else if !f.source && drops(g, at, f.lava) {
+        return
+    }
+    if (if f.falls { FULL } else { f.amount }) <= f.thins() { return }
+    let ways: Vec<(wire.Block, Fluid, u32)> = []
+    let shortest = 99u32
+    for side in face.SIDES {
+        let to = face.step(at, side)
+        let there = g.world.block(to) ?? continue
+        if closes(g.table, own, side) || closes(g.table, there, face.opposite(side)) || !passes(g, to, f.lava) { continue }
+        let .Some(next) = level_at(g, to, f.lava) else { continue }
+        let far = edge(g, at, to, f.lava) ?? 99
+        if far < shortest { shortest = far }
+        ways.push((to, next, far))
+    }
+    for way in ways {
+        if way.2 != shortest { continue }
+        let there = g.world.block(way.0) ?? continue
+        if fluid_of(g.table, there) is .Some(old) { if old.lava == f.lava { continue } }
+        if enters(g.table, there, way.1) { put(mut g, way.0, way.1) }
+    }
+}
+
+priv fn move_fluid(mut g: game.Game, at: wire.Block, state: u16) {
+    let .Some(f) = fluid_of(g.table, state) else { return }
+    if !f.source {
+        let .Some(next) = level_at(g, at, f.lava) else {
+            g.change(at, blocks.AIR)
+            return
+        }
+        if next != f {
+            f = next
+            g.change(at, next.state(g.table))
+        }
+    }
+    spread(mut g, at, f)
+}
+
+/// What is due in this tick.
+pub fn tick(mut g: game.Game) {
+    let .Some(all) = g.waits.due.remove(g.tick) else { return }
+    let count = 0u64
+    for at in all {
+        let _ = g.waits.known.remove(wire.pack(at))
+        count += 1
+        if count > MOST {
+            g.waits.add(at, g.tick + 1)
+            continue
+        }
+        let state = g.world.block(at) ?? continue
+        if g.table.has(state, blocks.HAS_LAVA | blocks.HAS_WATER) {
+            move_fluid(mut g, at, state)
+        } else if falls(g.table, state) {
+            sand.begin(mut g, at, state)
+        }
+    }
+}
+
+/// Uses a bucket. True if the item is one.
+pub fn bucket(mut g: game.Game, fd: i32, slot: u64) -> bool {
+    let .Some(p) = g.players.lookup(fd) else { return false }
+    let used = g.items.kind(p.slots[slot]).name.clone()
+    if used != "minecraft:bucket" && used != "minecraft:water_bucket" && used != "minecraft:lava_bucket" { return false }
+    if p.mode != join.SURVIVAL && p.mode != join.CREATIVE { return true }
+    let empty = used == "minecraft:bucket"
+    let lava = used == "minecraft:lava_bucket"
+    let .Some(found) = look(g, p, empty) else { return true }
+    let spot = found.0
+    let state = g.world.block(spot) ?? return true
+    let middle = body.Place { x: spot.x.to_f64() + 0.5, y: spot.y.to_f64() + 0.5, z: spot.z.to_f64() + 0.5 }
+    if empty {
+        let .Some(f) = fluid_of(g.table, state) else { return true }
+        if !f.source { return true }
+        let logged = g.table.value(state, "waterlogged") == "true"
+        if !logged && !g.table.has(state, blocks.LIQUID) { return true }
+        g.change(spot, if logged { g.table.with(state, "waterlogged", "false") } else { blocks.AIR })
+        g.settle([spot])
+        g.noise("minecraft:item.bucket.fill${if f.lava { "_lava" } else { "" }}", middle, game.PLAYERS, 1.0, 1.0, fd)
+        let .Some(item) = g.items.id("minecraft:${if f.lava { "lava" } else { "water" }}_bucket") else { return true }
+        if p.mode == join.CREATIVE {
+            for s in p.slots { if s.item == item && !s.is_empty() { return true } }
+        }
+        hands.use_up(mut g, fd, slot, items.Stack { item, count: 1, damage: 0 })
+        return true
+    }
+    let to = spot
+    if lava || g.table.value(state, "waterlogged") != "false" { to = face.step(spot, found.1) }
+    if !chunk.in_height(to.y) { return true }
+    let there = g.world.block(to) ?? return true
+    if !lava && g.table.value(there, "waterlogged") == "false" {
+        g.change(to, g.table.with(there, "waterlogged", "true"))
+    } else if takes(g.table, there) {
+        put(mut g, to, Fluid { lava, amount: FULL, falls: false, source: true })
+    } else {
+        return true
+    }
+    g.noise("minecraft:item.bucket.empty${if lava { "_lava" } else { "" }}", middle, 4, 1.0, 1.0, fd)
+    if p.mode != join.CREATIVE { hands.use_up(mut g, fd, slot, items.Stack { item: g.items.id("minecraft:bucket") ?? 0, count: 1, damage: 0 }) }
+    true
+}
+
+/// The block that a player looks at, and its side. With `fluids`, sources count too.
+priv fn look(g: game.Game, p: game.Player, fluids: bool) -> Option<(wire.Block, u32)> {
+    let yaw = p.yaw.to_f64() * std.f64.PI / 180.0
+    let pitch = p.pitch.to_f64() * std.f64.PI / 180.0
+    let from = body.Place { x: p.x, y: p.y + (if p.sneaks { 1.27 } else { 1.62 }), z: p.z }
+    let reach = if p.mode == join.CREATIVE { 5.0 } else { 4.5 }
+    let last = wire.Block { x: from.x.floor().to_i32(), y: from.y.floor().to_i32(), z: from.z.floor().to_i32() }
+    let far = 0.0f64
+    while far < reach {
+        far += 0.01
+        let x = from.x - yaw.sin() * pitch.cos() * far
+        let y = from.y - pitch.sin() * far
+        let z = from.z + yaw.cos() * pitch.cos() * far
+        let at = wire.Block { x: x.floor().to_i32(), y: y.floor().to_i32(), z: z.floor().to_i32() }
+        let state = g.world.block(at) ?? return .None
+        let hit = if g.table.has(state, blocks.IS_AIR) {
+            false
+        } else if fluid_of(g.table, state) is .Some(f) {
+            if g.table.has(state, blocks.LIQUID) { fluids && f.source } else { true }
+        } else {
+            let high = body.height(g.table, state)
+            high <= 0.0 || y - y.floor() <= high
+        }
+        if hit {
+            let side = face.UP
+            for s in face.ALL { if face.step(at, s) == last { side = s } }
+            return .Some((at, side))
+        }
+        if at != last { last = at }
+    }
+    .None
+}

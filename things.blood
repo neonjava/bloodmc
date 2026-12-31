@@ -215,6 +215,12 @@ pub fn tick(mut g: game.Game) {
             for fd in i.seen.items_view() { g.send(fd, ids.PLAY_OUT_REMOVE_ENTITIES, gone(i.id)) }
             continue
         }
+        let here = g.world.block(wire.Block { x: i.at.x.floor().to_i32(), y: (i.at.y + 0.1).floor().to_i32(), z: i.at.z.floor().to_i32() }) ?? blocks.AIR
+        if g.table.has(here, blocks.HAS_LAVA) && !g.items.kind(i.stack).name.contains("netherite") {
+            g.noise("minecraft:entity.generic.burn", i.at, 6, 0.4, 2.0 + g.dice.part() * 0.4, -1)
+            for fd in i.seen.items_view() { g.send(fd, ids.PLAY_OUT_REMOVE_ENTITIES, gone(i.id)) }
+            continue
+        }
         i.show(mut g)
         if i.age % TELL_EVERY == 0 { i.tell(mut g) }
         if i.delay == 0 && taken(mut g, mut i) { continue }

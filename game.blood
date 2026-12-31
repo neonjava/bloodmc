@@ -125,6 +125,9 @@ pub struct Game {
     pub herd: beasts.Book
     pub beasts: Vec<beasts.Beast>
     pub arrows: Vec<shots.Arrow>
+    /// Blocks in the air, and what flows and falls soon.
+    pub fallers: Vec<sand.Faller>
+    pub waits: flow.Waiting
     sounds: Map<str, u32>
     /// The numbers of the kinds of damage.
     pub harms: Map<str, u32>
@@ -232,6 +235,8 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         herd: move herd,
         beasts: [],
         arrows: [],
+        fallers: [],
+        waits: flow.none(),
         sounds: move sounds,
         harms: move harms,
         lines: move lines,
@@ -614,6 +619,7 @@ pub fn Game.change(mut g: Game, at: wire.Block, state: u16) -> bool {
     b.push_u64_be(wire.pack(at))
     wire.put_varint(mut b, state.to_u32())
     g.tell_near(at.x >> 4, at.z >> 4, ids.PLAY_OUT_BLOCK_UPDATE, b, -1)
+    flow.wake(mut g, at)
     true
 }
 
@@ -858,6 +864,8 @@ pub fn Game.step(mut g: Game) {
     things.tick(mut g)
     beasts.tick(mut g)
     shots.tick(mut g)
+    flow.tick(mut g)
+    sand.tick(mut g)
     if g.tick % TIME_TICKS == 0 {
         let now = join.clock(g.info, g.tick, g.time)
         g.tell(ids.PLAY_OUT_SET_TIME, now, -1)

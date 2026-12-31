@@ -3,7 +3,7 @@
 /// Why: a client says what it does, and the server decides whether that may be.
 /// Done: digging in creative and survival with the official times, cracks for others, placing,
 /// doors, gates and trapdoors, the held slot, the creative inventory.
-/// TODO: eating, buckets, containers.
+/// TODO: flint and steel, bone meal, dyes, signs.
 /// Sources: minecraft.wiki `Breaking`; RustMC's measurements on the official server.
 namespace hands
 
