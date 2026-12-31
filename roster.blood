@@ -137,6 +137,7 @@ pub fn coats(name: str) -> u32 {
     match name {
         "cat" => 11,
         "parrot" => 5,
+        "horse" => 7,
         "rabbit" => 6,
         "axolotl" => 4,
         _ => 1,

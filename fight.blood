@@ -87,6 +87,8 @@ pub fn attack(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.M
         if g.players.index_of_opt(fd) is .Some(k) { g.players.with_value_mut(k) { mut q => q.struck_at = now } }
         landed = beasts.hurt(mut g, i, harm, "player_attack", .Some(me.clone()))
         if landed && rams { beasts.push(mut g, struck, ahead(p, me.at), RAM) }
+    } else if boats.strike(mut g, struck, harm, p.mode == join.CREATIVE, eye) {
+        return
     } else {
         let foe = Option<i32>.None
         for other in g.players.keys() { if other != fd && g.players.get_view(other) is .Some(o) { if o.entity == struck { foe = .Some(other) } } }

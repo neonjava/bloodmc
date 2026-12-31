@@ -135,6 +135,8 @@ pub struct Game {
     pub beasts: Vec<beasts.Beast>
     pub arrows: Vec<shots.Arrow>
     pub throws: Vec<throws.Thrown>
+    pub boats: Vec<boats.Boat>
+    pub riders: Vec<riding.Rider>
     /// Blocks in the air, and what flows and falls soon.
     pub fallers: Vec<sand.Faller>
     pub charges: Vec<tnt.Charge>
@@ -264,6 +266,8 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         beasts: [],
         arrows: [],
         throws: [],
+        boats: [],
+        riders: [],
         fallers: [],
         charges: [],
         orbs: [],
@@ -444,6 +448,7 @@ pub fn Game.place(mut g: Game, fd: i32) {
 pub fn Game.leave(mut g: Game, fd: i32) {
     windows.leave(mut g, fd)
     sleep.wake(mut g, fd)
+    riding.off(mut g, fd)
     let .Some(p) = g.players.remove(fd) else { return }
     g.tell(ids.PLAY_OUT_SYSTEM_CHAT, talk.line("multiplayer.player.left", [p.name.clone()], "yellow"), fd)
     let file = g.file_of(p)
@@ -505,6 +510,8 @@ pub fn Game.packet(mut g: Game, fd: i32, packet: framing.Packet) fails { wire.Ma
         ids.PLAY_IN_CHAT => talk.chat(mut g, fd, mut r)?,
         ids.PLAY_IN_CHAT_COMMAND | ids.PLAY_IN_CHAT_COMMAND_SIGNED => talk.command(mut g, fd, mut r)?,
         ids.PLAY_IN_ATTACK => fight.attack(mut g, fd, mut r)?,
+        ids.PLAY_IN_MOVE_VEHICLE => riding.drive(mut g, fd, mut r)?,
+        ids.PLAY_IN_PADDLE_BOAT => boats.row(mut g, fd, mut r)?,
         ids.PLAY_IN_INTERACT => beasts.interact(mut g, fd, mut r)?,
         ids.PLAY_IN_PUNCH => fight.swing(mut g, fd),
         ids.PLAY_IN_USE_ITEM => health.use_item(mut g, fd, mut r)?,
@@ -522,6 +529,10 @@ pub fn Game.packet(mut g: Game, fd: i32, packet: framing.Packet) fails { wire.Ma
         ids.PLAY_IN_PLAYER_INPUT => {
             let sneaks = wire.byte(mut r)? & SNEAK != 0
             let .Some(i) = g.players.index_of_opt(fd) else { return }
+            if sneaks && riding.of(g, fd) is .Some(_) {
+                riding.off(mut g, fd)
+                return
+            }
             g.players.with_value_mut(i) { mut p => p.sneaks = sneaks }
         },
         _ => (),
@@ -544,6 +555,7 @@ pub fn f32_of(mut r: std.bytes.Reader) -> f32 fails { wire.Malformed } {
 }
 
 priv fn Game.walk(mut g: Game, fd: i32, id: u32, mut r: std.bytes.Reader) fails { wire.Malformed } {
+    let rides = riding.of(g, fd) is .Some(_)
     let .Some(p) = g.players.remove(fd) else { return }
     let x = p.x
     let y = p.y
@@ -561,6 +573,12 @@ priv fn Game.walk(mut g: Game, fd: i32, id: u32, mut r: std.bytes.Reader) fails 
     }
     let flags = wire.byte(mut r)?
     wire.finish(r)?
+    // What carries them says where they are.
+    if rides {
+        x = p.x
+        y = p.y
+        z = p.z
+    }
     if p.teleport is .Some(_) || p.nap is .Some(_) {
         g.players.insert(fd, move p)
         return
@@ -872,7 +890,7 @@ priv fn Game.show_move(mut g: Game, fd: i32) {
         head.push_byte(turn(p.yaw))
         at = world.key(p.cx, p.cz)
     }
-    g.tell_near(world.x_of(at), world.z_of(at), ids.PLAY_OUT_ENTITY_POSITION_SYNC, b, fd)
+    if riding.of(g, fd) is .None { g.tell_near(world.x_of(at), world.z_of(at), ids.PLAY_OUT_ENTITY_POSITION_SYNC, b, fd) }
     g.tell_near(world.x_of(at), world.z_of(at), ids.PLAY_OUT_ROTATE_HEAD, head, fd)
 }
 
@@ -908,6 +926,8 @@ pub fn Game.step(mut g: Game) {
     windows.tick(mut g)
     things.tick(mut g)
     beasts.tick(mut g)
+    boats.tick(mut g)
+    riding.tick(mut g)
     shots.tick(mut g)
     throws.tick(mut g)
     flow.tick(mut g)

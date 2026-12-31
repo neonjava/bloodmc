@@ -1,0 +1,259 @@
+/// Who rides what: boats, horses, donkeys, llamas, camels and pigs.
+///
+/// Why: a rider moves with what carries them, and steers it from their own client.
+/// Done: getting on and off, steering, saddles, taming horses by riding them.
+/// TODO: creatures in boats, chests on donkeys, horse armor, boosting pigs, striders.
+/// Sources: minecraft.wiki `Riding`, `Horse`, `Saddle`, `Boat`, `Java Edition protocol`.
+namespace riding
+
+/// Somebody who rides: what carries them, and who. The first of several steers.
+@derive(Copy)
+pub struct Rider {
+    mount: u32
+    fd: i32
+}
+
+/// How far above its middle a player's seat takes hold.
+const HOLDS: f64 = 0.6
+/// What steps further than this in one tick is put back.
+const STEP: f64 = 10.0
+const EVENT_REFUSES: u8 = 6
+const EVENT_TAMED: u8 = 7
+/// How sure a horse is when it may still throw somebody off.
+const TRUSTS: u32 = 100
+
+/// What carries a player.
+pub fn of(g: game.Game, fd: i32) -> Option<u32> {
+    for r in g.riders { if r.fd == fd { return .Some(r.mount) } }
+    .None
+}
+
+/// Who steers something, if anybody rides it.
+pub fn driver(g: game.Game, mount: u32) -> Option<i32> {
+    for r in g.riders { if r.mount == mount { return .Some(r.fd) } }
+    .None
+}
+
+pub fn count(g: game.Game, mount: u32) -> u64 {
+    let n = 0u64
+    for r in g.riders { if r.mount == mount { n += 1 } }
+    n
+}
+
+/// The packet that says who sits on something.
+pub fn seats(g: game.Game, mount: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    wire.put_varint(mut b, mount)
+    wire.put_varint(mut b, count(g, mount).to_u32())
+    for r in g.riders { if r.mount == mount { wire.put_varint(mut b, match g.players.get_view(r.fd) { .Some(p) => p.entity, .None => 0 }) } }
+    b
+}
+
+/// Sits a player on something.
+pub fn enter(mut g: game.Game, fd: i32, mount: u32) {
+    if of(g, fd) is .Some(_) { off(mut g, fd) }
+    windows.leave(mut g, fd)
+    g.riders.push(Rider { mount, fd })
+    if g.players.index_of_opt(fd) is .Some(i) {
+        g.players.with_value_mut(i) { mut q =>
+            q.sneaks = false
+            q.sprints = false
+        }
+    }
+    let b = seats(g, mount)
+    g.tell(ids.PLAY_OUT_SET_PASSENGERS, b, -1)
+}
+
+/// Lets a player get off, beside it if there is room.
+pub fn off(mut g: game.Game, fd: i32) {
+    let .Some(mount) = of(g, fd) else { return }
+    let kept: Vec<Rider> = []
+    for r in g.riders { if r.fd != fd { kept.push(r) } }
+    g.riders = kept
+    let b = seats(g, mount)
+    g.tell(ids.PLAY_OUT_SET_PASSENGERS, b, -1)
+    let .Some(p) = g.players.lookup(fd) else { return }
+    if !p.alive() { return }
+    let to = body.Place { x: p.x, y: p.y + HOLDS, z: p.z }
+    if where(g, mount) is .Some(w) {
+        to = body.Place { x: w.at.x, y: w.at.y + w.tall, z: w.at.z }
+        let turn = p.yaw.to_f64() * std.f64.PI / 180.0
+        let far = w.half + 0.45
+        for side in [1.0f64, -1.0] {
+            for up in [0.0f64, 1.0, -1.0] {
+                let there = body.Place { x: w.at.x - turn.cos() * far * side, y: (w.at.y + 0.2).floor() + up, z: w.at.z - turn.sin() * far * side }
+                let under = wire.Block { x: there.x.floor().to_i32(), y: there.y.floor().to_i32() - 1, z: there.z.floor().to_i32() }
+                // Nobody gets off into water.
+                if g.table.has(g.world.block(wire.Block { x: under.x, y: under.y + 1, z: under.z }) ?? blocks.AIR, blocks.LIQUID) { continue }
+                if body.height(g.table, g.world.block(under) ?? blocks.AIR) > 0.0 && body.free(g.table, g.world, there, 0.3, 1.8) {
+                    talk.move_to(mut g, fd, there.x, there.y, there.z)
+                    return
+                }
+            }
+        }
+    }
+    talk.move_to(mut g, fd, to.x, to.y, to.z)
+}
+
+/// Where something to ride is, and how large.
+priv struct Where {
+    at: body.Place
+    yaw: f32
+    half: f64
+    tall: f64
+    /// Where its first rider sits above its feet.
+    seat: f64
+}
+
+priv fn where(g: game.Game, mount: u32) -> Option<Where> {
+    for b in g.boats { if b.id == mount { return .Some(Where { at: b.at, yaw: b.yaw, half: boats.HALF, tall: boats.TALL, seat: b.seat(g) }) } }
+    let .Some(i) = beasts.number(g, mount) else { return .None }
+    let b = g.beasts[i]
+    if b.is_dying() { return .None }
+    .Some(Where { at: b.at, yaw: b.yaw, half: b.half(g), tall: b.tall(g), seat: seat(g.herd.kinds[b.kind].name, b.tall(g)) })
+}
+
+priv fn seat(name: str, tall: f64) -> f64 {
+    match name {
+        "horse" => 1.44375,
+        "donkey" => 1.1125,
+        "pig" => 0.86875,
+        "llama" => 1.37,
+        "camel" => 1.875,
+        _ => tall * 0.75,
+    }
+}
+
+/// Moves riders with what carries them.
+pub fn tick(mut g: game.Game) {
+    for r in g.riders.clone() {
+        let .Some(w) = where(g, r.mount) else {
+            off(mut g, r.fd)
+            continue
+        }
+        let .Some(p) = g.players.lookup(r.fd) else { continue }
+        if !p.alive() || p.mode == join.SPECTATOR {
+            off(mut g, r.fd)
+            continue
+        }
+        // Two in a boat sit behind each other.
+        let back = 0.0f64
+        if count(g, r.mount) > 1 { back = if driver(g, r.mount) == .Some(r.fd) { 0.2 } else { -0.6 } }
+        let turn = w.yaw.to_f64() * std.f64.PI / 180.0
+        let x = w.at.x - turn.sin() * back
+        let z = w.at.z + turn.cos() * back
+        let y = w.at.y + w.seat - HOLDS
+        let crossed = x.floor().to_i32() >> 4 != p.cx || z.floor().to_i32() >> 4 != p.cz
+        if g.players.index_of_opt(r.fd) is .Some(i) {
+            g.players.with_value_mut(i) { mut q =>
+                q.x = x
+                q.y = y
+                q.z = z
+                q.moved = false
+                q.ground = true
+                q.health.land()
+            }
+        }
+        if crossed { g.recentre(r.fd) }
+    }
+}
+
+/// The packet of a client that steers.
+pub fn drive(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.Malformed } {
+    let x = game.f64_of(mut r)?
+    let y = game.f64_of(mut r)?
+    let z = game.f64_of(mut r)?
+    let yaw = game.f32_of(mut r)?
+    let pitch = game.f32_of(mut r)?
+    let ground = wire.byte(mut r)? != 0
+    wire.finish(r)?
+    let .Some(mount) = of(g, fd) else { return }
+    if driver(g, mount) != .Some(fd) { return }
+    let .Some(w) = where(g, mount) else { return }
+    let far = (x - w.at.x) * (x - w.at.x) + (y - w.at.y) * (y - w.at.y) + (z - w.at.z) * (z - w.at.z)
+    let to = body.Place { x, y, z }
+    // Nobody steers into a wall or out of the world.
+    let fits = far < STEP * STEP && x.abs() < 2.9e7 && z.abs() < 2.9e7 && (body.free(g.table, g.world, to, w.half - 0.1, 0.5) || !body.free(g.table, g.world, w.at, w.half - 0.1, 0.5))
+    if !fits {
+        let b = std.bytes.Bytes.new()
+        for v in [w.at.x, w.at.y, w.at.z] { wire.put_f64(mut b, v) }
+        wire.put_f32(mut b, w.yaw)
+        wire.put_f32(mut b, 0.0)
+        g.send(fd, ids.PLAY_OUT_MOVE_VEHICLE, b)
+        return
+    }
+    if beasts.number(g, mount) is .Some(i) {
+        if steered(g, g.beasts[i]) { g.beasts[i].led(to, yaw, pitch, ground) }
+        return
+    }
+    boats.led(mut g, mount, to, yaw)
+}
+
+/// Whether a creature goes where its rider wants.
+pub fn steered(g: game.Game, b: beasts.Beast) -> bool {
+    let .Some(fd) = driver(g, b.id) else { return false }
+    if !b.is_saddled() { return false }
+    if g.herd.kinds[b.kind].name != "pig" { return true }
+    let .Some(p) = g.players.get_view(fd) else { return false }
+    let off_hand = p.slots[game.SLOTS - 1]
+    !p.hand().is_empty() && g.items.kind(p.hand()).name == "minecraft:carrot_on_a_stick" || !off_hand.is_empty() && g.items.kind(off_hand).name == "minecraft:carrot_on_a_stick"
+}
+
+/// Kinds that carry players, and whether they must be tamed for it.
+priv fn carries(name: str) -> (bool, bool) {
+    match name {
+        "horse" | "donkey" | "llama" => (true, true),
+        "camel" | "pig" => (true, false),
+        _ => (false, false),
+    }
+}
+
+pub fn is_horse(name: str) -> bool { carries(name).1 }
+
+/// A player uses a hand on a creature that may carry them. True if that did something.
+pub fn touch(mut g: game.Game, fd: i32, p: game.Player, mut b: beasts.Beast, slot: u64) -> bool {
+    let name = b.kind_name(g)
+    let (can, wild) = carries(name)
+    if !can || b.is_calf() { return false }
+    let s = p.slots[slot]
+    let used = if s.is_empty() { "" } else { g.items.kind(s).name.clone() }
+    if used == "minecraft:saddle" && !b.is_saddled() && name != "llama" && (!wild || b.is_owned()) {
+        b.saddled()
+        let sound = if name == "pig" { "pig" } else if name == "camel" { "camel" } else { "horse" }
+        g.noise("minecraft:entity.$sound.saddle", b.at, 6, 0.5, 1.0, -1)
+        hands.use_up(mut g, fd, slot, items.NOTHING)
+        return true
+    }
+    if wild && !b.is_owned() && g.herd.kinds[b.kind].food.contains(s.item) && !s.is_empty() {
+        b.trusts(if used.contains("golden") { 10 } else { 3 })
+        g.noise("minecraft:entity.horse.eat", b.at, 6, 1.0, 1.0, -1)
+        hands.use_up(mut g, fd, slot, items.NOTHING)
+        return true
+    }
+    if g.herd.kinds[b.kind].food.contains(s.item) && !s.is_empty() || used.ends_with("_spawn_egg") { return false }
+    if p.sneaks || name == "pig" && !b.is_saddled() { return false }
+    if count(g, b.id) >= (if name == "camel" { 2u64 } else { 1 }) { return false }
+    // Its own legs rest while somebody sits on it.
+    enter(mut g, fd, b.id)
+    true
+}
+
+/// One tick of a creature that somebody sits on. True if it does nothing else.
+pub fn carry(mut b: beasts.Beast, mut g: game.Game) -> bool {
+    let .Some(fd) = driver(g, b.id) else { return false }
+    if steered(g, b) { return true }
+    if !is_horse(b.kind_name(g)) || b.is_owned() { return false }
+    // It runs about and throws its rider off until it trusts them.
+    if g.dice.below(50) != 0 { return false }
+    let .Some(p) = g.players.lookup(fd) else { return false }
+    if g.dice.below(TRUSTS) < b.trust() {
+        b.belongs(p.uuid)
+        b.event(mut g, EVENT_TAMED)
+        return false
+    }
+    b.trusts(5)
+    off(mut g, fd)
+    g.noise("minecraft:entity.${if b.kind_name(g) == "llama" { "llama" } else { "horse" }}.angry", b.at, 6, 1.0, 1.0, -1)
+    b.event(mut g, EVENT_REFUSES)
+    false
+}

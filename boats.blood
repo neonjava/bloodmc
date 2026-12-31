@@ -1,0 +1,274 @@
+/// Boats and rafts.
+///
+/// Why: they carry players over water, and lie about like things when nobody sits in them.
+/// Done: putting them down, floating, sinking, rowing, two seats, breaking, saving.
+/// TODO: what is in chest boats, creatures in boats, bubble columns.
+/// Sources: minecraft.wiki `Boat`; RustMC's notes on moving in water.
+namespace boats
+
+pub struct Boat {
+    pub id: u32
+    uuid: (u64, u64)
+    /// Its place in `Book.boats`.
+    kind: u64
+    pub at: body.Place
+    v: body.Place
+    pub yaw: f32
+    /// Shaking from a blow: how long, to which side, how hard.
+    shakes: u32
+    side: bool
+    harm: f32
+    oars: (bool, bool)
+    seen: std.Set<i32>
+    told: body.Place
+    told_yaw: f32
+    age: u32
+}
+
+pub const HALF: f64 = 0.6875
+pub const TALL: f64 = 0.5625
+const GRAVITY: f64 = 0.04
+/// How strongly water lifts it.
+const LIFTS: f64 = 0.061_538_46
+const SURFACE: f64 = 0.888_888_9
+const BREAKS: f32 = 40.0
+const SHAKES: u32 = 10
+const REACH: f64 = 5.0
+
+/// The names of all boats.
+pub fn names() -> Vec<str> {
+    let out: Vec<str> = ["bamboo_raft", "bamboo_chest_raft"]
+    for wood in ["oak", "spruce", "birch", "jungle", "acacia", "cherry", "dark_oak", "pale_oak", "mangrove", "poplar"] {
+        out.push("${wood}_boat")
+        out.push("${wood}_chest_boat")
+    }
+    out
+}
+
+/// Where riders sit above the bottom.
+pub fn Boat.seat(b: Boat, g: game.Game) -> f64 { if g.herd.boats[b.kind].0.ends_with("raft") { TALL * 0.888_888_9 } else { TALL / 3.0 } }
+
+pub fn add(mut g: game.Game, kind: u64, at: body.Place, yaw: f32) {
+    let id = g.new_entity()
+    let b = Boat { id, uuid: (g.dice.long(), g.dice.long()), kind, at, v: body.Place { x: 0.0, y: 0.0, z: 0.0 }, yaw, shakes: 0, side: false, harm: 0.0, oars: (false, false), seen: std.Set.new(), told: at, told_yaw: yaw, age: 0 }
+    g.boats.push(move b)
+}
+
+/// A player puts a boat on water or on the ground. False if it is no boat.
+pub fn place(mut g: game.Game, fd: i32, slot: u64) -> bool {
+    let .Some(p) = g.players.lookup(fd) else { return false }
+    let name = g.items.kind(p.slots[slot]).name.clone()
+    let kind = g.herd.boats.len()
+    for i in 0..g.herd.boats.len() { if name == "minecraft:${g.herd.boats[i].0}" { kind = i } }
+    if kind == g.herd.boats.len() { return false }
+    let yaw = p.yaw.to_f64() * std.f64.PI / 180.0
+    let pitch = p.pitch.to_f64() * std.f64.PI / 180.0
+    let from = body.Place { x: p.x, y: p.y + 1.62, z: p.z }
+    let far = 0.0f64
+    while far < REACH {
+        far += 0.02
+        let at = body.Place { x: from.x - yaw.sin() * pitch.cos() * far, y: from.y - pitch.sin() * far, z: from.z + yaw.cos() * pitch.cos() * far }
+        let cell = wire.Block { x: at.x.floor().to_i32(), y: at.y.floor().to_i32(), z: at.z.floor().to_i32() }
+        let state = g.world.block(cell) ?? return true
+        let wet = g.table.has(state, blocks.LIQUID)
+        let high = if wet { SURFACE } else { body.height(g.table, state) }
+        if high <= 0.0 || at.y - at.y.floor() > high { continue }
+        let top = body.Place { x: at.x, y: cell.y.to_f64() + high, z: at.z }
+        if !wet && at.y < top.y - 0.05 || !body.free(g.table, g.world, top, HALF, TALL) { return true }
+        add(mut g, kind, top, p.yaw)
+        hands.use_up(mut g, fd, slot, items.NOTHING)
+        return true
+    }
+    true
+}
+
+priv fn number(g: game.Game, id: u32) -> Option<u64> {
+    for i in 0..g.boats.len() { if g.boats[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// A player uses a hand on a boat. False if this is none.
+pub fn touch(mut g: game.Game, fd: i32, id: u32) -> bool {
+    let .Some(i) = number(g, id) else { return false }
+    let .Some(p) = g.players.lookup(fd) else { return true }
+    let b = g.boats[i]
+    let at = b.at
+    let seats = if g.herd.boats[b.kind].0.contains("chest") { 1u64 } else { 2 }
+    let far = (p.x - at.x) * (p.x - at.x) + (p.y - at.y) * (p.y - at.y) + (p.z - at.z) * (p.z - at.z)
+    if p.sneaks || far > 36.0 || p.mode == join.SPECTATOR || riding.count(g, id) >= seats { return true }
+    riding.enter(mut g, fd, id)
+    true
+}
+
+/// A blow at a boat. False if this is none.
+pub fn strike(mut g: game.Game, id: u32, harm: f32, creative: bool, from: body.Place) -> bool {
+    let .Some(i) = number(g, id) else { return false }
+    let b = g.boats[i].clone()
+    if (b.at.x - from.x).abs() > 6.0 || (b.at.y - from.y).abs() > 6.0 || (b.at.z - from.z).abs() > 6.0 { return true }
+    b.side = !b.side
+    b.shakes = SHAKES
+    b.harm += harm * 10.0
+    let gone = creative || b.harm > BREAKS
+    b.tell(mut g, ids.PLAY_OUT_SET_ENTITY_DATA, b.looks())
+    if gone {
+        if !creative { if g.items.id("minecraft:${g.herd.boats[b.kind].0}") is .Some(item) { things.scatter(mut g, b.at, items.Stack { item, count: 1, damage: 0 }) } }
+        b.tell(mut g, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(b.id))
+        let kept: Vec<Boat> = []
+        for one in g.boats { if one.id != id { kept.push(one.clone()) } }
+        g.boats = move kept
+    } else { g.boats[i] = move b }
+    true
+}
+
+/// The client of the first rider says where the boat is.
+pub fn led(mut g: game.Game, id: u32, to: body.Place, yaw: f32) {
+    let .Some(i) = number(g, id) else { return }
+    g.boats[i].at = to
+    g.boats[i].yaw = yaw
+    g.boats[i].v = body.Place { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+/// The packet that says which oars move.
+pub fn row(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.Malformed } {
+    let left = wire.byte(mut r)? != 0
+    let right = wire.byte(mut r)? != 0
+    wire.finish(r)?
+    let .Some(id) = riding.of(g, fd) else { return }
+    let .Some(i) = number(g, id) else { return }
+    if g.boats[i].oars.0 == left && g.boats[i].oars.1 == right || riding.driver(g, id) != .Some(fd) { return }
+    g.boats[i].oars = (left, right)
+    let b = g.boats[i].clone()
+    b.tell(mut g, ids.PLAY_OUT_SET_ENTITY_DATA, b.looks())
+}
+
+priv fn Boat.tell(b: Boat, mut g: game.Game, id: u32, what: [u8]) { for fd in b.seen.items_view() { g.send(fd, id, what) } }
+
+priv fn Boat.looks(b: Boat) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    wire.put_varint(mut out, b.id)
+    out.push_bytes([8u8, 1u8, b.shakes.to_u8(), 9u8, 1u8])
+    wire.put_varint(mut out, if b.side { 1 } else { std.u32.MAX })
+    out.push_bytes([10u8, 3u8])
+    wire.put_f32(mut out, b.harm)
+    out.push_bytes([11u8, 8u8, if b.oars.0 { 1u8 } else { 0u8 }, 12u8, 8u8, if b.oars.1 { 1u8 } else { 0u8 }, 255u8])
+    out
+}
+
+priv fn Boat.show(mut b: Boat, mut g: game.Game) {
+    let place = world.key(b.at.x.floor().to_i32() >> 4, b.at.z.floor().to_i32() >> 4)
+    for fd in g.players.keys() {
+        let sees = match g.players.get_view(fd) {
+            .Some(p) => p.sees(place),
+            .None => false,
+        }
+        if sees && b.seen.insert(fd) {
+            let out = std.bytes.Bytes.new()
+            wire.put_varint(mut out, b.id)
+            out.push_u64_be(b.uuid.0)
+            out.push_u64_be(b.uuid.1)
+            wire.put_varint(mut out, g.herd.boats[b.kind].1)
+            for v in [b.at.x, b.at.y, b.at.z] { wire.put_f64(mut out, v) }
+            body.put_speed(mut out, b.v)
+            out.push_bytes([0u8, beasts.turn(b.yaw), beasts.turn(b.yaw)])
+            wire.put_varint(mut out, 0)
+            g.send(fd, ids.PLAY_OUT_ADD_ENTITY, out)
+            g.send(fd, ids.PLAY_OUT_SET_ENTITY_DATA, b.looks())
+            if riding.count(g, b.id) > 0 { g.send(fd, ids.PLAY_OUT_SET_PASSENGERS, riding.seats(g, b.id)) }
+        } else if !sees && b.seen.remove(fd) {
+            g.send(fd, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(b.id))
+        }
+    }
+    for fd in b.seen.items_view().to_vec() { if !g.players.contains(fd) { let _ = b.seen.remove(fd) } }
+}
+
+/// How high the water stands at the boat, if it is in any.
+priv fn water(g: game.Game, at: body.Place) -> Option<f64> {
+    let cell = wire.Block { x: at.x.floor().to_i32(), y: at.y.floor().to_i32(), z: at.z.floor().to_i32() }
+    let top = Option<f64>.None
+    for up in 0i32..2 {
+        let one = wire.Block { x: cell.x, y: cell.y + up, z: cell.z }
+        if !chunk.in_height(one.y) || !g.table.has(g.world.block(one) ?? blocks.AIR, blocks.HAS_WATER) { break }
+        top = .Some(one.y.to_f64() + SURFACE)
+    }
+    top
+}
+
+/// What moves a boat that nobody steers.
+priv fn Boat.drift(mut b: Boat, g: game.Game) {
+    let slows = 0.9f64
+    let lift = 0.0f64
+    if water(g, b.at) is .Some(top) { lift = (top - b.at.y) / TALL }
+    if lift > 1.6 { lift = 1.6 }
+    b.v = body.Place { x: b.v.x * slows, y: b.v.y - GRAVITY, z: b.v.z * slows }
+    if lift > 0.0 { b.v.y = (b.v.y + lift * LIFTS) * 0.75 }
+    if b.v.x.abs() < 0.003 { b.v.x = 0.0 }
+    if b.v.z.abs() < 0.003 { b.v.z = 0.0 }
+    let m = body.go(g.table, g.world, b.at, HALF, TALL, b.v)
+    b.at = m.at
+    if m.landed {
+        b.v = body.Place { x: b.v.x * 0.6, y: 0.0, z: b.v.z * 0.6 }
+    }
+}
+
+pub fn tick(mut g: game.Game) {
+    if g.boats.is_empty() { return }
+    let list = g.boats.clone()
+    for i in 0..list.len() {
+        let b = list[i].clone()
+        b.show(mut g)
+        b.age += 1
+        let steers = riding.driver(g, b.id)
+        if steers is .None {
+            b.oars = (false, false)
+            if g.world.block(wire.Block { x: b.at.x.floor().to_i32(), y: 0, z: b.at.z.floor().to_i32() }) is .Some(_) { b.drift(g) }
+        }
+        let shook = b.shakes > 0
+        if b.shakes > 0 { b.shakes -= 1 }
+        if b.harm > 0.0 { b.harm = if b.harm > 1.0 { b.harm - 1.0 } else { 0.0 } }
+        if shook && b.shakes == 0 { b.tell(mut g, ids.PLAY_OUT_SET_ENTITY_DATA, b.looks()) }
+        let far = (b.at.x - b.told.x).abs() + (b.at.y - b.told.y).abs() + (b.at.z - b.told.z).abs()
+        if b.age % 3 == 0 && (far > 0.005 || b.yaw != b.told_yaw) {
+            let out = std.bytes.Bytes.new()
+            wire.put_varint(mut out, b.id)
+            wire.put_varint(mut out, 0)
+            for v in [b.at.x, b.at.y, b.at.z] { wire.put_f64(mut out, v) }
+            wire.put_f32(mut out, b.yaw)
+            wire.put_f32(mut out, 0.0)
+            out.push_byte(1)
+            // The one who steers knows it already.
+            for fd in b.seen.items_view() { if steers != .Some(fd) { g.send(fd, ids.PLAY_OUT_ENTITY_POSITION_SYNC, out) } }
+            b.told = b.at
+            b.told_yaw = b.yaw
+        }
+        if b.at.y < -128.0 { b.tell(mut g, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(b.id)) }
+        g.boats[i] = move b
+    }
+    let kept: Vec<Boat> = []
+    for b in g.boats { if b.at.y >= -128.0 { kept.push(b.clone()) } }
+    g.boats = move kept
+}
+
+/// A boat as the official game writes it.
+pub fn Boat.saved(b: Boat, g: game.Game) -> nbt.Tag {
+    let uuid: Vec<u32> = [(b.uuid.0 >> 32).to_u32(), (b.uuid.0 & 4_294_967_295).to_u32(), (b.uuid.1 >> 32).to_u32(), (b.uuid.1 & 4_294_967_295).to_u32()]
+    .Group([
+        nbt.field("id", .Text("minecraft:${g.herd.boats[b.kind].0}")),
+        nbt.field("UUID", .Ints(move uuid)),
+        nbt.field("Pos", .List([.Double(b.at.x), .Double(b.at.y), .Double(b.at.z)])),
+        nbt.field("Motion", .List([.Double(b.v.x), .Double(b.v.y), .Double(b.v.z)])),
+        nbt.field("Rotation", .List([.Float(b.yaw), .Float(0.0)])),
+    ])
+}
+
+/// Reads a boat from a file. False if it is something else.
+pub fn restore(mut g: game.Game, tag: nbt.Tag) -> bool {
+    let name = (tag.at("id") ?? .Text("")).text()
+    for i in 0..g.herd.boats.len() {
+        if name != "minecraft:${g.herd.boats[i].0}" { continue }
+        let at = (tag.at("Pos") ?? .List([])).list()
+        let turned = (tag.at("Rotation") ?? .List([])).list()
+        if at.len() == 3 { add(mut g, i, body.Place { x: at[0].real_or(0.0), y: at[1].real_or(0.0), z: at[2].real_or(0.0) }, if turned.is_empty() { 0.0f32 } else { turned[0].real_or(0.0).to_f32() }) }
+        return true
+    }
+    false
+}
