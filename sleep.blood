@@ -181,6 +181,7 @@ pub fn tick(mut g: game.Game) {
     if nappers.is_empty() { return }
     if deep >= all {
         g.time = (g.time / DAY + 1) * DAY
+        weather.clear_up(mut g)
         let now = join.clock(g.info, g.tick, g.time)
         g.tell(ids.PLAY_OUT_SET_TIME, now, -1)
         for fd in nappers { wake(mut g, fd) }

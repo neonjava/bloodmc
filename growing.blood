@@ -5,7 +5,7 @@
 /// Done: crops, stems with their fruit, saplings, cane, cactus, bamboo, kelp and vines, berries,
 /// cocoa, nether wart, farmland, grass that spreads, leaves that rot, snow and ice that melt,
 /// mushrooms.
-/// TODO: rain on farmland, copper, coral, frogs' and turtles' eggs, chorus, sculk.
+/// TODO: copper, coral, frogs' and turtles' eggs, chorus, sculk.
 /// Sources: minecraft.wiki `Tick`, `Tutorials/Crop farming`, `Sapling`, `Grass Block`; RustMC.
 namespace growing
 
@@ -269,6 +269,10 @@ priv fn farmland(mut g: game.Game, at: wire.Block, state: u16) {
                 return
             }
         }
+    }
+    if weather.wets(g, at) {
+        if wet < 7 { let _ = g.change(at, g.table.with(state, "moisture", "7")) }
+        return
     }
     if wet > 0 {
         let _ = g.change(at, g.table.with(state, "moisture", "${wet - 1}"))

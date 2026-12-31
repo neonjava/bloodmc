@@ -88,6 +88,11 @@ pub fn Health.tire(mut h: Health, by: f32) {
     if h.exhaustion > 40.0 { h.exhaustion = 40.0 }
 }
 
+/// Sets a player on fire.
+pub fn heat(mut g: game.Game, fd: i32, ticks: i32) {
+    if g.players.index_of_opt(fd) is .Some(i) { g.players.with_value_mut(i) { mut q => if q.health.fire < ticks { q.health.fire = ticks } } }
+}
+
 /// Food without eating.
 pub fn Health.feed(mut h: Health, food: u32, more: f32) {
     h.food = if h.food + food > FULL { FULL } else { h.food + food }
@@ -654,6 +659,7 @@ pub fn tick(mut g: game.Game, fd: i32) {
     if p.mode != join.SPECTATOR {
         let a = look(g, p)
         let harmed = hurts(p.mode)
+        let rained = p.health.fire > 0 && weather.wets(g, wire.Block { x: low(p.x), y: low(p.y + 1.0), z: low(p.z) })
         let floats = effects.level(p, "levitation") + effects.level(p, "slow_falling") > 0
         let starves = false
         let breathes = effects.level(p, "water_breathing") + effects.level(p, "conduit_power") > 0
@@ -662,7 +668,7 @@ pub fn tick(mut g: game.Game, fd: i32) {
             let h = q.health
             if a.water || a.web || floats { h.peak = .None }
             if a.lava && h.peak is .Some(peak) { h.peak = .Some(q.y + (peak - q.y) / 2.0) }
-            if a.water { h.fire = 0 }
+            if a.water || rained { h.fire = 0 }
             if h.fire > 0 {
                 if h.fire % 20 == 0 && !a.lava && harmed { hits.push((1.0, "on_fire")) }
                 h.fire -= 1

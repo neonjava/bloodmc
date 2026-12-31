@@ -31,6 +31,7 @@ pub struct Level {
     pub seed: i64
     pub age: u64
     pub time: u64
+    pub sky: weather.Clocks
 }
 
 priv fn trouble(path: str, e: std.sys.IoError) -> Trouble { Trouble { what: "$path: ${e.kind.message()}" } }
@@ -328,9 +329,9 @@ priv fn number(tag: nbt.Tag, name: str) -> i64 { (tag.at(name) ?? .Long(0)).whol
 /// The seed and clock. A world of the official game brings its own seed; a new one gets `seed`.
 pub fn level(root: str, seed: i64) -> Level needs { std.sys.Fs } fails { Trouble } {
     if read_small("$root/bloodmc/level.dat")? is .Some(own) {
-        return Level { seed: number(own, "Seed"), age: number(own, "Time").cast_unsigned(), time: number(own, "DayTime").cast_unsigned() }
+        return Level { seed: number(own, "Seed"), age: number(own, "Time").cast_unsigned(), time: number(own, "DayTime").cast_unsigned(), sky: weather.restored(own.at("Weather") ?? .Group([])) }
     }
-    let found = Level { seed, age: 0, time: 0 }
+    let found = Level { seed, age: 0, time: 0, sky: weather.still() }
     if read_small("$root/data/minecraft/world_gen_settings.dat")? is .Some(official) {
         if official.at("data") is .Some(data) && data.at("seed") is .Some(own) { found.seed = own.whole() ?? seed }
     }
@@ -343,6 +344,7 @@ pub fn store_level(root: str, l: Level) needs { std.sys.Fs } fails { Trouble } {
         nbt.field("Seed", .Long(l.seed.cast_unsigned())),
         nbt.field("Time", .Long(l.age)),
         nbt.field("DayTime", .Long(l.time)),
+        nbt.field("Weather", .Group(weather.saved(l.sky))),
     ]))?
 }
 

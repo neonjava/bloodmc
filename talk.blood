@@ -285,6 +285,17 @@ priv fn run(mut g: game.Game, fd: i32, text: str, words: [str]) fails { Wrong } 
                 tell.push(("commands.kill.success.single", [name_of(g, one)]))
             }
         },
+        "weather" => {
+            need(words, 2)?
+            let lasts = Option<u32>.None
+            if words.len() > 2 {
+                let n = std.num.parse_u32(words[2].replace("s", "").replace("d", "").replace("t", "")) catch { _ => fail wrong("parsing.int.invalid", words[2]) }
+                if n == 0 || n > 1_000_000 { fail wrong("parsing.int.invalid", words[2]) }
+                lasts = .Some(if words[2].ends_with("s") { n * 20 } else if words[2].ends_with("d") { n * 24_000 & 0x7FFF_FFFF } else { n })
+            }
+            if !weather.set(mut g, words[1], lasts) { fail wrong("command.unknown.argument", words[1]) }
+            tell.push(("commands.weather.set.${words[1]}", []))
+        },
         "time" => {
             need(words, 3)?
             let amount = match words[2] {
@@ -316,14 +327,16 @@ priv fn run(mut g: game.Game, fd: i32, text: str, words: [str]) fails { Wrong } 
         "summon" => {
             need(words, 2)?
             let name = words[1].strip_prefix("minecraft:") ?? words[1]
-            let .Some(kind) = beasts.known(g, name) else { fail wrong("commands.summon.failed", "") }
+            let bolt = name == "lightning_bolt"
+            let kind = beasts.known(g, name) ?? g.herd.kinds.len()
+            if kind == g.herd.kinds.len() && !bolt { fail wrong("commands.summon.failed", "") }
             let at = body.Place { x: p.x, y: p.y, z: p.z }
             if words.len() > 4 {
                 at = body.Place { x: along(words[2], p.x, true)?, y: along(words[3], p.y, false)?, z: along(words[4], p.z, true)? }
                 if !chunk.in_height(at.y.floor().to_i32()) || at.x.abs() > 3.0e7 || at.z.abs() > 3.0e7 { fail wrong("commands.summon.invalidPosition", "") }
             }
-            let _ = beasts.add(mut g, kind, at, false)
-            tell.push(("commands.summon.success", ["entity.minecraft.${g.herd.kinds[kind].name}"]))
+            if bolt { weather.strike(mut g, at) } else { let _ = beasts.add(mut g, kind, at, false) }
+            tell.push(("commands.summon.success", ["entity.minecraft.$name"]))
         },
         "setblock" => {
             need(words, 5)?
@@ -440,6 +453,9 @@ priv fn commands() -> Vec<Node> {
     out.push(word("kill", [part("targets", .Players, [])]).or_end())
     let much = part("seconds", .Number { low: 1, high: 1_000_000 }, [part("amplifier", .Number { low: 0, high: 255 }, [])]).or_end()
     out.push(word("effect", [word("give", [part("targets", .Players, [part("effect", .Effect, [much]).or_end()])]), word("clear", [part("targets", .Players, [part("effect", .Effect, [])]).or_end()]).or_end()]))
+    let skies: Vec<Node> = []
+    for name in ["clear", "rain", "thunder"] { skies.push(word(name, [part("duration", .Text, [])]).or_end()) }
+    out.push(word("weather", move skies))
     let times: Vec<Node> = []
     for name in ["day", "noon", "night", "midnight"] { times.push(word(name, [])) }
     times.push(part("time", .Number { low: 0, high: 2_147_483_647 }, []))

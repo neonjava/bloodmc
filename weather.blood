@@ -1,0 +1,266 @@
+/// Rain, snow and thunderstorms.
+///
+/// Why: weather changes light, fire, fields and what monsters dare to do.
+/// Done: clocks for rain and thunder, their slow beginning and end, snow and ice in cold land,
+/// lightning with fire, putting out fires and burning creatures, wet farmland, `/weather`.
+/// TODO: lightning rods, charged creepers, cauldrons that fill, pigs struck by lightning.
+/// Sources: minecraft.wiki `Rain`, `Thunderstorm`, `Lightning`, `Snowfall`; RustMC.
+namespace weather
+
+/// How long each lasts, in ticks, and what it is now.
+@derive(Copy)
+pub struct Clocks {
+    pub clear: u32
+    pub rain: u32
+    pub thunder: u32
+    pub rains: bool
+    pub thunders: bool
+}
+
+pub struct Sky {
+    pub clocks: Clocks
+    /// How strong rain and thunder are, from 0 to 1.
+    rain: f32
+    thunder: f32
+    bolts: Vec<Bolt>
+}
+
+priv struct Bolt {
+    id: u32
+    at: body.Place
+    /// Ticks for which it still burns, the dark ones after them, and how many flashes come.
+    bright: u32
+    dark: u32
+    flashes: u32
+}
+
+const RAIN: (u32, u32) = (12_000, 24_000)
+const THUNDER: (u32, u32) = (3_600, 15_600)
+const PAUSE: (u32, u32) = (12_000, 180_000)
+const STEP: f32 = 0.01
+const STARTS: u8 = 1
+const ENDS: u8 = 2
+const RAIN_IS: u8 = 7
+const THUNDER_IS: u8 = 8
+/// One in so many ticks a chunk is struck.
+const STRIKES: u32 = 100_000
+const FREEZES: f64 = 0.15
+/// Snow and ice stay away from lamps.
+const WARM: u8 = 10
+const MOST_LAYERS: u32 = 1
+const HARM: f32 = 5.0
+
+pub fn still() -> Clocks { Clocks { clear: 0, rain: 0, thunder: 0, rains: false, thunders: false } }
+
+pub fn new(c: Clocks) -> Sky { Sky { clocks: c, rain: if c.rains { 1.0 } else { 0.0 }, thunder: if c.thunders { 1.0 } else { 0.0 }, bolts: [] } }
+
+pub fn is_raining(g: game.Game) -> bool { g.sky.rain > 0.2 }
+
+pub fn is_thundering(g: game.Game) -> bool { g.sky.rain * g.sky.thunder > 0.9 }
+
+/// Counts one clock down; at its end the weather turns.
+pub fn turn(left: u32, on: bool, lasts: (u32, u32), mut r: rng.Rng) -> (u32, bool) {
+    if left > 1 { return (left - 1, on) }
+    if left == 1 { return (0, !on) }
+    let span = if on { lasts } else { PAUSE }
+    (span.0 + r.below(span.1 - span.0 + 1), on)
+}
+
+priv fn along(now: f32, on: bool) -> f32 { (if on { now + STEP } else { now - STEP }).clamp(0.0, 1.0) }
+
+/// What a client has to know when it joins.
+pub fn show(mut g: game.Game, fd: i32) {
+    if !is_raining(g) { return }
+    let rain = g.sky.rain
+    let thunder = g.sky.thunder
+    g.send(fd, ids.PLAY_OUT_GAME_EVENT, join.event(STARTS, 0.0))
+    g.send(fd, ids.PLAY_OUT_GAME_EVENT, join.event(RAIN_IS, rain))
+    g.send(fd, ids.PLAY_OUT_GAME_EVENT, join.event(THUNDER_IS, thunder))
+}
+
+/// Everybody woke up.
+pub fn clear_up(mut g: game.Game) { if g.sky.clocks.rains { g.sky.clocks = still() } }
+
+/// Changes the weather by command; none is as long as usual. False if there is no such weather.
+pub fn set(mut g: game.Game, kind: str, ticks: Option<u32>) -> bool {
+    let c = still()
+    let usual = match kind {
+        "clear" => PAUSE,
+        "rain" => RAIN,
+        "thunder" => THUNDER,
+        _ => return false,
+    }
+    let lasts = ticks ?? (usual.0 + g.dice.below(usual.1 - usual.0 + 1))
+    if kind == "clear" { c.clear = lasts } else {
+        c.rain = lasts
+        c.thunder = lasts
+        c.rains = true
+        c.thunders = kind == "thunder"
+    }
+    g.sky.clocks = c
+    true
+}
+
+/// Warmth of a place; high places are colder.
+priv fn warmth(g: game.Game, at: wire.Block) -> f64 {
+    let own = g.herd.climes[g.world.biome(at).to_u64()].0
+    if at.y > 80 { own - (at.y - 80).to_f64() * 0.00125 } else { own }
+}
+
+pub fn is_cold(g: game.Game, at: wire.Block) -> bool { warmth(g, at) < FREEZES }
+
+/// Whether rain, not snow, falls on a place.
+pub fn wets(g: game.Game, at: wire.Block) -> bool { is_raining(g) && g.herd.climes[g.world.biome(at).to_u64()].1 && !is_cold(g, at) && is_open(g, at) }
+
+priv fn is_open(g: game.Game, at: wire.Block) -> bool {
+    for y in at.y + 1..chunk.MAX_Y { if stops(g, g.world.block(wire.Block { x: at.x, y, z: at.z }) ?? return false) { return false } }
+    true
+}
+
+priv fn stops(g: game.Game, state: u16) -> bool { state != blocks.AIR && (g.table.has(state, blocks.SOLID) || g.table.has(state, blocks.HAS_WATER) || g.table.has(state, blocks.HAS_LAVA)) }
+
+/// The highest block of a column that stops rain.
+priv fn top(g: game.Game, x: i32, z: i32) -> Option<i32> {
+    let y = chunk.MAX_Y - 1
+    while y > chunk.MIN_Y {
+        if stops(g, g.world.block(wire.Block { x, y, z }) ?? return .None) { return .Some(y) }
+        y -= 1
+    }
+    .None
+}
+
+pub fn tick(mut g: game.Game) {
+    let c = g.sky.clocks
+    if c.clear > 0 {
+        g.sky.clocks = Clocks { clear: c.clear - 1, rain: 1, thunder: 1, rains: false, thunders: false }
+    } else {
+        let t = turn(c.thunder, c.thunders, THUNDER, mut g.dice)
+        let r = turn(c.rain, c.rains, RAIN, mut g.dice)
+        g.sky.clocks = Clocks { clear: 0, rain: r.0, thunder: t.0, rains: r.1, thunders: t.1 }
+    }
+    let was = is_raining(g)
+    let rain = along(g.sky.rain, g.sky.clocks.rains)
+    let thunder = along(g.sky.thunder, g.sky.clocks.thunders)
+    if rain != g.sky.rain {
+        g.sky.rain = rain
+        g.tell(ids.PLAY_OUT_GAME_EVENT, join.event(RAIN_IS, rain), -1)
+    }
+    if thunder != g.sky.thunder {
+        g.sky.thunder = thunder
+        g.tell(ids.PLAY_OUT_GAME_EVENT, join.event(THUNDER_IS, thunder), -1)
+    }
+    if is_raining(g) != was {
+        g.tell(ids.PLAY_OUT_GAME_EVENT, join.event(if was { ENDS } else { STARTS }, 0.0), -1)
+        g.tell(ids.PLAY_OUT_GAME_EVENT, join.event(RAIN_IS, rain), -1)
+        g.tell(ids.PLAY_OUT_GAME_EVENT, join.event(THUNDER_IS, thunder), -1)
+    }
+    let storms = is_thundering(g)
+    let columns: Vec<(i32, i32)> = []
+    let struck: Vec<(i32, i32)> = []
+    for place in g.living {
+        let x = world.x_of(place) * 16
+        let z = world.z_of(place) * 16
+        if g.dice.below(16) == 0 { columns.push((x + g.dice.below(16).to_i32(), z + g.dice.below(16).to_i32())) }
+        if storms && g.dice.below(STRIKES) == 0 { struck.push((x + g.dice.below(16).to_i32(), z + g.dice.below(16).to_i32())) }
+    }
+    for one in columns { settles(mut g, one.0, one.1) }
+    for one in struck {
+        if top(g, one.0, one.1) is .Some(y) { if wets(g, wire.Block { x: one.0, y, z: one.1 }) { strike(mut g, drawn(g, body.Place { x: one.0.to_f64() + 0.5, y: y.to_f64() + 1.0, z: one.1.to_f64() + 0.5 })) } }
+    }
+    flash(mut g)
+}
+
+/// Ice on still water, and snow on the ground, where it is cold.
+priv fn settles(mut g: game.Game, x: i32, z: i32) {
+    if !is_cold(g, wire.Block { x, y: 200, z }) { return }
+    let .Some(y) = top(g, x, z) else { return }
+    let at = wire.Block { x, y, z }
+    if !is_cold(g, at) { return }
+    let state = g.world.block(at) ?? return
+    if g.table.name(state) == "minecraft:water[level=0]" {
+        let shore = false
+        for side in face.SIDES { shore = shore || !g.table.has(g.world.block(face.step(at, side)) ?? state, blocks.HAS_WATER) }
+        if shore && beasts.light_at(g, at).0 < WARM { growing.put_named(mut g, at, "ice") }
+        return
+    }
+    if !is_raining(g) || !g.herd.climes[g.world.biome(at).to_u64()].1 { return }
+    let on = face.step(at, face.UP)
+    if !growing.is_air(g, on) || !g.table.has(state, blocks.SOLID) || g.table.is(state, "cannot_support_snow_layer") || beasts.light_at(g, on).0 >= WARM { return }
+    if g.table.block_name(state) == "minecraft:ice" || body.height(g.table, state) != 1.0 { return }
+    growing.put_named(mut g, on, "snow")
+}
+
+/// Lightning goes for somebody who stands near.
+priv fn drawn(g: game.Game, at: body.Place) -> body.Place {
+    for p in g.players.values_view() { if p.alive() && (p.x - at.x).abs() < 3.5 && (p.z - at.z).abs() < 3.5 && p.y > at.y - 4.0 { return body.Place { x: p.x, y: p.y, z: p.z } } }
+    for b in g.beasts { if (b.at.x - at.x).abs() < 3.5 && (b.at.z - at.z).abs() < 3.5 && b.at.y > at.y - 4.0 { return b.at } }
+    at
+}
+
+/// A flash of lightning.
+pub fn strike(mut g: game.Game, at: body.Place) {
+    let id = g.new_entity()
+    let out = std.bytes.Bytes.new()
+    wire.put_varint(mut out, id)
+    out.push_u64_be(g.dice.long())
+    out.push_u64_be(g.dice.long())
+    wire.put_varint(mut out, g.herd.bolt)
+    for v in [at.x, at.y, at.z] { wire.put_f64(mut out, v) }
+    // It stands still and has no turn.
+    out.push_bytes([0u8, 0u8, 0u8, 0u8, 0u8])
+    // The client makes flash and thunder from it by itself.
+    g.tell(ids.PLAY_OUT_ADD_ENTITY, out, -1)
+    let flashes = 1 + g.dice.below(3)
+    g.sky.bolts.push(Bolt { id, at, bright: 2, dark: 0, flashes })
+    let here = wire.Block { x: at.x.floor().to_i32(), y: at.y.floor().to_i32(), z: at.z.floor().to_i32() }
+    let _ = fire.set(mut g, here, 0)
+    for _ in 0..4 {
+        let to = wire.Block { x: here.x + g.dice.below(3).to_i32() - 1, y: here.y + g.dice.below(3).to_i32() - 1, z: here.z + g.dice.below(3).to_i32() - 1 }
+        let _ = fire.set(mut g, to, 0)
+    }
+}
+
+priv fn flash(mut g: game.Game) {
+    if g.sky.bolts.is_empty() { return }
+    let list = g.sky.bolts.clone()
+    let kept: Vec<Bolt> = []
+    for one in list {
+        let b = one.clone()
+        let hits = b.bright > 0
+        if hits { b.bright -= 1 } else if b.flashes == 0 {
+            g.tell(ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(b.id), -1)
+            continue
+        } else if g.dice.below(10) > b.dark { b.dark += 1 } else {
+            b.flashes -= 1
+            b.dark = 0
+            b.bright = 1
+            hits = true
+        }
+        if hits { burns(mut g, b.at) }
+        kept.push(b)
+    }
+    g.sky.bolts = kept
+}
+
+priv fn burns(mut g: game.Game, at: body.Place) {
+    for fd in g.players.keys() {
+        let .Some(p) = g.players.get_view(fd) else { continue }
+        if (p.x - at.x).abs() > 3.3 || (p.z - at.z).abs() > 3.3 || p.y < at.y - 4.8 || p.y > at.y + 9.0 || !p.alive() || !health.hurts(p.mode) { continue }
+        health.heat(mut g, fd, 160)
+        let _ = health.hurt(mut g, fd, HARM, "lightning_bolt", "death.attack.lightningBolt")
+    }
+    let near: Vec<u32> = []
+    for b in g.beasts { if (b.at.x - at.x).abs() < 3.5 && (b.at.z - at.z).abs() < 3.5 && b.at.y > at.y - 5.0 && b.at.y < at.y + 9.0 { near.push(b.id) } }
+    for id in near { if beasts.number(g, id) is .Some(i) { let _ = beasts.hurt(mut g, i, HARM, "lightning_bolt", .None) } }
+}
+
+/// The clocks as they are saved.
+pub fn saved(c: Clocks) -> Vec<nbt.Field> {
+    [nbt.field("clear_weather_time", .Int(c.clear.to_i32())), nbt.field("rain_time", .Int(c.rain.to_i32())), nbt.field("thunder_time", .Int(c.thunder.to_i32())), nbt.field("raining", .Byte(if c.rains { 1 } else { 0 })), nbt.field("thundering", .Byte(if c.thunders { 1 } else { 0 }))]
+}
+
+pub fn restored(tag: nbt.Tag) -> Clocks {
+    Clocks { clear: ticks(tag, "clear_weather_time"), rain: ticks(tag, "rain_time"), thunder: ticks(tag, "thunder_time"), rains: ticks(tag, "raining") != 0, thunders: ticks(tag, "thundering") != 0 }
+}
+
+priv fn ticks(tag: nbt.Tag, name: str) -> u32 { (((tag.at(name) ?? .Int(0)).whole() ?? 0) & 0x7FFF_FFFF).to_u32() }

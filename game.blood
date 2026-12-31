@@ -134,6 +134,7 @@ pub struct Game {
     pub herd: beasts.Book
     pub beasts: Vec<beasts.Beast>
     pub arrows: Vec<shots.Arrow>
+    pub sky: weather.Sky
     pub throws: Vec<throws.Thrown>
     pub boats: Vec<boats.Boat>
     pub riders: Vec<riding.Rider>
@@ -265,6 +266,7 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         herd: move herd,
         beasts: [],
         arrows: [],
+        sky: weather.new(weather.still()),
         throws: [],
         boats: [],
         riders: [],
@@ -433,6 +435,7 @@ pub fn Game.join(mut g: Game, fd: i32, move file: Option<nbt.Tag>) {
     g.show_all_slots(fd)
     orbs.tell(mut g, fd)
     effects.tell_all(mut g, fd)
+    weather.show(mut g, fd)
 }
 
 /// Puts the player where the server has them; the client has to confirm.
@@ -934,6 +937,7 @@ pub fn Game.step(mut g: Game) {
     sand.tick(mut g)
     tnt.tick(mut g)
     growing.tick(mut g)
+    weather.tick(mut g)
     orbs.tick(mut g)
     sleep.tick(mut g)
     if g.tick % TIME_TICKS == 0 {

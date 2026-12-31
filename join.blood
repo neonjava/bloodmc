@@ -45,9 +45,11 @@ pub struct Info {
     pub view: u32
     pub simulation: u32
     pub spawn: wire.Block
+    /// The client draws the sky of a flat world deeper.
+    pub flat: bool
 }
 
-pub fn info(r: registry.Registries, seed: i64, max_players: u64, view: u32, simulation: u32, spawn: wire.Block) -> Info fails { registry.Problem } {
+pub fn info(r: registry.Registries, seed: i64, max_players: u64, view: u32, simulation: u32, spawn: wire.Block, flat: bool) -> Info fails { registry.Problem } {
     let bytes = std.bytes.Bytes.new()
     bytes.push_u64_le(seed.cast_unsigned())
     let digest = std.crypto.sha256(bytes)
@@ -62,6 +64,7 @@ pub fn info(r: registry.Registries, seed: i64, max_players: u64, view: u32, simu
         view,
         simulation,
         spawn,
+        flat,
     }
 }
 
@@ -71,10 +74,10 @@ pub fn put_place(mut b: std.bytes.Bytes, i: Info, mode: u8) {
     wire.put_text(mut b, OVERWORLD)
     b.push_u64_be(i.seed_hash)
     wire.put_varint(mut b, mode.to_u32())
-    // No mode before this; not a debug and not a flat world; never died.
+    // No mode before this; not a debug world; perhaps a flat one; never died.
     wire.put_varint(mut b, 0)
     b.push_byte(0)
-    b.push_byte(0)
+    wire.put_bool(mut b, i.flat)
     b.push_byte(0)
     wire.put_varint(mut b, 0)
     wire.put_varint(mut b, SEA_LEVEL)

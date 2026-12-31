@@ -1,0 +1,18 @@
+namespace weather
+
+test "a clock runs down, turns the weather and starts again" {
+    let r = rng.of_seed(7)
+    let a = turn(5, false, RAIN, mut r)
+    assert a.0 == 4 && !a.1
+    let b = turn(1, false, RAIN, mut r)
+    assert b.0 == 0 && b.1
+    let c = turn(0, true, RAIN, mut r)
+    assert c.0 >= 12_000 && c.0 <= 24_000 && c.1
+    let d = turn(0, false, RAIN, mut r)
+    assert d.0 >= 12_000 && d.0 <= 180_000 && !d.1
+}
+
+test "clocks come back from a save" {
+    let c = restored(.Group(saved(Clocks { clear: 0, rain: 700, thunder: 800, rains: true, thunders: false })))
+    assert c.rain == 700 && c.thunder == 800 && c.rains && !c.thunders
+}

@@ -73,6 +73,15 @@ pub fn burn(mut g: game.Game, at: wire.Block, state: u16) {
         return
     }
     if g.table.block_name(state) == "minecraft:soul_fire" { return }
+    // Rain on it, or beside it, puts it out.
+    if weather.is_raining(g) {
+        let wet = weather.wets(g, at)
+        for side in face.SIDES { wet = wet || weather.wets(g, face.step(at, side)) }
+        if wet && g.dice.part() < 0.2 + (std.num.parse_u32(g.table.value(state, "age")) ?? 0).to_f32() * 0.03 {
+            g.change(at, blocks.AIR)
+            return
+        }
+    }
     let below = g.world.block(face.step(at, face.DOWN)) ?? return
     let lasts = g.table.is(below, "infiniburn_overworld")
     let age = std.num.parse_u32(g.table.value(state, "age")) ?? 0

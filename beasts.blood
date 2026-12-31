@@ -68,6 +68,9 @@ pub struct Book {
     /// The names of the coats of cats.
     cats: Vec<str>
     pub burst: u32
+    pub bolt: u32
+    /// How warm each biome is, and whether it rains there.
+    pub climes: Vec<(f64, bool)>
     pub poof: u32
     pub smoke: u32
 }
@@ -191,13 +194,14 @@ priv fn chances(list: std.json.Value) -> Vec<Chance> {
 }
 
 pub fn load(data: str, r: registry.Registries) -> Book needs { std.sys.Fs } fails { registry.Problem } {
-    let b = Book { cats: r.names("minecraft:cat_variant"), kinds: [], wild: [], arrow: r.number("minecraft:entity_type", "minecraft:arrow") ?? 0, faller: r.number("minecraft:entity_type", "minecraft:falling_block") ?? 0, charge: r.number("minecraft:entity_type", "minecraft:tnt") ?? 0, orb: r.number("minecraft:entity_type", "minecraft:experience_orb") ?? 0, thrown: [], boats: [], burst: r.number("minecraft:particle_type", "minecraft:explosion_emitter") ?? 0, poof: r.number("minecraft:particle_type", "minecraft:poof") ?? 0, smoke: r.number("minecraft:particle_type", "minecraft:smoke") ?? 0 }
+    let b = Book { cats: r.names("minecraft:cat_variant"), kinds: [], wild: [], arrow: r.number("minecraft:entity_type", "minecraft:arrow") ?? 0, faller: r.number("minecraft:entity_type", "minecraft:falling_block") ?? 0, charge: r.number("minecraft:entity_type", "minecraft:tnt") ?? 0, orb: r.number("minecraft:entity_type", "minecraft:experience_orb") ?? 0, thrown: [], boats: [], climes: [], bolt: r.number("minecraft:entity_type", "minecraft:lightning_bolt") ?? 0, burst: r.number("minecraft:particle_type", "minecraft:explosion_emitter") ?? 0, poof: r.number("minecraft:particle_type", "minecraft:poof") ?? 0, smoke: r.number("minecraft:particle_type", "minecraft:smoke") ?? 0 }
     for name in ["snowball", "egg", "ender_pearl", "splash_potion", "experience_bottle"] { b.thrown.push(r.number("minecraft:entity_type", "minecraft:$name") ?? 0) }
     for name in boats.names() { if r.number("minecraft:entity_type", "minecraft:$name") is .Some(n) { b.boats.push((name.clone(), n)) } }
     for row in 0..roster.ALL.len { b.kinds.push(kind_of(row, r)) }
     for name in r.names("minecraft:worldgen/biome") {
         let file = "$data/generated/data/minecraft/worldgen/biome/${name.strip_prefix("minecraft:") ?? name}.json"
         let v = std.json.Value.parse_bytes(registry.read(file)?) catch { _ => fail registry.Problem { what: "$file is not JSON" } }
+        b.climes.push((part(v, "temperature").as_f64() ?? 0.8, part(v, "has_precipitation").as_bool() ?? false))
         let all = part(part(v, "attributes"), "minecraft:gameplay/natural_mob_spawns")
         if part(all, "argument") is .Object { .. } { all = part(all, "argument") }
         let groups = part(all, "spawns_by_category")
@@ -718,6 +722,7 @@ priv fn Beast.roam(mut b: Beast, mut g: game.Game, wide: u32, haste: f64) {
 
 /// Is it day, so that the sun burns and spiders are calm?
 pub fn is_day(g: game.Game) -> bool {
+    if weather.is_thundering(g) { return false }
     let now = g.time % 24_000
     now < 12_542 || now > 23_460
 }
@@ -1177,6 +1182,7 @@ priv fn Beast.wounds(mut b: Beast, mut g: game.Game, harm: f32, kind: str) {
 priv fn Beast.suffer(mut b: Beast, mut g: game.Game) {
     let at = block(b)
     let here = g.world.block(at) ?? blocks.AIR
+    if b.fire > 0 && weather.wets(g, at) { b.fire = 0 }
     if g.table.has(here, blocks.HAS_WATER) {
         b.fire = 0
         // Endermen cannot stand water.
@@ -1194,7 +1200,7 @@ priv fn Beast.suffer(mut b: Beast, mut g: game.Game) {
         if b.fire < 160 { b.fire = 160 }
         b.wounds(mut g, 1.0, "in_fire")
     }
-    if g.herd.kinds[b.kind].shuns_day && b.age % 20 == 0 && b.grown >= 0 && is_day(g) && !g.table.has(here, blocks.HAS_WATER) && is_open(g, face.step(at, face.UP)) { b.fire = 160 }
+    if g.herd.kinds[b.kind].shuns_day && b.age % 20 == 0 && b.grown >= 0 && is_day(g) && !g.table.has(here, blocks.HAS_WATER) && is_open(g, face.step(at, face.UP)) && !weather.wets(g, at) { b.fire = 160 }
     if b.fire > 0 {
         if b.fire % 20 == 0 { b.wounds(mut g, 1.0, "on_fire") }
         b.fire -= 1
