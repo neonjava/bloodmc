@@ -61,6 +61,17 @@ pub fn Conn.send(mut c: Conn, id: u32, body: [u8]) {
     framing.put(mut c.outbox, c.threshold, id, body)
 }
 
+/// Puts a packet in line that is packed already.
+pub fn Conn.send_whole(mut c: Conn, packet: [u8]) {
+    if c.closing { return }
+    if c.outbox.len() + packet.len > MAX_WAITING {
+        c.closing = true
+        c.outbox.clear()
+        return
+    }
+    c.outbox.push_bytes(packet)
+}
+
 /// Whether the player is in the world.
 pub fn Conn.plays(c: Conn) -> bool { !c.closing && c.stage is .Play }
 

@@ -1,0 +1,274 @@
+/// A column of the world, 16 by 16 blocks and 384 high, and how it is sent.
+///
+/// Why: most of a column is one kind of block for long stretches, so it is kept in sections of 16
+/// rows, and a section of a single block takes no room.
+/// Done: reading and changing blocks, biomes, height maps, and the chunk packet with palettes,
+/// light and block entities.
+/// TODO: contents of block entities in the packet, such as the text of signs.
+/// Sources: minecraft.wiki `Java Edition protocol/Chunk format`, through RustMC's `worldgen::encode`.
+namespace chunk
+
+pub const SIDE: i32 = 16
+/// Lowest row of the Overworld and the one above its highest.
+pub const MIN_Y: i32 = -64
+pub const MAX_Y: i32 = 320
+pub const HEIGHT: u64 = 384
+pub const SECTIONS: u64 = 24
+/// Blocks in a section, and in one of its rows.
+pub const SECTION_CELLS: u64 = 4_096
+pub const LAYER: u64 = 256
+/// Biomes are kept for cubes of 4 blocks.
+pub const SECTION_BIOMES: u64 = 64
+
+/// Smallest and largest size of a palette's indices, for blocks and for biomes. Above that the
+/// packet holds the numbers themselves.
+const MIN_BLOCK_BITS: u64 = 4
+const MAX_BLOCK_BITS: u64 = 8
+const MIN_BIOME_BITS: u64 = 1
+const MAX_BIOME_BITS: u64 = 3
+
+/// Numbers of the height maps a client needs.
+const WORLD_SURFACE: u32 = 1
+const MOTION_BLOCKING: u32 = 4
+const MOTION_BLOCKING_NO_LEAVES: u32 = 5
+/// Bits of one entry of a height map: enough for 0 to 384.
+const HEIGHT_BITS: u64 = 9
+
+pub struct Section {
+    /// The block that fills it while `cells` is empty.
+    pub all: u16
+    /// The blocks by row, then z, then x.
+    pub cells: Vec<u16>
+}
+
+pub struct Chunk {
+    pub x: i32
+    pub z: i32
+    pub sections: Vec<Section>
+    /// A biome for each cube of 4 blocks, by row, z and x, from the bottom up.
+    pub biomes: Vec<u8>
+}
+
+/// A chunk without blocks.
+pub fn Chunk.empty(x: i32, z: i32) -> Chunk {
+    let sections: Vec<Section> = []
+    for _ in 0..SECTIONS { sections.push(Section { all: blocks.AIR, cells: [] }) }
+    Chunk { x, z, sections: move sections, biomes: Vec.filled<u8>(SECTIONS * SECTION_BIOMES, 0) }
+}
+
+/// Where a block is in its section. `x` and `z` may be of the whole world.
+fn cell(x: i32, y: i32, z: i32) -> u64 { ((y & 15) << 8 | (z & 15) << 4 | x & 15).to_u64() }
+
+/// Whether this row belongs to the world.
+pub fn in_height(y: i32) -> bool { y >= MIN_Y && y < MAX_Y }
+
+/// The block at a place; air above and below the world. `x` and `z` may be of the whole world.
+pub fn Chunk.get(c: Chunk, x: i32, y: i32, z: i32) -> u16 {
+    if !in_height(y) { return blocks.AIR }
+    let i = ((y - MIN_Y) >> 4).to_u64()
+    if c.sections[i].cells.is_empty() { return c.sections[i].all }
+    c.sections[i].cells[cell(x, y, z)]
+}
+
+/// Changes a block; does nothing above and below the world.
+pub fn Chunk.set(mut c: Chunk, x: i32, y: i32, z: i32, state: u16) {
+    if !in_height(y) { return }
+    let i = ((y - MIN_Y) >> 4).to_u64()
+    if c.sections[i].cells.is_empty() {
+        if c.sections[i].all == state { return }
+        c.sections[i].cells = Vec.filled<u16>(SECTION_CELLS, c.sections[i].all)
+    }
+    c.sections[i].cells[cell(x, y, z)] = state
+}
+
+/// Fills whole rows, `from` up to and without `to`.
+pub fn Chunk.fill_rows(mut c: Chunk, from: i32, to: i32, state: u16) {
+    for y in from..to {
+        let i = ((y - MIN_Y) >> 4).to_u64()
+        if c.sections[i].cells.is_empty() && c.sections[i].all == state { continue }
+        for at in 0..LAYER.to_i32() { c.set(at & 15, y, at >> 4, state) }
+    }
+}
+
+/// Gives up the lists of sections that became one kind of block.
+pub fn Chunk.compact(mut c: Chunk) {
+    for i in 0..SECTIONS {
+        if c.sections[i].cells.is_empty() { continue }
+        let first = c.sections[i].cells[0]
+        let same = true
+        for state in c.sections[i].cells {
+            if state != first {
+                same = false
+                break
+            }
+        }
+        if same { c.sections[i] = Section { all: first, cells: [] } }
+    }
+}
+
+/// For each column (z, then x) the number of rows up to its highest block with one of `flags`.
+pub fn Chunk.heights(c: Chunk, t: blocks.Table, flags: u16) -> Vec<u16> {
+    let out = Vec.filled<u16>(LAYER, 0)
+    let left = LAYER
+    let i = SECTIONS
+    while i > 0 && left > 0 {
+        i -= 1
+        let base = (i * 16).to_u16()
+        if c.sections[i].cells.is_empty() {
+            if t.has(c.sections[i].all, flags) {
+                for column in 0..LAYER {
+                    if out[column] == 0 { out[column] = base + 16 }
+                }
+                left = 0
+            }
+            continue
+        }
+        let row = 16u64
+        while row > 0 && left > 0 {
+            row -= 1
+            for column in 0..LAYER {
+                if out[column] == 0 && t.has(c.sections[i].cells[row << 8 | column], flags) {
+                    out[column] = base + row.to_u16() + 1
+                    left -= 1
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The number of bits that tell `n` things apart.
+fn bits_for(n: u64) -> u64 { if n <= 1 { 0 } else { 64 - (n - 1).leading_zeros() } }
+
+/// Writes numbers of `bits` each into 64-bit words, the first in the lowest bits. None crosses
+/// from one word into the next.
+fn put_packed(mut out: std.bytes.Bytes, values: [u16], bits: u64) {
+    let word = 0u64
+    let used = 0u64
+    for value in values {
+        if used + bits > 64 {
+            out.push_u64_be(word)
+            word = 0
+            used = 0
+        }
+        word = word | value.to_u64() << used
+        used += bits
+    }
+    if used > 0 { out.push_u64_be(word) }
+}
+
+/// Writes a list of numbers with a palette. `scratch` is as long as there are numbers and all 0
+/// before and after.
+priv fn put_container(mut out: std.bytes.Bytes, values: [u16], min: u64, max: u64, mut scratch: Vec<u16>) {
+    let palette: Vec<u16> = []
+    let indices: Vec<u16> = Vec.with_capacity(values.len)
+    for value in values {
+        if scratch[value.to_u64()] == 0 {
+            palette.push(value)
+            scratch[value.to_u64()] = palette.len().to_u16()
+        }
+        indices.push(scratch[value.to_u64()] - 1)
+    }
+    for value in palette { scratch[value.to_u64()] = 0 }
+    let bits = bits_for(palette.len())
+    if bits == 0 {
+        out.push_byte(0)
+        wire.put_varint(mut out, palette[0].to_u32())
+    } else if bits <= max {
+        let size = if bits < min { min } else { bits }
+        out.push_byte(size.to_u8())
+        wire.put_varint(mut out, palette.len().to_u32())
+        for value in palette { wire.put_varint(mut out, value.to_u32()) }
+        put_packed(mut out, indices, size)
+    } else {
+        let size = bits_for(scratch.len())
+        out.push_byte(size.to_u8())
+        put_packed(mut out, values, size)
+    }
+}
+
+/// Lists used again for every chunk that is written.
+pub struct Scratch {
+    blocks: Vec<u16>
+    biomes: Vec<u16>
+}
+
+pub fn Scratch.new(block_count: u64, biome_count: u64) -> Scratch {
+    Scratch { blocks: Vec.filled<u16>(block_count, 0), biomes: Vec.filled<u16>(biome_count, 0) }
+}
+
+/// The body of the chunk packet.
+pub fn Chunk.packet(c: Chunk, t: blocks.Table, lit: light.Light, mut scratch: Scratch) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    wire.put_i32(mut out, c.x)
+    wire.put_i32(mut out, c.z)
+    wire.put_varint(mut out, 3)
+    for (kind, flags) in [(WORLD_SURFACE, std.u16.MAX), (MOTION_BLOCKING, blocks.MOTION), (MOTION_BLOCKING_NO_LEAVES, blocks.MOTION_NO_LEAVES)] {
+        wire.put_varint(mut out, kind)
+        // Air has a flag of its own, so the surface asks for anything but that.
+        let tops = if kind == WORLD_SURFACE { c.surface(t) } else { c.heights(t, flags) }
+        let words = std.bytes.Bytes.new()
+        put_packed(mut words, tops, HEIGHT_BITS)
+        wire.put_varint(mut out, (words.len() / 8).to_u32())
+        out.push_bytes(words)
+    }
+    let entities: Vec<(u8, i32, u32)> = []
+    let body = std.bytes.Bytes.new()
+    for i in 0..SECTIONS { c.put_section(i, t, mut body, mut entities, mut scratch) }
+    wire.put_varint(mut out, body.len().to_u32())
+    out.push_bytes(body)
+    wire.put_varint(mut out, entities.len().to_u32())
+    for (at, y, kind) in entities {
+        out.push_byte(at)
+        out.push_u16_be((y & 65_535).to_u16())
+        wire.put_varint(mut out, kind)
+        // No contents.
+        out.push_byte(0)
+    }
+    lit.put(mut out)
+    out
+}
+
+/// For each column the number of rows up to its highest block that is not air.
+pub fn Chunk.surface(c: Chunk, t: blocks.Table) -> Vec<u16> {
+    let out = Vec.filled<u16>(LAYER, 0)
+    let i = 0u64
+    while i < SECTIONS {
+        if !(c.sections[i].cells.is_empty() && t.has(c.sections[i].all, blocks.IS_AIR)) {
+            for at in 0..SECTION_CELLS {
+                let state = if c.sections[i].cells.is_empty() { c.sections[i].all } else { c.sections[i].cells[at] }
+                if !t.has(state, blocks.IS_AIR) { out[at & 255] = (i * 16 + (at >> 8) + 1).to_u16() }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn Chunk.put_section(c: Chunk, i: u64, t: blocks.Table, mut body: std.bytes.Bytes, mut entities: Vec<(u8, i32, u32)>, mut scratch: Scratch) {
+    let one = c.sections[i].all
+    if c.sections[i].cells.is_empty() {
+        body.push_u16_be(if t.has(one, blocks.IS_AIR) { 0 } else { SECTION_CELLS.to_u16() })
+        body.push_u16_be(if t.has(one, blocks.HAS_WATER | blocks.HAS_LAVA) { SECTION_CELLS.to_u16() } else { 0 })
+        body.push_byte(0)
+        wire.put_varint(mut body, one.to_u32())
+    } else {
+        let filled = 0u16
+        let wet = 0u16
+        for at in 0..SECTION_CELLS {
+            let state = c.sections[i].cells[at]
+            if !t.has(state, blocks.IS_AIR) { filled += 1 }
+            if t.has(state, blocks.HAS_WATER | blocks.HAS_LAVA) { wet += 1 }
+            if t.entity(state) is .Some(kind) {
+                let y = MIN_Y + (i * 16 + (at >> 8)).to_i32()
+                entities.push((((at & 15) << 4 | at >> 4 & 15).to_u8(), y, kind))
+            }
+        }
+        body.push_u16_be(filled)
+        body.push_u16_be(wet)
+        put_container(mut body, c.sections[i].cells, MIN_BLOCK_BITS, MAX_BLOCK_BITS, mut scratch.blocks)
+    }
+    let biomes: Vec<u16> = Vec.with_capacity(SECTION_BIOMES)
+    for at in i * SECTION_BIOMES..(i + 1) * SECTION_BIOMES { biomes.push(c.biomes[at].to_u16()) }
+    put_container(mut body, biomes, MIN_BIOME_BITS, MAX_BIOME_BITS, mut scratch.biomes)
+}

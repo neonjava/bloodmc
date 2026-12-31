@@ -1,0 +1,256 @@
+/// The light of the sky and of lamps in a chunk.
+///
+/// Why: a client works out light only where blocks change; everything else it takes from the
+/// chunk packet. Light reaches 15 blocks, so each chunk is lit together with the eight around it.
+/// Done: both kinds of light. Blocks are bits in 64-bit rows of three chunks, so that light
+/// spreads through 48 blocks with one step.
+/// TODO: slabs, stairs and other partial blocks stop light only at some faces; here they let it
+/// through at all of them.
+/// Sources: minecraft.wiki `Light`.
+namespace light
+
+/// Rows of z in the lit area: three chunks.
+const DEPTH: u64 = 48
+/// Bytes of one row of 16 blocks, and of a layer, at half a byte for each block.
+const ROW_BYTES: u64 = 8
+const LAYER_BYTES: u64 = 128
+const SECTION_BYTES: u64 = 2_048
+/// The first bit of the chunk in the middle.
+const MIDDLE: u64 = 16
+/// How far a lamp shines above the highest block.
+const REACH: u64 = 15
+
+pub struct Lamp { row: u16, z: u8, x: u8, level: u8 }
+
+/// What light needs to know about the blocks of a chunk: a word of 16 blocks for each z of each
+/// row, from the bottom of the world.
+pub struct Shade {
+    opaque: Vec<u16>
+    /// Blocks that the light of the sky does not cross without loss.
+    dim: Vec<u16>
+    lamps: Vec<Lamp>
+    /// Rows up to the highest dimming block.
+    top: u64
+}
+
+pub fn Shade.of(c: chunk.Chunk, t: blocks.Table) -> Shade {
+    let s = Shade { opaque: Vec.filled<u16>(chunk.HEIGHT * 16, 0), dim: Vec.filled<u16>(chunk.HEIGHT * 16, 0), lamps: [], top: 0 }
+    for i in 0..chunk.SECTIONS {
+        let base = i * 16
+        if c.sections[i].cells.is_empty() && t.glow(c.sections[i].all) == 0 {
+            let opacity = t.opacity(c.sections[i].all)
+            if opacity == 0 { continue }
+            for at in base * 16..(base + 16) * 16 {
+                s.dim[at] = std.u16.MAX
+                if opacity == blocks.FULL_LIGHT { s.opaque[at] = std.u16.MAX }
+            }
+            s.top = base + 16
+            continue
+        }
+        for row in 0..16u64 {
+            let any = 0u16
+            for z in 0..16u64 {
+                let full = 0u16
+                let some = 0u16
+                for x in 0..16u64 {
+                    let state = if c.sections[i].cells.is_empty() { c.sections[i].all } else { c.sections[i].cells[row << 8 | z << 4 | x] }
+                    let opacity = t.opacity(state)
+                    if opacity != 0 { some = some | 1u16 << x.to_u16() }
+                    if opacity == blocks.FULL_LIGHT { full = full | 1u16 << x.to_u16() }
+                    let level = t.glow(state)
+                    if level != 0 { s.lamps.push(Lamp { row: (base + row).to_u16(), z: z.to_u8(), x: x.to_u8(), level }) }
+                }
+                s.opaque[(base + row) * 16 + z] = full
+                s.dim[(base + row) * 16 + z] = some
+                any = any | some
+            }
+            if any != 0 { s.top = base + row + 1 }
+        }
+    }
+    s
+}
+
+/// Takes note of one changed block.
+pub fn Shade.change(mut s: Shade, at: wire.Block, opacity: u8, glow: u8) {
+    let row = (at.y - chunk.MIN_Y).to_u64()
+    let z = (at.z & 15).to_u64()
+    let x = (at.x & 15).to_u64()
+    let i = row * 16 + z
+    let bit = 1u16 << x.to_u16()
+    s.dim[i] = if opacity != 0 { s.dim[i] | bit } else { s.dim[i] & ~bit }
+    s.opaque[i] = if opacity == blocks.FULL_LIGHT { s.opaque[i] | bit } else { s.opaque[i] & ~bit }
+    if opacity != 0 && row >= s.top { s.top = row + 1 }
+    s.lamps.retain { l => !(l.row.to_u64() == row && l.z.to_u64() == z && l.x.to_u64() == x) }
+    if glow != 0 { s.lamps.push(Lamp { row: row.to_u16(), z: z.to_u8(), x: x.to_u8(), level: glow }) }
+}
+
+pub struct Light {
+    /// Half a byte for each block, row by row from the bottom of the world.
+    sky: Vec<u8>
+    lamps: Vec<u8>
+    /// Rows from here on have the full light of the sky.
+    top: u64
+}
+
+/// The light of the sky, 0 to 15, at a place in the chunk; `row` counts from the bottom.
+pub fn Light.sky_at(l: Light, x: u64, row: u64, z: u64) -> u8 { half(l.sky, x, row, z) }
+
+pub fn Light.lamp_at(l: Light, x: u64, row: u64, z: u64) -> u8 { half(l.lamps, x, row, z) }
+
+priv fn half(from: Vec<u8>, x: u64, row: u64, z: u64) -> u8 {
+    from[row * LAYER_BYTES + z * ROW_BYTES + x / 2] >> (x % 2 * 4).to_u8() & 15
+}
+
+/// Sets the level of the blocks of the middle chunk among `row`, which holds 48 blocks.
+priv fn mark(mut into: Vec<u8>, y: u64, z: u64, row: u64, level: u8) {
+    if z < MIDDLE || z >= MIDDLE * 2 { return }
+    let word = row >> MIDDLE & 65_535
+    if word == 0 { return }
+    let base = y * LAYER_BYTES + (z - MIDDLE) * ROW_BYTES
+    while word != 0 {
+        let x = word.trailing_zeros()
+        into[base + x / 2] = into[base + x / 2] | level << (x % 2 * 4).to_u8()
+        word = word & word - 1
+    }
+}
+
+/// One step of light: the blocks next to `front` that let light in and have none yet.
+priv fn spread(front: Vec<u64>, opaque: Vec<u64>, mut lit: Vec<u64>, mut next: Vec<u64>, rows: u64) {
+    for y in 0..rows {
+        let base = y * DEPTH
+        for z in 0..DEPTH {
+            let i = base + z
+            let here = front[i]
+            let near = here << 1 | here >> 1
+            if z > 0 { near = near | front[i - 1] }
+            if z + 1 < DEPTH { near = near | front[i + 1] }
+            if y > 0 { near = near | front[i - DEPTH] }
+            if y + 1 < rows { near = near | front[i + DEPTH] }
+            let new = near & ~opaque[i] & ~lit[i]
+            next[i] = new
+            lit[i] = lit[i] | new
+        }
+    }
+}
+
+/// Lights the middle one of nine chunks, given by z and then x.
+pub fn of(around: [Shade]) -> Light {
+    let top = 0u64
+    let lamps = 0u64
+    for s in around {
+        if s.top > top { top = s.top }
+        lamps += s.lamps.len()
+    }
+    let rows = if top + REACH < chunk.HEIGHT { top + REACH } else { chunk.HEIGHT }
+    let opaque = Vec.filled<u64>(rows * DEPTH, 0)
+    let open = Vec.filled<u64>(rows * DEPTH, 0)
+    // A row of the sky above everything.
+    let above = Vec.filled<u64>(DEPTH, std.u64.MAX)
+    let y = rows
+    while y > 0 {
+        y -= 1
+        for z in 0..DEPTH {
+            let at = y * 16 + z % 16
+            let first = z / 16 * 3
+            let full = 0u64
+            let some = 0u64
+            for i in 0..3u64 {
+                full = full | around[first + i].opaque[at].to_u64() << (i * 16)
+                some = some | around[first + i].dim[at].to_u64() << (i * 16)
+            }
+            opaque[y * DEPTH + z] = full
+            above[z] = above[z] & ~some
+            open[y * DEPTH + z] = above[z]
+        }
+    }
+    let out = Light { sky: Vec.filled<u8>(chunk.HEIGHT * LAYER_BYTES, 0), lamps: Vec.filled<u8>(chunk.HEIGHT * LAYER_BYTES, 0), top: rows }
+    for at in rows * LAYER_BYTES..chunk.HEIGHT * LAYER_BYTES { out.sky[at] = std.u8.MAX }
+
+    let lit = open.clone()
+    let front = move open
+    let next = Vec.filled<u64>(rows * DEPTH, 0)
+    let level = blocks.FULL_LIGHT
+    loop {
+        for y in 0..rows {
+            for z in MIDDLE..MIDDLE * 2 { mark(mut out.sky, y, z, front[y * DEPTH + z], level) }
+        }
+        if level == 1 { break }
+        level -= 1
+        spread(front, opaque, mut lit, mut next, rows)
+        std.mem.swap(mut front, mut next)
+    }
+    if lamps == 0 { return out }
+
+    for i in 0..rows * DEPTH {
+        front[i] = 0
+        lit[i] = 0
+    }
+    level = blocks.FULL_LIGHT
+    loop {
+        for i in 0..around.len {
+            for lamp in around[i].lamps {
+                if lamp.level != level || lamp.row.to_u64() >= rows { continue }
+                let at = lamp.row.to_u64() * DEPTH + (i / 3) * 16 + lamp.z.to_u64()
+                let bit = 1u64 << (i % 3 * 16 + lamp.x.to_u64())
+                if lit[at] & bit == 0 {
+                    front[at] = front[at] | bit
+                    lit[at] = lit[at] | bit
+                }
+            }
+        }
+        for y in 0..rows {
+            for z in MIDDLE..MIDDLE * 2 { mark(mut out.lamps, y, z, front[y * DEPTH + z], level) }
+        }
+        if level == 1 { break }
+        level -= 1
+        spread(front, opaque, mut lit, mut next, rows)
+        std.mem.swap(mut front, mut next)
+    }
+    out
+}
+
+priv fn put_mask(mut out: std.bytes.Bytes, mask: u32) {
+    // 26 layers fit into 4 bytes.
+    wire.put_varint(mut out, 4)
+    for i in 0..4u32 { out.push_byte((mask >> (i * 8) & 255).to_u8()) }
+}
+
+/// Bit `i + 1` for each section of `from` with any light. Layer 0 is below the world.
+priv fn present(from: Vec<u8>) -> u32 {
+    let mask = 0u32
+    for i in 0..chunk.SECTIONS {
+        for at in i * SECTION_BYTES..(i + 1) * SECTION_BYTES {
+            if from[at] != 0 {
+                mask = mask | 1u32 << (i + 1).to_u32()
+                break
+            }
+        }
+    }
+    mask
+}
+
+/// Writes the light part of the chunk packet.
+pub fn Light.put(l: Light, mut out: std.bytes.Bytes) {
+    let layers = (1u32 << (chunk.SECTIONS + 2).to_u32()) - 1
+    let above = 1u32 << (chunk.SECTIONS + 1).to_u32()
+    let sky = present(l.sky)
+    let lamps = present(l.lamps)
+    put_mask(mut out, sky | above)
+    put_mask(mut out, lamps)
+    put_mask(mut out, layers & ~(sky | above))
+    put_mask(mut out, layers & ~lamps)
+    wire.put_varint(mut out, sky.popcount() + 1)
+    for i in 0..chunk.SECTIONS {
+        if sky >> (i + 1).to_u32() & 1 == 0 { continue }
+        wire.put_varint(mut out, SECTION_BYTES.to_u32())
+        out.push_bytes(l.sky[i * SECTION_BYTES..(i + 1) * SECTION_BYTES])
+    }
+    wire.put_varint(mut out, SECTION_BYTES.to_u32())
+    for _ in 0..SECTION_BYTES { out.push_byte(std.u8.MAX) }
+    wire.put_varint(mut out, lamps.popcount())
+    for i in 0..chunk.SECTIONS {
+        if lamps >> (i + 1).to_u32() & 1 == 0 { continue }
+        wire.put_varint(mut out, SECTION_BYTES.to_u32())
+        out.push_bytes(l.lamps[i * SECTION_BYTES..(i + 1) * SECTION_BYTES])
+    }
+}

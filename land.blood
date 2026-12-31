@@ -1,0 +1,41 @@
+/// What the land looks like before anybody changes it.
+///
+/// Why: chunks are made one by one in any order and by several threads, so all that a chunk
+/// needs is known beforehand and never changes.
+/// Done: the classic flat world of the official game: bedrock, two layers of dirt, grass.
+/// TODO: hills, seas, caves and biomes, as the official game makes them from a seed.
+/// Sources: minecraft.wiki `Superflat`.
+namespace land
+
+/// Rows of the flat world, from the bottom.
+const DIRT_FROM: i32 = -63
+const GRASS_AT: i32 = -61
+
+pub struct Land {
+    bedrock: u16
+    dirt: u16
+    grass: u16
+    plains: u8
+}
+
+pub fn Land.new(t: blocks.Table, r: registry.Registries) -> Land fails { registry.Problem } {
+    Land {
+        bedrock: t.need("minecraft:bedrock")?,
+        dirt: t.need("minecraft:dirt")?,
+        grass: t.need("minecraft:grass_block")?,
+        plains: r.id("minecraft:worldgen/biome", "minecraft:plains")?.to_u8(),
+    }
+}
+
+pub fn Land.make(l: Land, x: i32, z: i32, t: blocks.Table) -> chunk.Chunk {
+    let _ = t
+    let c = chunk.Chunk.empty(x, z)
+    c.fill_rows(chunk.MIN_Y, DIRT_FROM, l.bedrock)
+    c.fill_rows(DIRT_FROM, GRASS_AT, l.dirt)
+    c.fill_rows(GRASS_AT, GRASS_AT + 1, l.grass)
+    for i in 0..c.biomes.len() { c.biomes[i] = l.plains }
+    c
+}
+
+/// Where players appear: the first free row at the middle of the world.
+pub fn Land.spawn(_l: Land) -> wire.Block { wire.Block { x: 0, y: GRASS_AT + 1, z: 0 } }

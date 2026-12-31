@@ -1,0 +1,168 @@
+/// What a player gets when they enter the world.
+///
+/// Why: a client shows nothing until it has all of these, in this order.
+/// Done: the login packet, abilities, time, spawn, border and the first place to stand.
+/// TODO: commands the client can complete, recipes, health and inventory of a returning player.
+/// Sources: the order and layouts RustMC took from the official 26.3 server.
+namespace join
+
+pub const SURVIVAL: u8 = 0
+pub const CREATIVE: u8 = 1
+pub const ADVENTURE: u8 = 2
+pub const SPECTATOR: u8 = 3
+
+const OVERWORLD: str = "minecraft:overworld"
+
+/// Bits of the abilities packet.
+const INVULNERABLE: u8 = 1
+const FLYING: u8 = 2
+const MAY_FLY: u8 = 4
+const BUILDS_AT_ONCE: u8 = 8
+
+const FLY_SPEED: f32 = 0.05
+const VIEW_CHANGE: f32 = 0.1
+
+const SEA_LEVEL: u32 = 63
+/// The world border: its width, the farthest a server may set it, and when it warns.
+const BORDER: f64 = 59_999_968.0
+const BORDER_LIMIT: u32 = 29_999_984
+const WARNING_BLOCKS: u32 = 5
+const WARNING_TICKS: u32 = 300
+
+/// The game event that lets the client wait for the chunks around it.
+const WAIT_FOR_CHUNKS: u8 = 13
+
+const TICKS_PER_SECOND: f32 = 20.0
+
+/// What all players share.
+pub struct Info {
+    pub dimension: u32
+    pub clock: u32
+    /// The first eight bytes of the SHA-256 of the seed, from which clients blend biome colors.
+    pub seed_hash: u64
+    pub max_players: u32
+    pub view: u32
+    pub simulation: u32
+    pub spawn: wire.Block
+}
+
+pub fn info(r: registry.Registries, seed: i64, max_players: u64, view: u32, simulation: u32, spawn: wire.Block) -> Info fails { registry.Problem } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_le(seed.cast_unsigned())
+    let digest = std.crypto.sha256(bytes)
+    let hash = 0u64
+    for i in 0..8u64 { hash = hash | digest[i].to_u64() << (i * 8) }
+    Info {
+        dimension: r.id("minecraft:dimension_type", OVERWORLD)?,
+        clock: r.id("minecraft:world_clock", OVERWORLD)?,
+        seed_hash: hash,
+        max_players: max_players.to_u32(),
+        view,
+        simulation,
+        spawn,
+    }
+}
+
+/// The packets before the player's own place, for the player with this entity number.
+pub fn enter(mut c: conn.Conn, i: Info, entity: u32, mode: u8, age: u64, time: u64) {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(entity)
+    // Not hardcore; one dimension.
+    b.push_byte(0)
+    wire.put_varint(mut b, 1)
+    wire.put_text(mut b, OVERWORLD)
+    wire.put_varint(mut b, i.max_players)
+    wire.put_varint(mut b, i.view)
+    wire.put_varint(mut b, i.simulation)
+    // Full debug screen; respawn screen; crafting not limited to known recipes.
+    b.push_byte(0)
+    b.push_byte(1)
+    b.push_byte(0)
+    wire.put_varint(mut b, i.dimension)
+    wire.put_text(mut b, OVERWORLD)
+    b.push_u64_be(i.seed_hash)
+    wire.put_varint(mut b, mode.to_u32())
+    // No mode before this; not a debug and not a flat world; never died.
+    wire.put_varint(mut b, 0)
+    b.push_byte(0)
+    b.push_byte(0)
+    b.push_byte(0)
+    wire.put_varint(mut b, 0)
+    wire.put_varint(mut b, SEA_LEVEL)
+    // Accounts are not checked and chat need not be signed.
+    b.push_byte(0)
+    b.push_byte(0)
+    c.send(ids.PLAY_OUT_LOGIN, b)
+    c.send(ids.PLAY_OUT_PLAYER_ABILITIES, abilities(mode))
+    c.send(ids.PLAY_OUT_SET_TIME, clock(i, age, time))
+
+    let spawn = std.bytes.Bytes.new()
+    wire.put_text(mut spawn, OVERWORLD)
+    spawn.push_u64_be(wire.pack(i.spawn))
+    wire.put_f32(mut spawn, 0.0)
+    wire.put_f32(mut spawn, 0.0)
+    c.send(ids.PLAY_OUT_SET_DEFAULT_SPAWN_POSITION, spawn)
+
+    let border = std.bytes.Bytes.new()
+    wire.put_f64(mut border, 0.0)
+    wire.put_f64(mut border, 0.0)
+    wire.put_f64(mut border, BORDER)
+    wire.put_f64(mut border, BORDER)
+    wire.put_varint(mut border, 0)
+    wire.put_varint(mut border, BORDER_LIMIT)
+    wire.put_varint(mut border, WARNING_BLOCKS)
+    wire.put_varint(mut border, WARNING_TICKS)
+    c.send(ids.PLAY_OUT_INITIALIZE_BORDER, border)
+
+    c.send(ids.PLAY_OUT_GAME_EVENT, event(WAIT_FOR_CHUNKS, 0.0))
+    let ticking = std.bytes.Bytes.new()
+    wire.put_f32(mut ticking, TICKS_PER_SECOND)
+    ticking.push_byte(0)
+    c.send(ids.PLAY_OUT_TICKING_STATE, ticking)
+    let step = std.bytes.Bytes.new()
+    wire.put_varint(mut step, 0)
+    c.send(ids.PLAY_OUT_TICKING_STEP, step)
+}
+
+pub fn event(kind: u8, value: f32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(kind)
+    wire.put_f32(mut b, value)
+    b
+}
+
+pub fn abilities(mode: u8) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(match mode {
+        CREATIVE => INVULNERABLE | MAY_FLY | BUILDS_AT_ONCE,
+        SPECTATOR => INVULNERABLE | FLYING | MAY_FLY,
+        _ => 0,
+    })
+    wire.put_f32(mut b, FLY_SPEED)
+    wire.put_f32(mut b, VIEW_CHANGE)
+    b
+}
+
+/// The time packet: age of the world and time of day.
+pub fn clock(i: Info, age: u64, time: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(age)
+    wire.put_varint(mut b, 1)
+    wire.put_varint(mut b, i.clock)
+    wire.put_varlong(mut b, time)
+    wire.put_f32(mut b, 0.0)
+    wire.put_f32(mut b, 1.0)
+    b
+}
+
+/// Moves the player's own view.
+pub fn teleport(id: u32, x: f64, y: f64, z: f64, yaw: f32, pitch: f32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    wire.put_varint(mut b, id)
+    for v in [x, y, z, 0.0, 0.0, 0.0] { wire.put_f64(mut b, v) }
+    wire.put_f32(mut b, yaw)
+    wire.put_f32(mut b, pitch)
+    // Nothing is relative.
+    wire.put_i32(mut b, 0)
+    b
+}

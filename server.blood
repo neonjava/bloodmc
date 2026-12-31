@@ -2,8 +2,8 @@
 ///
 /// Why: one thread owns every player and the world, so changes happen in one order and need no
 /// locks. Sockets never make it wait.
-/// Done: accepting, reading, writing, slow and silent clients, ticks.
-/// TODO: stopping on a signal; work on several threads.
+/// Done: accepting, reading, writing, slow and silent clients, ticks, handing work to the threads.
+/// TODO: stopping on a signal.
 namespace server
 
 /// The listener's token. The others are their descriptor plus one, which is far smaller.
@@ -34,14 +34,12 @@ pub struct Settings {
 pub struct Server {
     settings: Settings
     registries: registry.Registries
-    conns: Map<i32, conn.Conn>
-    /// How many are in the world.
-    online: u64
-    tick: u64
+    g: game.Game
+    ticks: u64
 }
 
-pub fn Server.new(move settings: Settings, move registries: registry.Registries) -> Server {
-    Server { settings: move settings, registries: move registries, conns: Map.new(), online: 0, tick: 0 }
+pub fn Server.new(move settings: Settings, move registries: registry.Registries, move g: game.Game) -> Server {
+    Server { settings: move settings, registries: move registries, g: move g, ticks: 0 }
 }
 
 /// What came of one call on a socket.
@@ -92,9 +90,9 @@ priv fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener: i32) needs
             .Some(client) => {
                 let fd = std.os.into_raw(move client)
                 let token = std.sys.Token { raw: fd.to_u64() + 1 }
-                let room = s.conns.len() < MAX_CONNECTIONS
+                let room = s.g.conns.len() < MAX_CONNECTIONS
                 if room && (try std.sys.Poll.register(mut poll, fd, token, std.sys.Interest.of(.Readable))).is_ok() {
-                    s.conns.insert(fd, conn.Conn.new(s.tick))
+                    s.g.conns.insert(fd, conn.Conn.new(s.ticks))
                 } else {
                     close_fd(fd)
                 }
@@ -105,32 +103,42 @@ priv fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener: i32) needs
 }
 
 /// Reads what a client sent and acts on every whole packet. False if it has to go.
-priv fn read_client(mut s: Server, fd: i32, mut c: conn.Conn) -> bool needs { std.sys.Net, std.sys.Random } {
-    match read_some(fd, mut c.inbox) {
-        .Later => return true,
-        .Gone => return false,
-        .Moved(_) => (),
-    }
-    try {
+priv fn read_client(mut s: Server, fd: i32) -> bool needs { std.sys.Net, std.sys.Random } {
+    let .Some(c) = s.g.conns.remove(fd) else { return false }
+    let step = read_some(fd, mut c.inbox)
+    let packets: Vec<framing.Packet> = []
+    let entered = false
+    let good: bool = try {
         while !c.closing {
             let .Some(p) = framing.next(mut c.inbox, c.threshold)? else { break }
             if c.stage is .Play {
-                ()
+                packets.push(move p)
             } else {
                 let around = login.Around {
                     motd: s.settings.motd.clone(),
-                    online: s.online,
+                    online: s.g.players.len(),
                     max_players: s.settings.max_players,
                     threshold: s.settings.threshold,
                     session: std.sys.Random.bytes(16) catch { _ => login.offline_uuid(c.name) },
                 }
-                if login.handle(mut c, p, around, s.registries)? { s.online += 1 }
+                entered = login.handle(mut c, p, around, s.registries)? || entered
             }
         }
         true
     } catch {
         wire.Malformed {} => false,
     }
+    s.g.conns.insert(fd, move c)
+    if step is .Gone || !good { return false }
+    if entered { s.g.join(fd) }
+    for p in packets {
+        let known: bool = try {
+            s.g.packet(fd, p)?
+            true
+        } catch { wire.Malformed {} => false }
+        if !known { return false }
+    }
+    true
 }
 
 /// Sends what the socket takes. False if the client is gone or everything was said.
@@ -148,38 +156,68 @@ priv fn write_client(fd: i32, mut c: conn.Conn) -> bool needs { std.sys.Net } {
     open && !(c.closing && c.outbox.is_empty())
 }
 
-/// Forgets a client. `c` was already taken out of the list.
-priv fn drop_client(mut s: Server, mut poll: std.sys.Poller, fd: i32, c: conn.Conn) needs { std.sys.Poll, std.sys.Net } {
-    if c.stage is .Play { s.online -= 1 }
+/// Writes to a client; it goes if that fails or it was told to.
+priv fn flush(mut s: Server, mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll, std.sys.Net } {
+    let .Some(i) = s.g.conns.index_of_opt(fd) else { return }
+    if s.g.conns.values_view()[i].outbox.is_empty() && !s.g.conns.values_view()[i].closing { return }
+    let .Some(c) = s.g.conns.remove(fd) else { return }
+    let stays = write_client(fd, mut c)
+    s.g.conns.insert(fd, move c)
+    if !stays { drop_client(mut s, mut poll, fd) }
+}
+
+/// Forgets a client.
+priv fn drop_client(mut s: Server, mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll, std.sys.Net } {
+    s.g.leave(fd)
+    let _ = s.g.conns.remove(fd)
     std.sys.Poll.deregister(mut poll, fd) ?? ()
     close_fd(fd)
 }
 
 priv fn on_client(mut s: Server, mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll, std.sys.Net, std.sys.Random } {
-    let .Some(c) = s.conns.remove(fd) else { return }
-    if read_client(mut s, fd, mut c) && write_client(fd, mut c) {
-        s.conns.insert(fd, move c)
-    } else {
-        drop_client(mut s, mut poll, fd, c)
-    }
+    if !s.g.conns.contains(fd) { return }
+    if read_client(mut s, fd) { flush(mut s, mut poll, fd) } else { drop_client(mut s, mut poll, fd) }
 }
 
 /// One twentieth of a second.
-priv fn tick(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
-    s.tick += 1
-    for fd in s.conns.keys() {
-        let .Some(c) = s.conns.remove(fd) else { continue }
-        let late = !(c.stage is .Play) && s.tick - c.since > LOGIN_TICKS
-        if !late && write_client(fd, mut c) {
-            s.conns.insert(fd, move c)
+priv fn tick(mut s: Server, mut poll: std.sys.Poller, jobs: std.sync.Channel<workers.Job>, done: std.sync.Channel<workers.Done>) needs { std.sys.Poll, std.sys.Net } {
+    s.ticks += 1
+    while done.try_recv() is .Ok(work) { s.g.world.take(move work) }
+    s.g.step()
+    let handed: Vec<workers.Job> = []
+    std.mem.swap(mut handed, mut s.g.world.jobs)
+    handed.reverse()
+    while (try std.Vec.pop(mut handed)) is .Ok(job) { let _ = jobs.send(move job) }
+    for fd in s.g.conns.keys() {
+        let .Some(i) = s.g.conns.index_of_opt(fd) else { continue }
+        let c = s.g.conns.values_view()[i]
+        if !(c.stage is .Play) && s.ticks - c.since > LOGIN_TICKS {
+            drop_client(mut s, mut poll, fd)
         } else {
-            drop_client(mut s, mut poll, fd, c)
+            flush(mut s, mut poll, fd)
         }
     }
 }
 
-/// Runs until the sockets fail.
-pub fn run(mut s: Server) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+/// Runs the game with its threads until the sockets fail.
+pub fn run(mut s: Server, known: workers.Known, threads: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let jobs: std.sync.Channel<workers.Job> = std.sync.Channel.unbounded()
+    let done: std.sync.Channel<workers.Done> = std.sync.Channel.unbounded()
+    defer {
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move done)
+    }
+    scope {
+        let crew = fork { std.tasks.for_n_unordered(threads, threads) { _ => workers.work(known, jobs, done) } }
+        let end = try serve(mut s, jobs, done)
+        // Without more jobs the threads end.
+        std.sync.Channel.close(jobs)
+        std.tasks.Task.join_ok(move crew)
+        end?
+    }
+}
+
+priv fn serve(mut s: Server, jobs: std.sync.Channel<workers.Job>, done: std.sync.Channel<workers.Done>) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.unspecified(s.settings.port), std.sys.ListenOptions {})?
     let set = try std.sys.Net.set_nonblocking(listener, true)
     let raw = std.os.into_raw(move listener)
@@ -192,7 +230,7 @@ pub fn run(mut s: Server) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.
     loop {
         let now = std.sys.Clock.now()
         if now >= next {
-            tick(mut s, mut poll)
+            tick(mut s, mut poll, jobs, done)
             next += TICK_NS
             if now > next + TICK_NS * MAX_LATE_TICKS { next = now }
             continue

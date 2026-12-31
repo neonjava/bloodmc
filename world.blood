@@ -1,0 +1,123 @@
+/// The chunks in memory.
+///
+/// Why: the game asks for chunks as if they were there; what is missing is handed to the workers
+/// and arrives a few ticks later.
+/// Done: loading, dressing (light and packet), changes of blocks, forgetting what nobody needs.
+/// TODO: saving.
+namespace world
+
+/// Finished packets are kept for the next player. A changed block makes those around it stale.
+pub struct Loaded {
+    pub one: chunk.Chunk
+    shade: light.Shade
+    /// Counts the changes of this chunk and of the light around it.
+    version: u32
+    packet: std.bytes.Bytes
+    dressing: bool
+}
+
+pub struct World {
+    chunks: Map<u64, Loaded>
+    making: std.Set<u64>
+    /// Work for the threads that was not handed out yet.
+    pub jobs: Vec<workers.Job>
+}
+
+pub fn World.new() -> World { World { chunks: Map.new(), making: std.Set.new(), jobs: [] } }
+
+/// One number for a chunk's place.
+pub fn key(x: i32, z: i32) -> u64 { x.cast_unsigned().to_u64() << 32 | z.cast_unsigned().to_u64() }
+
+pub fn x_of(key: u64) -> i32 { (key >> 32).to_u32().cast_signed() }
+
+pub fn z_of(key: u64) -> i32 { (key & std.u32.MAX.to_u64()).to_u32().cast_signed() }
+
+pub fn World.count(w: World) -> u64 { w.chunks.len() }
+
+/// Whether a chunk is there. If not, it is ordered.
+pub fn World.want(mut w: World, x: i32, z: i32) -> bool {
+    let k = key(x, z)
+    if w.chunks.contains(k) { return true }
+    if w.making.insert(k) { w.jobs.push(.Make { x, z }) }
+    false
+}
+
+/// The chunk's packet, once it and its neighbours are there. If not, what is missing is ordered.
+pub fn World.packet(mut w: World, x: i32, z: i32) -> Option<std.bytes.Bytes> {
+    let all = true
+    for dz in -1i32..2 {
+        for dx in -1i32..2 { all = w.want(x + dx, z + dz) && all }
+    }
+    if !all { return .None }
+    let .Some(i) = w.chunks.index_of_opt(key(x, z)) else { return .None }
+    let c = w.chunks.values_view()[i]
+    if !c.packet.is_empty() { return .Some(c.packet.clone()) }
+    if c.dressing { return .None }
+    let around: Vec<light.Shade> = []
+    for dz in -1i32..2 {
+        for dx in -1i32..2 {
+            if w.chunks.get_view(key(x + dx, z + dz)) is .Some(next) { around.push(next.shade.clone()) }
+        }
+    }
+    w.jobs.push(.Dress { version: c.version, one: c.one.clone(), around: move around })
+    w.chunks.with_value_mut(i) { mut v => v.dressing = true }
+    .None
+}
+
+/// Takes finished work from the threads.
+pub fn World.take(mut w: World, move done: workers.Done) {
+    match move done {
+        .Made { one, shade } => {
+            let k = key(one.x, one.z)
+            let _ = w.making.remove(k)
+            w.chunks.insert(k, Loaded { one: move one, shade: move shade, version: 0, packet: std.bytes.Bytes.new(), dressing: false })
+        },
+        .Dressed { x, z, version, packet } => {
+            let .Some(i) = w.chunks.index_of_opt(key(x, z)) else { return }
+            let current = w.chunks.values_view()[i].version == version
+            w.chunks.with_value_mut(i) { mut v => v.dressing = false }
+            if current { w.set_packet(i, move packet) }
+        },
+    }
+}
+
+priv fn World.set_packet(mut w: World, i: u64, move packet: std.bytes.Bytes) {
+    let kept = Option.Some(move packet)
+    w.chunks.with_value_mut(i) { mut v => v.packet = std.Option.take(mut kept) ?? std.bytes.Bytes.new() }
+}
+
+/// The block at a place, or none where no chunk is loaded.
+pub fn World.block(w: World, at: wire.Block) -> Option<u16> {
+    let .Some(c) = w.chunks.get_view(key(at.x >> 4, at.z >> 4)) else { return .None }
+    .Some(c.one.get(at.x, at.y, at.z))
+}
+
+/// Changes a block. False where that is not possible.
+pub fn World.set(mut w: World, at: wire.Block, state: u16, t: blocks.Table) -> bool {
+    if !chunk.in_height(at.y) { return false }
+    let .Some(i) = w.chunks.index_of_opt(key(at.x >> 4, at.z >> 4)) else { return false }
+    let old = w.chunks.values_view()[i].one.get(at.x, at.y, at.z)
+    if old == state { return true }
+    w.chunks.with_value_mut(i) { mut v => v.one.set(at.x, at.y, at.z, state) }
+    let relit = t.opacity(old) != t.opacity(state) || t.glow(old) != t.glow(state)
+    if relit { w.chunks.with_value_mut(i) { mut v => v.shade.change(at, t.opacity(state), t.glow(state)) } }
+    // Light reaches into the chunks around.
+    let far = if relit { 1i32 } else { 0i32 }
+    for dz in -far..far + 1 {
+        for dx in -far..far + 1 {
+            let .Some(n) = w.chunks.index_of_opt(key((at.x >> 4) + dx, (at.z >> 4) + dz)) else { continue }
+            w.chunks.with_value_mut(n) { mut v =>
+                v.version = v.version.wrapping_add(1)
+                v.packet.clear()
+            }
+        }
+    }
+    true
+}
+
+/// Forgets the chunks that `needed` does not ask for.
+pub fn World.forget(mut w: World, needed: std.Set<u64>) {
+    for k in w.chunks.keys() {
+        if !needed.contains(k) { let _ = w.chunks.remove(k) }
+    }
+}

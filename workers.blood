@@ -1,0 +1,53 @@
+/// The work that is done beside the game: making land, lighting it and packing it for clients.
+///
+/// Why: a chunk takes several milliseconds of work and a tick has only 50, so the loop hands
+/// chunks out and takes them back when they are done.
+/// Done: a queue of jobs, one thread for each core but one.
+/// TODO: reading and writing of saved chunks.
+namespace workers
+
+/// How hard chunk packets are compressed, 1 to 9. Higher takes longer for little less data.
+pub const LEVEL: u64 = 4
+
+pub enum Job {
+    /// Makes the land of a chunk.
+    Make { x: i32, z: i32 }
+    /// Lights a chunk among its neighbours and writes its packet.
+    Dress { version: u32, one: chunk.Chunk, around: Vec<light.Shade> }
+}
+
+pub enum Done {
+    Made { one: chunk.Chunk, shade: light.Shade }
+    /// The whole packet, as it goes to the client.
+    Dressed { x: i32, z: i32, version: u32, packet: std.bytes.Bytes }
+}
+
+/// What every worker reads.
+pub struct Known {
+    pub table: blocks.Table
+    pub land: land.Land
+    pub biomes: u64
+    pub threshold: Option<u64>
+}
+
+/// Does jobs until there are no more to come.
+pub fn work(k: Known, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>) {
+    let scratch = chunk.Scratch.new(k.table.count(), k.biomes)
+    loop {
+        let job = jobs.recv() catch { _ => break }
+        let result: Done = match move job {
+            .Make { x, z } => {
+                let one = k.land.make(x, z, k.table)
+                let shade = light.Shade.of(one, k.table)
+                .Made { one: move one, shade: move shade }
+            },
+            .Dress { version, one, around } => {
+                let packet = std.bytes.Bytes.new()
+                let body = one.packet(k.table, light.of(around), mut scratch)
+                framing.put(mut packet, k.threshold, ids.PLAY_OUT_LEVEL_CHUNK_WITH_LIGHT, body)
+                .Dressed { x: one.x, z: one.z, version, packet: move packet }
+            },
+        }
+        if done.send(move result).is_err() { break }
+    }
+}

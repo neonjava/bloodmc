@@ -1,0 +1,324 @@
+/// Every block state as a number, with what the server asks about it worked out beforehand.
+///
+/// Why: light, height maps and movement ask about thousands of blocks for one chunk, so an answer
+/// has to be one look into a list and not a comparison of names.
+/// Done: names, properties and defaults; air, fluids, blocking of light and movement; light given
+/// off; block entity types.
+/// TODO: exact shapes for collisions and for light at the faces of slabs and stairs.
+/// Sources: RustMC's block table, which was measured on the official 26.3 server; minecraft.wiki
+/// `Heightmap` and `Block properties/Solid (legacy)`.
+namespace blocks
+
+/// Air has this number in every version.
+pub const AIR: u16 = 0
+
+pub const IS_AIR: u16 = 1
+pub const HAS_WATER: u16 = 2
+pub const HAS_LAVA: u16 = 4
+/// Lets no light through and fills its whole space.
+pub const OPAQUE: u16 = 8
+/// Something in it, such as a plant, gives way when a block is placed there.
+pub const REPLACEABLE: u16 = 16
+/// Stops movement by the older rule that spawning and many plants go by.
+pub const SOLID: u16 = 32
+/// Counts for the `MOTION_BLOCKING` height map, and for the one without leaves.
+pub const MOTION: u16 = 64
+pub const MOTION_NO_LEAVES: u16 = 128
+/// Water or lava itself, not a block that stands in it.
+pub const LIQUID: u16 = 256
+
+/// Light of the sun and of a full lamp, and the opacity of a block that stops all of it.
+pub const FULL_LIGHT: u8 = 15
+
+/// Endings of blocks that stop movement but do not fill their space.
+const NON_FULL_ENDINGS: [str; 30] = [
+    "_leaves", "_slab", "_stairs", "_fence", "_fence_gate", "_wall", "_door", "_trapdoor",
+    "_pane", "_bars", "_bed", "_sign", "_banner", "_carpet", "_button", "_pressure_plate",
+    "_skull", "_head", "_candle", "glass", "_bud", "_chain", "_coral_fan", "shulker_box",
+    "_shelf", "candle_cake", "_grate", "lantern", "lightning_rod", "copper_chest",
+]
+
+/// Single blocks of that kind.
+const NON_FULL: [str; 56] = [
+    "ice", "frosted_ice", "cobweb", "bamboo", "bamboo_sapling", "amethyst_cluster", "sculk_vein",
+    "pointed_dripstone", "firefly_bush", "conduit", "turtle_egg", "dried_ghast", "bell", "cactus",
+    "chest", "trapped_chest", "ender_chest", "lectern", "enchanting_table", "end_portal_frame",
+    "brewing_stand", "cauldron", "water_cauldron", "lava_cauldron", "powder_snow_cauldron",
+    "hopper", "anvil", "chipped_anvil", "damaged_anvil", "grindstone", "stonecutter", "campfire",
+    "soul_campfire", "composter", "dirt_path", "farmland", "honey_block", "slime_block",
+    "spawner", "trial_spawner", "vault", "mangrove_roots", "decorated_pot", "barrier",
+    "scaffolding", "moving_piston", "piston_head", "cake", "dragon_egg", "daylight_detector",
+    "sniffer_egg", "sulfur_spike", "sculk_sensor", "calibrated_sculk_sensor", "sculk_shrieker",
+    "test_instance_block",
+]
+
+/// Blocks that count as solid although little of them is.
+const SOLID_ANYWAY: [str; 16] = [
+    "cobweb", "moving_piston", "cake", "bamboo_sapling", "bamboo", "amethyst_cluster",
+    "sculk_vein", "pointed_dripstone", "firefly_bush", "conduit", "turtle_egg", "dried_ghast",
+    "bell", "lantern", "soul_lantern", "lightning_rod",
+]
+
+/// Blocks that do not count as solid although one can stand on them.
+const NEVER_SOLID: [str; 8] = [
+    "ladder", "snow", "end_rod", "chorus_plant", "chorus_flower", "azalea", "flowering_azalea",
+    "big_dripleaf",
+]
+
+/// Blocks with water in them that have no property for it.
+const ALWAYS_WET: [str; 5] = [
+    "seagrass", "tall_seagrass", "kelp", "kelp_plant", "bubble_column",
+]
+
+/// Blocks that take one level from the light of the sky, besides fluids and leaves.
+const DIM: [str; 4] = [
+    "ice", "frosted_ice", "cobweb", "powder_snow",
+]
+
+/// Blocks whose block entity type has the same name.
+const SAME_NAME: [str; 40] = [
+    "barrel", "beacon", "beehive", "bell", "blast_furnace", "brewing_stand",
+    "calibrated_sculk_sensor", "campfire", "chest", "chiseled_bookshelf", "command_block",
+    "comparator", "conduit", "crafter", "creaking_heart", "daylight_detector", "decorated_pot",
+    "dispenser", "dropper", "enchanting_table", "end_gateway", "end_portal", "ender_chest",
+    "furnace", "hopper", "jigsaw", "jukebox", "lectern", "potent_sulfur", "sculk_catalyst",
+    "sculk_sensor", "sculk_shrieker", "shulker_box", "smoker", "structure_block", "test_block",
+    "test_instance_block", "trapped_chest", "trial_spawner", "vault",
+]
+
+/// Block families by the end of their name and their block entity type; the first that fits counts.
+const FAMILIES: [(str, str); 10] = [
+    ("_hanging_sign", "hanging_sign"),
+    ("_sign", "sign"),
+    ("_banner", "banner"),
+    ("_shulker_box", "shulker_box"),
+    ("_shelf", "shelf"),
+    ("_command_block", "command_block"),
+    ("copper_chest", "chest"),
+    ("copper_golem_statue", "copper_golem_statue"),
+    ("_skull", "skull"),
+    ("_head", "skull"),
+]
+
+pub struct Table {
+    ids: Map<str, u16>
+    /// The full name of each state, such as `minecraft:oak_log[axis=y]`.
+    names: Vec<str>
+    /// The block each state belongs to; blocks are numbered in the order of their states.
+    owner: Vec<u16>
+    block_names: Vec<str>
+    defaults: Vec<u16>
+    flags: Vec<u16>
+    /// Light given off (upper half) and taken away (lower half).
+    light: Vec<u8>
+    /// Block entity type of each block, less one; 0 for none.
+    entities: Vec<u16>
+}
+
+/// The state with this name; a name without properties is the default state.
+pub fn Table.id(t: Table, name: str) -> Option<u16> { t.ids.lookup_str(name) }
+
+/// The state with this name, for blocks the server cannot do without.
+pub fn Table.need(t: Table, name: str) -> u16 fails { registry.Problem } {
+    let .Some(id) = t.ids.lookup_str(name) else { fail registry.Problem { what: "there is no block $name" } }
+    id
+}
+
+pub fn Table.count(t: Table) -> u64 { t.names.len() }
+
+pub fn Table.name(t: Table, state: u16) -> str { t.names.get_cloned(state.to_u64()) ?? "" }
+
+/// The name without properties.
+pub fn Table.block_name(t: Table, state: u16) -> str { t.block_names[t.owner[state.to_u64()].to_u64()].clone() }
+
+/// The number of the block in the block registry.
+pub fn Table.block(t: Table, state: u16) -> u16 { t.owner[state.to_u64()] }
+
+pub fn Table.default_of(t: Table, state: u16) -> u16 { t.defaults[t.owner[state.to_u64()].to_u64()] }
+
+/// Whether any of `flags` holds.
+pub fn Table.has(t: Table, state: u16, flags: u16) -> bool { t.flags[state.to_u64()] & flags != 0 }
+
+pub fn Table.opacity(t: Table, state: u16) -> u8 { t.light[state.to_u64()] & 15 }
+
+pub fn Table.glow(t: Table, state: u16) -> u8 { t.light[state.to_u64()] >> 4 }
+
+/// The number of its block entity type, if it has one.
+pub fn Table.entity(t: Table, state: u16) -> Option<u32> {
+    let n = t.entities[t.owner[state.to_u64()].to_u64()]
+    if n == 0 { .None } else { .Some(n.to_u32() - 1) }
+}
+
+/// The value of a property in a full name; empty if there is none.
+pub fn value_in(name: str, key: str) -> str {
+    let i = (name.find("[") ?? name.len()) + 1
+    while i < name.len() {
+        // The value ends before the next comma, or before the bracket at the end.
+        let end = i
+        while name.byte(end) != ',' && name.byte(end) != ']' { end += 1 }
+        if name[i..end].starts_with(key) && name.byte(i + key.len()) == '=' {
+            return name[i + key.len() + 1..end].clone()
+        }
+        i = end + 1
+    }
+    ""
+}
+
+/// The value of a property of a state; empty if it has none of that name.
+pub fn Table.value(t: Table, state: u16, key: str) -> str { value_in(t.names[state.to_u64()], key) }
+
+/// The same block with one property changed; unchanged if that is no value of it.
+pub fn Table.with(t: Table, state: u16, key: str, value: str) -> u16 {
+    let name = t.names[state.to_u64()].clone()
+    let i = (name.find("[") ?? name.len()) + 1
+    while i < name.len() {
+        let end = i
+        while name.byte(end) != ',' && name.byte(end) != ']' { end += 1 }
+        if name[i..end].starts_with(key) && name.byte(i + key.len()) == '=' {
+            return t.ids.lookup_str("${name[..i]}$key=$value${name[end..]}") ?? state
+        }
+        i = end + 1
+    }
+    state
+}
+
+priv fn among(list: [str], name: str) -> bool {
+    for one in list {
+        if one == name { return true }
+    }
+    false
+}
+
+priv fn fills_space(name: str, state: str) -> bool {
+    if name == "tinted_glass" { return true }
+    if name.ends_with("_slab") { return value_in(state, "type") == "double" }
+    if name == "piston" || name == "sticky_piston" { return value_in(state, "extended") == "false" }
+    if name.starts_with("dead_") && !name.ends_with("_coral_block") && name.contains("_coral") { return false }
+    for end in NON_FULL_ENDINGS {
+        if name.ends_with(end) { return false }
+    }
+    !among(NON_FULL, name)
+}
+
+priv fn entity_type(name: str) -> str {
+    if among(SAME_NAME, name) { return name.clone() }
+    match name {
+        "bee_nest" => "beehive",
+        "soul_campfire" => "campfire",
+        "spawner" => "mob_spawner",
+        "suspicious_gravel" | "suspicious_sand" => "brushable_block",
+        "piston_head" => "",
+        _ => {
+            for family in FAMILIES {
+                if name.ends_with(family.0) { return family.1.clone() }
+            }
+            ""
+        },
+    }
+}
+
+/// Which blocks each tag that matters here holds.
+priv struct Tagged {
+    moves: Vec<bool>
+    heights: Vec<bool>
+    heights_no_leaves: Vec<bool>
+    leaves: Vec<bool>
+    replaceable: Vec<bool>
+}
+
+priv fn marks(r: registry.Registries, tag: str, count: u64) -> Vec<bool> fails { registry.Problem } {
+    let out = Vec.filled<bool>(count, false)
+    for id in r.tag("minecraft:block", tag)? {
+        if id.to_u64() < count { out[id.to_u64()] = true }
+    }
+    out
+}
+
+priv fn flags_of(name: str, state: str, block: u64, t: Tagged) -> u16 {
+    if name == "air" || name == "cave_air" || name == "void_air" { return IS_AIR | REPLACEABLE }
+    let flags = 0u16
+    let water = name == "water" || among(ALWAYS_WET, name) || value_in(state, "waterlogged") == "true"
+    let lava = name == "lava"
+    if water { flags = flags | HAS_WATER }
+    if lava { flags = flags | HAS_LAVA }
+    if lava || name == "water" { flags = flags | LIQUID }
+    if t.replaceable[block] { flags = flags | REPLACEABLE }
+    if !among(NEVER_SOLID, name) && (t.moves[block] || among(SOLID_ANYWAY, name)) {
+        flags = flags | SOLID
+        if fills_space(name, state) { flags = flags | OPAQUE }
+    }
+    if t.heights[block] || water || lava { flags = flags | MOTION }
+    if t.heights_no_leaves[block] || water || lava { flags = flags | MOTION_NO_LEAVES }
+    flags
+}
+
+/// Reads `blocks.json` and works out the rest from names and tags.
+pub fn parse(text: [u8], r: registry.Registries) -> Table fails { registry.Problem } {
+    let t = names_of(text)?
+    let count = t.names.len()
+    let last = ""
+    for state in 0..count {
+        let full = t.names[state].clone()
+        let name = full[..full.find("[") ?? full.len()].clone()
+        if name != last {
+            let number = state.to_u16()
+            t.defaults.push(t.ids.lookup_str(name) ?? number)
+            t.block_names.push(name.clone())
+            last = name
+        }
+        t.owner.push((t.block_names.len() - 1).to_u16())
+    }
+    let blocks = t.block_names.len()
+    let tagged = Tagged {
+        moves: marks(r, "minecraft:blocks_motion", blocks)?,
+        heights: marks(r, "minecraft:blocks_motion_in_heightmap", blocks)?,
+        heights_no_leaves: marks(r, "minecraft:blocks_motion_in_heightmap_no_leaves", blocks)?,
+        leaves: marks(r, "minecraft:leaves", blocks)?,
+        replaceable: marks(r, "minecraft:replaceable", blocks)?,
+    }
+    for state in 0..count {
+        let block = t.owner[state].to_u64()
+        let name = t.block_names[block].strip_prefix("minecraft:") ?? ""
+        let full = t.names[state].clone()
+        let flags = flags_of(name, full, block, tagged)
+        let deep_snow = name == "snow" && value_in(full, "layers") == "8"
+        let dims = flags & (HAS_WATER | HAS_LAVA) != 0 || tagged.leaves[block] || among(DIM, name)
+        let taken = if flags & OPAQUE != 0 || deep_snow {
+            FULL_LIGHT
+        } else if dims {
+            1u8
+        } else {
+            0u8
+        }
+        t.flags.push(flags)
+        t.light.push(glow.of(name, full) << 4 | taken)
+    }
+    for i in 0..blocks {
+        let kind = entity_type(t.block_names[i].strip_prefix("minecraft:") ?? "")
+        t.entities.push(if kind.is_empty() { 0u16 } else { (r.number("minecraft:block_entity_type", "minecraft:$kind") ?? 0).to_u16() })
+    }
+    if t.flags[AIR.to_u64()] & IS_AIR == 0 { fail registry.Problem { what: "blocks.json: block 0 is not air" } }
+    t
+}
+
+priv fn names_of(text: [u8]) -> Table fails { registry.Problem } {
+    try {
+        let c = std.json.Cursor.new(text)
+        let count = c.field("block_state_count")?.as_u64()?
+        if count == 0 || count > std.u16.MAX.to_u64() + 1 { fail registry.Problem { what: "blocks.json counts $count blocks" } }
+        let ids: Map<str, u16> = Map.with_capacity(count * 2)
+        let names: Vec<str> = Vec.filled(count, "")
+        let rows = c.field("block_states")?
+        while rows.next_field()? is .Some(row) {
+            let name = std.bytes.to_str(row.key_raw)?
+            let id = row.value.as_u64()?
+            if id >= count { fail registry.Problem { what: "blocks.json: $name has number $id" } }
+            if name.ends_with("]") || names[id].is_empty() { names[id] = name.clone() }
+            ids.insert(move name, id.to_u16())
+        }
+        Table { ids: move ids, names: move names, owner: [], block_names: [], defaults: [], flags: [], light: [], entities: [] }
+    } catch {
+        registry.Problem { what } => fail registry.Problem { what },
+        _ => fail registry.Problem { what: "blocks.json is not valid" },
+    }
+}

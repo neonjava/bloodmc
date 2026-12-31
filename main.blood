@@ -8,6 +8,10 @@ namespace bloodmc
 const DEFAULT_PORT: u64 = 25_565
 const DEFAULT_PLAYERS: u64 = 20
 const DEFAULT_THRESHOLD: u64 = 256
+const DEFAULT_VIEW: u64 = 10
+/// The least and most a client can be told.
+const MIN_VIEW: u64 = 2
+const MAX_VIEW: u64 = 32
 
 const USAGE: str = """
 usage: bloodmc-server [options]
@@ -15,6 +19,9 @@ usage: bloodmc-server [options]
   --port N       port to listen on (default: 25565)
   --players N    most players at the same time (default: 20)
   --motd TEXT    text in the server list
+  --view N       how far players see, in chunks (default: 10)
+  --seed N       number the land is made from
+  --mode NAME    survival or creative (default: survival)
 """
 
 priv struct Options {
@@ -22,6 +29,9 @@ priv struct Options {
     port: u64 = DEFAULT_PORT
     players: u64 = DEFAULT_PLAYERS
     motd: str = "A BloodMC server"
+    view: u64 = DEFAULT_VIEW
+    seed: i64 = 0
+    mode: u8 = join.SURVIVAL
 }
 
 priv struct BadOption { what: str }
@@ -38,11 +48,21 @@ priv fn options(args: Vec<str>) -> Options fails { BadOption } {
             "--motd" => { o.motd = value },
             "--port" => { o.port = std.num.parse_u64(value) catch { _ => fail BadOption { what: "--port $value" } } },
             "--players" => { o.players = std.num.parse_u64(value) catch { _ => fail BadOption { what: "--players $value" } } },
+            "--view" => { o.view = std.num.parse_u64(value) catch { _ => fail BadOption { what: "--view $value" } } },
+            "--seed" => { o.seed = std.num.parse_i64(value) catch { _ => fail BadOption { what: "--seed $value" } } },
+            "--mode" => {
+                o.mode = match value {
+                    "survival" => join.SURVIVAL,
+                    "creative" => join.CREATIVE,
+                    _ => fail BadOption { what: "--mode $value" },
+                }
+            },
             _ => fail BadOption { what: name.clone() },
         }
         i += 2
     }
     if o.port == 0 || o.port > std.u16.MAX.to_u64() { fail BadOption { what: "--port ${o.port}" } }
+    if o.view < MIN_VIEW || o.view > MAX_VIEW { fail BadOption { what: "--view ${o.view}" } }
     o
 }
 
@@ -50,14 +70,24 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Poll
     try {
         let o = options(std.os.args())?
         let registries = registry.parse(registry.read("${o.data}/registries.toml")?.to_str()?)?
-        let blocks = registry.parse_blocks(registry.read("${o.data}/blocks.json")?)?
-        std.sys.Stdio.eprintln("BloodMC for Minecraft ${ids.VERSION}: ${blocks.count()} blocks, ${registries.count("minecraft:worldgen/biome")} biomes")
+        registries.add_builtin(registry.read("${o.data}/generated/reports/registries.json")?)?
+        let table = blocks.parse(registry.read("${o.data}/blocks.json")?, registries)?
+        std.sys.Stdio.eprintln("BloodMC for Minecraft ${ids.VERSION}: ${table.count()} blocks, ${registries.count("minecraft:worldgen/biome")} biomes")
+        let ground = land.Land.new(table, registries)?
+        let info = join.info(registries, o.seed, o.players, o.view.to_u32(), o.view.to_u32(), ground.spawn())?
+        let .Some(player_type) = registries.number("minecraft:entity_type", "minecraft:player") else { fail registry.Problem { what: "there is no player" } }
+        let known = workers.Known { table: move table, land: move ground, biomes: registries.count("minecraft:worldgen/biome"), threshold: .Some(DEFAULT_THRESHOLD) }
         let s = server.Server.new(
             server.Settings { port: o.port.to_u16(), motd: o.motd.clone(), max_players: o.players, threshold: .Some(DEFAULT_THRESHOLD) },
             move registries,
+            game.Game.new(move info, o.mode, player_type),
         )
         std.sys.Stdio.eprintln("Done (listening on port ${o.port})")
-        server.run(mut s)?
+        provide { std.tasks.PoolTasks } {
+            // One core stays free for the game itself.
+            let cores = std.tasks.Tasks.width()
+            server.run(mut s, known, if cores > 1 { cores - 1 } else { 1 })?
+        }
         0
     } catch {
         BadOption { what } => {

@@ -1,0 +1,67 @@
+namespace chunk
+
+test "blocks are kept and sections become small again" {
+    let c = Chunk.empty(0, 0)
+    c.set(3, 70, 5, 1)
+    assert c.get(3, 70, 5) == 1 && c.get(5, 70, 3) == 0
+    // Places of the whole world, also with a minus.
+    assert c.get(-13, 70, 21) == 1
+    c.set(3, 400, 5, 1)
+    assert c.get(3, 400, 5) == blocks.AIR
+    c.set(3, 70, 5, 0)
+    c.compact()
+    assert c.sections[8].cells.is_empty()
+}
+
+test "height maps count rows from the bottom" {
+    let t = blocks.small()?
+    let c = Chunk.empty(0, 0)
+    c.fill_rows(-64, -60, 1)
+    c.set(1, 0, 0, 6)
+    let tops = c.heights(t, blocks.MOTION)
+    assert tops[0] == 4 && tops[1] == 65
+    assert c.heights(t, blocks.MOTION_NO_LEAVES)[1] == 4
+    assert c.surface(t)[1] == 65
+}
+
+test "packed numbers do not cross words" {
+    let out = std.bytes.Bytes.new()
+    put_packed(mut out, [1, 2, 3, 4, 5, 6, 7, 8], 9)
+    assert out.len() == 16
+    let r = std.bytes.Reader.new(out)
+    assert (r.u64_be() ?? 0) == 1u64 | 2u64 << 9 | 3u64 << 18 | 4u64 << 27 | 5u64 << 36 | 6u64 << 45 | 7u64 << 54
+    assert (r.u64_be() ?? 0) == 8
+}
+
+test "the light of the sky stops at stone and creeps into a cave" {
+    let t = blocks.small()?
+    let roof = Chunk.empty(0, 0)
+    // A roof over the whole chunk, 10 rows above a floor.
+    roof.fill_rows(-64, -63, 1)
+    roof.fill_rows(-53, -52, 1)
+    let open = light.Shade.of(Chunk.empty(0, 0), t)
+    let under = light.Shade.of(roof, t)
+    let around: Vec<light.Shade> = []
+    for i in 0..9 { around.push(if i == 4 { under.clone() } else { open.clone() }) }
+    let l = light.of(around)
+    assert l.sky_at(0, 20, 0) == 15
+    // One step in from the open side, and eight steps in at the middle.
+    assert l.sky_at(0, 5, 7) == 14
+    assert l.sky_at(7, 5, 7) == 7
+    assert l.sky_at(7, 0, 7) == 0
+}
+
+test "a lamp shines 14 blocks far and not through stone" {
+    let t = blocks.small()?
+    let c = Chunk.empty(0, 0)
+    c.set(8, 0, 8, 7)
+    c.set(9, 0, 8, 1)
+    let around: Vec<light.Shade> = []
+    for i in 0..9 { around.push(light.Shade.of(if i == 4 { c.clone() } else { Chunk.empty(0, 0) }, t)) }
+    let l = light.of(around)
+    assert l.lamp_at(8, 64, 8) == 14 && l.lamp_at(7, 64, 8) == 13
+    assert l.lamp_at(9, 64, 8) == 0
+    // Around the stone.
+    assert l.lamp_at(10, 64, 8) == 10
+    assert l.lamp_at(8, 51, 8) == 1 && l.lamp_at(8, 50, 8) == 0
+}

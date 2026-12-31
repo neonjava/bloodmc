@@ -1,0 +1,78 @@
+/// How much light each block gives off.
+///
+/// Why: clients, plants, snow and the spawning of monsters all go by it.
+/// Done: every block of 26.3 in every state.
+/// Sources: RustMC's measurement of all 35,723 states on the official 26.3 server.
+namespace glow
+
+/// The light of a full lamp.
+const BRIGHTEST: u8 = 15
+/// Light by the charges of a respawn anchor.
+const CHARGES: [u8; 5] = [0, 3, 7, 11, 15]
+/// Light of each lit candle in a block, and of each sea pickle under water besides the first.
+const EACH: u8 = 3
+
+priv fn count(state: str, key: str) -> u8 { (std.num.parse_u64(blocks.value_in(state, key)) ?? 0).to_u8() }
+
+/// The light, 0 to 15, of the block `name` (without `minecraft:`) in the state with this full name.
+pub fn of(name: str, state: str) -> u8 {
+    match name {
+        "lava" | "lava_cauldron" | "glowstone" | "sea_lantern" | "shroomlight" | "ochre_froglight" => BRIGHTEST,
+        "verdant_froglight" | "pearlescent_froglight" | "jack_o_lantern" | "lantern" | "beacon" => BRIGHTEST,
+        "conduit" | "end_portal" | "end_gateway" | "fire" => BRIGHTEST,
+        "torch" | "wall_torch" | "copper_torch" | "copper_wall_torch" | "end_rod" => 14,
+        "cave_vines" | "cave_vines_plant" => if blocks.value_in(state, "berries") == "true" { 14 } else { 0 },
+        "nether_portal" => 11,
+        "soul_torch" | "soul_wall_torch" | "soul_lantern" | "crying_obsidian" | "soul_fire" => 10,
+        // One of its six sides is there; it has no other property that can be true but water.
+        "glow_lichen" => if on_a_side(state) { 7 } else { 0 },
+        "enchanting_table" | "ender_chest" => 7,
+        "sculk_catalyst" => 6,
+        "amethyst_cluster" => 5,
+        "large_amethyst_bud" => 4,
+        "magma_block" => 3,
+        "medium_amethyst_bud" | "firefly_bush" => 2,
+        "small_amethyst_bud" | "brown_mushroom" | "brewing_stand" | "sculk_sensor" => 1,
+        "calibrated_sculk_sensor" | "dragon_egg" | "end_portal_frame" => 1,
+        "sea_pickle" => if blocks.value_in(state, "waterlogged") == "true" { EACH + EACH * count(state, "pickles") } else { 0 },
+        "light" => count(state, "level"),
+        "respawn_anchor" => CHARGES[count(state, "charges").to_u64()],
+        "vault" => if blocks.value_in(state, "vault_state") == "inactive" { 6 } else { 12 },
+        "trial_spawner" => match blocks.value_in(state, "trial_spawner_state") {
+            "waiting_for_players" => 4,
+            "active" | "waiting_for_reward_ejection" | "ejecting_reward" => 8,
+            _ => 0,
+        },
+        _ => {
+            if name.ends_with("copper_lantern") {
+                BRIGHTEST
+            } else if blocks.value_in(state, "lit") == "true" {
+                lit(name, count(state, "candles"))
+            } else {
+                0
+            }
+        },
+    }
+}
+
+priv fn on_a_side(state: str) -> bool {
+    for side in ["down", "up", "north", "south", "west", "east"] {
+        if blocks.value_in(state, side) == "true" { return true }
+    }
+    false
+}
+
+/// The light of a block that can be lit, once it is.
+priv fn lit(name: str, candles: u8) -> u8 {
+    match name.strip_prefix("waxed_") ?? name {
+        "furnace" | "blast_furnace" | "smoker" => 13,
+        "campfire" | "redstone_lamp" | "copper_bulb" => BRIGHTEST,
+        "exposed_copper_bulb" => 12,
+        "soul_campfire" => 10,
+        "redstone_ore" | "deepslate_redstone_ore" => 9,
+        "weathered_copper_bulb" => 8,
+        "redstone_torch" | "redstone_wall_torch" => 7,
+        "oxidized_copper_bulb" => 4,
+        _ => if name.ends_with("candle_cake") { EACH } else if name.ends_with("candle") { EACH * candles } else { 0 },
+    }
+}

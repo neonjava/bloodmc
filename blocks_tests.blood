@@ -1,0 +1,47 @@
+namespace blocks
+
+const TAGS: str = """
+version = "26.3"
+[registries]
+"minecraft:x" = ["minecraft:a"]
+[tags."minecraft:block"]
+"minecraft:blocks_motion" = [1, 2, 4]
+"minecraft:blocks_motion_in_heightmap" = [1, 2, 4]
+"minecraft:blocks_motion_in_heightmap_no_leaves" = [1, 2]
+"minecraft:leaves" = [4]
+"minecraft:replaceable" = [0, 3]
+"""
+
+/// Air, stone, a slab with water in it or not, water, leaves and a torch.
+const STATES: str = """
+{"block_state_count": 8, "block_states": {
+"minecraft:air": 0, "minecraft:stone": 1,
+"minecraft:oak_slab": 3, "minecraft:oak_slab[type=top,waterlogged=true]": 2, "minecraft:oak_slab[type=top,waterlogged=false]": 3,
+"minecraft:oak_slab[type=double,waterlogged=false]": 4,
+"minecraft:water": 5, "minecraft:water[level=0]": 5, "minecraft:oak_leaves": 6, "minecraft:torch": 7}}
+"""
+
+pub fn small() -> Table fails { registry.Problem } { parse(std.bytes.of_str(STATES), registry.parse(TAGS)?)? }
+
+test "states know their block, default and properties" {
+    let t = small()?
+    assert t.count() == 8
+    assert t.block_name(2) == "minecraft:oak_slab"
+    assert t.block(5) == 3
+    assert t.default_of(4) == 3
+    assert t.value(2, "type") == "top"
+    assert t.value(2, "nothing") == ""
+    assert t.with(2, "waterlogged", "false") == 3
+    assert t.with(2, "waterlogged", "maybe") == 2
+}
+
+test "light and movement follow the block" {
+    let t = small()?
+    assert t.opacity(AIR) == 0 && t.opacity(1) == FULL_LIGHT
+    assert t.opacity(2) == 1 && t.opacity(3) == 0 && t.opacity(4) == FULL_LIGHT
+    assert t.opacity(5) == 1 && t.opacity(6) == 1
+    assert t.glow(7) == 14 && t.glow(1) == 0
+    assert t.has(5, LIQUID) && !t.has(2, LIQUID) && t.has(2, HAS_WATER)
+    assert t.has(6, MOTION) && !t.has(6, MOTION_NO_LEAVES)
+    assert t.has(AIR, IS_AIR) && !t.has(7, SOLID)
+}

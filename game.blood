@@ -1,0 +1,450 @@
+/// The running game: players and the world, 20 ticks a second.
+///
+/// Why: everything that happens passes through here in one order.
+/// Done: joining, walking, chunks around each player, seeing each other, time, keep-alive.
+/// TODO: blocks, items, chat, health, mobs, saving.
+/// Sources: RustMC's `server::game`; minecraft.wiki `Java Edition protocol/Packets`.
+namespace game
+
+/// Ticks between two questions whether a client is still there, and how long it may stay silent.
+const KEEP_ALIVE_TICKS: u64 = 300
+/// Ticks between two time packets.
+const TIME_TICKS: u64 = 20
+/// Ticks between two looks for chunks that nobody needs.
+const FORGET_TICKS: u64 = 200
+/// Chunks a client may get in one tick, however fast it says it is.
+const MAX_CHUNKS_PER_TICK: f32 = 64.0
+/// Chunks per tick until the client has said how many it can take, and batches it may owe.
+const FIRST_CHUNK_RATE: f32 = 9.0
+const MAX_OPEN_BATCHES: u32 = 10
+/// The farthest place from the middle of the world.
+const FARTHEST: f64 = 29_999_999.0
+const HIGHEST: f64 = 20_000_000.0
+/// Speed limit for one packet, in blocks. More is put back.
+const MAX_STEP: f64 = 100.0
+
+/// The player list: a new entry with name, game mode and whether it is shown.
+const ADD_LISTED: u8 = 13
+
+pub struct Player {
+    pub entity: u32
+    pub name: str
+    pub uuid: Vec<u8>
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub yaw: f32
+    pub pitch: f32
+    pub ground: bool
+    pub mode: u8
+    /// Chunks they see in each direction.
+    view: i32
+    /// The chunk their view is centred on.
+    cx: i32
+    cz: i32
+    /// Chunks the client has, and those it still gets, the nearest last.
+    sent: std.Set<u64>
+    queue: Vec<u64>
+    rate: f32
+    budget: f32
+    open_batches: u32
+    /// A teleport the client has not confirmed; until then it does not move.
+    teleport: Option<u32>
+    teleports: u32
+    asked_at: u64
+    answered: bool
+    /// Whether others have to be told of a move.
+    moved: bool
+}
+
+pub struct Game {
+    pub conns: Map<i32, conn.Conn>
+    pub players: Map<i32, Player>
+    pub world: world.World
+    pub info: join.Info
+    pub mode: u8
+    pub tick: u64
+    pub time: u64
+    next_entity: u32
+    player_type: u32
+}
+
+pub fn Game.new(move info: join.Info, mode: u8, player_type: u32) -> Game {
+    Game {
+        conns: Map.new(),
+        players: Map.new(),
+        world: world.World.new(),
+        info: move info,
+        mode,
+        tick: 0,
+        time: 0,
+        next_entity: 1,
+        player_type,
+    }
+}
+
+/// Sends a packet to one client.
+pub fn Game.send(mut g: Game, fd: i32, id: u32, body: [u8]) {
+    let .Some(i) = g.conns.index_of_opt(fd) else { return }
+    g.conns.with_value_mut(i) { mut c => c.send(id, body) }
+}
+
+/// Sends a packet to every player but `except`.
+pub fn Game.tell(mut g: Game, id: u32, body: [u8], except: i32) {
+    for fd in g.players.keys() {
+        if fd != except { g.send(fd, id, body) }
+    }
+}
+
+/// Sends a packet to every player whose client has this chunk, but `except`.
+pub fn Game.tell_near(mut g: Game, x: i32, z: i32, id: u32, body: [u8], except: i32) {
+    let k = world.key(x, z)
+    for fd in g.players.keys() {
+        if fd == except { continue }
+        let has = match g.players.get_view(fd) {
+            .Some(p) => p.sent.contains(k),
+            .None => false,
+        }
+        if has { g.send(fd, id, body) }
+    }
+}
+
+priv fn chunk_of(v: f64) -> i32 { v.floor().to_i32() >> 4 }
+
+priv fn turn(degrees: f32) -> u8 { ((degrees.to_f64() * 256.0 / 360.0).floor().to_i64() & 255).to_u8() }
+
+/// The entry of a player in the list of all.
+priv fn listed(p: Player) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(ADD_LISTED)
+    wire.put_varint(mut b, 1)
+    b.push_bytes(p.uuid)
+    wire.put_text(mut b, p.name)
+    wire.put_varint(mut b, 0)
+    wire.put_varint(mut b, p.mode.to_u32())
+    wire.put_bool(mut b, true)
+    b
+}
+
+priv fn Game.appearance(g: Game, p: Player) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    wire.put_varint(mut b, p.entity)
+    b.push_bytes(p.uuid)
+    wire.put_varint(mut b, g.player_type)
+    for v in [p.x, p.y, p.z] { wire.put_f64(mut b, v) }
+    // Stands still.
+    b.push_byte(0)
+    b.push_byte(turn(p.pitch))
+    b.push_byte(turn(p.yaw))
+    b.push_byte(turn(p.yaw))
+    wire.put_varint(mut b, 0)
+    b
+}
+
+/// Lets a client that is through the login into the world.
+pub fn Game.join(mut g: Game, fd: i32) {
+    let .Some(i) = g.conns.index_of_opt(fd) else { return }
+    let entity = g.next_entity
+    g.next_entity += 1
+    let mode = g.mode
+    let age = g.tick
+    let time = g.time
+    let name = g.conns.values_view()[i].name.clone()
+    let uuid = g.conns.values_view()[i].uuid.clone()
+    let asked = g.conns.values_view()[i].view
+    let view = (if asked < 2 { 2u32 } else if asked > g.info.view { g.info.view } else { asked }).to_i32()
+    let info = g.info.clone()
+    g.conns.with_value_mut(i) { mut c => join.enter(mut c, info, entity, mode, age, time) }
+    let spawn = g.info.spawn
+    let p = Player {
+        entity,
+        name: move name,
+        uuid: move uuid,
+        x: spawn.x.to_f64() + 0.5,
+        y: spawn.y.to_f64(),
+        z: spawn.z.to_f64() + 0.5,
+        yaw: 0.0,
+        pitch: 0.0,
+        ground: true,
+        mode,
+        view,
+        cx: spawn.x >> 4,
+        cz: spawn.z >> 4,
+        sent: std.Set.new(),
+        queue: [],
+        rate: FIRST_CHUNK_RATE,
+        budget: 0.0,
+        open_batches: 0,
+        teleport: .None,
+        teleports: 0,
+        asked_at: g.tick,
+        answered: true,
+        moved: false,
+    }
+    let entry = listed(p)
+    let body = g.appearance(p)
+    // Everybody learns of the new one, who learns of everybody.
+    for other in g.players.keys() {
+        g.send(other, ids.PLAY_OUT_PLAYER_INFO_UPDATE, entry)
+        g.send(other, ids.PLAY_OUT_ADD_ENTITY, body)
+    }
+    g.send(fd, ids.PLAY_OUT_PLAYER_INFO_UPDATE, entry)
+    for other in g.players.keys() {
+        let .Some(o) = g.players.lookup(other) else { continue }
+        g.send(fd, ids.PLAY_OUT_PLAYER_INFO_UPDATE, listed(o))
+        let there = g.appearance(o)
+        g.send(fd, ids.PLAY_OUT_ADD_ENTITY, there)
+    }
+    g.players.insert(fd, move p)
+    g.place(fd)
+    g.recentre(fd)
+}
+
+/// Puts the player where the server has them; the client has to confirm.
+pub fn Game.place(mut g: Game, fd: i32) {
+    let .Some(p) = g.players.remove(fd) else { return }
+    p.teleports += 1
+    p.teleport = .Some(p.teleports)
+    g.send(fd, ids.PLAY_OUT_PLAYER_POSITION, join.teleport(p.teleports, p.x, p.y, p.z, p.yaw, p.pitch))
+    g.players.insert(fd, move p)
+}
+
+/// A client is gone.
+pub fn Game.leave(mut g: Game, fd: i32) {
+    let .Some(p) = g.players.remove(fd) else { return }
+    let gone = std.bytes.Bytes.new()
+    wire.put_varint(mut gone, 1)
+    wire.put_varint(mut gone, p.entity)
+    g.tell(ids.PLAY_OUT_REMOVE_ENTITIES, gone, fd)
+    let entry = std.bytes.Bytes.new()
+    wire.put_varint(mut entry, 1)
+    entry.push_bytes(p.uuid)
+    g.tell(ids.PLAY_OUT_PLAYER_INFO_REMOVE, entry, fd)
+}
+
+/// Acts on one packet of a player.
+pub fn Game.packet(mut g: Game, fd: i32, packet: framing.Packet) fails { wire.Malformed } {
+    let r = std.bytes.Reader.new(packet.body)
+    match packet.id {
+        ids.PLAY_IN_ACCEPT_TELEPORTATION => {
+            let id = wire.varint(mut r)?
+            let .Some(i) = g.players.index_of_opt(fd) else { return }
+            g.players.with_value_mut(i) { mut p =>
+                if p.teleport == .Some(id) { p.teleport = .None }
+            }
+        },
+        ids.PLAY_IN_MOVE_PLAYER_POS | ids.PLAY_IN_MOVE_PLAYER_POS_ROT | ids.PLAY_IN_MOVE_PLAYER_ROT | ids.PLAY_IN_MOVE_PLAYER_STATUS_ONLY => g.walk(fd, packet.id, mut r)?,
+        ids.PLAY_IN_KEEP_ALIVE => {
+            let .Some(i) = g.players.index_of_opt(fd) else { return }
+            g.players.with_value_mut(i) { mut p => p.answered = true }
+        },
+        ids.PLAY_IN_CHUNK_BATCH_RECEIVED => {
+            let rate = f32_of(mut r)?
+            let .Some(i) = g.players.index_of_opt(fd) else { return }
+            g.players.with_value_mut(i) { mut p =>
+                p.rate = if rate > MAX_CHUNKS_PER_TICK { MAX_CHUNKS_PER_TICK } else if rate < 0.01 { 0.01 } else { rate }
+                if p.open_batches > 0 { p.open_batches -= 1 }
+            }
+        },
+        ids.PLAY_IN_CLIENT_INFORMATION => {
+            let asked = login.view_of(mut r)?
+            let .Some(i) = g.players.index_of_opt(fd) else { return }
+            let most = g.info.view
+            let view = (if asked < 2 { 2u32 } else if asked > most { most } else { asked }).to_i32()
+            g.players.with_value_mut(i) { mut p => p.view = view }
+            g.recentre(fd)
+        },
+        _ => (),
+    }
+}
+
+/// A number that is one.
+fn f64_of(mut r: std.bytes.Reader) -> f64 fails { wire.Malformed } {
+    let .Some(bits) = r.u64_be() else { fail wire.Malformed {} }
+    let v = std.f64.from_bits(bits)
+    if !v.is_finite() { fail wire.Malformed {} }
+    v
+}
+
+fn f32_of(mut r: std.bytes.Reader) -> f32 fails { wire.Malformed } {
+    let .Some(bits) = r.u32_be() else { fail wire.Malformed {} }
+    let v = std.f32.from_bits(bits)
+    if !v.is_finite() { fail wire.Malformed {} }
+    v
+}
+
+priv fn Game.walk(mut g: Game, fd: i32, id: u32, mut r: std.bytes.Reader) fails { wire.Malformed } {
+    let .Some(p) = g.players.remove(fd) else { return }
+    let x = p.x
+    let y = p.y
+    let z = p.z
+    if id == ids.PLAY_IN_MOVE_PLAYER_POS || id == ids.PLAY_IN_MOVE_PLAYER_POS_ROT {
+        x = f64_of(mut r)?
+        y = f64_of(mut r)?
+        z = f64_of(mut r)?
+    }
+    let yaw = p.yaw
+    let pitch = p.pitch
+    if id == ids.PLAY_IN_MOVE_PLAYER_ROT || id == ids.PLAY_IN_MOVE_PLAYER_POS_ROT {
+        yaw = f32_of(mut r)?
+        pitch = f32_of(mut r)?
+    }
+    let flags = wire.byte(mut r)?
+    wire.finish(r)?
+    if p.teleport is .Some(_) {
+        g.players.insert(fd, move p)
+        return
+    }
+    let far = (x - p.x) * (x - p.x) + (y - p.y) * (y - p.y) + (z - p.z) * (z - p.z)
+    let outside = x.abs() > FARTHEST || z.abs() > FARTHEST || y.abs() > HIGHEST
+    if outside || far > MAX_STEP * MAX_STEP {
+        g.players.insert(fd, move p)
+        g.place(fd)
+        return
+    }
+    p.moved = p.moved || far > 0.0 || yaw != p.yaw || pitch != p.pitch
+    p.x = x
+    p.y = y
+    p.z = z
+    p.yaw = yaw
+    p.pitch = if pitch > 90.0 { 90.0 } else if pitch < -90.0 { -90.0 } else { pitch }
+    p.ground = flags & 1 != 0
+    let crossed = chunk_of(x) != p.cx || chunk_of(z) != p.cz
+    g.players.insert(fd, move p)
+    if crossed { g.recentre(fd) }
+}
+
+/// Brings the list of chunks a player gets in line with where they are.
+priv fn Game.recentre(mut g: Game, fd: i32) {
+    let .Some(p) = g.players.remove(fd) else { return }
+    p.cx = chunk_of(p.x)
+    p.cz = chunk_of(p.z)
+    let centre = std.bytes.Bytes.new()
+    wire.put_signed(mut centre, p.cx)
+    wire.put_signed(mut centre, p.cz)
+    g.send(fd, ids.PLAY_OUT_SET_CHUNK_CACHE_CENTER, centre)
+    let wanted: std.Set<u64> = std.Set.new()
+    let near: Vec<(i32, u64)> = []
+    for dz in -p.view..p.view + 1 {
+        for dx in -p.view..p.view + 1 {
+            let k = world.key(p.cx + dx, p.cz + dz)
+            wanted.insert(k)
+            if !p.sent.contains(k) { near.push((-(dx * dx + dz * dz), k)) }
+        }
+    }
+    near.sort_by_key { n => n.0 }
+    p.queue.clear()
+    for (_, k) in near { p.queue.push(k) }
+    for k in p.sent.items_view().to_vec() {
+        if wanted.contains(k) { continue }
+        p.sent.remove(k)
+        // The two numbers of the place in one, x in the lower half.
+        let away = std.bytes.Bytes.new()
+        wire.put_i32(mut away, world.z_of(k))
+        wire.put_i32(mut away, world.x_of(k))
+        g.send(fd, ids.PLAY_OUT_FORGET_LEVEL_CHUNK, away)
+    }
+    g.players.insert(fd, move p)
+}
+
+/// Sends the next chunks, as many as the client can take.
+priv fn Game.stream(mut g: Game, fd: i32) {
+    let .Some(p) = g.players.remove(fd) else { return }
+    p.budget += p.rate
+    if p.budget > MAX_CHUNKS_PER_TICK { p.budget = MAX_CHUNKS_PER_TICK }
+    let count = 0u32
+    let i = p.queue.len()
+    // The nearest that are ready go first; those that are not are ordered by asking.
+    let looked = 0u64
+    while i > 0 && p.budget >= 1.0 && p.open_batches < MAX_OPEN_BATCHES && looked < 128 {
+        i -= 1
+        looked += 1
+        let k = p.queue[i]
+        let .Some(packet) = g.world.packet(world.x_of(k), world.z_of(k)) else { continue }
+        if count == 0 { g.send(fd, ids.PLAY_OUT_CHUNK_BATCH_START, []) }
+        if g.conns.index_of_opt(fd) is .Some(at) {
+            g.conns.with_value_mut(at) { mut c => c.send_whole(packet) }
+        }
+        p.sent.insert(k)
+        let _ = p.queue.remove(i) ?? 0
+        p.budget -= 1.0
+        count += 1
+    }
+    if count > 0 {
+        let end = std.bytes.Bytes.new()
+        wire.put_varint(mut end, count)
+        g.send(fd, ids.PLAY_OUT_CHUNK_BATCH_FINISHED, end)
+        p.open_batches += 1
+    }
+    g.players.insert(fd, move p)
+}
+
+/// Tells the others where a player is.
+priv fn Game.show_move(mut g: Game, fd: i32) {
+    let .Some(i) = g.players.index_of_opt(fd) else { return }
+    if !g.players.values_view()[i].moved { return }
+    g.players.with_value_mut(i) { mut p => p.moved = false }
+    let b = std.bytes.Bytes.new()
+    let head = std.bytes.Bytes.new()
+    let at = 0u64
+    if g.players.get_view(fd) is .Some(p) {
+        wire.put_varint(mut b, p.entity)
+        // One place, without steps on the way to it.
+        wire.put_varint(mut b, 0)
+        for v in [p.x, p.y, p.z] { wire.put_f64(mut b, v) }
+        wire.put_f32(mut b, p.yaw)
+        wire.put_f32(mut b, p.pitch)
+        wire.put_bool(mut b, p.ground)
+        wire.put_varint(mut head, p.entity)
+        head.push_byte(turn(p.yaw))
+        at = world.key(p.cx, p.cz)
+    }
+    g.tell_near(world.x_of(at), world.z_of(at), ids.PLAY_OUT_ENTITY_POSITION_SYNC, b, fd)
+    g.tell_near(world.x_of(at), world.z_of(at), ids.PLAY_OUT_ROTATE_HEAD, head, fd)
+}
+
+priv fn Game.ask_alive(mut g: Game, fd: i32) {
+    let .Some(p) = g.players.remove(fd) else { return }
+    let silent = false
+    if g.tick - p.asked_at >= KEEP_ALIVE_TICKS {
+        silent = !p.answered
+        p.asked_at = g.tick
+        p.answered = false
+        let b = std.bytes.Bytes.new()
+        b.push_u64_be(g.tick)
+        g.send(fd, ids.PLAY_OUT_KEEP_ALIVE, b)
+    }
+    g.players.insert(fd, move p)
+    if silent && g.conns.index_of_opt(fd) is .Some(i) {
+        g.conns.with_value_mut(i) { mut c => c.refuse("Timed out") }
+    }
+}
+
+/// One twentieth of a second.
+pub fn Game.step(mut g: Game) {
+    g.tick += 1
+    g.time += 1
+    for fd in g.players.keys() {
+        g.ask_alive(fd)
+        g.show_move(fd)
+        g.stream(fd)
+    }
+    if g.tick % TIME_TICKS == 0 {
+        let now = join.clock(g.info, g.tick, g.time)
+        g.tell(ids.PLAY_OUT_SET_TIME, now, -1)
+    }
+    if g.tick % FORGET_TICKS == 0 { g.forget() }
+}
+
+/// Lets go of chunks out of everybody's sight.
+priv fn Game.forget(mut g: Game) {
+    let needed: std.Set<u64> = std.Set.new()
+    g.players.for_each { _, p =>
+        // Two more than they see: light needs the neighbours, and a step back is common.
+        let far = p.view + 2
+        for dz in -far..far + 1 {
+            for dx in -far..far + 1 { needed.insert(world.key(p.cx + dx, p.cz + dz)) }
+        }
+    }
+    g.world.forget(needed)
+}

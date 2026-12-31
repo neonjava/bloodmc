@@ -21,9 +21,9 @@ server.
 | Part | State |
 | --- | --- |
 | Server list (status and ping) | works |
-| Login (offline mode), registries and tags | works; joining the world is next |
+| Login (offline mode), registries and tags | works |
 | Online mode (encryption, account check) | not started |
-| World a player can walk in | not started |
+| World a player can walk in | works: a flat world, seen with the official client; several players see each other |
 | Breaking and placing blocks | not started |
 | Saving the world | not started |
 | Items, crafting, containers | not started |
