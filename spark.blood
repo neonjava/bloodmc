@@ -2,8 +2,8 @@
 ///
 /// Why: doors, lamps, traps and machines work by it.
 /// Done: levers, buttons, pressure plates, redstone blocks, torches, wire, repeaters; lamps,
-/// doors, trapdoors, gates, TNT, hoppers, droppers.
-/// TODO: pistons, comparators, observers, rails, note blocks, what dispensers do, locked
+/// doors, trapdoors, gates, TNT, hoppers, droppers, observers, pistons (`piston`).
+/// TODO: comparators, rails, note blocks, what dispensers do, locked
 /// repeaters, torches that burn out.
 /// Sources: minecraft.wiki `Redstone mechanics`, `Redstone Dust`, `Redstone Repeater`.
 namespace spark
@@ -26,7 +26,7 @@ fn is_button(name: str) -> bool { name.ends_with("_button") }
 /// Whether anything here has to do with power.
 fn is_part(name: str) -> bool {
     match name {
-        "redstone_wire" | "redstone_torch" | "redstone_wall_torch" | "repeater" | "redstone_lamp" | "tnt" | "hopper" | "dropper" | "dispenser" => true,
+        "redstone_wire" | "redstone_torch" | "redstone_wall_torch" | "repeater" | "redstone_lamp" | "tnt" | "hopper" | "dropper" | "dispenser" | "piston" | "sticky_piston" | "piston_head" => true,
         _ => name.ends_with("_door") || name.ends_with("_trapdoor") || name.ends_with("_fence_gate"),
     }
 }
@@ -63,7 +63,7 @@ priv fn gives(g: game.Game, at: wire.Block, side: u32, strong: bool, wires: bool
         if strong { return if side == face.UP { FULL } else { 0 } }
         return if side == held(g, state) { 0 } else { FULL }
     }
-    if name == "repeater" {
+    if name == "repeater" || name == "observer" {
         if g.table.value(state, "powered") != "true" { return 0 }
         return if side == held(g, state) { FULL } else { 0 }
     }
@@ -205,8 +205,21 @@ priv fn react(mut g: game.Game, at: wire.Block) {
                 if on { later(mut g, at, 4) }
             }
         },
+        "piston" | "sticky_piston" | "piston_head" => {
+            if piston.torn(mut g, at, name, state) || name == "piston_head" { return }
+            if !g.clicks.contains(wire.pack(at)) && piston.starts(mut g, at, state, pushed(g, at, state)) { later(mut g, at, 2) }
+        },
         _ => swing(mut g, at, name, state),
     }
+}
+
+/// Whether a piston has power: from all sides but its front, or from those of the block above.
+priv fn pushed(g: game.Game, at: wire.Block, state: u16) -> bool {
+    let front = face.named(g.table.value(state, "facing")) ?? face.UP
+    for side in face.ALL { if side != front && from_side(g, at, side, true) > 0 { return true } }
+    let above = face.step(at, face.UP)
+    for side in face.ALL { if side != face.DOWN && from_side(g, above, side, true) > 0 { return true } }
+    false
 }
 
 /// Doors, trapdoors and gates.
@@ -279,6 +292,16 @@ priv fn act(mut g: game.Game, at: wire.Block) {
         },
         "redstone_lamp" => { if comes(g, at, true) == 0 { let _ = g.change(at, g.table.with(state, "lit", "false")) } },
         "dropper" | "dispenser" => throw(mut g, at, state, name),
+        "piston" | "sticky_piston" => {
+            piston.ends(mut g, at, state, g.table.value(state, "extended") != "true")
+            // The power may have changed while it moved.
+            stir(mut g, at)
+        },
+        "observer" => {
+            let was = g.table.value(state, "powered") == "true"
+            let _ = g.change(at, g.table.with(state, "powered", if was { "false" } else { "true" }))
+            if !was { later(mut g, at, 2) }
+        },
         _ => {
             if is_button(name) && g.table.value(state, "powered") == "true" {
                 let _ = g.change(at, g.table.with(state, "powered", "false"))
@@ -352,6 +375,12 @@ priv fn feel(mut g: game.Game) {
     }
 }
 
+/// An observer that looks at a changed block gives a short pulse.
+priv fn watch(mut g: game.Game, at: wire.Block, side: u32) {
+    let (name, state) = name_at(g, at)
+    if name == "observer" && g.table.value(state, "facing") == face.name(side) && g.table.value(state, "powered") == "false" { later(mut g, at, 2) }
+}
+
 pub fn tick(mut g: game.Game) {
     if g.tick % 2 == 0 { feel(mut g) }
     let due: Vec<u64> = []
@@ -369,6 +398,7 @@ pub fn tick(mut g: game.Game) {
         for at in list {
             for side in face.ALL {
                 let next = face.step(at, side)
+                watch(mut g, next, face.opposite(side))
                 if seen.insert(wire.pack(next)) { react(mut g, next) }
                 for more in face.ALL {
                     let far = face.step(next, more)
