@@ -139,6 +139,8 @@ pub struct Game {
     pub phantoms: u32
     pub arrows: Vec<shots.Arrow>
     pub sky: weather.Sky
+    /// How hard it is, from 0 to 3.
+    pub hard: u8
     pub throws: Vec<throws.Thrown>
     pub boats: Vec<boats.Boat>
     pub riders: Vec<riding.Rider>
@@ -275,6 +277,7 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         arrows: [],
         sky: weather.new(weather.still()),
         phantoms: 0,
+        hard: hard.NORMAL,
         throws: [],
         boats: [],
         riders: [],
@@ -446,6 +449,7 @@ pub fn Game.join(mut g: Game, fd: i32, move file: Option<nbt.Tag>) {
     orbs.tell(mut g, fd)
     effects.tell_all(mut g, fd)
     weather.show(mut g, fd)
+    g.send(fd, ids.PLAY_OUT_CHANGE_DIFFICULTY, hard.news(g.hard))
 }
 
 /// Puts the player where the server has them; the client has to confirm.
@@ -949,6 +953,7 @@ pub fn Game.step(mut g: Game) {
     growing.tick(mut g)
     weather.tick(mut g)
     phantom.tick(mut g)
+    hard.soothe(mut g)
     cages.tick(mut g)
     orbs.tick(mut g)
     sleep.tick(mut g)

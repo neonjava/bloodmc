@@ -4,7 +4,7 @@
 /// Done: falls and what softens them, drowning, lava, fire, cactus, bushes, magma, campfires,
 /// suffocating, the void, hunger, healing, starving, armor, eating and drinking, death messages,
 /// dropping everything, respawning.
-/// TODO: effects such as poison, freezing, enchantments, difficulty
+/// TODO: freezing, enchantments
 /// other than normal, game rules.
 /// Sources: minecraft.wiki `Damage`, `Hunger`, `Armor` and `Java Edition protocol`; RustMC's tests
 /// against the official server.
@@ -113,7 +113,7 @@ pub fn through_armor(damage: f32, armor: f32, tough: f32) -> f32 {
 }
 
 /// Healing and hunger of one tick. True if the player starves.
-pub fn Health.digest(mut h: Health) -> bool {
+pub fn Health.digest(mut h: Health, level: u8) -> bool {
     if h.exhaustion > 4.0 {
         h.exhaustion -= 4.0
         if h.saturation > 0.0 {
@@ -145,7 +145,7 @@ pub fn Health.digest(mut h: Health) -> bool {
     h.clock += 1
     if h.clock < 80 { return false }
     h.clock = 0
-    h.points > 1.0
+    h.points > hard.starves_to(level)
 }
 
 /// Whether the world can hurt somebody in this mode.
@@ -306,7 +306,9 @@ priv fn words_of(kind: str) -> str {
 pub fn hurt(mut g: game.Game, fd: i32, harm: f32, kind: str, words: str) -> bool { struck(mut g, fd, harm, kind, words, .None) }
 
 /// Hurts a player. True if it counted.
-pub fn struck(mut g: game.Game, fd: i32, harm: f32, kind: str, words: str, by: Option<fight.Striker>) -> bool {
+pub fn struck(mut g: game.Game, fd: i32, full: f32, kind: str, words: str, by: Option<fight.Striker>) -> bool {
+    let harm = full
+    if by is .Some(who) { if kind == "explosion" || beasts.number(g, who.entity) is .Some(_) { harm = hard.scaled(g.hard, full) } }
     if by is .Some(who) { if shield.stops(mut g, fd, harm, kind, who) { return false } }
     let .Some(i) = g.players.index_of_opt(fd) else { return false }
     let p = g.players.values_view()[i]
@@ -662,6 +664,7 @@ pub fn tick(mut g: game.Game, fd: i32) {
         let rained = p.health.fire > 0 && weather.wets(g, wire.Block { x: low(p.x), y: low(p.y + 1.0), z: low(p.z) })
         let floats = effects.level(p, "levitation") + effects.level(p, "slow_falling") > 0
         let starves = false
+        let level = g.hard
         let breathes = effects.level(p, "water_breathing") + effects.level(p, "conduit_power") > 0
         let flicker = g.dice.below(2).to_i32()
         g.players.with_value_mut(i) { mut q =>
@@ -693,7 +696,7 @@ pub fn tick(mut g: game.Game, fd: i32) {
                     if h.fire < 300 { h.fire = 300 }
                     hits.push((4.0, "lava"))
                 }
-                starves = h.digest()
+                starves = h.digest(level)
             }
             q.health = h
         }

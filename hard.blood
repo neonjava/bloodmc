@@ -1,0 +1,67 @@
+/// How hard the game is: peaceful, easy, normal or hard.
+///
+/// Why: it decides how much monsters hurt and whether there are any.
+/// Done: damage, monsters that vanish, hunger, gear, poison, fire, the command, saving.
+/// TODO: the lock, zombies that call others or break doors, villagers that turn.
+/// Sources: minecraft.wiki `Difficulty`; RustMC.
+namespace hard
+
+pub const PEACEFUL: u8 = 0
+pub const EASY: u8 = 1
+pub const NORMAL: u8 = 2
+pub const HARD: u8 = 3
+const NAMES: [str; 4] = ["peaceful", "easy", "normal", "hard"]
+
+pub fn number(name: str) -> Option<u8> {
+    for i in 0..NAMES.len { if NAMES[i] == name { return .Some(i.to_u8()) } }
+    .None
+}
+
+pub fn name(level: u8) -> str { NAMES[(level & 3).to_u64()].clone() }
+
+/// How much of what a monster does to a player counts.
+pub fn scaled(level: u8, harm: f32) -> f32 {
+    match level {
+        0 => 0.0,
+        1 => if harm / 2.0 + 1.0 < harm { harm / 2.0 + 1.0 } else { harm },
+        3 => harm * 1.5,
+        _ => harm,
+    }
+}
+
+/// Down to which health hunger goes.
+pub fn starves_to(level: u8) -> f32 {
+    match level {
+        0 => 20.0,
+        1 => 10.0,
+        2 => 1.0,
+        _ => 0.0,
+    }
+}
+
+pub fn news(level: u8) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    wire.put_varint(mut out, level.to_u32())
+    out.push_byte(0)
+    out
+}
+
+/// Changes it for all.
+pub fn set(mut g: game.Game, level: u8) {
+    g.hard = level
+    g.tell(ids.PLAY_OUT_CHANGE_DIFFICULTY, news(level), -1)
+}
+
+/// In a peaceful world players heal and get no hungrier.
+pub fn soothe(mut g: game.Game) {
+    if g.hard != PEACEFUL || g.tick % 10 != 0 { return }
+    let heals = g.tick % 20 == 0
+    for i in 0..g.players.len() {
+        g.players.with_value_mut(i) { mut p =>
+            if p.alive() && health.hurts(p.mode) {
+                if heals && p.health.points < 20.0 { p.health.points = if p.health.points + 1.0 > 20.0 { 20.0 } else { p.health.points + 1.0 } }
+                if p.health.food < 20 { p.health.food += 1 }
+            }
+        }
+    }
+}

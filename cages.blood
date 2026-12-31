@@ -154,6 +154,7 @@ pub fn tick(mut g: game.Game) {
 /// Lets monsters appear around a spawner. True if it has to wait now.
 priv fn send(mut g: game.Game, at: wire.Block, mid: body.Place, name: str) -> bool {
     let .Some(kind) = beasts.known(g, name) else { return true }
+    if g.hard == hard.PEACEFUL && g.herd.kinds[kind].group == roster.MONSTER { return true }
     let half = g.herd.kinds[kind].half
     let tall = g.herd.kinds[kind].tall
     let sent = false

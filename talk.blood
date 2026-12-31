@@ -285,6 +285,16 @@ priv fn run(mut g: game.Game, fd: i32, text: str, words: [str]) fails { Wrong } 
                 tell.push(("commands.kill.success.single", [name_of(g, one)]))
             }
         },
+        "difficulty" => {
+            if words.len() < 2 {
+                tell.push(("commands.difficulty.query", ["options.difficulty.${hard.name(g.hard)}"]))
+            } else {
+                let .Some(level) = hard.number(words[1]) else { fail wrong("command.unknown.argument", words[1]) }
+                if level == g.hard { fail wrong("commands.difficulty.failure", words[1]) }
+                hard.set(mut g, level)
+                tell.push(("commands.difficulty.success", ["options.difficulty.${words[1]}"]))
+            }
+        },
         "weather" => {
             need(words, 2)?
             let lasts = Option<u32>.None
@@ -456,6 +466,9 @@ priv fn commands() -> Vec<Node> {
     let skies: Vec<Node> = []
     for name in ["clear", "rain", "thunder"] { skies.push(word(name, [part("duration", .Text, [])]).or_end()) }
     out.push(word("weather", move skies))
+    let levels: Vec<Node> = []
+    for name in ["peaceful", "easy", "normal", "hard"] { levels.push(word(name, [])) }
+    out.push(word("difficulty", move levels).or_end())
     let times: Vec<Node> = []
     for name in ["day", "noon", "night", "midnight"] { times.push(word(name, [])) }
     times.push(part("time", .Number { low: 0, high: 2_147_483_647 }, []))

@@ -1,0 +1,13 @@
+namespace hard
+
+test "damage goes with the difficulty" {
+    assert scaled(PEACEFUL, 7.0) == 0.0
+    assert scaled(EASY, 1.0) == 1.0 && scaled(EASY, 6.0) == 4.0
+    assert scaled(NORMAL, 6.0) == 6.0 && scaled(HARD, 6.0) == 9.0
+}
+
+test "names and numbers fit" {
+    let two = number("normal") ?? 9
+    assert two == NORMAL && name(HARD) == "hard"
+    assert number("lava") is .None
+}

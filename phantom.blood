@@ -209,15 +209,15 @@ pub fn tick(mut g: game.Game) {
         return
     }
     g.phantoms = 60 + g.dice.below(60)
-    if beasts.is_day(g) { return }
+    if beasts.is_day(g) || g.hard == hard.PEACEFUL { return }
     let .Some(kind) = beasts.known(g, "phantom") else { return }
     for fd in g.players.keys() {
         let .Some(p) = g.players.lookup(fd) else { continue }
         let at = wire.Block { x: p.x.floor().to_i32(), y: p.y.floor().to_i32(), z: p.z.floor().to_i32() }
         if p.mode == join.SPECTATOR || p.awake < SLEEPLESS || at.y < 63 && !g.info.flat || !beasts.is_open(g, face.step(at, face.UP)) { continue }
-        if gear.threat(g.time.to_i64()) <= g.dice.real() * 3.0 || g.dice.below(p.awake) < SLEEPLESS { continue }
+        if gear.threat(g.time.to_i64(), g.hard) <= g.dice.real() * 3.0 || g.dice.below(p.awake) < SLEEPLESS { continue }
         let there = wire.Block { x: at.x + g.dice.below(21).to_i32() - 10, y: at.y + 20 + g.dice.below(15).to_i32(), z: at.z + g.dice.below(21).to_i32() - 10 }
         if !is_air(g, there) { continue }
-        for _ in 0..1 + g.dice.below(3) { let _ = beasts.add(mut g, kind, body.Place { x: there.x.to_f64() + 0.5, y: there.y.to_f64(), z: there.z.to_f64() + 0.5 }, false) }
+        for _ in 0..1 + g.dice.below(g.hard.to_u32() + 1) { let _ = beasts.add(mut g, kind, body.Place { x: there.x.to_f64() + 0.5, y: there.y.to_f64(), z: there.z.to_f64() + 0.5 }, false) }
     }
 }

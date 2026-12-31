@@ -288,7 +288,7 @@ pub fn taste(mut g: game.Game, fd: i32, s: items.Stack) {
 /// What a monster's bite or arrow brings with it.
 pub fn bite(mut g: game.Game, fd: i32, name: str) {
     let one: (str, u8, u32) = match name {
-        "cave_spider" => ("poison", 0u8, 140u32),
+        "cave_spider" => ("poison", 0u8, if g.hard == hard.HARD { 300u32 } else if g.hard == hard.NORMAL { 140 } else { return }),
         "husk" => ("hunger", 0, 140),
         "bogged" => ("poison", 0, 100),
         "stray" => ("slowness", 0, 600),

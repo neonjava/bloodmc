@@ -4,7 +4,7 @@
 /// Done: all kinds of `roster`: appearing by the official spawn lists, wandering, swimming, flying,
 /// fleeing, following food, breeding, growing, wool, milk, eggs, hunting players, fighting back,
 /// burning in the sun, falling, drowning in lava, drops, saving.
-/// TODO: riding, doors, variants by climate, difficulty,
+/// TODO: riding, doors, variants by climate,
 /// experience, packs that help each other, poison, villages.
 /// Sources: minecraft.wiki `Mob`, `Spawn`, `Breeding` and the page of each creature; the official
 /// data files; RustMC's tests against the official server.
@@ -283,7 +283,7 @@ pub fn add(mut g: game.Game, kind: u64, at: body.Place, calf: bool) -> u32 {
     let coat = if coats > 1 { g.dice.below(coats) } else { 0 }
     let yaw = g.dice.part() * 360.0
     let hops = g.herd.kinds[kind].gait == .Hops
-    let gear = gear.chosen(g.items, g.herd.kinds[kind].name, g.herd.kinds[kind].shoots, g.time.to_i64(), mut g.dice)
+    let gear = gear.chosen(g.items, g.herd.kinds[kind].name, g.herd.kinds[kind].shoots, g.time.to_i64(), g.hard, mut g.dice)
     let b = Beast {
         id,
         gear: move gear,
@@ -1239,6 +1239,13 @@ pub fn tick(mut g: game.Game) {
     let count = list.len()
     for i in 0..count {
         let b = g.beasts[i].clone()
+        // A peaceful world has no monsters.
+        if g.hard == hard.PEACEFUL && g.herd.kinds[b.kind].group == roster.MONSTER && b.id != 0 {
+            b.tell(mut g, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(b.id))
+            b.id = 0
+            g.beasts[i] = move b
+            continue
+        }
         b.show(mut g)
         if b.dying > 0 {
             b.dying += 1
@@ -1403,6 +1410,7 @@ priv fn appear(mut g: game.Game) {
 
 priv fn appear_of(mut g: game.Game, group: u32) {
     let monsters = 0u64
+    if group == roster.MONSTER && g.hard == hard.PEACEFUL { return }
     for b in g.beasts { if g.herd.kinds[b.kind].group == group { monsters += 1 } }
     let near: std.Set<u64> = std.Set.new()
     for p in g.players.values_view() {

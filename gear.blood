@@ -2,7 +2,7 @@
 ///
 /// Why: some zombies and skeletons come with armor or a weapon, which makes them harder.
 /// Done: chances by the age of the world, materials, weapons, hats against the sun, drops, saving.
-/// TODO: tridents, picking up items, enchanted pieces, difficulties other than normal.
+/// TODO: tridents, picking up items, enchanted pieces, the ground a player knows well.
 /// Sources: minecraft.wiki `Zombie`, `Skeleton`, `Armor`, `Regional difficulty`; RustMC.
 namespace gear
 
@@ -29,14 +29,14 @@ pub fn is_zombie(name: str) -> bool {
     }
 }
 
-/// How dangerous an old world is on normal difficulty, from 0 to 1.
-pub fn danger(time: i64) -> f32 {
-    let all = (threat(time) - 2.0) / 2.0
+/// How dangerous an old world is from 0 to 1.
+pub fn danger(time: i64, level: u8) -> f32 {
+    let all = (threat(time, level) - 2.0) / 2.0
     if all < 0.0 { 0.0f32 } else { all.to_f32() }
 }
 
 /// The regional difficulty, which grows with the age of the world and with the moon.
-pub fn threat(time: i64) -> f64 {
+pub fn threat(time: i64, level: u8) -> f64 {
     let since = if time > 72_000 { time - 72_000 } else { 0i64 }
     let age = since.to_f64() / 1_440_000.0
     if age > 1.0 { age = 1.0 }
@@ -45,11 +45,11 @@ pub fn threat(time: i64) -> f64 {
     let day = (time / 24_000) % 8
     let moon = (if day > 4 { day - 4 } else { 4 - day }).to_f64() / 16.0
     if moon > age { moon = age }
-    2.0 * (0.75 + age + moon)
+    level.to_f64() * (0.75 + age + (if level == hard.EASY { moon / 2.0 } else { moon }))
 }
 
 /// What a new monster comes with.
-pub fn chosen(kinds: items.Items, name: str, bow: bool, time: i64, mut r: rng.Rng) -> Vec<items.Stack> {
+pub fn chosen(kinds: items.Items, name: str, bow: bool, time: i64, level: u8, mut r: rng.Rng) -> Vec<items.Stack> {
     let out = none()
     if bow { out[0] = one(kinds, "bow") }
     if name == "drowned" {
@@ -58,15 +58,15 @@ pub fn chosen(kinds: items.Items, name: str, bow: bool, time: i64, mut r: rng.Rn
         return out
     }
     if !bow && !is_zombie(name) { return out }
-    if r.part() < 0.15 * danger(time) {
+    if r.part() < 0.15 * danger(time, level) {
         let best = r.below(3).to_u64()
         for _ in 0..3 { if r.part() < 0.095 { best += 1 } }
         for i in 0..PIECES.len() {
-            if i > 0 && r.part() >= 0.75 { break }
+            if i > 0 && r.part() >= (if level == hard.HARD { 0.9f32 } else { 0.75f32 }) { break }
             out[PIECES[i].0] = one(kinds, "${MATERIALS[best]}_${PIECES[i].1}")
         }
     }
-    if !bow && r.part() < 0.01 {
+    if !bow && r.part() < (if level == hard.HARD { 0.05f32 } else { 0.01f32 }) {
         let luck = r.below(6)
         out[0] = one(kinds, if luck == 0 { "iron_sword" } else if luck == 1 { "iron_spear" } else { "iron_shovel" })
     }

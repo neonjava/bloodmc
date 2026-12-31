@@ -110,8 +110,7 @@ pub fn burn(mut g: game.Game, at: wire.Block, state: u16) {
                 let ease = fuel_beside(g, to)
                 if ease == 0 { continue }
                 let bound = 100 + (if y > 1 { (y - 1).to_u32() * 100 } else { 0 })
-                // As on normal difficulty.
-                let chance = (ease + 40 + 14) / (age + 30)
+                let chance = (ease + 40 + g.hard.to_u32() * 7) / (age + 30)
                 if chance > 0 && g.dice.below(bound) <= chance { let _ = set(mut g, to, age + g.dice.below(5) / 4) }
             }
         }

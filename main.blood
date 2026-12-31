@@ -111,6 +111,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Poll
             game.Game.new(move info, o.mode, player_type, known.table, move kinds, move drops, move herd, move book, move sounds, move harms, move lines, o.ops.clone(), item_type, level.seed.wrapping_add(level.age.to_i64())),
         )
         s.set_clock(level.age, level.time, level.sky)
+        s.g.hard = level.hard
         std.sys.Stdio.eprintln("Done (listening on port ${o.port})")
         provide { std.tasks.PoolTasks } {
             // One core stays free for the game itself.

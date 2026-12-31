@@ -1,9 +1,9 @@
 namespace gear
 
 test "a young world is harmless and an old one is not" {
-    assert danger(0) == 0.0
-    assert danger(18_000) == 0.0
-    let old = danger(8 * 24_000 * 20)
+    assert danger(0, 2) == 0.0
+    assert danger(18_000, 2) == 0.0
+    let old = danger(8 * 24_000 * 20, 2)
     assert old > 0.2 && old <= 0.25
 }
 
