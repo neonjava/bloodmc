@@ -1,0 +1,245 @@
+/// NBT, the format of Minecraft's save files.
+///
+/// Why: worlds have to be readable by the official game and the other way round.
+/// Done: reading and writing every kind of tag, with limits against damaged files.
+/// Sources: minecraft.wiki `NBT format`.
+namespace nbt
+
+/// The file is damaged, or not what it should be.
+pub struct Damaged { what: str }
+
+pub enum Tag {
+    Byte { v: u8 }
+    Short { v: u16 }
+    Int { v: i32 }
+    Long { v: u64 }
+    Float { v: f32 }
+    Double { v: f64 }
+    Bytes { v: Vec<u8> }
+    Text { v: str }
+    List { v: Vec<Tag> }
+    Group { v: Vec<Field> }
+    Ints { v: Vec<u32> }
+    Longs { v: Vec<u64> }
+}
+
+pub struct Field {
+    pub name: str
+    pub tag: Tag
+}
+
+/// Tags inside one another, at most. The official limit is the same.
+const MAX_DEPTH: u32 = 512
+
+const GROUP: u8 = 10
+
+priv fn kind(t: Tag) -> u8 {
+    match t {
+        .Byte { .. } => 1,
+        .Short { .. } => 2,
+        .Int { .. } => 3,
+        .Long { .. } => 4,
+        .Float { .. } => 5,
+        .Double { .. } => 6,
+        .Bytes { .. } => 7,
+        .Text { .. } => 8,
+        .List { .. } => 9,
+        .Group { .. } => GROUP,
+        .Ints { .. } => 11,
+        .Longs { .. } => 12,
+    }
+}
+
+pub fn field(name: str, move tag: Tag) -> Field { Field { name: name.clone(), tag: move tag } }
+
+/// The tag with this name in a group.
+pub fn Tag.at(t: Tag, name: str) -> Option<Tag> {
+    let .Group(fields) = t else { return .None }
+    for f in fields {
+        if f.name == name { return .Some(f.tag.clone()) }
+    }
+    .None
+}
+
+/// Whole numbers of any size.
+pub fn Tag.whole(t: Tag) -> Option<i64> {
+    match t {
+        .Byte(v) => .Some(if v > 127 { v.to_i64() - 256 } else { v.to_i64() }),
+        .Short(v) => .Some(if v > 32_767 { v.to_i64() - 65_536 } else { v.to_i64() }),
+        .Int(v) => .Some(v.to_i64()),
+        .Long(v) => .Some(v.cast_signed()),
+        _ => .None,
+    }
+}
+
+pub fn Tag.real(t: Tag) -> Option<f64> {
+    match t {
+        .Float(v) => .Some(v.to_f64()),
+        .Double(v) => .Some(v),
+        _ => .None,
+    }
+}
+
+pub fn Tag.text(t: Tag) -> str {
+    match t {
+        .Text(v) => v.clone(),
+        _ => "",
+    }
+}
+
+/// Entries of a list; none for other tags.
+pub fn Tag.list(t: Tag) -> Vec<Tag> {
+    match t {
+        .List(v) => v.clone(),
+        _ => [],
+    }
+}
+
+/// The group with this field set, in place of an old one.
+pub fn Tag.put(move t: Tag, name: str, move tag: Tag) -> Tag {
+    let out: Vec<Field> = []
+    if t is .Group(fields) {
+        for f in fields {
+            if f.name != name { out.push(f.clone()) }
+        }
+    }
+    out.push(field(name, move tag))
+    .Group(move out)
+}
+
+/// The group without this field.
+pub fn Tag.without(t: Tag, name: str) -> Tag {
+    let out: Vec<Field> = []
+    if t is .Group(fields) {
+        for f in fields {
+            if f.name != name { out.push(f.clone()) }
+        }
+    }
+    .Group(move out)
+}
+
+priv fn put_name(mut b: std.bytes.Bytes, name: str) {
+    b.push_u16_be(name.len().to_u16())
+    b.push_str(name)
+}
+
+priv fn put(mut b: std.bytes.Bytes, t: Tag) {
+    match t {
+        .Byte(v) => b.push_byte(v),
+        .Short(v) => b.push_u16_be(v),
+        .Int(v) => b.push_u32_be(v.cast_unsigned()),
+        .Long(v) => b.push_u64_be(v),
+        .Float(v) => b.push_u32_be(v.to_bits()),
+        .Double(v) => b.push_u64_be(v.to_bits()),
+        .Text(v) => put_name(mut b, v),
+        .Bytes(v) => {
+            b.push_u32_be(v.len().to_u32())
+            b.push_bytes(v)
+        },
+        .List(v) => {
+            b.push_byte(if v.is_empty() { 0 } else { kind(v[0]) })
+            b.push_u32_be(v.len().to_u32())
+            for one in v { put(mut b, one) }
+        },
+        .Group(v) => {
+            for f in v {
+                b.push_byte(kind(f.tag))
+                put_name(mut b, f.name)
+                put(mut b, f.tag)
+            }
+            b.push_byte(0)
+        },
+        .Ints(v) => {
+            b.push_u32_be(v.len().to_u32())
+            for one in v { b.push_u32_be(one) }
+        },
+        .Longs(v) => {
+            b.push_u32_be(v.len().to_u32())
+            for one in v { b.push_u64_be(one) }
+        },
+    }
+}
+
+/// A whole file: a group without a name.
+pub fn write(t: Tag) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(GROUP)
+    b.push_u16_be(0)
+    put(mut b, t)
+    b
+}
+
+priv fn short() -> Damaged { Damaged { what: "it ends too early" } }
+
+priv fn byte(mut r: std.bytes.Reader) -> u8 fails { Damaged } { r.u8() ?? fail short() }
+
+/// The length of a list whose entries take at least `size` bytes each.
+priv fn length(mut r: std.bytes.Reader, size: u64) -> u64 fails { Damaged } {
+    let n = (r.u32_be() ?? fail short()).to_u64()
+    if n * size > r.remaining() { fail short() }
+    n
+}
+
+priv fn name_of(mut r: std.bytes.Reader) -> str fails { Damaged } {
+    let n = r.u16_be() ?? fail short()
+    let .Some(raw) = r.take(n.to_u64()) else { fail short() }
+    std.text.from_utf8_slice(raw) catch { _ => fail Damaged { what: "a text is not readable" } }
+}
+
+priv fn get(mut r: std.bytes.Reader, kind: u8, depth: u32) -> Tag fails { Damaged } {
+    if depth > MAX_DEPTH { fail Damaged { what: "it goes too deep" } }
+    match kind {
+        1 => .Byte(byte(mut r)?),
+        2 => .Short(r.u16_be() ?? fail short()),
+        3 => .Int((r.u32_be() ?? fail short()).cast_signed()),
+        4 => .Long(r.u64_be() ?? fail short()),
+        5 => .Float(std.f32.from_bits(r.u32_be() ?? fail short())),
+        6 => .Double(std.f64.from_bits(r.u64_be() ?? fail short())),
+        7 => {
+            let n = length(mut r, 1)?
+            let .Some(raw) = r.take(n) else { fail short() }
+            .Bytes(raw.to_vec())
+        },
+        8 => .Text(name_of(mut r)?),
+        9 => {
+            let inner = byte(mut r)?
+            let n = length(mut r, if inner == 0 { 0 } else { 1 })?
+            if inner == 0 && n > 0 { fail Damaged { what: "a list has no kind" } }
+            let out: Vec<Tag> = []
+            for _ in 0..n { out.push(get(mut r, inner, depth + 1)?) }
+            .List(move out)
+        },
+        GROUP => {
+            let out: Vec<Field> = []
+            loop {
+                let inner = byte(mut r)?
+                if inner == 0 { break }
+                let name = name_of(mut r)?
+                let tag = get(mut r, inner, depth + 1)?
+                out.push(Field { name: move name, tag: move tag })
+            }
+            .Group(move out)
+        },
+        11 => {
+            let n = length(mut r, 4)?
+            let out: Vec<u32> = []
+            for _ in 0..n { out.push(r.u32_be() ?? fail short()) }
+            .Ints(move out)
+        },
+        12 => {
+            let n = length(mut r, 8)?
+            let out: Vec<u64> = []
+            for _ in 0..n { out.push(r.u64_be() ?? fail short()) }
+            .Longs(move out)
+        },
+        _ => fail Damaged { what: "there is a tag of an unknown kind" },
+    }
+}
+
+/// Reads a whole file.
+pub fn read(raw: [u8]) -> Tag fails { Damaged } {
+    let r = std.bytes.Reader.new(raw)
+    if byte(mut r)? != GROUP { fail Damaged { what: "it does not begin with a group" } }
+    let _ = name_of(mut r)?
+    get(mut r, GROUP, 0)?
+}

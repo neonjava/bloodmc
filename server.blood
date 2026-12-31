@@ -2,8 +2,8 @@
 ///
 /// Why: one thread owns every player and the world, so changes happen in one order and need no
 /// locks. Sockets never make it wait.
-/// Done: accepting, reading, writing, slow and silent clients, ticks, handing work to the threads.
-/// TODO: stopping on a signal.
+/// Done: accepting, reading, writing, slow and silent clients, ticks, handing work to the threads,
+/// saving now and then, and a clean end when the system asks for it.
 namespace server
 
 /// The listener's token. The others are their descriptor plus one, which is far smaller.
@@ -24,11 +24,16 @@ const MAX_CONNECTIONS: u64 = 1_024
 /// Ticks a client has to get through the login.
 const LOGIN_TICKS: u64 = 600
 
+/// Ticks between two times that everything is saved: one minute.
+const SAVE_TICKS: u64 = 1_200
+
 pub struct Settings {
     pub port: u16
     pub motd: str
     pub max_players: u64
     pub threshold: Option<u64>
+    /// The world's folder.
+    pub root: str
 }
 
 pub struct Server {
@@ -40,6 +45,12 @@ pub struct Server {
 
 pub fn Server.new(move settings: Settings, move registries: registry.Registries, move g: game.Game) -> Server {
     Server { settings: move settings, registries: move registries, g: move g, ticks: 0 }
+}
+
+/// Goes on from the clock of a saved world.
+pub fn Server.set_clock(mut s: Server, age: u64, time: u64) {
+    s.g.tick = age
+    s.g.time = time
 }
 
 /// What came of one call on a socket.
@@ -103,7 +114,7 @@ priv fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener: i32) needs
 }
 
 /// Reads what a client sent and acts on every whole packet. False if it has to go.
-priv fn read_client(mut s: Server, fd: i32) -> bool needs { std.sys.Net, std.sys.Random } {
+priv fn read_client(mut s: Server, fd: i32) -> bool needs { std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
     let .Some(c) = s.g.conns.remove(fd) else { return false }
     let step = read_some(fd, mut c.inbox)
     let packets: Vec<framing.Packet> = []
@@ -130,7 +141,18 @@ priv fn read_client(mut s: Server, fd: i32) -> bool needs { std.sys.Net, std.sys
     }
     s.g.conns.insert(fd, move c)
     if step is .Gone || !good { return false }
-    if entered { s.g.join(fd) }
+    if entered {
+        let uuid = match s.g.conns.get_view(fd) {
+            .Some(k) => k.uuid.clone(),
+            .None => return false,
+        }
+        let file = saves.player(s.settings.root, uuid) catch { e => {
+            // Their things are not lost: they come back when the file is repaired.
+            std.sys.Stdio.eprintln(e.what)
+            return false
+        } }
+        s.g.join(fd, move file)
+    }
     for p in packets {
         let known: bool = try {
             s.g.packet(fd, p)?
@@ -174,20 +196,56 @@ priv fn drop_client(mut s: Server, mut poll: std.sys.Poller, fd: i32) needs { st
     close_fd(fd)
 }
 
-priv fn on_client(mut s: Server, mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll, std.sys.Net, std.sys.Random } {
+priv fn on_client(mut s: Server, mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
     if !s.g.conns.contains(fd) { return }
     if read_client(mut s, fd) { flush(mut s, mut poll, fd) } else { drop_client(mut s, mut poll, fd) }
 }
 
-/// One twentieth of a second.
-priv fn tick(mut s: Server, mut poll: std.sys.Poller, jobs: std.sync.Channel<workers.Job>, done: std.sync.Channel<workers.Done>) needs { std.sys.Poll, std.sys.Net } {
-    s.ticks += 1
-    while done.try_recv() is .Ok(work) { s.g.world.take(move work) }
-    s.g.step()
+/// Gives work to the threads.
+priv fn hand_out(mut s: Server, jobs: std.sync.Channel<workers.Job>) {
     let handed: Vec<workers.Job> = []
     std.mem.swap(mut handed, mut s.g.world.jobs)
     handed.reverse()
     while (try std.Vec.pop(mut handed)) is .Ok(job) { let _ = jobs.send(move job) }
+}
+
+/// Writes the files of players and the clock.
+priv fn write_files(mut s: Server) needs { std.sys.Fs, std.sys.Stdio } {
+    for pair in s.g.files {
+        saves.store_player(s.settings.root, pair.0, pair.1) catch { e => std.sys.Stdio.eprintln("not saved: ${e.what}") }
+    }
+    s.g.files.clear()
+}
+
+priv fn write_level(s: Server) needs { std.sys.Fs, std.sys.Stdio } {
+    saves.store_level(s.settings.root, saves.Level { seed: s.g.info.seed, age: s.g.tick, time: s.g.time }) catch { e => std.sys.Stdio.eprintln("not saved: ${e.what}") }
+}
+
+/// Saves everything before the end and waits until it is done.
+priv fn save_all(mut s: Server, jobs: std.sync.Channel<workers.Job>, done: std.sync.Channel<workers.Done>) needs { std.sys.Fs, std.sys.Stdio } {
+    s.g.save_players()
+    write_files(mut s)
+    write_level(s)
+    while s.g.world.save() {
+        hand_out(mut s, jobs)
+        let work = done.recv() catch { _ => return }
+        s.g.world.take(move work)
+    }
+    std.sys.Stdio.eprintln("Saved the world")
+}
+
+/// One twentieth of a second.
+priv fn tick(mut s: Server, mut poll: std.sys.Poller, jobs: std.sync.Channel<workers.Job>, done: std.sync.Channel<workers.Done>) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Stdio } {
+    s.ticks += 1
+    while done.try_recv() is .Ok(work) { s.g.world.take(move work) }
+    s.g.step()
+    if s.ticks % SAVE_TICKS == 0 {
+        s.g.save_players()
+        let _ = s.g.world.save()
+        write_level(s)
+    }
+    write_files(mut s)
+    hand_out(mut s, jobs)
     for fd in s.g.conns.keys() {
         let .Some(i) = s.g.conns.index_of_opt(fd) else { continue }
         let c = s.g.conns.values_view()[i]
@@ -200,7 +258,10 @@ priv fn tick(mut s: Server, mut poll: std.sys.Poller, jobs: std.sync.Channel<wor
 }
 
 /// Runs the game with its threads until the sockets fail.
-pub fn run(mut s: Server, known: workers.Known, threads: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+pub fn run(mut s: Server, known: workers.Known, threads: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError } {
+    // Before there are threads, or the system would give the signal to one of them.
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { signals.close() ?? () }
     let jobs: std.sync.Channel<workers.Job> = std.sync.Channel.unbounded()
     let done: std.sync.Channel<workers.Done> = std.sync.Channel.unbounded()
     defer {
@@ -209,7 +270,7 @@ pub fn run(mut s: Server, known: workers.Known, threads: u64) needs { std.sys.Po
     }
     scope {
         let crew = fork { std.tasks.for_n_unordered(threads, threads) { _ => workers.work(known, jobs, done) } }
-        let end = try serve(mut s, jobs, done)
+        let end = try serve(mut s, signals, jobs, done)
         // Without more jobs the threads end.
         std.sync.Channel.close(jobs)
         std.tasks.Task.join_ok(move crew)
@@ -217,7 +278,7 @@ pub fn run(mut s: Server, known: workers.Known, threads: u64) needs { std.sys.Po
     }
 }
 
-priv fn serve(mut s: Server, jobs: std.sync.Channel<workers.Job>, done: std.sync.Channel<workers.Done>) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+priv fn serve(mut s: Server, signals: std.sys.SignalWatcher, jobs: std.sync.Channel<workers.Job>, done: std.sync.Channel<workers.Done>) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Signals } fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.unspecified(s.settings.port), std.sys.ListenOptions {})?
     let set = try std.sys.Net.set_nonblocking(listener, true)
     let raw = std.os.into_raw(move listener)
@@ -231,6 +292,10 @@ priv fn serve(mut s: Server, jobs: std.sync.Channel<workers.Job>, done: std.sync
         let now = std.sys.Clock.now()
         if now >= next {
             tick(mut s, mut poll, jobs, done)
+            if std.sys.Signals.try_recv(signals)? is .Some(_) {
+                save_all(mut s, jobs, done)
+                return
+            }
             next += TICK_NS
             if now > next + TICK_NS * MAX_LATE_TICKS { next = now }
             continue

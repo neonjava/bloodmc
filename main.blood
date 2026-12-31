@@ -21,6 +21,7 @@ usage: bloodmc-server [options]
   --motd TEXT    text in the server list
   --view N       how far players see, in chunks (default: 10)
   --seed N       number the land is made from
+  --world DIR    folder of the world, made if missing (default: world)
   --mode NAME    survival or creative (default: survival)
 """
 
@@ -31,6 +32,7 @@ priv struct Options {
     motd: str = "A BloodMC server"
     view: u64 = DEFAULT_VIEW
     seed: i64 = 0
+    world: str = "world"
     mode: u8 = join.SURVIVAL
 }
 
@@ -45,6 +47,7 @@ priv fn options(args: Vec<str>) -> Options fails { BadOption } {
         let value = args[i + 1].clone()
         match name {
             "--data" => { o.data = value },
+            "--world" => { o.world = value },
             "--motd" => { o.motd = value },
             "--port" => { o.port = std.num.parse_u64(value) catch { _ => fail BadOption { what: "--port $value" } } },
             "--players" => { o.players = std.num.parse_u64(value) catch { _ => fail BadOption { what: "--players $value" } } },
@@ -66,7 +69,7 @@ priv fn options(args: Vec<str>) -> Options fails { BadOption } {
     o
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Signals } {
     try {
         let o = options(std.os.args())?
         let registries = registry.parse(registry.read("${o.data}/registries.toml")?.to_str()?)?
@@ -75,14 +78,17 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Poll
         std.sys.Stdio.eprintln("BloodMC for Minecraft ${ids.VERSION}: ${table.count()} blocks, ${registries.count("minecraft:worldgen/biome")} biomes")
         let kinds = items.load("${o.data}/generated/reports/minecraft/components/item", registries, table)?
         let ground = land.Land.new(table, registries)?
-        let info = join.info(registries, o.seed, o.players, o.view.to_u32(), o.view.to_u32(), ground.spawn())?
+        saves.prepare(o.world)?
+        let level = saves.level(o.world, o.seed)?
+        let info = join.info(registries, level.seed, o.players, o.view.to_u32(), o.view.to_u32(), ground.spawn())?
         let .Some(player_type) = registries.number("minecraft:entity_type", "minecraft:player") else { fail registry.Problem { what: "there is no player" } }
-        let known = workers.Known { table: move table, land: move ground, biomes: registries.count("minecraft:worldgen/biome"), threshold: .Some(DEFAULT_THRESHOLD) }
+        let known = workers.Known { table: move table, land: move ground, biomes: registries.count("minecraft:worldgen/biome"), threshold: .Some(DEFAULT_THRESHOLD), root: o.world.clone(), names: registries.names("minecraft:worldgen/biome") }
         let s = server.Server.new(
-            server.Settings { port: o.port.to_u16(), motd: o.motd.clone(), max_players: o.players, threshold: .Some(DEFAULT_THRESHOLD) },
+            server.Settings { port: o.port.to_u16(), motd: o.motd.clone(), max_players: o.players, threshold: .Some(DEFAULT_THRESHOLD), root: o.world.clone() },
             move registries,
             game.Game.new(move info, o.mode, player_type, known.table, move kinds),
         )
+        s.set_clock(level.age, level.time)
         std.sys.Stdio.eprintln("Done (listening on port ${o.port})")
         provide { std.tasks.PoolTasks } {
             // One core stays free for the game itself.
@@ -94,6 +100,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Poll
         BadOption { what } => {
             std.sys.Stdio.eprintln("unknown or incomplete option: $what\n$USAGE")
             2
+        },
+        saves.Trouble { what } => {
+            std.sys.Stdio.eprintln(what)
+            1
         },
         registry.Problem { what } => {
             std.sys.Stdio.eprintln(what)

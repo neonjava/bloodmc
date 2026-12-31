@@ -36,6 +36,7 @@ const TICKS_PER_SECOND: f32 = 20.0
 
 /// What all players share.
 pub struct Info {
+    pub seed: i64
     pub dimension: u32
     pub clock: u32
     /// The first eight bytes of the SHA-256 of the seed, from which clients blend biome colors.
@@ -53,6 +54,7 @@ pub fn info(r: registry.Registries, seed: i64, max_players: u64, view: u32, simu
     let hash = 0u64
     for i in 0..8u64 { hash = hash | digest[i].to_u64() << (i * 8) }
     Info {
+        seed,
         dimension: r.id("minecraft:dimension_type", OVERWORLD)?,
         clock: r.id("minecraft:world_clock", OVERWORLD)?,
         seed_hash: hash,

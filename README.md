@@ -25,7 +25,7 @@ server.
 | Online mode (encryption, account check) | not started |
 | World a player can walk in | works: a flat world, seen with the official client; several players see each other |
 | Breaking and placing blocks | works: digging times, directions, slabs, doors, beds, fences, walls, stairs, and blocks that fall off; not yet: water and lava, falling sand, redstone |
-| Saving the world | not started |
+| Saving the world | works: changed chunks, players, the clock; opens worlds of the official 26.3 server; not yet: creatures, contents of chests |
 | Items, crafting, containers | not started |
 | Animals, monsters, fighting | not started |
 | Land like the official server's | not started |

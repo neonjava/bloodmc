@@ -2,22 +2,25 @@
 ///
 /// Why: a chunk takes several milliseconds of work and a tick has only 50, so the loop hands
 /// chunks out and takes them back when they are done.
-/// Done: a queue of jobs, one thread for each core but one.
-/// TODO: reading and writing of saved chunks.
+/// Done: a queue of jobs, one thread for each core but one; reading and writing of saved chunks.
 namespace workers
 
 /// How hard chunk packets are compressed, 1 to 9. Higher takes longer for little less data.
 pub const LEVEL: u64 = 4
 
 pub enum Job {
-    /// Makes the land of a chunk.
+    /// Reads a chunk, or makes its land.
     Make { x: i32, z: i32 }
     /// Lights a chunk among its neighbours and writes its packet.
     Dress { version: u32, one: chunk.Chunk, around: Vec<light.Shade> }
+    /// Writes a chunk into its file.
+    Save { edits: u32, one: chunk.Chunk }
 }
 
 pub enum Done {
-    Made { one: chunk.Chunk, shade: light.Shade }
+    /// `broken` if the file of the chunk could not be read.
+    Made { one: chunk.Chunk, shade: light.Shade, broken: bool }
+    Saved { x: i32, z: i32, edits: u32 }
     /// The whole packet, as it goes to the client.
     Dressed { x: i32, z: i32, version: u32, packet: std.bytes.Bytes }
 }
@@ -28,18 +31,31 @@ pub struct Known {
     pub land: land.Land
     pub biomes: u64
     pub threshold: Option<u64>
+    /// The world's folder, and the names of the biomes by their numbers.
+    pub root: str
+    pub names: Vec<str>
 }
 
 /// Does jobs until there are no more to come.
-pub fn work(k: Known, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>) {
+pub fn work(k: Known, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>) needs { std.sys.Fs, std.sys.Stdio } {
     let scratch = chunk.Scratch.new(k.table.count(), k.biomes)
     loop {
         let job = jobs.recv() catch { _ => break }
         let result: Done = match move job {
             .Make { x, z } => {
-                let one = k.land.make(x, z, k.table)
+                let broken = false
+                let old = saves.load(k.root, x, z, k.table, k.names) catch { e => {
+                    std.sys.Stdio.eprintln(e.what)
+                    broken = true
+                    .None
+                } }
+                let one = move old ?? k.land.make(x, z, k.table)
                 let shade = light.Shade.of(one, k.table)
-                .Made { one: move one, shade: move shade }
+                .Made { one: move one, shade: move shade, broken }
+            },
+            .Save { edits, one } => {
+                saves.store(k.root, one, k.table, k.names) catch { e => std.sys.Stdio.eprintln("not saved: ${e.what}") }
+                .Saved { x: one.x, z: one.z, edits }
             },
             .Dress { version, one, around } => {
                 let packet = std.bytes.Bytes.new()

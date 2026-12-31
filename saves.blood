@@ -1,0 +1,362 @@
+/// The world's folder: changed chunks, players and the time.
+///
+/// Why: what players build must outlive the server, in files the official game can read too.
+/// Done: chunks in region files, players, seed and clock. Tags of chunks and players that
+/// BloodMC does not know are kept. Only changed chunks are written; the others are made again
+/// from the seed.
+/// TODO: creatures, scheduled ticks, other dimensions.
+/// Sources: minecraft.wiki `Region file format` and `Chunk format`; folders as in a 26.3 save.
+namespace saves
+
+const SECTOR: u64 = 4_096
+/// A region file begins with a table of places and one of times.
+const HEAD_SECTORS: u64 = 2
+const MAX_SECTORS: u64 = 255
+/// Kinds of compression, and the bit for chunks in a file of their own.
+const ZLIB: u8 = 2
+/// Largest chunk and other file that is accepted when unpacked.
+const MAX_CHUNK: u64 = 33_554_432
+const MAX_FILE: u64 = 1_048_576
+const LEVEL: u8 = 6
+
+/// What 26.3 writes into its files.
+const DATA_VERSION: i32 = 5_023
+const LOWEST_SECTION: i32 = -4
+
+/// A file of the world cannot be read or written.
+pub struct Trouble { what: str }
+
+@derive(Copy)
+pub struct Level {
+    pub seed: i64
+    pub age: u64
+    pub time: u64
+}
+
+priv fn trouble(path: str, e: std.sys.IoError) -> Trouble { Trouble { what: "$path: ${e.kind.message()}" } }
+
+priv fn damaged(path: str, what: str) -> Trouble { Trouble { what: "$path is damaged: $what" } }
+
+/// Makes the folders of a world.
+pub fn prepare(root: str) needs { std.sys.Fs } fails { Trouble } {
+    for dir in ["dimensions/minecraft/overworld/region", "players/data", "bloodmc"] {
+        std.sys.Fs.make_dir_all("$root/$dir") catch { e => fail trouble(root, e) }
+    }
+}
+
+priv fn region_path(root: str, x: i32, z: i32) -> str { "$root/dimensions/minecraft/overworld/region/r.${x >> 5}.${z >> 5}.mca" }
+
+/// The place of a chunk in the tables of its region.
+priv fn slot(x: i32, z: i32) -> u64 { ((z & 31) * 32 + (x & 31)).to_u64() * 4 }
+
+/// The unpacked bytes of a chunk, if the region has it.
+priv fn read_raw(fd: std.os.Fd, path: str, x: i32, z: i32) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Trouble } {
+    let size = std.sys.Fs.size(fd) catch { e => fail trouble(path, e) }
+    if size < SECTOR * HEAD_SECTORS { return .None }
+    let head = std.sys.Fs.read_exact_at(fd, slot(x, z), 4) catch { e => fail trouble(path, e) }
+    let entry = std.bytes.Reader.new(head)
+    let place = entry.u32_be() ?? 0
+    if place == 0 { return .None }
+    let at = (place >> 8).to_u64() * SECTOR
+    let room = (place & 255).to_u64() * SECTOR
+    if at < SECTOR * HEAD_SECTORS || at + 5 > size { fail damaged(path, "a chunk lies outside of it") }
+    let whole = if at + room > size { size - at } else { room }
+    let raw = std.sys.Fs.read_exact_at(fd, at, whole) catch { e => fail trouble(path, e) }
+    let r = std.bytes.Reader.new(raw)
+    let n = (r.u32_be() ?? 0).to_u64()
+    let kind = r.u8() ?? 0
+    if n == 0 || n > whole - 4 { fail damaged(path, "a chunk has a wrong length") }
+    if kind != ZLIB { fail Trouble { what: "$path: a chunk is packed in a way that BloodMC cannot read ($kind)" } }
+    let .Some(packed) = r.take(n - 1) else { fail damaged(path, "a chunk is cut off") }
+    let out = std.compress.deflate.inflate_zlib(packed, std.compress.deflate.Options { max_out: MAX_CHUNK }) catch { _ => fail damaged(path, "a chunk cannot be unpacked") }
+    .Some(move out)
+}
+
+/// Runs over a region file while no other thread changes it.
+priv fn open(path: str, writes: bool) -> std.os.Fd needs { std.sys.Fs } fails { Trouble } {
+    let fd = std.sys.Fs.open(path, if writes { .ReadWriteCreate } else { .Read }) catch { e => fail trouble(path, e) }
+    match try std.sys.Fs.lock(fd, if writes { .Exclusive } else { .Shared }) {
+        .Ok(_) => fd,
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail trouble(path, e)
+        },
+    }
+}
+
+priv fn read_tag(root: str, x: i32, z: i32) -> Option<nbt.Tag> needs { std.sys.Fs } fails { Trouble } {
+    let path = region_path(root, x, z)
+    if !(std.sys.Fs.exists(path) catch { e => fail trouble(path, e) }) { return .None }
+    let fd = open(path, false)?
+    let raw = try read_raw(fd, path, x, z)
+    std.sys.Fs.close_quiet(move fd)
+    match move raw? {
+        .None => .None,
+        .Some(bytes) => .Some(nbt.read(bytes) catch { e => fail damaged(path, e.what) }),
+    }
+}
+
+/// Writes a packed chunk into free sectors and only then points to it, so that a crash in
+/// between leaves the old one.
+priv fn write_raw(fd: std.os.Fd, path: str, x: i32, z: i32, packed: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError, Trouble } {
+    let size = std.sys.Fs.size(fd)?
+    if size < SECTOR * HEAD_SECTORS {
+        std.sys.Fs.truncate(fd, SECTOR * HEAD_SECTORS)?
+        size = SECTOR * HEAD_SECTORS
+    }
+    let head = std.sys.Fs.read_exact_at(fd, 0, SECTOR)?
+    let r = std.bytes.Reader.new(head)
+    let taken: Vec<bool> = Vec.filled<bool>((size + SECTOR - 1) / SECTOR, false)
+    for i in 0..HEAD_SECTORS { taken[i] = true }
+    while r.u32_be() is .Some(place) {
+        for i in (place >> 8).to_u64()..(place >> 8).to_u64() + (place & 255).to_u64() {
+            if i < taken.len() { taken[i] = true }
+        }
+    }
+    let body = std.bytes.Bytes.new()
+    body.push_u32_be(packed.len().to_u32() + 1)
+    body.push_byte(ZLIB)
+    body.push_bytes(packed)
+    while body.len() % SECTOR != 0 { body.push_byte(0) }
+    let need = body.len() / SECTOR
+    if need > MAX_SECTORS { fail Trouble { what: "$path: a chunk is too large to be saved" } }
+    let start = HEAD_SECTORS
+    let free = 0u64
+    let at = start
+    while free < need && at < taken.len() {
+        if taken[at] {
+            free = 0
+            start = at + 1
+        } else {
+            free += 1
+        }
+        at += 1
+    }
+    let done = 0u64
+    while done < body.len() { done += std.sys.Fs.write_at(fd, start * SECTOR + done, body.view_range(done, body.len()))? }
+    std.sys.Fs.sync(fd, .Ordered)?
+    let entry = std.bytes.Bytes.new()
+    entry.push_u32_be((start << 8 | need).to_u32())
+    let _ = std.sys.Fs.write_at(fd, slot(x, z), entry)?
+}
+
+priv fn write_tag(root: str, x: i32, z: i32, tag: nbt.Tag) needs { std.sys.Fs } fails { Trouble } {
+    let path = region_path(root, x, z)
+    let packed = std.compress.deflate.deflate_zlib_level(nbt.write(tag), LEVEL)
+    let fd = open(path, true)?
+    // The file is closed whatever happens.
+    let end: Option<str> = try {
+        write_raw(fd, path, x, z, packed)?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some("$path: ${kind.message()}"),
+        Trouble { what } => .Some(what),
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if end is .Some(what) { fail Trouble { what: what.clone() } }
+}
+
+/// The palette entry of a block: just its name, or with its properties.
+priv fn entry_of(name: str) -> nbt.Tag {
+    let open = name.find("[") ?? 0
+    if open == 0 { return .Text(name.clone()) }
+    let fields: Vec<nbt.Field> = []
+    let from = open + 1
+    while from < name.len() {
+        let to = from
+        while name.byte(to) != ',' && name.byte(to) != ']' { to += 1 }
+        let equals = from
+        while name.byte(equals) != '=' { equals += 1 }
+        fields.push(nbt.field(name[from..equals].clone(), .Text(name[equals + 1..to].clone())))
+        from = to + 1
+    }
+    .Group([nbt.field("id", .Text(name[..open].clone())), nbt.field("properties", .Group(move fields))])
+}
+
+/// Lists hold one kind of tag. Where groups and names are mixed, names become groups with a field
+/// that has no name.
+priv fn even(move list: Vec<nbt.Tag>) -> Vec<nbt.Tag> {
+    let groups = false
+    for one in list { groups = groups || one is .Group(_) }
+    if !groups { return list }
+    let out: Vec<nbt.Tag> = []
+    for one in list { out.push(if one is .Text(name) { .Group([nbt.field("", .Text(name.clone()))]) } else { one.clone() }) }
+    out
+}
+
+/// The block that a palette entry names.
+priv fn state_of(t: blocks.Table, entry: nbt.Tag) -> Option<u16> {
+    let name = if entry is .Text(plain) { plain.clone() } else { (entry.at("Name") ?? entry.at("id") ?? entry.at("") ?? .Text("")).text() }
+    let .Some(state) = t.id(name) else { return .None }
+    let properties = entry.at("Properties") ?? entry.at("properties") ?? .Group([])
+    if properties is .Group(fields) {
+        for f in fields { state = t.with(state, f.name, f.tag.text()) }
+    }
+    .Some(state)
+}
+
+/// A palette and the numbers that point into it.
+priv fn container(values: [u16], least: u64, entry: u16 -> nbt.Tag) -> nbt.Tag {
+    let palette: Vec<u16> = []
+    let known: Map<u16, u16> = Map.new()
+    let indices: Vec<u16> = Vec.with_capacity(values.len)
+    for v in values {
+        if known.lookup(v) is .Some(i) {
+            indices.push(i)
+        } else {
+            known.insert(v, palette.len().to_u16())
+            indices.push(palette.len().to_u16())
+            palette.push(v)
+        }
+    }
+    let names: Vec<nbt.Tag> = []
+    for v in palette { names.push(entry(v)) }
+    let fields: Vec<nbt.Field> = [nbt.field("palette", .List(even(move names)))]
+    let bits = chunk.bits_for(palette.len())
+    if bits > 0 {
+        let packed = std.bytes.Bytes.new()
+        chunk.put_packed(mut packed, indices, if bits < least { least } else { bits })
+        let words: Vec<u64> = []
+        let r = std.bytes.Reader.new(packed)
+        while r.u64_be() is .Some(word) { words.push(word) }
+        fields.push(nbt.field("data", .Longs(move words)))
+    }
+    .Group(move fields)
+}
+
+/// The numbers of a container, `n` of them.
+priv fn contents(tag: nbt.Tag, n: u64, least: u64, value: nbt.Tag -> Option<u16>) -> Vec<u16> fails { nbt.Damaged } {
+    let palette: Vec<u16> = []
+    for entry in (tag.at("palette") ?? .List([])).list() {
+        palette.push(value(entry) ?? fail nbt.Damaged { what: "it names something that 26.3 does not have" })
+    }
+    if palette.is_empty() { fail nbt.Damaged { what: "a palette is missing" } }
+    if palette.len() == 1 { return Vec.filled<u16>(n, palette[0]) }
+    let bits = chunk.bits_for(palette.len())
+    if bits < least { bits = least }
+    let .Some(.Longs(words)) = tag.at("data") else { fail nbt.Damaged { what: "the numbers are missing" } }
+    let each = 64 / bits
+    if words.len() * each < n { fail nbt.Damaged { what: "there are too few numbers" } }
+    let mask = (1u64 << bits) - 1
+    let out: Vec<u16> = Vec.with_capacity(n)
+    for i in 0..n {
+        let index = words[i / each] >> (i % each * bits) & mask
+        if index >= palette.len() { fail nbt.Damaged { what: "a number is outside of its palette" } }
+        out.push(palette[index])
+    }
+    out
+}
+
+const BLOCK_BITS: u64 = 4
+
+/// A saved chunk, if there is a finished one.
+pub fn load(root: str, x: i32, z: i32, t: blocks.Table, biomes: Vec<str>) -> Option<chunk.Chunk> needs { std.sys.Fs } fails { Trouble } {
+    let .Some(tag) = read_tag(root, x, z)? else { return .None }
+    let status = (tag.at("Status") ?? .Text("")).text()
+    if status != "minecraft:full" && status != "full" { return .None }
+    let c = chunk.Chunk.empty(x, z)
+    try {
+        for s in (tag.at("sections") ?? .List([])).list() {
+            let row = (s.at("Y") ?? .Byte(127)).whole() ?? 127
+            let i = row - LOWEST_SECTION.to_i64()
+            if i < 0 || i >= chunk.SECTIONS.to_i64() { continue }
+            if s.at("block_states") is .Some(states) {
+                c.sections[i.to_u64()].cells = contents(states, chunk.SECTION_CELLS, BLOCK_BITS) { e => state_of(t, e) }?
+            }
+            if s.at("biomes") is .Some(layer) {
+                let found = contents(layer, chunk.SECTION_BIOMES, 0) { e =>
+                    let name = e.text()
+                    let number: Option<u16> = .None
+                    for k in 0..biomes.len() {
+                        if biomes[k] == name { number = .Some(k.to_u16()) }
+                    }
+                    number
+                }?
+                for k in 0..chunk.SECTION_BIOMES { c.biomes[i.to_u64() * chunk.SECTION_BIOMES + k] = found[k].to_u8() }
+            }
+        }
+    } catch { nbt.Damaged { what } => fail damaged(region_path(root, x, z), what) }
+    c.compact()
+    .Some(move c)
+}
+
+/// Saves a chunk; what else the file says about it stays.
+pub fn store(root: str, c: chunk.Chunk, t: blocks.Table, biomes: Vec<str>) needs { std.sys.Fs } fails { Trouble } {
+    let tag = read_tag(root, c.x, c.z)? ?? .Group([])
+    let sections: Vec<nbt.Tag> = []
+    for i in 0..chunk.SECTIONS {
+        let cells = if c.sections[i].cells.is_empty() { Vec.filled<u16>(1, c.sections[i].all) } else { c.sections[i].cells.clone() }
+        let layer: Vec<u16> = []
+        for k in 0..chunk.SECTION_BIOMES { layer.push(c.biomes[i * chunk.SECTION_BIOMES + k].to_u16()) }
+        sections.push(.Group([
+            nbt.field("Y", .Byte((i.to_i32() + LOWEST_SECTION & 255).to_u8())),
+            nbt.field("block_states", container(cells, BLOCK_BITS) { v => entry_of(t.name(v)) }),
+            nbt.field("biomes", container(layer, 0) { v => .Text(biomes[v.to_u64()].clone()) }),
+        ]))
+    }
+    tag = tag.without("Heightmaps")
+    tag = tag.put("DataVersion", .Int(DATA_VERSION))
+    tag = tag.put("xPos", .Int(c.x))
+    tag = tag.put("zPos", .Int(c.z))
+    tag = tag.put("yPos", .Int(LOWEST_SECTION))
+    tag = tag.put("Status", .Text("minecraft:full"))
+    tag = tag.put("isLightOn", .Byte(0))
+    tag = tag.put("sections", .List(move sections))
+    write_tag(root, c.x, c.z, tag)?
+}
+
+/// Reads a small packed file. None if there is none.
+priv fn read_small(path: str) -> Option<nbt.Tag> needs { std.sys.Fs } fails { Trouble } {
+    if !(std.sys.Fs.exists(path) catch { e => fail trouble(path, e) }) { return .None }
+    let packed = std.sys.Fs.read_regular_bounded(path, MAX_FILE) catch { e => fail trouble(path, e) }
+    let raw = std.compress.gzip.decompress(packed, MAX_FILE) catch { _ => fail damaged(path, "it cannot be unpacked") }
+    .Some(nbt.read(raw) catch { e => fail damaged(path, e.what) })
+}
+
+priv fn write_small(path: str, tag: nbt.Tag) needs { std.sys.Fs } fails { Trouble } {
+    std.sys.Fs.write_atomic(path, std.compress.gzip.compress(nbt.write(tag))) catch { e => fail trouble(path, e) }
+}
+
+priv fn number(tag: nbt.Tag, name: str) -> i64 { (tag.at(name) ?? .Long(0)).whole() ?? 0 }
+
+/// The seed and clock. A world of the official game brings its own seed; a new one gets `seed`.
+pub fn level(root: str, seed: i64) -> Level needs { std.sys.Fs } fails { Trouble } {
+    if read_small("$root/bloodmc/level.dat")? is .Some(own) {
+        return Level { seed: number(own, "Seed"), age: number(own, "Time").cast_unsigned(), time: number(own, "DayTime").cast_unsigned() }
+    }
+    let found = Level { seed, age: 0, time: 0 }
+    if read_small("$root/data/minecraft/world_gen_settings.dat")? is .Some(official) {
+        if official.at("data") is .Some(data) && data.at("seed") is .Some(own) { found.seed = own.whole() ?? seed }
+    }
+    found
+}
+
+pub fn store_level(root: str, l: Level) needs { std.sys.Fs } fails { Trouble } {
+    write_small("$root/bloodmc/level.dat", .Group([
+        nbt.field("DataVersion", .Int(DATA_VERSION)),
+        nbt.field("Seed", .Long(l.seed.cast_unsigned())),
+        nbt.field("Time", .Long(l.age)),
+        nbt.field("DayTime", .Long(l.time)),
+    ]))?
+}
+
+const HEX: str = "0123456789abcdef"
+
+/// The usual text of a player's number, which is also the name of their file.
+pub fn uuid_text(raw: [u8]) -> str {
+    let out = ""
+    for i in 0..raw.len {
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push("-") }
+        let high = (raw[i] >> 4).to_u64()
+        let low = (raw[i] & 15).to_u64()
+        out.push(HEX[high..high + 1])
+        out.push(HEX[low..low + 1])
+    }
+    out
+}
+
+pub fn player(root: str, uuid: [u8]) -> Option<nbt.Tag> needs { std.sys.Fs } fails { Trouble } { read_small("$root/players/data/${uuid_text(uuid)}.dat")? }
+
+pub fn store_player(root: str, uuid: [u8], tag: nbt.Tag) needs { std.sys.Fs } fails { Trouble } {
+    write_small("$root/players/data/${uuid_text(uuid)}.dat", tag.clone().put("DataVersion", .Int(DATA_VERSION)))?
+}

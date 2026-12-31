@@ -66,6 +66,7 @@ pub fn Registries.number(r: Registries, registry: str, entry: str) -> Option<u32
 
 /// The names of the entries of a built-in registry by number.
 pub fn Registries.names(r: Registries, registry: str) -> Vec<str> {
+    if r.entries.lookup_str(registry) is .Some(listed) { return listed.clone() }
     let .Some(found) = r.builtin.get_view_str(registry) else { return [] }
     let out: Vec<str> = Vec.filled(found.len(), "")
     found.for_each { name, id =>

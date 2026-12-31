@@ -2,8 +2,8 @@
 ///
 /// Why: the game asks for chunks as if they were there; what is missing is handed to the workers
 /// and arrives a few ticks later.
-/// Done: loading, dressing (light and packet), changes of blocks, forgetting what nobody needs.
-/// TODO: saving.
+/// Done: loading, dressing (light and packet), changes of blocks, saving what changed, forgetting
+/// what nobody needs.
 namespace world
 
 /// Finished packets are kept for the next player. A changed block makes those around it stale.
@@ -14,6 +14,12 @@ pub struct Loaded {
     version: u32
     packet: std.bytes.Bytes
     dressing: bool
+    /// Counts the changes of blocks, and how many of them are in the file.
+    edits: u32
+    saved: u32
+    saving: bool
+    /// The file is damaged, and stays as it is.
+    broken: bool
 }
 
 pub struct World {
@@ -67,10 +73,17 @@ pub fn World.packet(mut w: World, x: i32, z: i32) -> Option<std.bytes.Bytes> {
 /// Takes finished work from the threads.
 pub fn World.take(mut w: World, move done: workers.Done) {
     match move done {
-        .Made { one, shade } => {
+        .Made { one, shade, broken } => {
             let k = key(one.x, one.z)
             let _ = w.making.remove(k)
-            w.chunks.insert(k, Loaded { one: move one, shade: move shade, version: 0, packet: std.bytes.Bytes.new(), dressing: false })
+            w.chunks.insert(k, Loaded { one: move one, shade: move shade, version: 0, packet: std.bytes.Bytes.new(), dressing: false, edits: 0, saved: 0, saving: false, broken })
+        },
+        .Saved { x, z, edits } => {
+            let .Some(i) = w.chunks.index_of_opt(key(x, z)) else { return }
+            w.chunks.with_value_mut(i) { mut v =>
+                v.saving = false
+                v.saved = edits
+            }
         },
         .Dressed { x, z, version, packet } => {
             let .Some(i) = w.chunks.index_of_opt(key(x, z)) else { return }
@@ -98,7 +111,10 @@ pub fn World.set(mut w: World, at: wire.Block, state: u16, t: blocks.Table) -> b
     let .Some(i) = w.chunks.index_of_opt(key(at.x >> 4, at.z >> 4)) else { return false }
     let old = w.chunks.values_view()[i].one.get(at.x, at.y, at.z)
     if old == state { return true }
-    w.chunks.with_value_mut(i) { mut v => v.one.set(at.x, at.y, at.z, state) }
+    w.chunks.with_value_mut(i) { mut v =>
+        v.one.set(at.x, at.y, at.z, state)
+        v.edits = v.edits.wrapping_add(1)
+    }
     let relit = t.opacity(old) != t.opacity(state) || t.glow(old) != t.glow(state)
     if relit { w.chunks.with_value_mut(i) { mut v => v.shade.change(at, t.opacity(state), t.glow(state)) } }
     // Light reaches into the chunks around.
@@ -115,9 +131,29 @@ pub fn World.set(mut w: World, at: wire.Block, state: u16, t: blocks.Table) -> b
     true
 }
 
-/// Forgets the chunks that `needed` does not ask for.
+/// Orders that a chunk is saved, if it has to be. True if it is not in its file yet.
+priv fn World.save_one(mut w: World, i: u64) -> bool {
+    let c = w.chunks.values_view()[i]
+    if c.edits == c.saved || c.broken { return false }
+    if !c.saving {
+        w.jobs.push(.Save { edits: c.edits, one: c.one.clone() })
+        w.chunks.with_value_mut(i) { mut v => v.saving = true }
+    }
+    true
+}
+
+/// Orders that all changed chunks are saved. True if some are not in their files yet.
+pub fn World.save(mut w: World) -> bool {
+    let open = false
+    for i in 0..w.chunks.len() { open = w.save_one(i) || open }
+    open
+}
+
+/// Forgets the chunks that `needed` does not ask for. Changed ones are saved before.
 pub fn World.forget(mut w: World, needed: std.Set<u64>) {
     for k in w.chunks.keys() {
-        if !needed.contains(k) { let _ = w.chunks.remove(k) }
+        if needed.contains(k) { continue }
+        let .Some(i) = w.chunks.index_of_opt(k) else { continue }
+        if !w.save_one(i) { let _ = w.chunks.remove(k) }
     }
 }

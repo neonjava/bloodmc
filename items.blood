@@ -250,3 +250,19 @@ pub fn Stack.put(s: Stack, mut out: std.bytes.Bytes) {
         wire.put_varint(mut out, s.damage.to_u32())
     }
 }
+
+/// The entry of a stack in a save file.
+pub fn Items.saved(t: Items, s: Stack) -> Vec<nbt.Field> {
+    let out: Vec<nbt.Field> = [nbt.field("id", .Text(t.kind(s).name.clone())), nbt.field("count", .Int(s.count.to_i32()))]
+    if s.damage > 0 { out.push(nbt.field("components", .Group([nbt.field("minecraft:damage", .Int(s.damage.to_i32()))]))) }
+    out
+}
+
+/// The stack of an entry; nothing if 26.3 has no such item.
+pub fn Items.restored(t: Items, tag: nbt.Tag) -> Stack {
+    let .Some(item) = t.id((tag.at("id") ?? .Text("")).text()) else { return NOTHING }
+    let count = (tag.at("count") ?? .Int(1)).whole() ?? 0
+    if count < 1 || count > 99 { return NOTHING }
+    let worn = ((tag.at("components") ?? .Int(0)).at("minecraft:damage") ?? .Int(0)).whole() ?? 0
+    Stack { item, count: count.to_u8(), damage: if worn > 0 && worn < 65_536 { worn.to_u16() } else { 0 } }
+}

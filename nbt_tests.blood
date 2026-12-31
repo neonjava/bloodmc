@@ -1,0 +1,21 @@
+namespace nbt_tests
+
+test "a file comes back as it was written" {
+    let t: nbt.Tag = .Group([
+        nbt.field("a", .Int(-5)),
+        nbt.field("b", .Text("hello")),
+        nbt.field("c", .List([.Double(1.5), .Double(-2.0)])),
+        nbt.field("d", .Longs([1, 18_446_744_073_709_551_615])),
+        nbt.field("e", .Group([nbt.field("f", .Byte(255))])),
+    ])
+    let back = nbt.read(nbt.write(t))?
+    assert nbt.write(back).view_of().eq(nbt.write(t).view_of())
+    assert (back.at("a") ?? .Int(0)).whole() == .Some(-5)
+    assert (back.at("b") ?? .Int(0)).text() == "hello"
+    assert ((back.at("e") ?? .Int(0)).at("f") ?? .Int(0)).whole() == .Some(-1)
+}
+
+test "a cut file is refused" {
+    let whole = nbt.write(.Group([nbt.field("list", .Ints([1, 2, 3]))]))
+    for n in 0..whole.len() { assert (try nbt.read(whole.view_range(0, n))).is_err() }
+}

@@ -3,7 +3,7 @@
 /// Why: everything that happens passes through here in one order.
 /// Done: joining, walking, chunks around each player, seeing each other, time, keep-alive, and
 /// changing blocks with all that follows from it.
-/// TODO: chat, health, mobs, saving.
+/// TODO: chat, health, mobs.
 /// Sources: RustMC's `server::game`; minecraft.wiki `Java Edition protocol/Packets`.
 namespace game
 
@@ -74,6 +74,8 @@ pub struct Player {
     pub held: u64
     window_state: u32
     pub dig: Option<hands.Dig>
+    /// Their file as it was, for the tags that are not known here.
+    file: nbt.Tag
 }
 
 /// The item in the hand.
@@ -91,6 +93,80 @@ pub struct Game {
     player_type: u32
     pub table: blocks.Table
     pub items: items.Items
+    /// Files of players that have to be written: their number and what goes in.
+    pub files: Vec<(Vec<u8>, nbt.Tag)>
+}
+
+/// The armor in a player's window and in their file.
+const WORN: [(u64, str); 5] = [(5, "head"), (6, "chest"), (7, "legs"), (8, "feet"), (45, "offhand")]
+
+/// The place of a window slot in a file: the bar comes first there.
+priv fn in_file(slot: u64) -> u64 { if slot >= BAR { slot - BAR } else { slot } }
+
+/// What a player's file holds.
+priv fn Game.file_of(g: Game, p: Player) -> nbt.Tag {
+    let carried: Vec<nbt.Tag> = []
+    for slot in 9..45u64 {
+        if p.slots[slot].is_empty() { continue }
+        let fields = g.items.saved(p.slots[slot])
+        fields.push(nbt.field("Slot", .Byte(in_file(slot).to_u8())))
+        carried.push(.Group(move fields))
+    }
+    let worn: Vec<nbt.Field> = []
+    for pair in WORN {
+        if !p.slots[pair.0].is_empty() { worn.push(nbt.field(pair.1, .Group(g.items.saved(p.slots[pair.0])))) }
+    }
+    let t = p.file.clone()
+    t = t.put("Pos", .List([.Double(p.x), .Double(p.y), .Double(p.z)]))
+    t = t.put("Rotation", .List([.Float(p.yaw), .Float(p.pitch)]))
+    t = t.put("Dimension", .Text("minecraft:overworld"))
+    t = t.put("playerGameType", .Int(p.mode.to_i32()))
+    t = t.put("SelectedItemSlot", .Int(p.held.to_i32()))
+    t = t.put("Inventory", .List(move carried))
+    t.put("equipment", .Group(move worn))
+}
+
+/// Gives a player what their file says.
+priv fn restore(mut p: Player, kinds: items.Items, move file: nbt.Tag) {
+    let at = (file.at("Pos") ?? .List([])).list()
+    if at.len() == 3 {
+        let x = at[0].real() ?? p.x
+        let y = at[1].real() ?? p.y
+        let z = at[2].real() ?? p.z
+        if x.abs() < 3.0e7 && z.abs() < 3.0e7 && y.abs() < 1.0e6 {
+            p.x = x
+            p.y = y
+            p.z = z
+        }
+    }
+    let turned = (file.at("Rotation") ?? .List([])).list()
+    if turned.len() == 2 {
+        p.yaw = (turned[0].real() ?? 0.0).to_f32()
+        p.pitch = (turned[1].real() ?? 0.0).to_f32()
+    }
+    let held = (file.at("SelectedItemSlot") ?? .Int(0)).whole() ?? 0
+    if held >= 0 && held < 9 { p.held = held.to_u64() }
+    for entry in (file.at("Inventory") ?? .List([])).list() {
+        let slot = (entry.at("Slot") ?? .Int(-1)).whole() ?? -1
+        if slot < 0 || slot > 35 { continue }
+        p.slots[if slot < 9 { slot.to_u64() + BAR } else { slot.to_u64() }] = kinds.restored(entry)
+    }
+    let worn = file.at("equipment") ?? .Group([])
+    for pair in WORN {
+        if worn.at(pair.1) is .Some(entry) { p.slots[pair.0] = kinds.restored(entry) }
+    }
+    p.cx = chunk_of(p.x)
+    p.cz = chunk_of(p.z)
+    p.file = move file
+}
+
+/// Hands the files of all players out, to be written.
+pub fn Game.save_players(mut g: Game) {
+    for fd in g.players.keys() {
+        let .Some(p) = g.players.lookup(fd) else { continue }
+        let file = g.file_of(p)
+        g.files.push((p.uuid.clone(), move file))
+    }
 }
 
 pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.Table, move kinds: items.Items) -> Game {
@@ -106,6 +182,7 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         player_type,
         table: table.clone(),
         items: move kinds,
+        files: [],
     }
 }
 
@@ -168,7 +245,7 @@ priv fn Game.appearance(g: Game, p: Player) -> std.bytes.Bytes {
 }
 
 /// Lets a client that is through the login into the world.
-pub fn Game.join(mut g: Game, fd: i32) {
+pub fn Game.join(mut g: Game, fd: i32, move file: Option<nbt.Tag>) {
     let .Some(i) = g.conns.index_of_opt(fd) else { return }
     let entity = g.next_entity
     g.next_entity += 1
@@ -211,7 +288,9 @@ pub fn Game.join(mut g: Game, fd: i32) {
         held: 0,
         window_state: 0,
         dig: .None,
+        file: .Group([]),
     }
+    if move file is .Some(old) { restore(mut p, g.items, old.clone()) }
     let entry = listed(p)
     let body = g.appearance(p)
     // Everybody learns of the new one, who learns of everybody.
@@ -229,6 +308,7 @@ pub fn Game.join(mut g: Game, fd: i32) {
     g.players.insert(fd, move p)
     g.place(fd)
     g.recentre(fd)
+    g.show_all_slots(fd)
 }
 
 /// Puts the player where the server has them; the client has to confirm.
@@ -243,6 +323,8 @@ pub fn Game.place(mut g: Game, fd: i32) {
 /// A client is gone.
 pub fn Game.leave(mut g: Game, fd: i32) {
     let .Some(p) = g.players.remove(fd) else { return }
+    let file = g.file_of(p)
+    g.files.push((p.uuid.clone(), move file))
     let gone = std.bytes.Bytes.new()
     wire.put_varint(mut gone, 1)
     wire.put_varint(mut gone, p.entity)
@@ -481,6 +563,22 @@ pub fn Game.settle(mut g: Game, changed: [wire.Block]) {
         }
         for side in face.ALL { queue.push(face.step(at, side)) }
     }
+}
+
+/// Shows a player what they carry and which slot they hold.
+pub fn Game.show_all_slots(mut g: Game, fd: i32) {
+    let .Some(p) = g.players.lookup(fd) else { return }
+    let held = std.bytes.Bytes.new()
+    wire.put_varint(mut held, p.held.to_u32())
+    g.send(fd, ids.PLAY_OUT_SET_HELD_SLOT, held)
+    let b = std.bytes.Bytes.new()
+    wire.put_varint(mut b, 0)
+    wire.put_varint(mut b, p.window_state)
+    wire.put_varint(mut b, p.slots.len().to_u32())
+    for s in p.slots { s.put(mut b) }
+    // Nothing is held by the mouse.
+    wire.put_varint(mut b, 0)
+    g.send(fd, ids.PLAY_OUT_CONTAINER_SET_CONTENT, b)
 }
 
 /// Shows a player one slot of their window.
