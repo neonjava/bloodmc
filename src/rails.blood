@@ -4,8 +4,8 @@
 /// when redstone power reaches them, and carry or emit redstone power.
 /// Done: flat, curved and ascending shapes for all four rail kinds; joining neighbours on
 /// placement; T-junction switching by redstone; powered and activator rail 8-block lines;
-/// detector rail output and 20-tick hold.
-/// TODO: detector rail cart sensing (wired once minecarts exist).
+/// detector rail cart sensing, 20-tick hold, redstone output and comparator fullness signal.
+/// TODO: rail placement onto waterlogged blocks via dispenser.
 /// Sources: minecraft.wiki `Rail`, `Powered Rail`, `Detector Rail`, `Activator Rail`;
 /// measurements on the official 26.3 server.
 namespace rails

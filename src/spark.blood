@@ -476,7 +476,9 @@ priv fn uses(mut g: game.Game, to: wire.Block, side: u32, s: items.Stack) -> Opt
             let worn = s.damage + magic.worn_by(s, 1, false, mut g.dice)
             return .Some(if worn >= g.items.kind(s).max_damage { items.NOTHING } else { items.Stack { item: s.item, count: 1, damage: worn, magic: s.magic, work: s.work } })
         },
-        _ => (),
+        _ => {
+            if carts.dispense(mut g, to, name) is .Some(rest) { return .Some(rest) }
+        },
     }
     let what = throws.of(g, s) ?? return .None
     if what == throws.What.Pearl { return .None }

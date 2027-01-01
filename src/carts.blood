@@ -1,13 +1,16 @@
-/// Minecarts: placing, breaking, rail movement, slopes, curves, powered rails, off-rail physics
-/// and collisions.
+/// Minecarts: normal, chest, hopper, furnace and TNT carts.
 ///
 /// Why: minecarts ride rails, carry players, mobs and cargo, and interact with redstone rails.
-/// Done: placing on rails, breaking and dropping, flat/curved/ascending rail physics, powered rail
-/// acceleration and braking, detector rail triggering, water slowdown, off-rail friction and
-/// falling, player/mob/cart pushing.
-/// TODO: riding and steering (riding.blood), chest/hopper/furnace/TNT carts, saving.
-/// Sources: minecraft.wiki `Minecart`, `Powered Rail`, `Detector Rail`; measurements on the
-/// official 26.3 server.
+/// Done: placing on rails and from dispensers, breaking and drops, flat/curved/ascending rail
+/// physics, powered rail acceleration and braking, detector rail sensing and comparators,
+/// activator rail ejection/disabling/priming, water slowdown, off-rail friction and falling,
+/// player/mob/cart pushing, riding, steering nudge, mob pickup, chest and hopper windows and
+/// transfers, furnace fuel/push, TNT ignition and detonation, 26.3 NBT saving and restoring.
+/// TODO: command block and spawner minecarts, custom display block offset, waterlogged rail bubble
+/// columns.
+/// Sources: minecraft.wiki `Minecart`, `Powered Rail`, `Detector Rail`, `Activator Rail`,
+/// `Minecart with Chest`, `Minecart with Hopper`, `Minecart with Furnace`, `Minecart with TNT`;
+/// measurements on the official 26.3 server.
 namespace carts
 
 pub struct Cart {
@@ -213,6 +216,27 @@ pub fn put_into(mut g: game.Game, to: wire.Block, mut own: Vec<items.Stack>) -> 
         }
     }
     false
+}
+
+/// Places a minecart from a dispenser if `to` (or `to` below air) is a rail.
+pub fn dispense(mut g: game.Game, to: wire.Block, name: str) -> Option<items.Stack> {
+    let .Some(kind) = kind_of(g, name) else { return .None }
+    let target = Option<wire.Block>.None
+    if chunk.in_height(to.y) {
+        let st = g.world.block(to) ?? blocks.AIR
+        if rails.is_rail(g.table, st) {
+            target = .Some(to)
+        } else if g.table.has(st, blocks.IS_AIR) && chunk.in_height(to.y - 1) {
+            let below = face.step(to, face.DOWN)
+            if rails.is_rail(g.table, g.world.block(below) ?? blocks.AIR) { target = .Some(below) }
+        }
+    }
+    let .Some(rail) = target else { return .None }
+    let state = g.world.block(rail) ?? blocks.AIR
+    let lift = if g.table.value(state, "shape").starts_with("ascending_") { 0.5 } else { 0.0 }
+    let pos = body.Place { x: rail.x.to_f64() + 0.5, y: rail.y.to_f64() + RAIL_Y + lift, z: rail.z.to_f64() + 0.5 }
+    let _ = add(mut g, kind, pos)
+    .Some(items.NOTHING)
 }
 
 /// A player right-clicks a minecart. False if `id` is not a cart.
