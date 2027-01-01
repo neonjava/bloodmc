@@ -106,6 +106,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Poll
         let ground = land.Land.new(o.data, level.seed, o.flat, table, registries)?
         let nether_gen = nether.Nether.new(o.data, level.seed, table, registries)?
         let end_gen = end_land.End.new(o.data, level.seed, table, registries)?
+        for kind in ground.missing() { std.sys.Stdio.eprintln("not grown yet: $kind") }
         let info = join.info(registries, level.seed, o.players, o.view.to_u32(), o.view.to_u32(), ground.spawn(), o.flat)?
         let .Some(player_type) = registries.number("minecraft:entity_type", "minecraft:player") else { fail registry.Problem { what: "there is no player" } }
         let .Some(item_type) = registries.number("minecraft:entity_type", "minecraft:item") else { fail registry.Problem { what: "there is no item" } }

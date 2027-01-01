@@ -115,6 +115,8 @@ pub struct Growth {
     /// Where there is more or less of some plants.
     spread: density.Simplex
     frost: frost.Frost
+    /// Types in the data files that are not made here.
+    pub unknown: Vec<str>
 }
 
 /// Where a spilled block may go.
@@ -335,7 +337,7 @@ pub fn load(dir: str, seed: i64, order: Vec<u8>, t: blocks.Table, r: registry.Re
 
 /// Reads what every biome grows for a dimension with height `[min_y, max_y)`.
 pub fn load_for(dir: str, seed: i64, order: Vec<u8>, t: blocks.Table, r: registry.Registries, min_y: i32, max_y: i32) -> Growth needs { std.sys.Fs } fails { registry.Problem } {
-    let g = Growth { placed: [], names: Map.new(), alone: Map.new(), of_biome: [], order: [], seed, dir: dir.clone(), min_y, max_y, spread: density.plant_noise(), frost: frost.new(t)? }
+    let g = Growth { placed: [], names: Map.new(), alone: Map.new(), of_biome: [], order: [], seed, dir: dir.clone(), min_y, max_y, spread: density.plant_noise(), frost: frost.new(t)?, unknown: [] }
     for biome in r.names("minecraft:worldgen/biome") {
         let about = density.json(dir, "biome", biome)?
         g.frost.add(about)
@@ -645,7 +647,12 @@ priv fn Growth.feature(mut g: Growth, v: std.json.Value, name: str, t: blocks.Ta
             .Tree { of: move of, patch }
         },
         "minecraft:fallen_tree" => .Fallen { of: tree.parse_fallen(v, t) },
-        _ => .Nothing,
+        // The End makes its own, and one is only for empty worlds.
+        "minecraft:no_op" | "minecraft:chorus_plant" | "minecraft:end_island" | "minecraft:end_spike" | "minecraft:end_platform" | "minecraft:void_start_platform" => .Nothing,
+        _ => {
+            if !g.unknown.contains(kind) { g.unknown.push(kind.clone()) }
+            .Nothing
+        },
     }
 }
 

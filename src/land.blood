@@ -48,6 +48,12 @@ pub struct Land {
     start: wire.Block
 }
 
+/// What the data files ask for and this land leaves out.
+pub fn Land.missing(l: Land) -> Vec<str> {
+    let .Some(g) = l.growth else { return [] }
+    g.unknown.clone()
+}
+
 /// The land of a seed, or the flat world.
 pub fn Land.new(data: str, seed: i64, flat: bool, t: blocks.Table, r: registry.Registries) -> Land needs { std.sys.Fs } fails { registry.Problem } {
     let grass = t.need("minecraft:grass_block")?
