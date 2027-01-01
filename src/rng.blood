@@ -20,6 +20,8 @@ pub struct Rng {
     split: bool
     /// Legacy Java LCG mode used by Nether and End noise/surface rules.
     legacy: bool
+    /// The second number of a normal pair, kept for the next call.
+    spare: Option<f64> = .None
 }
 
 /// Makes a generator for each name or place.
@@ -131,6 +133,25 @@ pub fn Rng.real(mut r: Rng) -> f64 {
     if !r.split { return (r.long() >> 11).to_f64() * DOUBLE_STEP }
     let high = r.long() >> 38 << 27
     (high + (r.long() >> 37)).to_f64() * DOUBLE_STEP
+}
+
+/// A number of the normal distribution: the polar method that the documentation of Java's
+/// `Random.nextGaussian` describes. It makes two at once, so every second call draws nothing.
+pub fn Rng.normal(mut r: Rng) -> f64 {
+    if r.spare is .Some(kept) {
+        r.spare = .None
+        return kept
+    }
+    while true {
+        let a = r.real() * 2.0 - 1.0
+        let b = r.real() * 2.0 - 1.0
+        let s = a * a + b * b
+        if s <= 0.0 || s >= 1.0 { continue }
+        let scale = (-2.0 * s.ln() / s).sqrt()
+        r.spare = .Some(b * scale)
+        return a * scale
+    }
+    0.0
 }
 
 pub fn Rng.part(mut r: Rng) -> f32 {

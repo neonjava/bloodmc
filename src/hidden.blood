@@ -303,36 +303,45 @@ pub fn Kind.put(k: Kind, mut s: growth.Site, t: blocks.Table, at: wire.Block, mu
             point(mut s, t, of, at, rises, if r.part() < 0.2 { 2 } else { 1 })
         },
         .Cluster { of, radius, high, thick, dense } => {
+            if !s.inside(at.x, at.z) || !open(t, s.look(at)) { return [] }
+            // The order of these five is measured on a world of this biome only. TODO: the wetness, which
+            // turns some of the floor into water.
+            let most = growth.draw(high, mut r)
+            let _ = r.normal()
+            let share = dense.draw(mut r)
             let rx = growth.draw(radius, mut r)
             let rz = growth.draw(radius, mut r)
-            let most = growth.draw(high, mut r)
-            let share = dense.draw(mut r)
-            if cave(s, t, at, 12) is .None { return [] }
             for dx in -rx..rx + 1 {
                 for dz in -rz..rz + 1 {
-                    let edge = least(rx - dx.abs(), rz - dz.abs())
-                    let chance = share * (if edge >= 3 { 1.0 } else { 0.1 + 0.3 * edge.to_f32() })
                     let place = wire.Block { x: at.x + dx, y: at.y, z: at.z + dz }
                     let .Some(rows) = cave(s, t, place, 12) else { continue }
-                    let deep = growth.draw(thick, mut r)
-                    for i in 1..deep + 1 {
+                    // Seldom at the rim, always three blocks further in. Measured on official clusters.
+                    let edge = least(least(rx - dx.abs(), rz - dz.abs()), 3)
+                    if r.part() >= RIM[edge.to_u64()] { continue }
+                    for i in 1..growth.draw(thick, mut r) + 1 {
                         let low = wire.Block { x: place.x, y: rows.0 - i, z: place.z }
-                        let top = wire.Block { x: place.x, y: rows.1 + i, z: place.z }
                         if t.is(s.look(low), of.onto) { s.put(low, of.base) }
+                    }
+                    for i in 1..growth.draw(thick, mut r) + 1 {
+                        let top = wire.Block { x: place.x, y: rows.1 + i, z: place.z }
                         if t.is(s.look(top), of.onto) { s.put(top, of.base) }
                     }
-                    if r.part() >= chance { continue }
-                    let off = dx.abs() + dz.abs()
-                    let long = most_of(most - off * most / 20 - r.below(2).cast_signed(), 1)
-                    let other = most_of(long + r.below(3).cast_signed() - 1, 1)
+                    if r.part() >= share { continue }
+                    let long = least(most_of((r.normal() * 3.0 + 1.85).to_i32(), 0), most)
+                    let other = if long == 0 { 1 } else { long + r.below(3).cast_signed() - 1 }
                     let room = rows.1 - rows.0 + 1
                     if long + other > room {
                         long = room / 2
                         other = room - long
-                        if long < 1 { continue }
                     }
-                    point(mut s, t, of, wire.Block { x: place.x, y: rows.1, z: place.z }, false, long)
-                    point(mut s, t, of, wire.Block { x: place.x, y: rows.0, z: place.z }, true, other)
+                    if long > 0 { point(mut s, t, of, wire.Block { x: place.x, y: rows.1, z: place.z }, false, long) }
+                    if other > 0 { point(mut s, t, of, wire.Block { x: place.x, y: rows.0, z: place.z }, true, other) }
+                    if long > 0 && other > 0 && long + other == room {
+                        for y in [rows.0 + other - 1, rows.0 + other] {
+                            let tip = wire.Block { x: place.x, y, z: place.z }
+                            if t.block(s.look(tip)) == t.block(of.tip) { s.put(tip, t.with(s.look(tip), "thickness", "tip_merge")) }
+                        }
+                    }
                 }
             }
         },
@@ -855,6 +864,9 @@ priv fn film(mut s: growth.Site, t: blocks.Table, of: Film, at: wire.Block, mut 
 
 /// The places around a block that share a side or an edge with it, counted by z, y and x.
 const NEAR: [u32; 18] = [1, 3, 4, 5, 7, 9, 10, 11, 12, 14, 15, 16, 17, 19, 21, 22, 23, 25]
+
+/// How often a column of a dripstone cluster is built, by its distance from the rim: measured.
+const RIM: [f32; 4] = [0.03, 0.13, 0.45, 1.0]
 
 /// Lets charges wander over the walls around a place. Each turns the stone behind a vein into sculk,
 /// puts veins around it and goes on to a vein or sculk beside it.

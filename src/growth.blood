@@ -227,9 +227,7 @@ pub fn draw(n: Number, mut r: rng.Rng) -> i32 {
             0
         },
         .Bell { middle, wide, low, high } => {
-            let a = r.real()
-            if a <= 0.0 { a = 0.000_001 }
-            let n = (middle + wide * (-2.0 * a.ln()).sqrt() * (2.0 * PI * r.real()).cos()).to_i32()
+            let n = (middle + wide * r.normal()).to_i32()
             if n < low { low } else if n > high { high } else { n }
         },
         .Bound { low, high, of } => {
