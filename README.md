@@ -7,10 +7,36 @@
 > This is an **experimental project** and **no release is planned**.
 > Do not run it on the open internet, and do not use it for a world you care about.
 
-BloodMC is a Minecraft: Java Edition **26.3** (protocol 777) server written in
-[Blood](https://github.com/anomalyco/blood). It is a rewrite of
-[RustMC](https://github.com/RustMC/RustMC), which serves as its reference.
-The aim is to find out how far a game server can go in a language this young.
+BloodMC is Minecraft server software written from scratch in
+[Blood](https://github.com/anomalyco/blood), a young programming language. It is
+the same kind of program as Paper or Folia: you run it, and players join it with
+the normal game. It is for Minecraft: Java Edition **26.3** (protocol 777).
+
+It is not a fork or a translation of Paper or Folia and has no code from them.
+It does not run their plugins.
+
+## Goals
+
+1. **Play like the official game.** Survival should feel the same as on the
+   official server: land, creatures, fights, farming, redstone.
+2. **Be light.** It should run well on small and old machines, with little memory.
+3. **Be simple to read and change.** One file for each part of the game, in plain
+   words.
+4. **Find out how far Blood can go** as a language for a real game server.
+
+Not goals for now: plugins, a release, use on public servers.
+
+### What comes next
+
+1. Bugs that players find
+2. Villages, villagers and trading
+3. The Nether and its portals
+4. Minecarts and powered rails
+5. The End and the dragon
+6. Sorting the code into folders by topic
+7. Comparing everything with the official server and removing the differences
+
+Help is welcome: see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## What works
 
@@ -27,7 +53,7 @@ server.
 | Breaking and placing blocks | works: digging times, directions, slabs, doors, beds, fences, walls, stairs, blocks that fall off, flowing water and lava, buckets, falling sand, TNT, flint and steel, fire that spreads and burns blocks, spawn eggs, signs with text, dyes and wax, simple redstone (levers, buttons, plates, wire, torches, repeaters, lamps, doors, TNT, hoppers, droppers, pistons, observers, comparators); not yet: powered rails, slime blocks on pistons |
 | Saving the world | works: changed chunks, players, the clock; opens worlds of the official 26.3 server; contents of chests and furnaces, animals and monsters, items and experience on the ground |
 | Items | works: blocks drop what the official tables say, items lie around, join, float and are picked up, throwing, tool wear, enchanting tables and most enchantments; anvils that repair and join; not yet: names |
-| Health and food | works: falls, drowning, lava, fire, suffocating, the void, hunger, healing, eating, armor, death messages, respawning, beds that end the night and are a home, experience from monsters, ores, breeding and furnaces; effects, potions, four difficulties; not yet: freezing, enchanting |
+| Health and food | works: falls, drowning, lava, fire, suffocating, the void, hunger, healing, eating, armor, death messages, respawning, beds that end the night and are a home, experience from monsters, ores, breeding and furnaces; effects, potions, four difficulties; not yet: freezing |
 | Crafting and containers | works: inventory clicks and dragging, crafting in the inventory and at the table, chests of one and two blocks, barrels, furnaces, smokers and blast furnaces, brewing stands with all official recipes, hoppers, contents saved; not yet: recipe book, recipes for dyes, maps, books and repairs, other workstations |
 | Chat and commands | works: chat, `/me /say /msg /list /help /seed /gamemode /tp /give /clear /kill /time /setblock /fill /summon /effect /weather /difficulty`, for players named with `--op`; not yet: signed chat, other commands, the console |
 | Farming and time | works: crops, stems with fruit, saplings that become the official trees, cane, cactus, bamboo, kelp, vines, berries, wet and dry farmland, trampling, grass that spreads, leaves that rot, ice and snow that melt, hoes, shovels, axes on wood, bone meal, composters, rain, snow, thunder and lightning; not yet: lightning rods, copper, coral, eggs of turtles and frogs |
@@ -35,6 +61,18 @@ server.
 | Animals and monsters | partly: 47 kinds, among them wolves, foxes, horses, fish, squid, bats, slimes, endermen and drowned. They appear by the official spawn lists, find their way, swim or fly, flee, follow food, breed, grow, give wool, milk and eggs, hunt players, fight back, shoot, throw potions, blow up, burn in the sun and drop the official items; some zombies and skeletons wear armor or hold weapons; phantoms come to players who do not sleep; wolves, cats and parrots can be tamed, follow, sit and wolves help; wolves, foxes and ocelots hunt; horses, donkeys and llamas can be tamed by riding, horses, camels and pigs steered with a saddle, boats rowed by two; not yet: minecarts, chests on boats and donkeys, villagers, golems and all of the Nether and the End |
 | Land like the official server's | partly: hills, seas, caves of all kinds, ravines, underground water and lava, biomes, ground, ores, trees and plants, dripstone, geodes, lava pools, springs, moss, lichen, kelp and seagrass from a seed; in 64 chunks compared with the official server with the same seed 99.1 % of all blocks and 99.99 % of biomes were the same (trees, plants and what lies in caves come in the same amounts, but at other places); dungeons with spawners and chests of loot; not yet: coral, icebergs, fossils, structures |
 | Bedrock Edition | not started |
+
+## Where the code is
+
+All code is in [`src/`](src), in one flat folder. The file name says the topic:
+`brewing.blood` is the brewing stand, `piston.blood` is pistons, and
+`*_tests.blood` are the tests. The first lines of each file say why it exists,
+what is done and what is missing.
+
+It is not sorted into more folders yet **on purpose**. Big parts are still being
+added, and files are split, joined and renamed often. Sorting now would mean
+sorting again soon. Blood does not ask for a flat layout; the files will go into
+folders by topic when the big parts are in.
 
 ## Build and run
 
@@ -56,8 +94,8 @@ are Mojang's data and not part of this repository:
 - `generated/reports`, the reports of the official server (`registries.json`,
   `minecraft/components/item` and `biome_parameters`). It writes them with
   `java -DbundlerMainClass=net.minecraft.data.Main -jar server.jar --reports`.
-- `generated/data/minecraft/worldgen`, from the `data` folder inside the
-  official `server.jar`.
+- `generated/data/minecraft`, which is the `data/minecraft` folder inside the
+  official server (loot tables, recipes, enchantments, land and more).
 
 Other options: `--port`, `--players`, `--motd`, `--view`, `--seed`, `--land
 normal|flat`, `--world DIR`, `--mode survival|creative`, `--op NAME` (names are not checked, so anybody can join with that name). Stop it with Ctrl+C;
@@ -72,7 +110,7 @@ it saves the world first.
 
 ## Where the facts come from
 
-The behaviour follows RustMC, whose facts come from the protocol pages of
+The facts come from RustMC, the same author's server in Rust, and through it from the protocol pages of
 [minecraft.wiki](https://minecraft.wiki), the official server's own data files
 and watching the official server run. This repository holds no Mojang code and
 no Mojang data files.
