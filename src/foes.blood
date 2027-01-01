@@ -39,6 +39,7 @@ pub fn sight(name: str) -> f64 {
         "pillager" | "ravager" | "fox" | "creaking" => 32.0,
         "warden" | "breeze" => 24.0,
         "polar_bear" => 20.0,
+        "illusioner" => 18.0,
         "vindicator" | "piglin_brute" | "evoker" => 12.0,
         _ => 16.0,
     }

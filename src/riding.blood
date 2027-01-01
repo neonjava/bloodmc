@@ -129,7 +129,8 @@ priv fn seat(name: str, tall: f64) -> f64 {
         "donkey" => 1.1125,
         "pig" => 0.86875,
         "llama" => 1.37,
-        "camel" => 1.875,
+        "camel" | "camel_husk" => 1.875,
+        "happy_ghast" => 4.0,
         _ => tall * 0.75,
     }
 }
@@ -217,7 +218,7 @@ pub fn steered(g: game.Game, b: beasts.Beast) -> bool {
 priv fn carries(name: str) -> (bool, bool) {
     match name {
         "horse" | "donkey" | "mule" | "llama" | "trader_llama" | "skeleton_horse" | "zombie_horse" => (true, true),
-        "camel" | "pig" | "strider" => (true, false),
+        "camel" | "camel_husk" | "pig" | "strider" | "happy_ghast" | "zombie_nautilus" => (true, false),
         _ => (false, false),
     }
 }
@@ -231,7 +232,21 @@ pub fn touch(mut g: game.Game, fd: i32, p: game.Player, mut b: beasts.Beast, slo
     if !can || b.is_calf() { return false }
     let s = p.slots[slot]
     let used = if s.is_empty() { "" } else { g.items.kind(s).name.clone() }
-    if used == "minecraft:saddle" && !b.is_saddled() && name != "llama" && (!wild || b.is_owned()) {
+    if name == "happy_ghast" {
+        if used.ends_with("_harness") && !b.is_saddled() {
+            b.harnessed(s.item)
+            g.noise("minecraft:entity.happy_ghast.equip", b.at, 6, 1.0, 1.0, -1)
+            hands.use_up(mut g, fd, slot, items.NOTHING)
+            return true
+        }
+        if used == "minecraft:shears" && b.is_saddled() && count(g, b.id) == 0 {
+            things.scatter(mut g, b.at, items.Stack { item: b.harness_item(), count: 1, damage: 0, magic: 0, work: 0 })
+            b.harnessed(0)
+            g.noise("minecraft:entity.happy_ghast.unequip", b.at, 6, 1.0, 1.0, -1)
+            return true
+        }
+    }
+    if used == "minecraft:saddle" && name != "happy_ghast" && !b.is_saddled() && name != "llama" && (!wild || b.is_owned()) {
         b.saddled()
         let sound = if name == "pig" || name == "strider" { name } else if name == "camel" { "camel" } else { "horse" }
         g.noise("minecraft:entity.$sound.saddle", b.at, 6, 0.5, 1.0, -1)
@@ -245,8 +260,8 @@ pub fn touch(mut g: game.Game, fd: i32, p: game.Player, mut b: beasts.Beast, slo
         return true
     }
     if g.herd.kinds[b.kind].food.contains(s.item) && !s.is_empty() || used.ends_with("_spawn_egg") { return false }
-    if p.sneaks || (name == "pig" || name == "strider") && !b.is_saddled() { return false }
-    if count(g, b.id) >= (if name == "camel" { 2u64 } else { 1 }) { return false }
+    if p.sneaks || (name == "pig" || name == "strider" || name == "happy_ghast" || name == "zombie_nautilus") && !b.is_saddled() { return false }
+    if count(g, b.id) >= (if name == "happy_ghast" { 4u64 } else if name.starts_with("camel") { 2 } else { 1 }) { return false }
     // Its own legs rest while somebody sits on it.
     enter(mut g, fd, b.id)
     true

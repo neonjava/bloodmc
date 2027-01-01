@@ -127,3 +127,27 @@ pub fn put_speed(mut out: std.bytes.Bytes, v: Place) {
     out.push_u32_be((bits >> 16 & 0xFFFF_FFFF).to_u32())
     if whole > 3 { wire.put_varint(mut out, (whole >> 2).to_u32()) }
 }
+
+/// Reads what `put_speed` writes.
+pub fn read_speed(mut r: std.bytes.Reader) -> Place fails { wire.Malformed } {
+    let low = wire.byte(mut r)?.to_u64()
+    if low == 0 { return Place { x: 0.0, y: 0.0, z: 0.0 } }
+    let mid = wire.byte(mut r)?.to_u64()
+    let .Some(high) = r.u32_be() else { fail wire.Malformed {} }
+    let bits = low | mid << 8 | high.to_u64() << 16
+    let whole = bits & 3
+    if bits & 4 != 0 { whole = whole | wire.varint(mut r)?.to_u64() << 2 }
+    let parts: Vec<f64> = []
+    for i in 0..3u64 { parts.push(((bits >> (3 + i * 15) & 32_767).to_f64() / PART_MOST * 2.0 - 1.0) * whole.to_f64()) }
+    Place { x: parts[0], y: parts[1], z: parts[2] }
+}
+
+test "a speed comes back as it was written" {
+    for v in [Place { x: 0.1, y: 1.62, z: -0.3 }, Place { x: -7.5, y: 0.0, z: 3.25 }] {
+        let out = std.bytes.Bytes.new()
+        put_speed(mut out, v)
+        let r = std.bytes.Reader.new(out.view_of())
+        let back = read_speed(mut r) catch { _ => Place { x: 99.0, y: 99.0, z: 99.0 } }
+        assert((back.x - v.x).abs() < 0.001 && (back.y - v.y).abs() < 0.001 && (back.z - v.z).abs() < 0.001)
+    }
+}

@@ -198,6 +198,7 @@ priv fn feet(name: str) -> str {
         "mooshroom" => "cow",
         "zombified_piglin" => "zombie",
         "trader_llama" => "llama",
+        "donkey" | "mule" | "skeleton_horse" | "zombie_horse" => "horse",
         _ => name.clone(),
     }
 }
@@ -217,6 +218,40 @@ pub fn step(mut g: game.Game, name: str, young: bool, under: u16, at: body.Place
         return
     }
     under_foot(mut g, under, at, slider, -1)
+}
+
+/// What a creature is heard as in water; nothing for those that swim without a sound.
+fn swims_as(name: str, hunts: bool) -> str {
+    match name {
+        "cod" | "salmon" | "tropical_fish" | "pufferfish" | "tadpole" => "fish",
+        "dolphin" | "axolotl" | "turtle" | "nautilus" | "zombie_nautilus" | "drowned" | "skeleton_horse" => name.clone(),
+        "squid" | "glow_squid" | "guardian" | "elder_guardian" => "",
+        _ => if hunts { "hostile" } else { "generic" },
+    }
+}
+
+/// How much of the way to the next sound a creature gets on with each block in water.
+pub fn strokes(name: str) -> f64 { if name == "turtle" { 2.0 } else { LENGTH } }
+
+/// How loud somebody swims who moves this fast.
+fn loud(v: body.Place) -> f32 { ((v.x * v.x * 0.2 + v.y * v.y + v.z * v.z * 0.2).sqrt() * 0.35).to_f32() }
+
+/// A stroke of something that swims.
+pub fn swim(mut g: game.Game, name: str, hunts: bool, young: bool, at: body.Place, v: body.Place, slider: u32) {
+    let own = swims_as(name, hunts)
+    if own == "" { return }
+    if young && g.sounds.contains("minecraft:entity.baby_$own.swim") { own = "baby_$own" }
+    let pitch = 1.0 + (g.dice.part() - g.dice.part()) * 0.4
+    let volume = loud(v)
+    g.noise("minecraft:entity.$own.swim", at, slider, if volume > 1.0 { 1.0 } else { volume }, pitch, -1)
+}
+
+test "a dolphin is heard as officially measured" {
+    let fast = loud(body.Place { x: 0.23, y: 0.0, z: 0.0 })
+    assert(fast > 0.03 && fast < 0.05)
+    assert(swims_as("salmon", false) == "fish")
+    assert(swims_as("squid", false) == "")
+    assert(swims_as("zombie", true) == "hostile")
 }
 
 /// A step that sounds like the ground. The one who makes it hears it from the own program.

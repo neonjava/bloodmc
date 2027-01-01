@@ -1,0 +1,123 @@
+/// Sniffers, which smell out old seeds and dig for them.
+///
+/// Why: a search of six steps, each with a state that the client draws and a time of its own.
+/// Done: scenting, sniffing, walking to the place, digging, the seeds, getting up, being happy; an egg
+/// instead of young ones.
+/// TODO: remembering the last twenty places, eggs that hatch.
+/// Sources: watched on the official 26.3 server; the tag `sniffer_diggable_block`; the loot table
+/// `gameplay/sniffer_digging`; minecraft.wiki `Sniffer`.
+namespace sniffers
+
+pub const NAME: str = "sniffer"
+const IDLES: u32 = 0
+const HAPPY: u32 = 1
+const SCENTS: u32 = 2
+const SNIFFS: u32 = 3
+const SEARCHES: u32 = 4
+const DIGS: u32 = 5
+const RISES: u32 = 6
+const SCENTS_FOR: u32 = 56
+const SNIFFS_FOR: u32 = 62
+const DIGS_FOR: u32 = 173
+const FINDS_AFTER: u32 = 120
+const RISES_FOR: u32 = 42
+const HAPPY_FOR: u32 = 60
+const RESTS: u32 = 9_600
+const SEARCHES_FOR: u32 = 600
+const WIDE: u32 = 10
+const HURRIES: f64 = 1.25
+const AHEAD: f64 = 1.9
+const EVENT_DIGS: u8 = 63
+
+priv fn turn_to(mut b: beasts.Beast, state: u32, ticks: u32) {
+    b.spell = state
+    b.clock = ticks
+}
+
+/// A place near by where it can dig.
+priv fn find(b: beasts.Beast, mut g: game.Game) -> Option<wire.Block> {
+    for _ in 0..20 {
+        let x = b.at.x.floor().to_i32() + g.dice.below(WIDE * 2 + 1).to_i32() - WIDE.to_i32()
+        let z = b.at.z.floor().to_i32() + g.dice.below(WIDE * 2 + 1).to_i32() - WIDE.to_i32()
+        for up in -3i32..4 {
+            let at = wire.Block { x, y: b.at.y.floor().to_i32() + up, z }
+            if g.table.is(g.world.block(face.step(at, face.DOWN)) ?? blocks.AIR, "sniffer_diggable_block") && g.world.block(at) == .Some(blocks.AIR) { return .Some(at) }
+        }
+    }
+    .None
+}
+
+priv fn seeds(b: beasts.Beast, mut g: game.Game) {
+    let turned = b.yaw.to_f64() * std.f64.PI / 180.0
+    let at = body.Place { x: b.at.x - turned.sin() * AHEAD, y: b.at.y, z: b.at.z + turned.cos() * AHEAD }
+    for one in g.loot.chest(loot.DIGGING, mut g.dice) { things.scatter(mut g, at, items.Stack { item: one.0, count: one.1.to_u8(), damage: 0, magic: 0, work: 0 }) }
+    b.cry(mut g, "drop_seed")
+}
+
+/// True if this was all it does in this tick.
+pub fn think(mut b: beasts.Beast, mut g: game.Game) -> bool {
+    if b.grown < 0 || b.love > 0 || b.flees > b.age {
+        b.spell = IDLES
+        return false
+    }
+    if b.clock > 0 { b.clock -= 1 }
+    match b.spell {
+        SCENTS => {
+            if b.clock == 0 { if b.age >= b.later.0 && b.landed {
+                turn_to(mut b, SNIFFS, SNIFFS_FOR)
+                b.path.clear()
+                b.cry(mut g, "sniffing")
+            } else { b.spell = IDLES } }
+            false
+        },
+        SNIFFS => {
+            if b.clock == 0 {
+                if find(b, mut g) is .Some(at) {
+                    b.walk_to(g, at, HURRIES)
+                    turn_to(mut b, SEARCHES, SEARCHES_FOR)
+                }
+                if b.path.is_empty() { b.spell = IDLES }
+            }
+            true
+        },
+        SEARCHES => {
+            if b.clock == 0 { b.spell = IDLES } else if b.path.is_empty() {
+                let under = face.step(wire.Block { x: b.at.x.floor().to_i32(), y: b.at.y.floor().to_i32(), z: b.at.z.floor().to_i32() }, face.DOWN)
+                if g.table.is(g.world.block(under) ?? blocks.AIR, "sniffer_diggable_block") {
+                    turn_to(mut b, DIGS, DIGS_FOR)
+                    // The client shows the seeds at this age.
+                    b.stared = b.age + FINDS_AFTER
+                    b.event(mut g, EVENT_DIGS)
+                } else { b.spell = IDLES }
+            }
+            true
+        },
+        DIGS => {
+            if b.clock == DIGS_FOR - FINDS_AFTER { seeds(b, mut g) }
+            if b.clock == 0 {
+                b.cry(mut g, "digging_stop")
+                turn_to(mut b, RISES, RISES_FOR)
+                b.later.0 = b.age + RESTS
+            }
+            true
+        },
+        RISES => {
+            if b.clock == 0 {
+                turn_to(mut b, HAPPY, HAPPY_FOR)
+                b.cry(mut g, "happy")
+            }
+            true
+        },
+        HAPPY => {
+            if b.clock == 0 { b.spell = IDLES }
+            true
+        },
+        _ => {
+            if g.dice.below(40) == 0 {
+                turn_to(mut b, SCENTS, SCENTS_FOR)
+                b.cry(mut g, "scenting")
+            }
+            false
+        },
+    }
+}

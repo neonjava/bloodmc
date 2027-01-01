@@ -31,6 +31,11 @@ pub fn use_on(mut g: game.Game, fd: i32, p: game.Player, hand: u32, at: wire.Blo
         hands.use_up(mut g, fd, slot, items.NOTHING)
         return true
     }
+    if name == stands.ARMOR {
+        if side == face.DOWN || !stands.place(mut g, p, to) { return false }
+        hands.use_up(mut g, fd, slot, items.NOTHING)
+        return true
+    }
     let state = g.world.block(at) ?? return false
     if name == "bone_meal" {
         if !feed(mut g, at, state) { return false }

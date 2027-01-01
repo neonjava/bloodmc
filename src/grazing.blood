@@ -1,0 +1,72 @@
+/// What horses and camels do by themselves: eat grass, rear, sit down and get up.
+///
+/// Why: the client only draws it when the server says so, and a camel that sits does not walk.
+/// Done: all of it for horses, donkeys, mules, their undead kin, camels and camel husks.
+/// TODO: a rider who wants a sitting camel to go makes it stand at once, not after its 52 ticks.
+/// Sources: 5 to 8 animals of each kind watched on the official 26.3 server for 2500 to 5000 ticks.
+namespace grazing
+
+/// How long a head stays down, and how often it goes there.
+const EATS_FOR: u32 = 50
+const EATS_IN: u32 = 250
+const REARS_FOR: u32 = 19
+/// A camel stays as it is for this long at least.
+const KEEPS: u32 = 400
+/// Camels appear as if they just got up.
+const GETS_UP: u32 = 52
+const SITS_IN: u32 = 250
+const STANDS_IN: u32 = 65
+const SITS: u32 = 1
+/// How high a sitting camel is.
+pub const LOW: f64 = 0.945
+
+pub fn is_camel(name: str) -> bool { name == "camel" || name == "camel_husk" }
+
+/// Whether this one lowers its head to eat.
+pub fn eats(name: str) -> bool { is_camel(name) || riding.is_horse(name) && name != "llama" && name != "trader_llama" }
+
+pub fn sits(b: beasts.Beast) -> bool { b.spell == SITS }
+
+/// Bits of its looks: 16 for eating, 32 for rearing.
+pub fn bits(b: beasts.Beast) -> u8 { (if b.aims > 0 { 16u8 } else { 0u8 }) | (if b.clock > 0 { 32u8 } else { 0u8 }) }
+
+pub fn rear(mut b: beasts.Beast) { b.clock = REARS_FOR }
+
+/// When a camel last sat down (below zero) or got up.
+pub fn since(b: beasts.Beast, g: game.Game) -> u64 {
+    let gone = b.age.to_i64() - b.later.0.to_i64() + (if b.later.0 == 0 { GETS_UP.to_i64() } else { 0 })
+    let at = g.tick.to_i64() - gone
+    (if sits(b) { -at } else { at }).cast_unsigned()
+}
+
+priv fn change(mut b: beasts.Beast, mut g: game.Game, to: u32) {
+    b.spell = to
+    b.later.0 = b.age
+    b.path.clear()
+    b.cry(mut g, if to == SITS { "sit" } else { "stand" })
+}
+
+/// True while it sits.
+pub fn think(mut b: beasts.Beast, mut g: game.Game) -> bool {
+    let name = b.kind_name(g)
+    if !eats(name) { return false }
+    if b.clock > 0 { b.clock -= 1 }
+    let ridden = riding.driver(g, b.id) is .Some(_)
+    if b.aims > 0 { b.aims = if ridden { 0 } else { b.aims - 1 } } else if !ridden && g.dice.below(EATS_IN) == 0 {
+        let under = wire.Block { x: b.at.x.floor().to_i32(), y: b.at.y.floor().to_i32() - 1, z: b.at.z.floor().to_i32() }
+        if support.short(g.table, g.world.block(under) ?? blocks.AIR) == "grass_block" { b.aims = EATS_FOR }
+    }
+    if !is_camel(name) { return false }
+    let kept = b.age - b.later.0 + (if b.later.0 == 0 { GETS_UP } else { 0 })
+    if sits(b) {
+        if ridden || b.flees > b.age || b.love > 0 || kept >= KEEPS && g.dice.below(STANDS_IN) == 0 { change(mut b, mut g, 0) }
+        return sits(b)
+    }
+    if kept >= KEEPS && !ridden && b.landed && b.grown >= 0 && b.love == 0 && b.flees <= b.age && g.dice.below(SITS_IN) == 0 { change(mut b, mut g, SITS) }
+    sits(b)
+}
+
+test "only some of them eat" {
+    assert(eats("horse") && eats("camel_husk"))
+    assert(!eats("llama") && !eats("cow"))
+}

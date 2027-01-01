@@ -3,7 +3,8 @@
 /// Why: these cast spells instead of striking.
 /// Done: both spells with their times, fangs in a row or in two circles, vexes that fly through walls,
 /// charge and wither after their time, keeping away from players.
-/// TODO: turning blue sheep red, totems, raids, illusioners.
+/// Illusioners hide behind images of themselves, and shoot.
+/// TODO: turning blue sheep red, totems, raids, blindness by illusioners.
 /// Sources: watched on the official 26.3 server; minecraft.wiki `Evoker` and `Vex`.
 namespace evokers
 
@@ -81,6 +82,34 @@ pub fn cast(mut b: beasts.Beast, mut g: game.Game, fd: i32, far: f64) -> bool {
         let z = b.at.z + (b.at.z - to.z) / (far + 0.01) * 7.0 + g.dice.real() * 4.0 - 2.0
         b.walk_to(g, wire.Block { x: x.floor().to_i32(), y: b.at.y.floor().to_i32(), z: z.floor().to_i32() }, 0.6)
     }
+    true
+}
+
+const MIRRORS: u32 = 4
+const MIRRORS_HOLDS: u32 = 20
+const MIRRORS_RESTS: u32 = 340
+const HIDDEN_FOR: u32 = 1_200
+
+/// Whether nobody can see the illusioner itself.
+pub fn is_hidden(b: beasts.Beast) -> bool { b.later.1 > b.age }
+
+/// An illusioner makes its images. True while it stands still for it.
+pub fn mirror(mut b: beasts.Beast, mut g: game.Game) -> bool {
+    if b.spell == MIRRORS {
+        b.path.clear()
+        b.clock += 1
+        if b.clock == CASTS {
+            b.later.1 = b.age + HIDDEN_FOR
+            b.cry(mut g, "cast_spell")
+        }
+        if b.clock >= MIRRORS_HOLDS { b.spell = NONE }
+        return true
+    }
+    if b.age < b.later.0 || is_hidden(b) || b.aims > 0 { return false }
+    b.spell = MIRRORS
+    b.clock = 0
+    b.later.0 = b.age + MIRRORS_RESTS
+    b.cry(mut g, "prepare_mirror")
     true
 }
 

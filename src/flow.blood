@@ -379,7 +379,8 @@ pub fn bottle(mut g: game.Game, fd: i32, slot: u64) -> bool {
 pub fn bucket(mut g: game.Game, fd: i32, slot: u64) -> bool {
     let .Some(p) = g.players.lookup(fd) else { return false }
     let used = g.items.kind(p.slots[slot]).name.clone()
-    if used != "minecraft:bucket" && used != "minecraft:water_bucket" && used != "minecraft:lava_bucket" { return false }
+    let alive = buckets.inside(used)
+    if used != "minecraft:bucket" && used != "minecraft:water_bucket" && used != "minecraft:lava_bucket" && alive is .None { return false }
     if p.mode != join.SURVIVAL && p.mode != join.CREATIVE { return true }
     let empty = used == "minecraft:bucket"
     let lava = used == "minecraft:lava_bucket"
@@ -419,7 +420,12 @@ pub fn bucket(mut g: game.Game, fd: i32, slot: u64) -> bool {
     } else {
         return true
     }
-    g.noise("minecraft:item.bucket.empty${if lava { "_lava" } else { "" }}", middle, 4, 1.0, 1.0, fd)
+    let way = match alive {
+        .Some(name) => if name == "axolotl" || name == "tadpole" { "_$name" } else { "_fish" },
+        .None => if lava { "_lava" } else { "" },
+    }
+    if alive is .Some(name) { buckets.free(mut g, name, to) }
+    g.noise("minecraft:item.bucket.empty$way", middle, 4, 1.0, 1.0, fd)
     if p.mode != join.CREATIVE { hands.use_up(mut g, fd, slot, items.Stack { item: g.items.id("minecraft:bucket") ?? 0, count: 1, damage: 0, magic: 0, work: 0 }) }
     true
 }

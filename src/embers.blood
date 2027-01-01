@@ -87,6 +87,8 @@ const MOUTH: f64 = 4.0
 pub const LEVEL: f64 = 4.0
 const WANDERS: f64 = 16.0
 const DRIFTS: f64 = 0.91
+/// The push of a happy ghast.
+const GENTLE: f64 = 0.085
 
 priv fn length(v: body.Place) -> f64 { (v.x * v.x + v.y * v.y + v.z * v.z).sqrt() }
 
@@ -432,6 +434,7 @@ pub fn ready(mut b: beasts.Beast) { b.fuse = COOLS }
 
 /// One tick of a ghast in the air. `way` is the place it drifts to.
 pub fn drift(mut b: beasts.Beast, mut g: game.Game) {
+    let push = if b.kind_name(g) == "ghast" { PUSH } else { GENTLE }
     let half = b.half(g)
     let tall = b.tall(g)
     let gap = body.Place { x: b.way.x - b.at.x, y: b.way.y - b.at.y, z: b.way.z - b.at.z }
@@ -452,7 +455,7 @@ pub fn drift(mut b: beasts.Beast, mut g: game.Game) {
                 break
             }
         }
-        if open { b.v = body.Place { x: b.v.x + way.x * 0.1, y: b.v.y + way.y * 0.1, z: b.v.z + way.z * 0.1 } } else { b.way = b.at }
+        if open { b.v = body.Place { x: b.v.x + way.x * push, y: b.v.y + way.y * push, z: b.v.z + way.z * push } } else { b.way = b.at }
     }
     let m = body.go(g.table, g.world, b.at, half, tall, b.v)
     b.at = m.at

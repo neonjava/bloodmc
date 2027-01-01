@@ -194,6 +194,10 @@ const LOVES: u32 = 600
 const RESTS: u32 = 6_000
 const DIES_FOR: u32 = 20
 const TELL_EVERY: u32 = 3
+/// Stands for never.
+const SILENT: u32 = 1_000_000_000
+/// When a tadpole becomes a frog.
+const GROWS_UP: u32 = 24_000
 const SEES: f64 = 35.0
 /// How archers circle: after how many ticks of sight, how near and how far, and how fast each way.
 const CIRCLES_AFTER: u32 = 20
@@ -215,7 +219,7 @@ priv fn kind_of(row: u64, r: registry.Registries) -> Kind {
     let hunts = more.contains("dark")
     let gait = if more.contains("swim") { roster.Gait.Swims } else if more.contains("both") { roster.Gait.Both } else if more.contains("fly") { roster.Gait.Flies } else if more.contains("hop") { roster.Gait.Hops } else { roster.Gait.Walks }
     // Creepers and slimes make no sound of their own.
-    let quiet = if more.contains("burst") || more.contains("hop") { 1_000_000_000u32 } else if hunts || name == "villager" { 80 } else { 120 }
+    let quiet = if more.contains("burst") || more.contains("hop") || name == "tadpole" || stands.is_one(name) { SILENT } else if hunts || name == "villager" { 80 } else if riding.is_horse(name) || grazing.is_camel(name) { 400 } else { 120 }
     let k = Kind { name: name.clone(), number: r.number("minecraft:entity_type", "minecraft:$name") ?? 0, half, tall, health, speed, hunts, harm, shuns_day: more.contains("day"), climbs: more.contains("climb"), glides: more.contains("glide"), lays: more.contains("lay"), brews: more.contains("brew"), breeds: more.contains("young"), shoots: more.contains("bow"), bursts: more.contains("burst"), angers: more.contains("anger"), ender: more.contains("ender"), gait, group: if hunts { roster.MONSTER } else { roster.group_of(name) }, food: [], quiet }
     if !k.hunts { for id in r.tag("minecraft:item", "minecraft:${name}_food") catch { _ => [] } { k.food.push(id.to_u16()) } }
     k
@@ -262,9 +266,15 @@ pub fn load(data: str, r: registry.Registries) -> Book needs { std.sys.Fs } fail
 
 priv fn low(v: f64) -> i32 { v.floor().to_i32() }
 
-pub fn Beast.half(b: Beast, g: game.Game) -> f64 { g.herd.kinds[b.kind].half * b.size.to_f64() * (if b.grown < 0 { 0.5 } else { 1.0 }) }
+pub fn Beast.half(b: Beast, g: game.Game) -> f64 { g.herd.kinds[b.kind].half * b.size.to_f64() * (if b.grown < 0 { young(g.herd.kinds[b.kind].name) } else { 1.0 }) }
 
-pub fn Beast.tall(b: Beast, g: game.Game) -> f64 { g.herd.kinds[b.kind].tall * b.size.to_f64() * (if b.grown < 0 { 0.5 } else { 1.0 }) }
+pub fn Beast.tall(b: Beast, g: game.Game) -> f64 { (if grazing.sits(b) && grazing.is_camel(g.herd.kinds[b.kind].name) { grazing.LOW / g.herd.kinds[b.kind].tall } else { 1.0 }) * g.herd.kinds[b.kind].tall * b.size.to_f64() * (if b.grown < 0 { young(g.herd.kinds[b.kind].name) } else { 1.0 }) }
+
+/// How large the young are.
+priv fn young(name: str) -> f64 { if name == "happy_ghast" { 0.2375 } else { 0.5 } }
+
+/// How many slots a llama carries: 1 to 5, mostly few.
+priv fn strength(b: Beast) -> u32 { 1 + (b.uuid.0 % (if b.uuid.1 % 25 == 0 { 5 } else { 3 })).to_u32() }
 
 pub fn Beast.is_calf(b: Beast) -> bool { b.grown < 0 }
 
@@ -273,6 +283,21 @@ pub fn Beast.is_saddled(b: Beast) -> bool { b.saddle }
 pub fn Beast.is_owned(b: Beast) -> bool { !b.owner.is_empty() }
 
 pub fn Beast.saddled(mut b: Beast) { b.saddle = true }
+
+/// Puts a harness on a happy ghast, or takes it off with 0. Its `coat` is the number of the item.
+pub fn Beast.harnessed(mut b: Beast, item: u16) {
+    b.saddle = item != 0
+    b.coat = item.to_u32()
+}
+
+pub fn Beast.harness_item(b: Beast) -> u16 { b.coat.to_u16() }
+
+/// A tadpole becomes a frog.
+priv fn Beast.grows_up(mut b: Beast, mut g: game.Game) {
+    if known(g, "frog") is .Some(kind) { let _ = add(mut g, kind, b.at, false) }
+    b.cry(mut g, "grow_up")
+    b.leaves_for_good(mut g)
+}
 
 pub fn Beast.trust(b: Beast) -> u32 { b.trusted }
 
@@ -437,6 +462,8 @@ priv fn Beast.state(b: Beast, g: game.Game) -> u32 {
     if b.shorn { n = n | 64 }
     if b.prey is .Some(_) { n = n | 128 }
     if b.aims > 0 { n = n | 1 }
+    if b.clock > 0 && riding.is_horse(g.herd.kinds[b.kind].name) { n = n | 8_192 }
+    if g.herd.kinds[b.kind].name == "illusioner" && evokers.is_hidden(b) { n = n | 8_192 }
     if b.swells { n = n | 2 }
     if b.stared > 0 { n = n | 4 }
     if b.sits { n = n | 1 << 20 }
@@ -452,7 +479,7 @@ priv fn Beast.looks(b: Beast, g: game.Game) -> std.bytes.Bytes {
     let k = g.herd.kinds[b.kind]
     let out = std.bytes.Bytes.new()
     wire.put_varint(mut out, b.id)
-    out.push_bytes([0u8, 0u8, (if b.fire > 0 { 1u8 } else { 0u8 }) | (if traders.is_invisible(g, b.id) { 32u8 } else { 0u8 })])
+    out.push_bytes([0u8, 0u8, (if b.fire > 0 { 1u8 } else { 0u8 }) | (if traders.is_invisible(g, b.id) || k.name == "illusioner" && evokers.is_hidden(b) { 32u8 } else { 0u8 })])
     if k.shoots { out.push_bytes([8u8, 0u8, if b.aims > 0 { 1u8 } else { 0u8 }]) }
     out.push_bytes([9u8, 3u8])
     wire.put_f32(mut out, b.health)
@@ -475,9 +502,21 @@ priv fn Beast.looks(b: Beast, g: game.Game) -> std.bytes.Bytes {
             out.push_bytes(b.owner)
         }
     }
-    if riding.is_horse(k.name) { out.push_bytes([18u8, 0u8, if b.owner.is_empty() { 0u8 } else { 2u8 }]) }
+    if riding.is_horse(k.name) { out.push_bytes([18u8, 0u8, (if b.owner.is_empty() { 0u8 } else { 2u8 }) | grazing.bits(b)]) }
     match k.name {
-        "horse" => out.push_bytes([19u8, 1u8, b.coat.to_u8()]),
+        "horse" => {
+            out.push_bytes([19u8, 1u8])
+            wire.put_varint(mut out, b.coat % 7 | b.coat / 7 << 8)
+        },
+        "llama" | "trader_llama" => {
+            out.push_bytes([20u8, 1u8, b.coat.to_u8(), 21u8, 1u8])
+            wire.put_varint(mut out, strength(b))
+        },
+        "camel" | "camel_husk" => {
+            out.push_bytes([6u8, 20u8, if grazing.sits(b) { 10u8 } else { 0u8 }, 18u8, 0u8, grazing.bits(b), 20u8, 2u8])
+            wire.put_varlong(mut out, grazing.since(b, g))
+        },
+        "mannequin" => out.push_bytes([16u8, 0u8, 127u8]),
         "wolf" => {
             out.push_bytes([21u8, 1u8, b.collar, 22u8, 2u8])
             wire.put_varint(mut out, if b.prey is .Some(_) { (g.tick + 400).to_u32() } else { 0 })
@@ -494,7 +533,7 @@ priv fn Beast.looks(b: Beast, g: game.Game) -> std.bytes.Bytes {
             let loads = if bolts.loads(b) { 1u8 } else { 0u8 }
             out.push_bytes([8u8, 0u8, loads, 17u8, 8u8, loads])
         },
-        "evoker" => out.push_bytes([17u8, 0u8, b.spell.to_u8()]),
+        "evoker" | "illusioner" => out.push_bytes([17u8, 0u8, b.spell.to_u8()]),
         "vex" => out.push_bytes([5u8, 8u8, 1u8, 16u8, 0u8, if b.swells { 1u8 } else { 0u8 }]),
         "guardian" | "elder_guardian" => {
             out.push_bytes([16u8, 8u8, if b.spell == 0 { 1u8 } else { 0u8 }, 17u8, 1u8])
@@ -518,6 +557,10 @@ priv fn Beast.looks(b: Beast, g: game.Game) -> std.bytes.Bytes {
             }
             out.push_bytes([19u8, 1u8])
             wire.put_varint(mut out, b.spell)
+        },
+        "sniffer" => {
+            out.push_bytes([18u8, 35u8, b.spell.to_u8(), 19u8, 1u8])
+            wire.put_varint(mut out, b.stared)
         },
         "strider" => out.push_bytes([19u8, 8u8, if b.aims > 0 { 1u8 } else { 0u8 }]),
         "rabbit" | "axolotl" => out.push_bytes([18u8, 1u8, b.coat.to_u8()]),
@@ -545,14 +588,14 @@ pub fn Beast.cry(b: Beast, mut g: game.Game, of: str) {
     let what = of.clone()
     let k = g.herd.kinds[b.kind]
     // Some sound like others.
-    let name = if k.name == "cave_spider" { "spider" } else if k.name == "mooshroom" { "cow" } else if k.name == "trader_llama" { "llama" } else if k.name == "giant" { "hostile" } else { k.name.clone() }
+    let name = if k.name == "cave_spider" { "spider" } else if k.name == "mooshroom" { "cow" } else if k.name == "trader_llama" { "llama" } else if k.name == "giant" { "hostile" } else if k.name == "mannequin" { "generic" } else { k.name.clone() }
     if k.gait == .Hops && b.size == 1 { what = "${what}_small" }
     if name == "turtle" && what == "ambient" { what = "ambient_land" }
     if foes.thinks(k.name) && k.name != "ravager" && b.prey is .Some(_) && what == "ambient" { what = "angry" }
     if k.ender && b.prey is .Some(_) && what == "ambient" { what = "scream" }
     if k.name == wardens.NAME && what == "ambient" { what = wardens.mood(b) }
     let slider = if k.hunts { 5u32 } else { 6u32 }
-    let volume = if name == "cow" { 0.4f32 } else { 1.0f32 }
+    let volume = if name == "cow" || name == "squid" { 0.4f32 } else if name == "ghast" { 5.0f32 } else if name == "happy_ghast" { 4.0f32 } else { 1.0f32 }
     let pitch = (g.dice.part() - g.dice.part()) * 0.2 + (if b.grown < 0 { 1.5f32 } else { 1.0f32 })
     g.noise("minecraft:entity.$name.$what", b.at, slider, volume, pitch, -1)
 }
@@ -567,6 +610,11 @@ pub fn hurt(mut g: game.Game, i: u64, harm: f32, kind: str, by: Option<fight.Str
     if (b.spell == wardens.RISES || b.spell == wardens.DIGS) && g.herd.kinds[b.kind].name == wardens.NAME { return false }
     // Witches know magic.
     let sore = if kind == "magic" && g.herd.kinds[b.kind].brews { harm * 0.15 } else { harm }
+    if g.herd.kinds[b.kind].name == stands.ARMOR {
+        let broke = stands.hurt(mut b, mut g, kind, by)
+        g.beasts[i] = move b
+        return broke
+    }
     let fresh = b.safe == 0
     let counts = if fresh { sore } else { sore - b.last }
     if counts <= 0.0 { return false }
@@ -628,6 +676,7 @@ pub fn hurt(mut g: game.Game, i: u64, harm: f32, kind: str, by: Option<fight.Str
         villagers.on_die(mut g, b.id, b.at, by)
     } else if fresh {
         b.cry(mut g, "hurt")
+        if riding.is_horse(g.herd.kinds[b.kind].name) && grazing.eats(g.herd.kinds[b.kind].name) && g.dice.below(3) == 0 { grazing.rear(mut b) }
         villagers.on_hurt(mut g, b.id, by)
         golems.on_hurt(mut g, b, old_hp)
         traders.on_hurt(mut g, b.id, by)
@@ -763,9 +812,10 @@ priv fn Beast.show(mut b: Beast, mut g: game.Game) {
 priv fn Beast.harness(b: Beast, g: game.Game) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     wire.put_varint(mut out, b.id)
-    // The slot for saddles.
-    out.push_byte(7)
-    items.Stack { item: g.items.id("minecraft:saddle") ?? 0, count: 1, damage: 0, magic: 0, work: 0 }.put(mut out)
+    // The slots for harnesses and saddles.
+    let harnessed = g.herd.kinds[b.kind].name == "happy_ghast"
+    out.push_byte(if harnessed { 6 } else { 7 })
+    items.Stack { item: if harnessed { b.harness_item() } else { g.items.id("minecraft:saddle") ?? 0 }, count: 1, damage: 0, magic: 0, work: 0 }.put(mut out)
     out
 }
 
@@ -893,7 +943,13 @@ pub fn is_open(g: game.Game, at: wire.Block) -> bool {
 /// What it does of its own will.
 priv fn Beast.think(mut b: Beast, mut g: game.Game) {
     // Giants only stand there.
-    if g.herd.kinds[b.kind].name == "giant" { return }
+    if g.herd.kinds[b.kind].name == "giant" || stands.is_one(g.herd.kinds[b.kind].name) { return }
+    if g.herd.kinds[b.kind].name == "tadpole" && b.age >= GROWS_UP {
+        b.grows_up(mut g)
+        return
+    }
+    if g.herd.kinds[b.kind].name == sniffers.NAME && sniffers.think(mut b, mut g) { return }
+    if grazing.think(mut b, mut g) { return }
     if g.herd.kinds[b.kind].name == "phantom" { return }
     if g.herd.kinds[b.kind].name == withers.NAME {
         withers.think(mut b, mut g)
@@ -1029,7 +1085,12 @@ priv fn Beast.mate(mut b: Beast, mut g: game.Game) -> bool {
     b.path.clear()
     // They need a while together; the one with the lower number has the calf.
     if b.love > LOVES - 60 || other.love > LOVES - 60 || b.id > other.id { return true }
-    let calf = add(mut g, b.kind, b.at, true)
+    if g.herd.kinds[b.kind].name == sniffers.NAME { if g.items.id("minecraft:sniffer_egg") is .Some(item) {
+        // These lay an egg.
+        things.scatter(mut g, b.at, items.Stack { item, count: 1, damage: 0, magic: 0, work: 0 })
+        b.cry(mut g, "egg_plop")
+    } }
+    let calf = if g.herd.kinds[b.kind].name == sniffers.NAME { 0u32 } else { add(mut g, b.kind, b.at, true) }
     if number(g, calf) is .Some(i) {
         g.beasts[i].color = if g.dice.coin() { b.color } else { other.color }
         g.beasts[i].coat = if g.dice.coin() { b.coat } else { other.coat }
@@ -1096,6 +1157,7 @@ priv fn Beast.hunt(mut b: Beast, mut g: game.Game, eyes: body.Place) {
     if k.name == "blaze" && embers.charge(mut b, mut g, fd, far, eyes) { return }
     match k.name {
         "evoker" => if evokers.cast(mut b, mut g, fd, far) { return },
+        "illusioner" => if evokers.mirror(mut b, mut g) { return },
         "vex" => return,
         "guardian" | "elder_guardian" => {
             guardians.beam(mut b, mut g, fd, far, eyes)
@@ -1261,7 +1323,7 @@ priv fn Beast.aim(mut b: Beast, mut g: game.Game, eyes: body.Place, to: body.Pla
     b.aims += 1
     if b.aims <= 20 { return }
     b.aims = 0
-    b.bites = 40
+    b.bites = if g.herd.kinds[b.kind].name == "illusioner" { 20 } else { 40 }
     let from = body.Place { x: eyes.x, y: eyes.y - 0.1, z: eyes.z }
     let x = to.x - from.x
     let z = to.z - from.z
@@ -1368,6 +1430,7 @@ priv fn Beast.move_freely(mut b: Beast, mut g: game.Game) -> bool {
         b.pitch = (-std.f64.atan2(b.v.y, (b.v.x * b.v.x + b.v.z * b.v.z).sqrt()) * 180.0 / std.f64.PI).to_f32()
     }
     let m = body.go(g.table, g.world, b.at, half, tall, b.v)
+    if wet { b.stroke(mut g, m.at) }
     if m.hit_wall && gait != .Hops { b.turns = 0 }
     b.at = m.at
     if m.landed || m.hit_head { b.v.y = 0.0 }
@@ -1384,7 +1447,7 @@ priv fn Beast.move_on(mut b: Beast, mut g: game.Game) {
         phantom.fly(mut b, mut g)
         return
     }
-    if g.herd.kinds[b.kind].name == "ghast" {
+    if g.herd.kinds[b.kind].name == "ghast" || g.herd.kinds[b.kind].name == "happy_ghast" {
         embers.drift(mut b, mut g)
         return
     }
@@ -1475,7 +1538,7 @@ priv fn Beast.move_on(mut b: Beast, mut g: game.Game) {
         b.peak = b.at.y
     } else {
         // In the air it can hardly steer.
-        let pull = if b.landed { GRIP } else { STEERS * GRIP / (k.speed * b.haste) }
+        let pull = if b.landed || k.speed == 0.0 { GRIP } else { STEERS * GRIP / (k.speed * b.haste) }
         b.v.x += x * pull
         b.v.z += z * pull
         if jumps && b.landed { b.v.y = JUMP }
@@ -1492,7 +1555,7 @@ priv fn Beast.move_on(mut b: Beast, mut g: game.Game) {
             b.v.y = JUMP
         }
     }
-    if b.landed && !swims { b.tread(mut g, ((m.at.x - b.at.x) * (m.at.x - b.at.x) + (m.at.z - b.at.z) * (m.at.z - b.at.z)).sqrt()) }
+    if b.landed && !lava { b.tread(mut g, ((m.at.x - b.at.x) * (m.at.x - b.at.x) + (m.at.z - b.at.z) * (m.at.z - b.at.z)).sqrt()) } else if wet { b.stroke(mut g, m.at) }
     b.at = m.at
     if b.at.y > b.peak { b.peak = b.at.y }
     if m.landed {
@@ -1528,6 +1591,15 @@ priv fn Beast.sour(mut b: Beast, mut g: game.Game) {
     }
     b.tell(mut g, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(b.id))
     b.id = 0
+}
+
+/// It is heard once in so many blocks of water.
+priv fn Beast.stroke(mut b: Beast, mut g: game.Game, to: body.Place) {
+    let k = g.herd.kinds[b.kind]
+    b.trod += away(b.at, to) * treads.strokes(k.name)
+    if b.trod < 1.0 { return }
+    b.trod -= 1.0
+    treads.swim(mut g, k.name, k.hunts, b.grown < 0, b.at, b.v, if k.hunts { 5 } else { 6 })
 }
 
 /// Its feet are heard once in so many blocks.
@@ -1631,9 +1703,10 @@ pub fn tick(mut g: game.Game) {
             let quiet = k.quiet
             let lays = k.lays && b.grown >= 0
             let leaves = k.group != roster.CALM && k.name != withers.NAME && k.name != wardens.NAME
-            if g.dice.below(1_000) < (if b.age > b.called + quiet { b.age - b.called - quiet } else { 0 }) {
+            if g.dice.below(1_000) < (if b.called == 0 { b.age } else if b.age > b.called + quiet { b.age - b.called - quiet } else { 0 }) && quiet < SILENT {
                 b.called = b.age
                 b.cry(mut g, "ambient")
+                if riding.is_horse(k.name) && grazing.eats(k.name) && g.dice.below(20) == 0 { grazing.rear(mut b) }
             }
             if lays {
                 b.egg -= 1
@@ -1845,6 +1918,8 @@ pub fn interact(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire
     let id = wire.varint(mut r)?
     let hand = wire.varint(mut r)?
     if hand > 1 { fail wire.Malformed {} }
+    // How far above its feet the click was.
+    let high = body.read_speed(mut r)?.y
     let .Some(p) = g.players.lookup(fd) else { return }
     if boats.touch(mut g, fd, id) || carts.touch(mut g, fd, id) { return }
     let .Some(i) = number(g, id) else { return }
@@ -1852,14 +1927,23 @@ pub fn interact(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire
     if b.dying > 0 || p.mode == join.SPECTATOR || away(place_of(p), b.at) > 6.0 { return }
     let slot = if hand == 0 { game.BAR + p.held } else { game.SLOTS - 1 }
     let s = p.slots[slot]
-    if barter.touch(mut g, fd, mut b, slot) || riding.touch(mut g, fd, p, mut b, slot) || pets.touch(mut g, fd, p, mut b, slot) || villagers.interact(mut g, fd, p, mut b, slot) || golems.interact(mut g, fd, p, mut b, slot) || traders.interact(mut g, fd, p, mut b, slot) {
+    if stands.touch(mut g, fd, p, mut b, slot, high) || buckets.touch(mut g, fd, p, mut b, slot) || barter.touch(mut g, fd, mut b, slot) || riding.touch(mut g, fd, p, mut b, slot) || pets.touch(mut g, fd, p, mut b, slot) || villagers.interact(mut g, fd, p, mut b, slot) || golems.interact(mut g, fd, p, mut b, slot) || traders.interact(mut g, fd, p, mut b, slot) {
         fight.swing(mut g, fd)
-        if number(g, id) is .Some(n) { g.beasts[n] = move b }
+        if number(g, id) is .Some(n) {
+            if b.id == 0 { let _ = g.beasts.swap_remove(n) catch { _ => return } } else { g.beasts[n] = move b }
+        }
         return
     }
     if s.is_empty() { return }
     let k = g.herd.kinds[b.kind]
     let used = g.items.kind(s).name.clone()
+    if k.name == "tadpole" && used == "minecraft:slime_ball" {
+        // A tenth of what is left.
+        b.age += (GROWS_UP - b.age) / 10
+        hands.use_up(mut g, fd, slot, items.NOTHING)
+        if number(g, id) is .Some(n) { g.beasts[n] = move b }
+        return
+    }
     if used == "minecraft:${k.name}_spawn_egg" {
         if !k.breeds { return }
         // An egg used on its own kind gives a young one.
@@ -1933,7 +2017,7 @@ priv fn Beast.saved(b: Beast, g: game.Game) -> nbt.Tag {
     if b.saddle { worn.push(nbt.field("saddle", .Group([nbt.field("id", .Text("minecraft:saddle")), nbt.field("count", .Int(1))]))) }
     if !worn.is_empty() { out.push(nbt.field("equipment", .Group(move worn))) }
     if roster.coats(k.name) > 1 {
-        if k.name == "cat" { out.push(nbt.field("variant", .Text(g.herd.cats[b.coat.to_u64()].clone()))) } else { out.push(nbt.field(if k.name == "rabbit" { "RabbitType" } else { "Variant" }, .Int(b.coat.to_i32()))) }
+        if k.name == "cat" { out.push(nbt.field("variant", .Text(g.herd.cats[b.coat.to_u64()].clone()))) } else { out.push(nbt.field(if k.name == "rabbit" { "RabbitType" } else { "Variant" }, .Int(if k.name == "horse" { (b.coat % 7 | b.coat / 7 << 8).to_i32() } else { b.coat.to_i32() }))) }
     }
     if k.gait == .Hops { out.push(nbt.field("Size", .Int(b.size.to_i32() - 1))) }
     if k.name == withers.NAME { out.push(nbt.field("Invul", .Int(b.spell.to_i32()))) }
@@ -1986,6 +2070,7 @@ priv fn restore(mut g: game.Game, tag: nbt.Tag) {
     if tag.at("CollarColor") is .Some(_) { b.collar = (whole(tag, "CollarColor") & 15).to_u8() }
     let coats = roster.coats(g.herd.kinds[kind].name)
     let coat = whole(tag, "Variant") + whole(tag, "RabbitType")
+    if g.herd.kinds[kind].name == "horse" { coat = (coat & 255) % 7 + (coat >> 8 & 255) % 5 * 7 }
     if coat >= 0 && coat < coats.to_i64() && coats > 1 { b.coat = coat.to_u32() }
     let look = (tag.at("variant") ?? .Text("")).text()
     for i in 0..g.herd.cats.len() { if g.herd.kinds[kind].name == "cat" && g.herd.cats[i] == look { b.coat = i.to_u32() } }
