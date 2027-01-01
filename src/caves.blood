@@ -76,6 +76,8 @@ const AROUND: i32 = 8
 /// The rows that may be carved.
 const LOWEST: i32 = -63
 const HIGHEST: i32 = 312
+/// Measured: no Nether cave cuts higher, though there are seven more rows below the roof.
+const NETHER_HIGHEST: i32 = 120
 
 const PI: f32 = 3.141_592_7
 const TURN: f32 = 6.283_185_5
@@ -167,7 +169,7 @@ pub fn load_nether(dir: str, seed: i64) -> Caves needs { std.sys.Fs } fails { re
     })]
     let dummy_forks = rng.legacy_forks(seed)
     let waters = Waters { barrier: 0, dry: 0, floods: 0, spread: 0, lava: 0, surface: 0, forks: dummy_forks }
-    Caves { carvers: move carvers, seed, min_y: 0, height: 128, lowest: 1, highest: 126, waters }
+    Caves { carvers: move carvers, seed, min_y: 0, height: 128, lowest: 1, highest: NETHER_HIGHEST, waters }
 }
 
 /// What is cut out of one chunk: a mark for each block, by column first.

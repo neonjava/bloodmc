@@ -103,14 +103,16 @@ pub struct Growth {
     spread: noise.Stack
 }
 
+/// What ores replace in the official files. A spilled ore carries one bit for each that its rule allows
+/// at its height, because its host is not known before the next chunk is there.
+const HOSTS: [str; 9] = ["stone", "granite", "diorite", "andesite", "tuff", "deepslate", "netherrack", "basalt", "blackstone"]
+
 /// Where a spilled block may go.
 @derive(Copy)
 enum Onto {
     Air
-    Stone
-    Deep
-    /// Either of them.
-    Rock
+    /// An ore: into those of `HOSTS` whose bit is set.
+    Hosts { bits: u16 }
     /// Dirt and grass.
     Soil
     /// All but what may never be replaced.
@@ -916,6 +918,22 @@ priv fn bare(s: Site, t: blocks.Table, at: wire.Block) -> bool {
     false
 }
 
+/// Hands an ore block over to the next chunk, with the hosts that each of its rules allows there.
+priv fn spill_ore(mut s: Site, t: blocks.Table, at: wire.Block, targets: Vec<Ore>) {
+    let had = 0u16
+    for ore in targets {
+        let bits = 0u16
+        for i in 0..HOSTS.len {
+            let .Some(host) = t.id("minecraft:${HOSTS[i]}") else { continue }
+            if fits(ore.rule, t, host, at.y) { bits = bits | 1u16 << i.to_u16() }
+        }
+        // The first rule that fits wins.
+        bits = bits & ~had
+        had = had | bits
+        if bits != 0 { s.spill.push(Spill { x: at.x, y: at.y, z: at.z, state: ore.state, onto: .Hosts { bits } }) }
+    }
+}
+
 /// A vein: a row of balls between two points, thickest in the middle.
 priv fn vein(mut s: Site, t: blocks.Table, at: wire.Block, size: u32, hidden: f32, targets: Vec<Ore>, mut r: rng.Rng) {
     let angle = r.part().to_f64() * PI
@@ -976,10 +994,7 @@ priv fn vein(mut s: Site, t: blocks.Table, at: wire.Block, size: u32, hidden: f3
                             break
                         }
                     } else if s.beside(bx, bz) {
-                        // The host is not known here: one block for stone, one for deep slate.
-                        for k in 0..targets.len() {
-                            if k < 2 { s.spill.push(Spill { x: bx, y: by, z: bz, state: targets[k].state, onto: if targets.len() == 1 { .Rock } else if k == 1 { .Deep } else { .Stone } }) }
-                        }
+                        spill_ore(mut s, t, place, targets)
                     }
                 }
             }
@@ -1015,7 +1030,11 @@ priv fn scattered_vein(mut s: Site, t: blocks.Table, at: wire.Block, size: u32, 
         let dy = if span == 0 { 0i32 } else { r.below(span + 1).to_i32() - r.below(span + 1).to_i32() }
         let dz = if span == 0 { 0i32 } else { r.below(span + 1).to_i32() - r.below(span + 1).to_i32() }
         let p = wire.Block { x: at.x + dx, y: at.y + dy, z: at.z + dz }
-        if !s.c.in_height(p.y) || !s.inside(p.x, p.z) { continue }
+        if !s.c.in_height(p.y) { continue }
+        if !s.inside(p.x, p.z) {
+            if s.beside(p.x, p.z) { spill_ore(mut s, t, p, targets) }
+            continue
+        }
         let there = s.c.get(p.x, p.y, p.z)
         for ore in targets {
             if !fits(ore.rule, t, there, p.y) { continue }
@@ -1031,9 +1050,11 @@ pub fn fits_in(c: chunk.Chunk, one: Spill, t: blocks.Table) -> bool {
     let there = c.get(one.x, one.y, one.z)
     match one.onto {
         .Air => t.has(there, blocks.REPLACEABLE) && !t.has(there, blocks.LIQUID),
-        .Stone => t.is(there, "stone_ore_replaceables"),
-        .Deep => t.is(there, "deepslate_ore_replaceables"),
-        .Rock => t.is(there, "base_stone_overworld"),
+        .Hosts { bits } => {
+            let name = support.short(t, there)
+            for i in 0..HOSTS.len { if bits & 1u16 << i.to_u16() != 0 && HOSTS[i] == name { return true } }
+            false
+        },
         .Soil => t.is(there, "dirt") || t.is(there, "grass_blocks"),
         .Most => !t.is(there, "features_cannot_replace"),
     }
