@@ -53,7 +53,19 @@ pub fn chat(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.Mal
     let text = wire.text(mut r, LONGEST_CHAT)?
     if !clean(text) { fail wire.Malformed {} }
     let .Some(p) = g.players.lookup(fd) else { return }
-    say(mut g, g.players.keys(), text, "chat", p.name, "")
+    say(mut g, g.player_dim.keys(), text, "chat", p.name, "")
+}
+
+/// Execution context for a command (may be shifted by `/execute in`, `as`, `at`, `positioned`).
+priv struct Context {
+    dim: u8
+    pos: body.Place
+    yaw: f32
+    pitch: f32
+    target_fd: i32
+    caller_fd: i32
+    caller_name: str
+    steers: bool
 }
 
 /// A command.
@@ -63,7 +75,18 @@ pub fn command(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.
     let words: Vec<str> = []
     for word in text.split(" ") { if !word.is_empty() { words.push(word.clone()) } }
     if words.is_empty() { return }
-    run(mut g, fd, text, words) catch { Wrong { key, parts } => g.send(fd, ids.PLAY_OUT_SYSTEM_CHAT, line(key, parts, "red")) }
+    let .Some(p) = g.players.lookup(fd) else { return }
+    let ctx = Context {
+        dim: g.dim,
+        pos: body.Place { x: p.x, y: p.y, z: p.z },
+        yaw: p.yaw,
+        pitch: p.pitch,
+        target_fd: fd,
+        caller_fd: fd,
+        caller_name: p.name.clone(),
+        steers: p.steers,
+    }
+    run_ctx(mut g, ctx, words) catch { Wrong { key, parts } => g.send(fd, ids.PLAY_OUT_SYSTEM_CHAT, line(key, parts, "red")) }
 }
 
 priv fn wrong(key: str, one: str) -> Wrong { Wrong { key: key.clone(), parts: [one.clone()] } }
@@ -127,9 +150,9 @@ priv fn kinds_of(word: str) -> Option<str> {
     if name == "player" { .None } else { .Some(name) }
 }
 
-/// The players that a word means.
+/// The players that a word means (across all dimensions).
 priv fn who(mut g: game.Game, fd: i32, word: str) -> Vec<i32> fails { Wrong } {
-    let all = g.players.keys()
+    let all = g.player_dim.keys()
     let out: Vec<i32> = []
     match word {
         "@s" => out.push(fd),
@@ -138,7 +161,7 @@ priv fn who(mut g: game.Game, fd: i32, word: str) -> Vec<i32> fails { Wrong } {
         // The nearest one is who asks.
         "@p" | "@n" => out.push(fd),
         _ => {
-            for one in all { if g.players.get_view(one) is .Some(p) { if std.text.eq_ignore_ascii_case(p.name, word) { out.push(one) } } }
+            for one in all { if g.roster.get_view(one) is .Some(info) { if std.text.eq_ignore_ascii_case(info.0, word) { out.push(one) } } }
         },
     }
     if out.is_empty() { fail wrong("argument.entity.notfound.player", "") }
@@ -159,11 +182,11 @@ priv fn along(word: str, from: f64, middle: bool) -> f64 fails { Wrong } {
     if middle && start == 0.0 && !word.starts_with("~") && !word.contains(".") { v + 0.5 } else { v + start }
 }
 
-priv fn place_of(p: game.Player, words: [str], at: u64) -> wire.Block fails { Wrong } {
+priv fn place_of(g: game.Game, pos: body.Place, words: [str], at: u64) -> wire.Block fails { Wrong } {
     need(words, at + 3)?
-    let y = along(words[at + 1], p.y, false)?.floor().to_i32()
-    if y < chunk.MIN_Y || y >= chunk.MAX_Y { fail wrong("argument.pos.outofworld", "") }
-    wire.Block { x: along(words[at], p.x, false)?.floor().to_i32(), y, z: along(words[at + 2], p.z, false)?.floor().to_i32() }
+    let y = along(words[at + 1], pos.y, false)?.floor().to_i32()
+    if !g.world.in_height(y) { fail wrong("argument.pos.outofworld", "") }
+    wire.Block { x: along(words[at], pos.x, false)?.floor().to_i32(), y, z: along(words[at + 2], pos.z, false)?.floor().to_i32() }
 }
 
 priv fn state_of(g: game.Game, word: str) -> u16 fails { Wrong } {
@@ -182,8 +205,8 @@ priv fn state_of(g: game.Game, word: str) -> u16 fails { Wrong } {
 priv fn one_of(fd: i32) -> Vec<i32> { [fd] }
 
 priv fn name_of(g: game.Game, fd: i32) -> str {
-    let .Some(p) = g.players.get_view(fd) else { return "" }
-    p.name.clone()
+    let .Some(info) = g.roster.get_view(fd) else { return "" }
+    info.0.clone()
 }
 
 /// What anybody may use.
@@ -194,347 +217,476 @@ priv fn for_all(name: str) -> bool {
     }
 }
 
-priv fn run(mut g: game.Game, fd: i32, text: str, words: [str]) fails { Wrong } {
-    let .Some(p) = g.players.lookup(fd) else { return }
-    let name = words[0].clone()
-    if !for_all(name) && !p.steers { fail wrong("command.unknown.command", "") }
-    let tell: Vec<(str, Vec<str>)> = []
-    match name {
-        "help" => { for c in commands() { if for_all(c.name) || p.steers { tell.push(("/${c.name}", [])) } } },
-        "list" => {
-            let names = ""
-            for one in g.players.keys() { names = if names.is_empty() { name_of(g, one) } else { "$names, ${name_of(g, one)}" } }
-            tell.push(("commands.list.players", ["${g.players.len()}", "${g.info.max_players}", names]))
-        },
-        "seed" => tell.push(("commands.seed.success", ["${g.info.seed}"])),
-        "me" => {
-            need(words, 2)?
-            say(mut g, g.players.keys(), after(words, 1), "emote_command", p.name, "")
-        },
-        "say" => {
-            need(words, 2)?
-            say(mut g, g.players.keys(), after(words, 1), "say_command", p.name, "")
-        },
-        "msg" | "tell" | "w" => {
-            need(words, 3)?
-            for one in who(mut g, fd, words[1])? {
-                let to = name_of(g, one)
-                say(mut g, [fd], after(words, 2), "msg_command_outgoing", p.name, to)
-                say(mut g, [one], after(words, 2), "msg_command_incoming", p.name, "")
-            }
-        },
-        "gamemode" => {
-            need(words, 2)?
-            let mode = 4u8
-            for i in 0..4u64 { if MODES[i] == words[1] { mode = i.to_u8() } }
-            if mode > 3 { fail wrong("argument.gamemode.invalid", words[1]) }
-            for one in if words.len() > 2 { who(mut g, fd, words[2])? } else { one_of(fd) } {
-                set_mode(mut g, one, mode)
-                if one == fd { tell.push(("commands.gamemode.success.self", ["${MODES[mode.to_u64()]}"])) } else { tell.push(("commands.gamemode.success.other", [name_of(g, one), MODES[mode.to_u64()].clone()])) }
-            }
-        },
-        "tp" | "teleport" => {
-            need(words, 2)?
-            // Place; player; players and place; players and player.
-            let moves = one_of(fd)
-            let first = 1u64
-            if words.len() == 3 || words.len() >= 5 {
-                moves = who(mut g, fd, words[1])?
-                first = 2
-            }
-            let x = p.x
-            let y = p.y
-            let z = p.z
-            if words.len() - first == 1 {
-                let to = who(mut g, fd, words[first])?
-                let .Some(o) = g.players.lookup(to[0]) else { return }
-                x = o.x
-                y = o.y
-                z = o.z
-            } else {
-                need(words, first + 3)?
-                x = along(words[first], p.x, true)?
-                y = along(words[first + 1], p.y, false)?
-                z = along(words[first + 2], p.z, true)?
-            }
-            for one in moves {
-                move_to(mut g, one, x, y, z)
-                tell.push(("commands.teleport.success.location.single", [name_of(g, one), "$x", "$y", "$z"]))
-            }
-        },
-        "give" => {
-            need(words, 3)?
-            let one_item = item_of(g, words[2])?
-            let id = one_item.item
-            let item = g.items.kinds[id.to_u64()].name.clone()
-            let count = if words.len() > 3 { std.num.parse_u32(words[3]) catch { _ => fail wrong("parsing.int.invalid", words[3]) } } else { 1 }
-            if count == 0 || count > MOST_GIVEN { fail wrong("parsing.int.invalid", words[3]) }
-            for one in who(mut g, fd, words[1])? {
-                let most = g.items.kinds[id.to_u64()].stack.to_u32()
-                let left = count
-                while left > 0 {
-                    let n = if left > most { most } else { left }
-                    left -= n
-                    let s = items.Stack { item: id, count: n.to_u8(), damage: one_item.damage, magic: one_item.magic, work: 0 }
-                    let over = g.give(one, s)
-                    if over > 0 { things.throw(mut g, one, items.Stack { item: id, count: over, damage: one_item.damage, magic: one_item.magic, work: 0 }) }
-                }
-                tell.push(("commands.give.success.single", ["$count", "[${item.strip_prefix("minecraft:") ?? item}]", name_of(g, one)]))
-            }
-        },
-        "clear" => {
-            for one in if words.len() > 1 { who(mut g, fd, words[1])? } else { one_of(fd) } {
-                let .Some(i) = g.players.index_of_opt(one) else { continue }
-                let count = 0u64
-                for s in g.players.values_view()[i].slots { count += s.count.to_u64() }
-                g.players.with_value_mut(i) { mut q => q.slots = Vec.filled<items.Stack>(game.SLOTS, items.NOTHING) }
-                windows.show(mut g, one)
-                if count == 0 { fail wrong("clear.failed.single", name_of(g, one)) }
-                tell.push(("commands.clear.success.single", ["$count", name_of(g, one)]))
-            }
-        },
-        "effect" => {
-            need(words, 2)?
-            let all = if words.len() > 2 { who(mut g, fd, words[2])? } else { one_of(fd) }
-            if words[1] == "clear" {
-                let kind = if words.len() > 3 { effects.number(words[3]) } else { Option<u32>.None }
-                for one in all {
-                    if !effects.take(mut g, one, kind) { fail wrong("commands.effect.clear.everything.failed", "") }
-                    tell.push(("commands.effect.clear.everything.success.single", [name_of(g, one)]))
-                }
-            } else {
-                need(words, 4)?
-                let .Some(kind) = effects.number(words[3]) else { fail wrong("argument.resource.not_found", words[3]) }
-                let short = effects.KINDS[kind.to_u64()].0.clone()
-                let at_once = short.starts_with("instant_") || short == "saturation"
-                let left = if at_once { 1u32 } else { 600 }
-                if words.len() > 4 {
-                    let n = if words[4] == "infinite" { 1_000_000u32 } else { std.num.parse_u32(words[4]) catch { _ => fail wrong("parsing.int.invalid", words[4]) } }
-                    if n == 0 || n > 1_000_000 { fail wrong("parsing.int.invalid", words[4]) }
-                    left = if at_once { n } else { n * 20 }
-                }
-                let strength = 0u32
-                if words.len() > 5 { strength = std.num.parse_u32(words[5]) catch { _ => fail wrong("parsing.int.invalid", words[5]) } }
-                if strength > 255 { fail wrong("parsing.int.invalid", words[5]) }
-                for one in all {
-                    if !effects.give(mut g, one, effects.Effect { kind, strength: strength.to_u8(), left }) { fail wrong("commands.effect.give.failed", "") }
-                    tell.push(("commands.effect.give.success.single", ["effect.minecraft.$short", name_of(g, one), "${left / 20}"]))
-                }
-            }
-        },
-        "kill" => {
-            let players = if words.len() < 2 { one_of(fd) } else if kinds_of(words[1]) is .Some(_) { g.players.keys() } else { who(mut g, fd, words[1])? }
-            if words.len() > 1 && kinds_of(words[1]) is .Some(name) {
-                let count = 0u64
-                for i in 0..g.beasts.len() {
-                    if g.beasts[i].is_dying() || !name.is_empty() && g.herd.kinds[g.beasts[i].kind].name != name { continue }
-                    if beasts.hurt(mut g, i, 1.0e9, "generic_kill", .None) { count += 1 }
-                }
-                if name.is_empty() || name == "item" {
-                    count += g.lying.len()
-                    things.clear(mut g)
-                }
-                count += carts.kill_by_type(mut g, name).to_u64()
-                if count == 0 && !name.is_empty() { fail wrong("argument.entity.notfound.entity", "") }
-                if count > 0 { tell.push(("commands.kill.success.multiple", ["$count"])) }
-                if !name.is_empty() { players = [] }
-            }
-            for one in players {
-                let _ = health.hurt(mut g, one, 1.0e9, "generic_kill", "death.attack.genericKill")
-                tell.push(("commands.kill.success.single", [name_of(g, one)]))
-            }
-        },
-        "gamerule" => {
-            need(words, 2)?
-            let name = words[1].strip_prefix("minecraft:") ?? words[1]
-            if g.rules.number(name) is .None { fail wrong("argument.resource.not_found", name) }
-            if words.len() == 2 {
-                tell.push(("commands.gamerule.query", [name, g.rules.said(name)]))
-            } else {
-                if !g.rules.take(name, words[2]) { fail wrong("command.unknown.argument", words[2]) }
-                if name == "immediate_respawn" {
-                    let now = if g.rules.on(name) { 1.0f32 } else { 0.0f32 }
-                    g.tell(ids.PLAY_OUT_GAME_EVENT, join.event(join.RESPAWNS_AT_ONCE, now), -1)
-                }
-                tell.push(("commands.gamerule.set", [name, g.rules.said(name)]))
-            }
-        },
-        "item" => {
-            // item replace entity WHO SLOT with ITEM [COUNT], or block X Y Z SLOT with ITEM [COUNT].
-            need(words, 7)?
-            if words[1] != "replace" { fail wrong("command.unknown.argument", words[1]) }
-            let in_block = words[2] == "block"
-            let at = if in_block { 6u64 } else { 4u64 }
-            need(words, at + 3)?
-            if words[at + 1] != "with" { fail wrong("command.unknown.argument", words[at + 1]) }
-            let s = item_of(g, words[at + 2])?
-            if words.len() > at + 3 {
-                let n = std.num.parse_u32(words[at + 3]) catch { _ => fail wrong("parsing.int.invalid", words[at + 3]) }
-                if n == 0 || n > g.items.kinds[s.item.to_u64()].stack.to_u32() { fail wrong("parsing.int.invalid", words[at + 3]) }
-                s.count = n.to_u8()
-            }
-            if g.items.kinds[s.item.to_u64()].name == "minecraft:air" { s = items.NOTHING }
-            if in_block {
-                let p = g.players.lookup(fd) ?? return
-                let place = place_of(p, words, 3)?
-                let size = hoppers.size(support.short(g.table, g.world.block(place) ?? blocks.AIR))
-                let n = std.num.parse_u64(words[6].strip_prefix("container.") ?? "") catch { _ => fail wrong("slot.unknown", words[6]) }
-                if size == 0 || n >= size { fail wrong("commands.item.target.not_a_container", "") }
-                let slots = windows.stored(g, place, size)
-                slots[n] = s
-                windows.keep(mut g, place, slots)
-                windows.refresh(mut g, place)
-                tell.push(("commands.item.block.set.success", ["${place.x}", "${place.y}", "${place.z}", words[8].clone()]))
-            } else {
-                let to = words[4].clone()
-                let hand = to == "weapon.mainhand" || to == "weapon"
-                let .Some(fixed) = (if hand { Option<u64>.Some(0) } else { slot_of(to) }) else { fail wrong("slot.unknown", to) }
-                for one in who(mut g, fd, words[3])? {
-                    let .Some(i) = g.players.index_of_opt(one) else { continue }
-                    let slot = if hand { game.BAR + g.players.values_view()[i].held } else { fixed }
-                    g.players.with_value_mut(i) { mut q => q.slots[slot] = s }
-                    g.show_slot(one, slot)
-                    tell.push(("commands.item.entity.set.success.single", [name_of(g, one), words[6].clone()]))
-                }
-            }
-        },
-        "difficulty" => {
-            if words.len() < 2 {
-                tell.push(("commands.difficulty.query", ["options.difficulty.${hard.name(g.hard)}"]))
-            } else {
-                let .Some(level) = hard.number(words[1]) else { fail wrong("command.unknown.argument", words[1]) }
-                if level == g.hard { fail wrong("commands.difficulty.failure", words[1]) }
-                hard.set(mut g, level)
-                tell.push(("commands.difficulty.success", ["options.difficulty.${words[1]}"]))
-            }
-        },
-        "weather" => {
-            need(words, 2)?
-            let lasts = Option<u32>.None
-            if words.len() > 2 {
-                let n = std.num.parse_u32(words[2].replace("s", "").replace("d", "").replace("t", "")) catch { _ => fail wrong("parsing.int.invalid", words[2]) }
-                if n == 0 || n > 1_000_000 { fail wrong("parsing.int.invalid", words[2]) }
-                lasts = .Some(if words[2].ends_with("s") { n * 20 } else if words[2].ends_with("d") { n * 24_000 & 0x7FFF_FFFF } else { n })
-            }
-            if !weather.set(mut g, words[1], lasts) { fail wrong("command.unknown.argument", words[1]) }
-            tell.push(("commands.weather.set.${words[1]}", []))
-        },
-        "time" => {
-            need(words, 3)?
-            let amount = match words[2] {
-                "day" => 1_000u64,
-                "noon" => 6_000u64,
-                "night" => 13_000u64,
-                "midnight" => 18_000u64,
-                "daytime" => g.time % 24_000,
-                "gametime" => g.tick,
-                _ => std.num.parse_u64(words[2]) catch { _ => fail wrong("parsing.int.invalid", words[2]) },
-            }
-            match words[1] {
-                "set" => { g.time = amount },
-                "add" => { g.time += amount % 2_147_483_647 },
-                "query" => (),
-                _ => fail wrong("command.unknown.argument", ""),
-            }
-            if words[1] == "query" {
-                if words[2] == "gametime" {
-                    tell.push(("commands.time.query.gametime", ["$amount"]))
-                } else {
-                    tell.push(("commands.time.query.absolute", ["minecraft:overworld", "$amount"]))
-                }
-            } else {
-                g.tell(ids.PLAY_OUT_SET_TIME, join.clock(g.info, g.tick, g.time), -1)
-                tell.push(("commands.time.set.absolute", ["minecraft:overworld", "${g.time}"]))
-            }
-        },
-        "summon" => {
-            need(words, 2)?
-            let name = words[1].strip_prefix("minecraft:") ?? words[1]
-            let bolt = name == "lightning_bolt"
-            let cart = carts.kind_of(g, name)
-            let kind = beasts.known(g, name) ?? g.herd.kinds.len()
-            if kind == g.herd.kinds.len() && !bolt && cart is .None { fail wrong("commands.summon.failed", "") }
-            let at = body.Place { x: p.x, y: p.y, z: p.z }
-            if words.len() > 4 {
-                at = body.Place { x: along(words[2], p.x, true)?, y: along(words[3], p.y, false)?, z: along(words[4], p.z, true)? }
-                if !chunk.in_height(at.y.floor().to_i32()) || at.x.abs() > 3.0e7 || at.z.abs() > 3.0e7 { fail wrong("commands.summon.invalidPosition", "") }
-            }
-            if bolt {
-                weather.strike(mut g, at)
-            } else if cart is .Some(ck) {
-                let _ = carts.add(mut g, ck, at)
-            } else {
-                if words.len() > 5 {
-                    let data = snbt.read(after(words, 5)) catch { _ => fail wrong("argument.nbt.expected.value", "") }
-                    beasts.summon(mut g, kind, at, move data)
-                } else {
-                    let id = beasts.add(mut g, kind, at, false)
-                    // One made by a command does not pick things up unless the command says so.
-                    if g.folk.lookup(id) is .Some(f) {
-                        f.gathers = false
-                        g.folk.insert(id, move f)
-                    }
-                }
-            }
-            tell.push(("commands.summon.success", ["entity.minecraft.$name"]))
-        },
-        "setblock" => {
-            need(words, 5)?
-            let at = place_of(p, words, 1)?
-            let state = state_of(g, words[4])?
-            let other = rails.is_rail(g.table, state) && !rails.same_kind(g, at, state)
-            if !g.change(at, state) { fail wrong("commands.setblock.failed", "") }
-            if other { rails.placed(mut g, at) }
-            g.settle([at])
-            tell.push(("commands.setblock.success", ["${at.x}", "${at.y}", "${at.z}"]))
-        },
-        "fill" => {
-            need(words, 8)?
-            let a = place_of(p, words, 1)?
-            let b = place_of(p, words, 4)?
-            let state = state_of(g, words[7])?
-            let (x0, x1) = if a.x < b.x { (a.x, b.x) } else { (b.x, a.x) }
-            let (y0, y1) = if a.y < b.y { (a.y, b.y) } else { (b.y, a.y) }
-            let (z0, z1) = if a.z < b.z { (a.z, b.z) } else { (b.z, a.z) }
-            let size = (x1 - x0 + 1).to_i64() * (y1 - y0 + 1).to_i64() * (z1 - z0 + 1).to_i64()
-            if size > MOST_FILLED { fail Wrong { key: "commands.fill.toobig", parts: ["$MOST_FILLED", "$size"] } }
-            let done: Vec<wire.Block> = []
-            for y in y0..y1 + 1 {
-                for z in z0..z1 + 1 {
-                    for x in x0..x1 + 1 {
-                        let at = wire.Block { x, y, z }
-                        let other = rails.is_rail(g.table, state) && !rails.same_kind(g, at, state)
-                        if g.change(at, state) { done.push(at) }
-                        if other { rails.placed(mut g, at) }
-                    }
-                }
-            }
-            if done.is_empty() { fail wrong("commands.fill.failed", "") }
-            g.settle(done)
-            tell.push(("commands.fill.success", ["${done.len()}"]))
-        },
-        _ => fail wrong("command.unknown.command", ""),
+/// Looks up a player's dimension, position and rotation from any active focus.
+priv fn player_spot(mut g: game.Game, fd: i32) -> Option<(u8, body.Place, f32, f32)> {
+    let .Some(d) = g.player_dim.lookup(fd) else { return .None }
+    let prev = g.dim
+    g.focus(d)
+    let res = match g.players.get_view(fd) {
+        .Some(p) => Option.Some((d, body.Place { x: p.x, y: p.y, z: p.z }, p.yaw, p.pitch)),
+        .None => .None,
     }
+    g.focus(prev)
+    res
+}
+
+priv fn run_ctx(mut g: game.Game, ctx: Context, words: [str]) fails { Wrong } {
+    if words.is_empty() { return }
+    let fd = ctx.caller_fd
+    let name = words[0].clone()
+    if !for_all(name) && !ctx.steers { fail wrong("command.unknown.command", "") }
+    if name == "execute" {
+        let cur = ctx.clone()
+        let i = 1u64
+        while i < words.len() {
+            match words[i] {
+                "in" => {
+                    need(words, i + 2)?
+                    let .Some(d) = dims.by_name(words[i + 1]) else { fail wrong("argument.dimension.invalid", words[i + 1]) }
+                    cur.dim = d
+                    i += 2
+                },
+                "as" => {
+                    need(words, i + 2)?
+                    let targets = who(mut g, cur.target_fd, words[i + 1])?
+                    let rest: Vec<str> = ["execute"]
+                    for k in i + 2..words.len() { rest.push(words[k].clone()) }
+                    for one in targets {
+                        let sub = cur.clone()
+                        sub.target_fd = one
+                        run_ctx(mut g, sub, rest)?
+                    }
+                    return
+                },
+                "at" => {
+                    need(words, i + 2)?
+                    let targets = who(mut g, cur.target_fd, words[i + 1])?
+                    let rest: Vec<str> = ["execute"]
+                    for k in i + 2..words.len() { rest.push(words[k].clone()) }
+                    for one in targets {
+                        if player_spot(mut g, one) is .Some(sp) {
+                            let sub = cur.clone()
+                            sub.dim = sp.0
+                            sub.pos = sp.1
+                            sub.yaw = sp.2
+                            sub.pitch = sp.3
+                            run_ctx(mut g, sub, rest)?
+                        }
+                    }
+                    return
+                },
+                "positioned" => {
+                    need(words, i + 4)?
+                    cur.pos = body.Place {
+                        x: along(words[i + 1], cur.pos.x, false)?,
+                        y: along(words[i + 2], cur.pos.y, false)?,
+                        z: along(words[i + 3], cur.pos.z, false)?,
+                    }
+                    i += 4
+                },
+                "run" => {
+                    need(words, i + 2)?
+                    let sub: Vec<str> = []
+                    for k in i + 1..words.len() { sub.push(words[k].clone()) }
+                    run_ctx(mut g, cur, sub)?
+                    return
+                },
+                _ => fail wrong("command.unknown.argument", words[i]),
+            }
+        }
+        return
+    }
+    let prev_dim = g.dim
+    g.focus(ctx.dim)
+    let tell: Vec<(str, Vec<str>)> = []
+    let outcome: Result<(), Wrong> = try {
+        match name {
+            "help" => { for c in commands() { if for_all(c.name) || ctx.steers { tell.push(("/${c.name}", [])) } } },
+            "list" => {
+                let names = ""
+                for one in g.player_dim.keys() { names = if names.is_empty() { name_of(g, one) } else { "$names, ${name_of(g, one)}" } }
+                tell.push(("commands.list.players", ["${g.online()}", "${g.info.max_players}", names]))
+            },
+            "seed" => tell.push(("commands.seed.success", ["${g.info.seed}"])),
+            "me" => {
+                need(words, 2)?
+                say(mut g, g.player_dim.keys(), after(words, 1), "emote_command", ctx.caller_name, "")
+            },
+            "say" => {
+                need(words, 2)?
+                say(mut g, g.player_dim.keys(), after(words, 1), "say_command", ctx.caller_name, "")
+            },
+            "msg" | "tell" | "w" => {
+                need(words, 3)?
+                for one in who(mut g, ctx.target_fd, words[1])? {
+                    let to = name_of(g, one)
+                    say(mut g, [fd], after(words, 2), "msg_command_outgoing", ctx.caller_name, to)
+                    say(mut g, [one], after(words, 2), "msg_command_incoming", ctx.caller_name, "")
+                }
+            },
+            "gamemode" => {
+                need(words, 2)?
+                let mode = 4u8
+                for i in 0..4u64 { if MODES[i] == words[1] { mode = i.to_u8() } }
+                if mode > 3 { fail wrong("argument.gamemode.invalid", words[1]) }
+                for one in if words.len() > 2 { who(mut g, ctx.target_fd, words[2])? } else { one_of(ctx.target_fd) } {
+                    set_mode(mut g, one, mode)
+                    if one == fd { tell.push(("commands.gamemode.success.self", ["${MODES[mode.to_u64()]}"])) } else { tell.push(("commands.gamemode.success.other", [name_of(g, one), MODES[mode.to_u64()].clone()])) }
+                }
+            },
+            "tp" | "teleport" => {
+                need(words, 2)?
+                // Place; player; players and place; players and player; optional yaw pitch.
+                let moves = one_of(ctx.target_fd)
+                let first = 1u64
+                if words.len() == 3 || words.len() >= 5 {
+                    let looks_like_pos = words.len() >= 4 && (words[1].starts_with("~") || (try std.num.parse_f64(words[1])).is_ok())
+                    if !looks_like_pos {
+                        moves = who(mut g, ctx.target_fd, words[1])?
+                        first = 2
+                    }
+                }
+                let to_dim = ctx.dim
+                let x = ctx.pos.x
+                let y = ctx.pos.y
+                let z = ctx.pos.z
+                let yaw = ctx.yaw
+                let pitch = ctx.pitch
+                let has_rot = false
+                if words.len() - first == 1 {
+                    let to = who(mut g, ctx.target_fd, words[first])?
+                    let .Some(sp) = player_spot(mut g, to[0]) else { return }
+                    to_dim = sp.0
+                    x = sp.1.x
+                    y = sp.1.y
+                    z = sp.1.z
+                    yaw = sp.2
+                    pitch = sp.3
+                    has_rot = true
+                } else {
+                    need(words, first + 3)?
+                    x = along(words[first], ctx.pos.x, true)?
+                    y = along(words[first + 1], ctx.pos.y, false)?
+                    z = along(words[first + 2], ctx.pos.z, true)?
+                    if words.len() >= first + 5 {
+                        yaw = along(words[first + 3], ctx.yaw.to_f64(), false)?.to_f32()
+                        pitch = along(words[first + 4], ctx.pitch.to_f64(), false)?.to_f32()
+                        has_rot = true
+                    }
+                }
+                for one in moves {
+                    let oyaw = yaw
+                    let opitch = pitch
+                    if !has_rot {
+                        if player_spot(mut g, one) is .Some(sp) {
+                            oyaw = sp.2
+                            opitch = sp.3
+                        }
+                    }
+                    g.transfer(one, to_dim, x, y, z, oyaw, opitch)
+                    tell.push(("commands.teleport.success.location.single", [name_of(g, one), "$x", "$y", "$z"]))
+                }
+            },
+            "give" => {
+                need(words, 3)?
+                let one_item = item_of(g, words[2])?
+                let id = one_item.item
+                let item = g.items.kinds[id.to_u64()].name.clone()
+                let count = if words.len() > 3 { std.num.parse_u32(words[3]) catch { _ => fail wrong("parsing.int.invalid", words[3]) } } else { 1 }
+                if count == 0 || count > MOST_GIVEN { fail wrong("parsing.int.invalid", words[3]) }
+                for one in who(mut g, ctx.target_fd, words[1])? {
+                    g.focus_player(one)
+                    let most = g.items.kinds[id.to_u64()].stack.to_u32()
+                    let left = count
+                    while left > 0 {
+                        let n = if left > most { most } else { left }
+                        left -= n
+                        let s = items.Stack { item: id, count: n.to_u8(), damage: one_item.damage, magic: one_item.magic, work: 0 }
+                        let over = g.give(one, s)
+                        if over > 0 { things.throw(mut g, one, items.Stack { item: id, count: over, damage: one_item.damage, magic: one_item.magic, work: 0 }) }
+                    }
+                    tell.push(("commands.give.success.single", ["$count", "[${item.strip_prefix("minecraft:") ?? item}]", name_of(g, one)]))
+                }
+            },
+            "clear" => {
+                for one in if words.len() > 1 { who(mut g, ctx.target_fd, words[1])? } else { one_of(ctx.target_fd) } {
+                    g.focus_player(one)
+                    let .Some(i) = g.players.index_of_opt(one) else { continue }
+                    let count = 0u64
+                    for s in g.players.values_view()[i].slots { count += s.count.to_u64() }
+                    g.players.with_value_mut(i) { mut q => q.slots = Vec.filled<items.Stack>(game.SLOTS, items.NOTHING) }
+                    windows.show(mut g, one)
+                    if count == 0 { fail wrong("clear.failed.single", name_of(g, one)) }
+                    tell.push(("commands.clear.success.single", ["$count", name_of(g, one)]))
+                }
+            },
+            "effect" => {
+                need(words, 2)?
+                let all = if words.len() > 2 { who(mut g, ctx.target_fd, words[2])? } else { one_of(ctx.target_fd) }
+                if words[1] == "clear" {
+                    let kind = if words.len() > 3 { effects.number(words[3]) } else { Option<u32>.None }
+                    for one in all {
+                        g.focus_player(one)
+                        if !effects.take(mut g, one, kind) { fail wrong("commands.effect.clear.everything.failed", "") }
+                        tell.push(("commands.effect.clear.everything.success.single", [name_of(g, one)]))
+                    }
+                } else {
+                    need(words, 4)?
+                    let .Some(kind) = effects.number(words[3]) else { fail wrong("argument.resource.not_found", words[3]) }
+                    let short = effects.KINDS[kind.to_u64()].0.clone()
+                    let at_once = short.starts_with("instant_") || short == "saturation"
+                    let left = if at_once { 1u32 } else { 600 }
+                    if words.len() > 4 {
+                        let n = if words[4] == "infinite" { 1_000_000u32 } else { std.num.parse_u32(words[4]) catch { _ => fail wrong("parsing.int.invalid", words[4]) } }
+                        if n == 0 || n > 1_000_000 { fail wrong("parsing.int.invalid", words[4]) }
+                        left = if at_once { n } else { n * 20 }
+                    }
+                    let strength = 0u32
+                    if words.len() > 5 { strength = std.num.parse_u32(words[5]) catch { _ => fail wrong("parsing.int.invalid", words[5]) } }
+                    if strength > 255 { fail wrong("parsing.int.invalid", words[5]) }
+                    for one in all {
+                        g.focus_player(one)
+                        if !effects.give(mut g, one, effects.Effect { kind, strength: strength.to_u8(), left }) { fail wrong("commands.effect.give.failed", "") }
+                        tell.push(("commands.effect.give.success.single", ["effect.minecraft.$short", name_of(g, one), "${left / 20}"]))
+                    }
+                }
+            },
+            "kill" => {
+                let players = if words.len() < 2 { one_of(ctx.target_fd) } else if kinds_of(words[1]) is .Some(_) { g.players.keys() } else { who(mut g, ctx.target_fd, words[1])? }
+                if words.len() > 1 && kinds_of(words[1]) is .Some(name) {
+                    let count = 0u64
+                    for i in 0..g.beasts.len() {
+                        if g.beasts[i].is_dying() || !name.is_empty() && g.herd.kinds[g.beasts[i].kind].name != name { continue }
+                        if beasts.hurt(mut g, i, 1.0e9, "generic_kill", .None) { count += 1 }
+                    }
+                    if name.is_empty() || name == "item" {
+                        count += g.lying.len()
+                        things.clear(mut g)
+                    }
+                    count += carts.kill_by_type(mut g, name).to_u64()
+                    if count == 0 && !name.is_empty() { fail wrong("argument.entity.notfound.entity", "") }
+                    if count > 0 { tell.push(("commands.kill.success.multiple", ["$count"])) }
+                    if !name.is_empty() { players = [] }
+                }
+                for one in players {
+                    g.focus_player(one)
+                    let _ = health.hurt(mut g, one, 1.0e9, "generic_kill", "death.attack.genericKill")
+                    tell.push(("commands.kill.success.single", [name_of(g, one)]))
+                }
+            },
+            "gamerule" => {
+                need(words, 2)?
+                let name = words[1].strip_prefix("minecraft:") ?? words[1]
+                if g.rules.number(name) is .None { fail wrong("argument.resource.not_found", name) }
+                if words.len() == 2 {
+                    tell.push(("commands.gamerule.query", [name, g.rules.said(name)]))
+                } else {
+                    if !g.rules.take(name, words[2]) { fail wrong("command.unknown.argument", words[2]) }
+                    if name == "immediate_respawn" {
+                        let now = if g.rules.on(name) { 1.0f32 } else { 0.0f32 }
+                        g.tell_all(ids.PLAY_OUT_GAME_EVENT, join.event(join.RESPAWNS_AT_ONCE, now), -1)
+                    }
+                    tell.push(("commands.gamerule.set", [name, g.rules.said(name)]))
+                }
+            },
+            "item" => {
+                // item replace entity WHO SLOT with ITEM [COUNT], or block X Y Z SLOT with ITEM [COUNT].
+                need(words, 7)?
+                if words[1] != "replace" { fail wrong("command.unknown.argument", words[1]) }
+                let in_block = words[2] == "block"
+                let at = if in_block { 6u64 } else { 4u64 }
+                need(words, at + 3)?
+                if words[at + 1] != "with" { fail wrong("command.unknown.argument", words[at + 1]) }
+                let s = item_of(g, words[at + 2])?
+                if words.len() > at + 3 {
+                    let n = std.num.parse_u32(words[at + 3]) catch { _ => fail wrong("parsing.int.invalid", words[at + 3]) }
+                    if n == 0 || n > g.items.kinds[s.item.to_u64()].stack.to_u32() { fail wrong("parsing.int.invalid", words[at + 3]) }
+                    s.count = n.to_u8()
+                }
+                if g.items.kinds[s.item.to_u64()].name == "minecraft:air" { s = items.NOTHING }
+                if in_block {
+                    let place = place_of(g, ctx.pos, words, 3)?
+                    let size = hoppers.size(support.short(g.table, g.world.block(place) ?? blocks.AIR))
+                    let n = std.num.parse_u64(words[6].strip_prefix("container.") ?? "") catch { _ => fail wrong("slot.unknown", words[6]) }
+                    if size == 0 || n >= size { fail wrong("commands.item.target.not_a_container", "") }
+                    let slots = windows.stored(g, place, size)
+                    slots[n] = s
+                    windows.keep(mut g, place, slots)
+                    windows.refresh(mut g, place)
+                    tell.push(("commands.item.block.set.success", ["${place.x}", "${place.y}", "${place.z}", words[8].clone()]))
+                } else {
+                    let to = words[4].clone()
+                    let hand = to == "weapon.mainhand" || to == "weapon"
+                    let .Some(fixed) = (if hand { Option<u64>.Some(0) } else { slot_of(to) }) else { fail wrong("slot.unknown", to) }
+                    for one in who(mut g, ctx.target_fd, words[3])? {
+                        g.focus_player(one)
+                        let .Some(i) = g.players.index_of_opt(one) else { continue }
+                        let slot = if hand { game.BAR + g.players.values_view()[i].held } else { fixed }
+                        g.players.with_value_mut(i) { mut q => q.slots[slot] = s }
+                        g.show_slot(one, slot)
+                        tell.push(("commands.item.entity.set.success.single", [name_of(g, one), words[6].clone()]))
+                    }
+                }
+            },
+            "difficulty" => {
+                if words.len() < 2 {
+                    tell.push(("commands.difficulty.query", ["options.difficulty.${hard.name(g.hard)}"]))
+                } else {
+                    let .Some(level) = hard.number(words[1]) else { fail wrong("command.unknown.argument", words[1]) }
+                    if level == g.hard { fail wrong("commands.difficulty.failure", words[1]) }
+                    hard.set(mut g, level)
+                    tell.push(("commands.difficulty.success", ["options.difficulty.${words[1]}"]))
+                }
+            },
+            "weather" => {
+                need(words, 2)?
+                g.focus(dims.OVERWORLD)
+                let lasts = Option<u32>.None
+                if words.len() > 2 {
+                    let n = std.num.parse_u32(words[2].replace("s", "").replace("d", "").replace("t", "")) catch { _ => fail wrong("parsing.int.invalid", words[2]) }
+                    if n == 0 || n > 1_000_000 { fail wrong("parsing.int.invalid", words[2]) }
+                    lasts = .Some(if words[2].ends_with("s") { n * 20 } else if words[2].ends_with("d") { n * 24_000 & 0x7FFF_FFFF } else { n })
+                }
+                if !weather.set(mut g, words[1], lasts) { fail wrong("command.unknown.argument", words[1]) }
+                tell.push(("commands.weather.set.${words[1]}", []))
+            },
+            "time" => {
+                need(words, 3)?
+                g.focus(dims.OVERWORLD)
+                let amount = match words[2] {
+                    "day" => 1_000u64,
+                    "noon" => 6_000u64,
+                    "night" => 13_000u64,
+                    "midnight" => 18_000u64,
+                    "daytime" => g.time % 24_000,
+                    "gametime" => g.tick,
+                    _ => std.num.parse_u64(words[2]) catch { _ => fail wrong("parsing.int.invalid", words[2]) },
+                }
+                match words[1] {
+                    "set" => { g.time = amount },
+                    "add" => { g.time += amount % 2_147_483_647 },
+                    "query" => (),
+                    _ => fail wrong("command.unknown.argument", ""),
+                }
+                if words[1] == "query" {
+                    if words[2] == "gametime" {
+                        tell.push(("commands.time.query.gametime", ["$amount"]))
+                    } else {
+                        tell.push(("commands.time.query.absolute", ["minecraft:overworld", "$amount"]))
+                    }
+                } else {
+                    let clock_pkt = g.clock_packet()
+                    g.tell_all(ids.PLAY_OUT_SET_TIME, clock_pkt, -1)
+                    tell.push(("commands.time.set.absolute", ["minecraft:overworld", "${g.time}"]))
+                }
+            },
+            "summon" => {
+                need(words, 2)?
+                let name = words[1].strip_prefix("minecraft:") ?? words[1]
+                let bolt = name == "lightning_bolt"
+                let is_item = name == "item"
+                let cart = carts.kind_of(g, name)
+                let kind = beasts.known(g, name) ?? g.herd.kinds.len()
+                if kind == g.herd.kinds.len() && !bolt && !is_item && cart is .None { fail wrong("commands.summon.failed", "") }
+                let at = ctx.pos
+                if words.len() > 4 {
+                    at = body.Place { x: along(words[2], ctx.pos.x, true)?, y: along(words[3], ctx.pos.y, false)?, z: along(words[4], ctx.pos.z, true)? }
+                    if !g.world.in_height(at.y.floor().to_i32()) || at.x.abs() > 3.0e7 || at.z.abs() > 3.0e7 { fail wrong("commands.summon.invalidPosition", "") }
+                }
+                if bolt {
+                    weather.strike(mut g, at)
+                } else if is_item {
+                    // Without an item in its data there is nothing to lie there.
+                    let data = if words.len() > 5 { snbt.read(after(words, 5)) catch { _ => fail wrong("argument.nbt.expected.value", "") } } else { nbt.Tag.Group([]) }
+                    let thing = g.items.restored(data.at("Item") ?? .Group([]))
+                    if thing.is_empty() { fail wrong("commands.summon.failed", "") }
+                    things.toss(mut g, thing, at, body.Place { x: 0.0, y: 0.0, z: 0.0 })
+                } else if cart is .Some(ck) {
+                    let _ = carts.add(mut g, ck, at)
+                } else {
+                    if words.len() > 5 {
+                        let data = snbt.read(after(words, 5)) catch { _ => fail wrong("argument.nbt.expected.value", "") }
+                        beasts.summon(mut g, kind, at, move data)
+                    } else {
+                        let id = beasts.add(mut g, kind, at, false)
+                        // One made by a command does not pick things up unless the command says so.
+                        if g.folk.lookup(id) is .Some(f) {
+                            f.gathers = false
+                            g.folk.insert(id, move f)
+                        }
+                    }
+                }
+                tell.push(("commands.summon.success", ["entity.minecraft.$name"]))
+            },
+            "setblock" => {
+                need(words, 5)?
+                let at = place_of(g, ctx.pos, words, 1)?
+                let state = state_of(g, words[4])?
+                let other = rails.is_rail(g.table, state) && !rails.same_kind(g, at, state)
+                if !g.change(at, state) { fail wrong("commands.setblock.failed", "") }
+                if other { rails.placed(mut g, at) }
+                g.settle([at])
+                tell.push(("commands.setblock.success", ["${at.x}", "${at.y}", "${at.z}"]))
+            },
+            "fill" => {
+                need(words, 8)?
+                let a = place_of(g, ctx.pos, words, 1)?
+                let b = place_of(g, ctx.pos, words, 4)?
+                let state = state_of(g, words[7])?
+                let (x0, x1) = if a.x < b.x { (a.x, b.x) } else { (b.x, a.x) }
+                let (y0, y1) = if a.y < b.y { (a.y, b.y) } else { (b.y, a.y) }
+                let (z0, z1) = if a.z < b.z { (a.z, b.z) } else { (b.z, a.z) }
+                let size = (x1 - x0 + 1).to_i64() * (y1 - y0 + 1).to_i64() * (z1 - z0 + 1).to_i64()
+                if size > MOST_FILLED { fail Wrong { key: "commands.fill.toobig", parts: ["$MOST_FILLED", "$size"] } }
+                let done: Vec<wire.Block> = []
+                for y in y0..y1 + 1 {
+                    for z in z0..z1 + 1 {
+                        for x in x0..x1 + 1 {
+                            let at = wire.Block { x, y, z }
+                            let other = rails.is_rail(g.table, state) && !rails.same_kind(g, at, state)
+                            if g.change(at, state) { done.push(at) }
+                            if other { rails.placed(mut g, at) }
+                        }
+                    }
+                }
+                if done.is_empty() { fail wrong("commands.fill.failed", "") }
+                g.settle(done)
+                tell.push(("commands.fill.success", ["${done.len()}"]))
+            },
+            _ => fail wrong("command.unknown.command", ""),
+        }
+    }
+    g.focus(prev_dim)
+    outcome?
     for one in tell { g.send(fd, ids.PLAY_OUT_SYSTEM_CHAT, line(one.0, one.1, "")) }
 }
 
 /// Another mode of play for a player.
 pub fn set_mode(mut g: game.Game, fd: i32, mode: u8) {
-    let .Some(i) = g.players.index_of_opt(fd) else { return }
+    let prev = g.dim
+    g.focus_player(fd)
+    let .Some(i) = g.players.index_of_opt(fd) else {
+        g.focus(prev)
+        return
+    }
     g.players.with_value_mut(i) { mut p =>
         p.mode = mode
         p.flies = false
         p.eats = .None
     }
+    let uuid = g.players.values_view()[i].uuid.clone()
+    let name = g.players.values_view()[i].name.clone()
+    g.roster.insert(fd, (move name, uuid.clone(), mode))
     g.send(fd, ids.PLAY_OUT_GAME_EVENT, join.event(3, mode.to_f32()))
     g.send(fd, ids.PLAY_OUT_PLAYER_ABILITIES, join.abilities(mode))
     let b = std.bytes.Bytes.new()
     // Only the mode of one player.
     b.push_byte(4)
     wire.put_varint(mut b, 1)
-    b.push_bytes(g.players.values_view()[i].uuid)
+    b.push_bytes(uuid)
     wire.put_varint(mut b, mode.to_u32())
-    g.tell(ids.PLAY_OUT_PLAYER_INFO_UPDATE, b, -1)
+    g.tell_all(ids.PLAY_OUT_PLAYER_INFO_UPDATE, b, -1)
+    g.focus(prev)
 }
 
 pub fn move_to(mut g: game.Game, fd: i32, x: f64, y: f64, z: f64) {
@@ -617,6 +769,7 @@ priv fn commands() -> Vec<Node> {
     out.push(word("summon", [part("entity", .Beast, [part("pos", .Place, [])]).or_end()]))
     out.push(word("setblock", [part("pos", .Place, [part("block", .State, [])])]))
     out.push(word("fill", [part("from", .Place, [part("to", .Place, [part("block", .State, [])])])]))
+    out.push(word("execute", [word("in", [part("dimension", .Text, [word("run", [part("command", .Rest, [])])])])]))
     out
 }
 

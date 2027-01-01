@@ -25,6 +25,9 @@ pub struct Lamp { row: u16, z: u8, x: u8, level: u8 }
 /// What light needs to know about the blocks of a chunk: a word of 16 blocks for each z of each
 /// row, from the bottom of the world.
 pub struct Shade {
+    min_y: i32
+    sections: u64
+    has_sky: bool
     opaque: Vec<u16>
     /// Blocks that the light of the sky does not cross without loss.
     dim: Vec<u16>
@@ -33,9 +36,13 @@ pub struct Shade {
     top: u64
 }
 
-pub fn Shade.of(c: chunk.Chunk, t: blocks.Table) -> Shade {
-    let s = Shade { opaque: Vec.filled<u16>(chunk.HEIGHT * 16, 0), dim: Vec.filled<u16>(chunk.HEIGHT * 16, 0), lamps: [], top: 0 }
-    for i in 0..chunk.SECTIONS {
+pub fn Shade.of(c: chunk.Chunk, t: blocks.Table) -> Shade { Shade.of_dim(c, t, true) }
+
+pub fn Shade.of_dim(c: chunk.Chunk, t: blocks.Table, has_sky: bool) -> Shade {
+    let secs = c.sections.len()
+    let height = secs * 16
+    let s = Shade { min_y: c.min_y, sections: secs, has_sky, opaque: Vec.filled<u16>(height * 16, 0), dim: Vec.filled<u16>(height * 16, 0), lamps: [], top: 0 }
+    for i in 0..secs {
         let base = i * 16
         if c.sections[i].cells.is_empty() && t.glow(c.sections[i].all) == 0 {
             let opacity = t.opacity(c.sections[i].all)
@@ -72,7 +79,8 @@ pub fn Shade.of(c: chunk.Chunk, t: blocks.Table) -> Shade {
 
 /// Takes note of one changed block.
 pub fn Shade.change(mut s: Shade, at: wire.Block, opacity: u8, glow: u8) {
-    let row = (at.y - chunk.MIN_Y).to_u64()
+    let row = (at.y - s.min_y).to_u64()
+    if row >= s.sections * 16 { return }
     let z = (at.z & 15).to_u64()
     let x = (at.x & 15).to_u64()
     let i = row * 16 + z
@@ -85,6 +93,8 @@ pub fn Shade.change(mut s: Shade, at: wire.Block, opacity: u8, glow: u8) {
 }
 
 pub struct Light {
+    sections: u64
+    has_sky: bool
     /// Half a byte for each block, row by row from the bottom of the world.
     sky: Vec<u8>
     lamps: Vec<u8>
@@ -93,7 +103,7 @@ pub struct Light {
 }
 
 /// The light of the sky, 0 to 15, at a place in the chunk; `row` counts from the bottom.
-pub fn Light.sky_at(l: Light, x: u64, row: u64, z: u64) -> u8 { half(l.sky, x, row, z) }
+pub fn Light.sky_at(l: Light, x: u64, row: u64, z: u64) -> u8 { if !l.has_sky { 0 } else { half(l.sky, x, row, z) } }
 
 pub fn Light.lamp_at(l: Light, x: u64, row: u64, z: u64) -> u8 { half(l.lamps, x, row, z) }
 
@@ -135,17 +145,24 @@ priv fn spread(front: Vec<u64>, opaque: Vec<u64>, mut lit: Vec<u64>, mut next: V
 
 /// Lights the middle one of nine chunks, given by z and then x.
 pub fn of(around: [Shade]) -> Light {
+    let secs = around[4].sections
+    let height = secs * 16
+    let has_sky = around[4].has_sky
     let top = 0u64
     let lamps = 0u64
     for s in around {
         if s.top > top { top = s.top }
         lamps += s.lamps.len()
+        for l in s.lamps {
+            let need = l.row.to_u64() + 1
+            if need > top { top = need }
+        }
     }
-    let rows = if top + REACH < chunk.HEIGHT { top + REACH } else { chunk.HEIGHT }
+    let rows = if top + REACH < height { top + REACH } else { height }
     let opaque = Vec.filled<u64>(rows * DEPTH, 0)
-    let open = Vec.filled<u64>(rows * DEPTH, 0)
+    let open = if has_sky { Vec.filled<u64>(rows * DEPTH, 0) } else { [] }
     // A row of the sky above everything.
-    let above = Vec.filled<u64>(DEPTH, std.u64.MAX)
+    let above = if has_sky { Vec.filled<u64>(DEPTH, std.u64.MAX) } else { [] }
     let y = rows
     while y > 0 {
         y -= 1
@@ -156,36 +173,43 @@ pub fn of(around: [Shade]) -> Light {
             let some = 0u64
             for i in 0..3u64 {
                 full = full | around[first + i].opaque[at].to_u64() << (i * 16)
-                some = some | around[first + i].dim[at].to_u64() << (i * 16)
+                if has_sky { some = some | around[first + i].dim[at].to_u64() << (i * 16) }
             }
             opaque[y * DEPTH + z] = full
-            above[z] = above[z] & ~some
-            open[y * DEPTH + z] = above[z]
+            if has_sky {
+                above[z] = above[z] & ~some
+                open[y * DEPTH + z] = above[z]
+            }
         }
     }
-    let out = Light { sky: Vec.filled<u8>(chunk.HEIGHT * LAYER_BYTES, 0), lamps: Vec.filled<u8>(chunk.HEIGHT * LAYER_BYTES, 0), top: rows }
-    for at in rows * LAYER_BYTES..chunk.HEIGHT * LAYER_BYTES { out.sky[at] = std.u8.MAX }
-
-    let lit = open.clone()
-    let front = move open
+    let out = Light {
+        sections: secs,
+        has_sky,
+        sky: if has_sky { Vec.filled<u8>(height * LAYER_BYTES, 0) } else { [] },
+        lamps: Vec.filled<u8>(height * LAYER_BYTES, 0),
+        top: rows,
+    }
     let next = Vec.filled<u64>(rows * DEPTH, 0)
-    let level = blocks.FULL_LIGHT
-    loop {
-        for y in 0..rows {
-            for z in MIDDLE..MIDDLE * 2 { mark(mut out.sky, y, z, front[y * DEPTH + z], level) }
+    if has_sky {
+        for at in rows * LAYER_BYTES..height * LAYER_BYTES { out.sky[at] = std.u8.MAX }
+        let lit = open.clone()
+        let front = move open
+        let level = blocks.FULL_LIGHT
+        loop {
+            for y in 0..rows {
+                for z in MIDDLE..MIDDLE * 2 { mark(mut out.sky, y, z, front[y * DEPTH + z], level) }
+            }
+            if level == 1 { break }
+            level -= 1
+            spread(front, opaque, mut lit, mut next, rows)
+            std.mem.swap(mut front, mut next)
         }
-        if level == 1 { break }
-        level -= 1
-        spread(front, opaque, mut lit, mut next, rows)
-        std.mem.swap(mut front, mut next)
     }
     if lamps == 0 { return out }
 
-    for i in 0..rows * DEPTH {
-        front[i] = 0
-        lit[i] = 0
-    }
-    level = blocks.FULL_LIGHT
+    let front = Vec.filled<u64>(rows * DEPTH, 0)
+    let lit = Vec.filled<u64>(rows * DEPTH, 0)
+    let level = blocks.FULL_LIGHT
     loop {
         for i in 0..around.len {
             for lamp in around[i].lamps {
@@ -210,15 +234,19 @@ pub fn of(around: [Shade]) -> Light {
 }
 
 priv fn put_mask(mut out: std.bytes.Bytes, mask: u32) {
-    // 26 layers fit into 4 bytes.
-    wire.put_varint(mut out, 4)
-    for i in 0..4u32 { out.push_byte((mask >> (i * 8) & 255).to_u8()) }
+    if mask == 0 {
+        wire.put_varint(mut out, 0)
+        return
+    }
+    let len = if mask >> 24 != 0 { 4u32 } else if mask >> 16 != 0 { 3u32 } else if mask >> 8 != 0 { 2u32 } else { 1u32 }
+    wire.put_varint(mut out, len)
+    for i in 0..len { out.push_byte((mask >> (i * 8) & 255).to_u8()) }
 }
 
 /// Bit `i + 1` for each section of `from` with any light. Layer 0 is below the world.
-priv fn present(from: Vec<u8>) -> u32 {
+priv fn present(from: Vec<u8>, sections: u64) -> u32 {
     let mask = 0u32
-    for i in 0..chunk.SECTIONS {
+    for i in 0..sections {
         for at in i * SECTION_BYTES..(i + 1) * SECTION_BYTES {
             if from[at] != 0 {
                 mask = mask | 1u32 << (i + 1).to_u32()
@@ -231,24 +259,32 @@ priv fn present(from: Vec<u8>) -> u32 {
 
 /// Writes the light part of the chunk packet.
 pub fn Light.put(l: Light, mut out: std.bytes.Bytes) {
-    let layers = (1u32 << (chunk.SECTIONS + 2).to_u32()) - 1
-    let above = 1u32 << (chunk.SECTIONS + 1).to_u32()
-    let sky = present(l.sky)
-    let lamps = present(l.lamps)
-    put_mask(mut out, sky | above)
-    put_mask(mut out, lamps)
-    put_mask(mut out, layers & ~(sky | above))
-    put_mask(mut out, layers & ~lamps)
-    wire.put_varint(mut out, sky.popcount() + 1)
-    for i in 0..chunk.SECTIONS {
-        if sky >> (i + 1).to_u32() & 1 == 0 { continue }
+    let layers = (1u32 << (l.sections + 2).to_u32()) - 1
+    let lamps = present(l.lamps, l.sections)
+    if l.has_sky {
+        let above = 1u32 << (l.sections + 1).to_u32()
+        let sky = present(l.sky, l.sections)
+        put_mask(mut out, sky | above)
+        put_mask(mut out, lamps)
+        put_mask(mut out, layers & ~(sky | above))
+        put_mask(mut out, layers & ~lamps)
+        wire.put_varint(mut out, sky.popcount() + 1)
+        for i in 0..l.sections {
+            if sky >> (i + 1).to_u32() & 1 == 0 { continue }
+            wire.put_varint(mut out, SECTION_BYTES.to_u32())
+            out.push_bytes(l.sky[i * SECTION_BYTES..(i + 1) * SECTION_BYTES])
+        }
         wire.put_varint(mut out, SECTION_BYTES.to_u32())
-        out.push_bytes(l.sky[i * SECTION_BYTES..(i + 1) * SECTION_BYTES])
+        for _ in 0..SECTION_BYTES { out.push_byte(std.u8.MAX) }
+    } else {
+        put_mask(mut out, 0)
+        put_mask(mut out, lamps)
+        put_mask(mut out, 0)
+        put_mask(mut out, layers & ~lamps)
+        wire.put_varint(mut out, 0)
     }
-    wire.put_varint(mut out, SECTION_BYTES.to_u32())
-    for _ in 0..SECTION_BYTES { out.push_byte(std.u8.MAX) }
     wire.put_varint(mut out, lamps.popcount())
-    for i in 0..chunk.SECTIONS {
+    for i in 0..l.sections {
         if lamps >> (i + 1).to_u32() & 1 == 0 { continue }
         wire.put_varint(mut out, SECTION_BYTES.to_u32())
         out.push_bytes(l.lamps[i * SECTION_BYTES..(i + 1) * SECTION_BYTES])

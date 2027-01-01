@@ -10,7 +10,7 @@
 namespace rules
 
 /// The name of each rule and its value in a new world. 0 and 1 stand for off and on.
-const ALL: [(str, i32, bool); 47] = [
+const ALL: [(str, i32, bool); 49] = [
     ("advance_time", 1, true), ("advance_weather", 1, true), ("allow_entering_nether_using_portals", 1, true),
     ("block_drops", 1, true), ("block_explosion_drop_decay", 1, true), ("command_block_output", 1, true),
     ("command_blocks_work", 1, true), ("drowning_damage", 1, true), ("elytra_movement_check", 1, true),
@@ -20,7 +20,9 @@ const ALL: [(str, i32, bool); 47] = [
     ("lava_source_conversion", 0, true), ("limited_crafting", 0, true), ("locator_bar", 1, true),
     ("log_admin_commands", 1, true), ("max_block_modifications", 32_768, false), ("max_entity_cramming", 24, false),
     ("max_snow_accumulation_height", 1, false), ("mob_drops", 1, true), ("mob_explosion_drop_decay", 1, true),
-    ("mob_griefing", 1, true), ("natural_health_regeneration", 1, true), ("players_sleeping_percentage", 100, false),
+    ("mob_griefing", 1, true), ("natural_health_regeneration", 1, true),
+    ("players_nether_portal_creative_delay", 0, false), ("players_nether_portal_default_delay", 80, false),
+    ("players_sleeping_percentage", 100, false),
     ("projectiles_can_break_blocks", 1, true), ("pvp", 1, true), ("random_tick_speed", 3, false),
     ("reduced_debug_info", 0, true), ("respawn_radius", 10, false), ("send_command_feedback", 1, true),
     ("show_death_messages", 1, true), ("spawn_mobs", 1, true), ("spawn_monsters", 1, true),

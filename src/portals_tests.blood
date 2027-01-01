@@ -1,0 +1,14 @@
+namespace portals
+
+test "1:8 coordinate scaling and clamping between Overworld and Nether" {
+    assert scaled_target(dims.OVERWORLD, dims.NETHER, 80.5, -160.2) == (10, -21)
+    assert scaled_target(dims.NETHER, dims.OVERWORLD, 10.5, -20.5) == (84, -164)
+    assert scaled_target(dims.NETHER, dims.OVERWORLD, 5_000_000.0, -5_000_000.0) == (29_999_872, -29_999_872)
+}
+
+test "portal delay gamerules exist with vanilla defaults" {
+    let r = rules.new()
+    assert r.number("players_nether_portal_default_delay") == .Some(80)
+    assert r.number("players_nether_portal_creative_delay") == .Some(0)
+    assert r.on("allow_entering_nether_using_portals")
+}

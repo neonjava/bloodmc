@@ -1,0 +1,89 @@
+namespace dims
+
+test "dimension properties match official 26.3 dimension_type JSONs" {
+    assert name(OVERWORLD) == "minecraft:overworld"
+    assert name(NETHER) == "minecraft:the_nether"
+    assert name(END) == "minecraft:the_end"
+    assert by_name("overworld") == .Some(OVERWORLD)
+    assert by_name("minecraft:the_nether") == .Some(NETHER)
+    assert by_name("the_end") == .Some(END)
+    assert by_name("unknown") == .None
+
+    assert min_y(OVERWORLD) == -64 && max_y(OVERWORLD) == 320 && sections(OVERWORLD) == 24
+    assert min_y(NETHER) == 0 && max_y(NETHER) == 256 && sections(NETHER) == 16
+    assert min_y(END) == 0 && max_y(END) == 256 && sections(END) == 16
+
+    assert has_sky(OVERWORLD) && !has_sky(NETHER) && has_sky(END)
+    assert has_weather(OVERWORLD) && !has_weather(NETHER) && !has_weather(END)
+    assert !water_evaporates(OVERWORLD) && water_evaporates(NETHER) && !water_evaporates(END)
+    assert !fast_lava(OVERWORLD) && fast_lava(NETHER) && !fast_lava(END)
+    assert bed_works(OVERWORLD) && !bed_works(NETHER) && !bed_works(END)
+    assert !anchor_works(OVERWORLD) && anchor_works(NETHER) && !anchor_works(END)
+    assert sea_level(OVERWORLD, false) == 63 && sea_level(OVERWORLD, true) == -63
+    assert sea_level(NETHER, false) == 32 && sea_level(END, false) == 0
+}
+
+test "nether chunks have 16 sections from y=0 and emit no sky light" {
+    let t = blocks.small()?
+    let c = chunk.Chunk.empty_for(0, 0, min_y(NETHER), sections(NETHER))
+    assert c.sections.len() == 16
+    assert !c.in_height(-1) && c.in_height(0) && c.in_height(255) && !c.in_height(256)
+    c.set(8, 32, 8, 7)
+    assert c.get(8, 32, 8) == 7
+    let around: Vec<light.Shade> = []
+    for i in 0..9 {
+        let one = if i == 4 { c.clone() } else { chunk.Chunk.empty_for(0, 0, 0, 16) }
+        around.push(light.Shade.of_dim(one, t, false))
+    }
+    let lit = light.of(around)
+    assert lit.sky_at(8, 32, 8) == 0
+    assert lit.lamp_at(8, 32, 8) == 14
+    let out = std.bytes.Bytes.new()
+    lit.put(mut out)
+    let r = std.bytes.Reader.new(out)
+    // Sky mask empty (0 bytes), block mask non-empty, empty sky mask empty (0 bytes).
+    assert (wire.varint(mut r) ?? 99) == 0
+    let blk_len = wire.varint(mut r) ?? 0
+    assert blk_len >= 1
+    let _ = r.skip(blk_len.to_u64())
+    assert (wire.varint(mut r) ?? 99) == 0
+}
+
+test "end chunks have 16 sections from y=0 and emit sky light" {
+    let t = blocks.small()?
+    let c = chunk.Chunk.empty_for(0, 0, min_y(END), sections(END))
+    c.fill_rows(55, 56, 1)
+    let around: Vec<light.Shade> = []
+    for _ in 0..9 { around.push(light.Shade.of_dim(c.clone(), t, true)) }
+    let lit = light.of(around)
+    assert lit.sky_at(0, 60, 0) == 15
+    assert lit.sky_at(0, 50, 0) == 0
+    let out = std.bytes.Bytes.new()
+    lit.put(mut out)
+    let r = std.bytes.Reader.new(out)
+    // Sky mask must be non-empty in the End.
+    assert (wire.varint(mut r) ?? 0) >= 1
+}
+
+test "dimension chunks round-trip through 26.3 folder layout" {
+    let t = blocks.small()?
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodmc-dims")?
+        defer { dir.close() ?? () }
+        let root = dir.path()
+        saves.prepare(root)?
+        let biomes: Vec<str> = ["minecraft:plains", "minecraft:nether_wastes", "minecraft:the_end"]
+        for dim in [OVERWORLD, NETHER, END] {
+            let c = chunk.Chunk.empty_for(2, -1, min_y(dim), sections(dim))
+            let y = if dim == OVERWORLD { -60 } else { 10 }
+            c.set(3, y, 5, 1)
+            for i in 0..c.biomes.len() { c.biomes[i] = dim }
+            saves.store_dim(root, dim, c, t, biomes)?
+            let .Some(got) = saves.load_dim(root, dim, 2, -1, t, biomes)? else { assert false }
+            assert got.min_y == min_y(dim)
+            assert got.sections.len() == sections(dim)
+            assert got.get(3, y, 5) == 1
+            assert got.biomes[0] == dim
+        }
+    }
+}

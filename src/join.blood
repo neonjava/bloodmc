@@ -38,8 +38,8 @@ const TICKS_PER_SECOND: f32 = 20.0
 /// What all players share.
 pub struct Info {
     pub seed: i64
-    pub dimension: u32
-    pub clock: u32
+    pub dimensions: Vec<u32>
+    pub clocks: Vec<u32>
     /// The first eight bytes of the SHA-256 of the seed, from which clients blend biome colors.
     pub seed_hash: u64
     pub max_players: u32
@@ -56,10 +56,19 @@ pub fn info(r: registry.Registries, seed: i64, max_players: u64, view: u32, simu
     let digest = std.crypto.sha256(bytes)
     let hash = 0u64
     for i in 0..8u64 { hash = hash | digest[i].to_u64() << (i * 8) }
+    let dimensions: Vec<u32> = [
+        r.id("minecraft:dimension_type", "minecraft:overworld")?,
+        r.id("minecraft:dimension_type", "minecraft:the_nether")?,
+        r.id("minecraft:dimension_type", "minecraft:the_end")?,
+    ]
+    let clocks: Vec<u32> = [
+        r.id("minecraft:world_clock", "minecraft:overworld")?,
+        r.id("minecraft:world_clock", "minecraft:the_end")?,
+    ]
     Info {
         seed,
-        dimension: r.id("minecraft:dimension_type", OVERWORLD)?,
-        clock: r.id("minecraft:world_clock", OVERWORLD)?,
+        dimensions: move dimensions,
+        clocks: move clocks,
         seed_hash: hash,
         max_players: max_players.to_u32(),
         view,
@@ -69,29 +78,59 @@ pub fn info(r: registry.Registries, seed: i64, max_players: u64, view: u32, simu
     }
 }
 
-/// The world a player comes into.
-pub fn put_place(mut b: std.bytes.Bytes, i: Info, mode: u8) {
-    wire.put_varint(mut b, i.dimension)
-    wire.put_text(mut b, OVERWORLD)
+/// The world a player comes into (`CommonPlayerSpawnInfo`).
+pub fn put_place(mut b: std.bytes.Bytes, i: Info, dim: u8, mode: u8, death: Option<(u8, wire.Block)>, portal_cd: u32) {
+    wire.put_varint(mut b, i.dimensions[dim.to_u64()])
+    wire.put_text(mut b, dims.name(dim))
     b.push_u64_be(i.seed_hash)
-    wire.put_varint(mut b, mode.to_u32())
-    // No mode before this; not a debug world; perhaps a flat one; never died.
-    wire.put_varint(mut b, 0)
+    b.push_byte(mode)
+    b.push_byte(mode)
     b.push_byte(0)
     wire.put_bool(mut b, i.flat)
-    b.push_byte(0)
+    match death {
+        .Some((ddim, dpos)) => {
+            b.push_byte(1)
+            wire.put_text(mut b, dims.name(ddim))
+            b.push_u64_be(wire.pack(dpos))
+        },
+        .None => b.push_byte(0),
+    }
+    wire.put_varint(mut b, portal_cd)
+    wire.put_signed(mut b, dims.sea_level(dim, i.flat))
+}
+
+pub fn spawn_pos(i: Info) -> std.bytes.Bytes {
+    let spawn = std.bytes.Bytes.new()
+    wire.put_text(mut spawn, OVERWORLD)
+    spawn.push_u64_be(wire.pack(i.spawn))
+    wire.put_f32(mut spawn, 0.0)
+    wire.put_f32(mut spawn, 0.0)
+    spawn
+}
+
+pub fn border() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    wire.put_f64(mut b, 0.0)
+    wire.put_f64(mut b, 0.0)
+    wire.put_f64(mut b, BORDER)
+    wire.put_f64(mut b, BORDER)
     wire.put_varint(mut b, 0)
-    wire.put_varint(mut b, SEA_LEVEL)
+    wire.put_varint(mut b, BORDER_LIMIT)
+    wire.put_varint(mut b, WARNING_BLOCKS)
+    wire.put_varint(mut b, WARNING_TICKS)
+    b
 }
 
 /// The packets before the player's own place, for the player with this entity number.
-pub fn enter(mut c: conn.Conn, i: Info, entity: u32, mode: u8, age: u64, time: u64) {
+pub fn enter(mut c: conn.Conn, i: Info, dim: u8, entity: u32, mode: u8, age: u64, time: u64, end_time: u64) {
     let b = std.bytes.Bytes.new()
     b.push_u32_be(entity)
-    // Not hardcore; one dimension.
+    // Not hardcore; three dimensions.
     b.push_byte(0)
-    wire.put_varint(mut b, 1)
-    wire.put_text(mut b, OVERWORLD)
+    wire.put_varint(mut b, 3)
+    wire.put_text(mut b, "minecraft:overworld")
+    wire.put_text(mut b, "minecraft:the_nether")
+    wire.put_text(mut b, "minecraft:the_end")
     wire.put_varint(mut b, i.max_players)
     wire.put_varint(mut b, i.view)
     wire.put_varint(mut b, i.simulation)
@@ -99,31 +138,15 @@ pub fn enter(mut c: conn.Conn, i: Info, entity: u32, mode: u8, age: u64, time: u
     b.push_byte(0)
     b.push_byte(1)
     b.push_byte(0)
-    put_place(mut b, i, mode)
+    put_place(mut b, i, dim, mode, .None, 0)
     // Accounts are not checked and chat need not be signed.
     b.push_byte(0)
     b.push_byte(0)
     c.send(ids.PLAY_OUT_LOGIN, b)
     c.send(ids.PLAY_OUT_PLAYER_ABILITIES, abilities(mode))
-    c.send(ids.PLAY_OUT_SET_TIME, clock(i, age, time))
-
-    let spawn = std.bytes.Bytes.new()
-    wire.put_text(mut spawn, OVERWORLD)
-    spawn.push_u64_be(wire.pack(i.spawn))
-    wire.put_f32(mut spawn, 0.0)
-    wire.put_f32(mut spawn, 0.0)
-    c.send(ids.PLAY_OUT_SET_DEFAULT_SPAWN_POSITION, spawn)
-
-    let border = std.bytes.Bytes.new()
-    wire.put_f64(mut border, 0.0)
-    wire.put_f64(mut border, 0.0)
-    wire.put_f64(mut border, BORDER)
-    wire.put_f64(mut border, BORDER)
-    wire.put_varint(mut border, 0)
-    wire.put_varint(mut border, BORDER_LIMIT)
-    wire.put_varint(mut border, WARNING_BLOCKS)
-    wire.put_varint(mut border, WARNING_TICKS)
-    c.send(ids.PLAY_OUT_INITIALIZE_BORDER, border)
+    c.send(ids.PLAY_OUT_SET_TIME, clock(i, age, time, end_time))
+    c.send(ids.PLAY_OUT_SET_DEFAULT_SPAWN_POSITION, spawn_pos(i))
+    c.send(ids.PLAY_OUT_INITIALIZE_BORDER, border())
 
     c.send(ids.PLAY_OUT_GAME_EVENT, event(WAIT_FOR_CHUNKS, 0.0))
     let ticking = std.bytes.Bytes.new()
@@ -154,13 +177,17 @@ pub fn abilities(mode: u8) -> std.bytes.Bytes {
     b
 }
 
-/// The time packet: age of the world and time of day.
-pub fn clock(i: Info, age: u64, time: u64) -> std.bytes.Bytes {
+/// The time packet: age of the world and both world clocks (overworld and the_end).
+pub fn clock(i: Info, age: u64, ow_time: u64, end_time: u64) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()
     b.push_u64_be(age)
-    wire.put_varint(mut b, 1)
-    wire.put_varint(mut b, i.clock)
-    wire.put_varlong(mut b, time)
+    wire.put_varint(mut b, 2)
+    wire.put_varint(mut b, i.clocks[0])
+    wire.put_varlong(mut b, ow_time)
+    wire.put_f32(mut b, 0.0)
+    wire.put_f32(mut b, 1.0)
+    wire.put_varint(mut b, i.clocks[1])
+    wire.put_varlong(mut b, end_time)
     wire.put_f32(mut b, 0.0)
     wire.put_f32(mut b, 1.0)
     b

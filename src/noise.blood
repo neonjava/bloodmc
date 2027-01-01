@@ -153,6 +153,99 @@ pub fn normal(shape: Shape, mut r: rng.Rng) -> Stack {
     Stack { layers: move layers }
 }
 
+priv fn layer_old(mut r: rng.Old, frequency: f64, amplitude: f64, smear: f64) -> Layer {
+    let ox = r.real() * 256.0
+    let oy = r.real() * 256.0
+    let oz = r.real() * 256.0
+    let perms: Vec<u8> = []
+    for i in 0..256u32 { perms.push(i.to_u8()) }
+    for i in 0..256u32 {
+        let j = (i + r.below(256 - i)).to_u64()
+        let kept = perms[i.to_u64()]
+        perms[i.to_u64()] = perms[j]
+        perms[j] = kept
+    }
+    Layer { perms: move perms, ox, oy, oz, frequency, amplitude: amplitude.to_f32(), smear }
+}
+
+/// Legacy Perlin noise octave set used when `legacy_random_source` is true (Nether, End).
+priv fn legacy_octaves(mut r: rng.Old, base_octave: i32, count: u64, weights: Vec<f64>) -> Vec<Option<Layer>> {
+    let first = layer_old(mut r, 1.0, 1.0, 0.0)
+    let out: Vec<Option<Layer>> = []
+    for _ in 0..count { out.push(.None) }
+    let zero_idx = -base_octave
+    if zero_idx >= 0 && zero_idx.to_u64() < count {
+        let w = if weights.is_empty() { 1.0 } else { weights[zero_idx.to_u64()] }
+        if w != 0.0 { out[zero_idx.to_u64()] = .Some(move first) }
+    }
+    let j = zero_idx - 1
+    while j >= 0 {
+        if j.to_u64() < count {
+            let w = if weights.is_empty() { 1.0 } else { weights[j.to_u64()] }
+            if w != 0.0 {
+                out[j.to_u64()] = .Some(layer_old(mut r, 1.0, 1.0, 0.0))
+            } else {
+                r.skip(262)
+            }
+        } else {
+            r.skip(262)
+        }
+        j -= 1
+    }
+    out
+}
+
+/// Legacy normal noise (two octave stacks from a single Java LCG).
+pub fn normal_legacy(shape: Shape, mut r: rng.Old) -> Stack {
+    let a = legacy_octaves(mut r, shape.octave, shape.count, shape.weights.clone())
+    let b = legacy_octaves(mut r, shape.octave, shape.count, shape.weights.clone())
+    let n = shape.count.to_i32()
+    let frequency = two_to(shape.octave)
+    let amplitude = shape.amplitude
+    if shape.evens_out { amplitude = amplitude * (two_to(n - 1) / (two_to(n) - 1.0)) }
+    let total = 0.0f64
+    let variance = 0.0f64
+    for i in 0..shape.count {
+        let weight = if shape.weights.is_empty() { 1.0f64 } else { shape.weights[i] }
+        if weight != 0.0 {
+            let amp = amplitude * weight
+            total += amp.abs()
+            variance += PERLIN_SPREAD * amp.abs() * (PERLIN_SPREAD * amp.abs())
+        }
+        amplitude = amplitude * 0.5
+    }
+    let factor = if variance == 0.0 { 0.0f64 } else { total * SPREAD / (variance.sqrt() * 2.0f64.sqrt()) }
+    amplitude = shape.amplitude
+    if shape.evens_out { amplitude = amplitude * (two_to(n - 1) / (two_to(n) - 1.0)) }
+    let layers: Vec<Layer> = []
+    for i in 0..shape.count {
+        let weight = if shape.weights.is_empty() { 1.0f64 } else { shape.weights[i] }
+        let al = (factor * amplitude * weight).to_f32()
+        if a[i] is .Some(l) {
+            layers.push(Layer { perms: l.perms.clone(), ox: l.ox, oy: l.oy, oz: l.oz, frequency, amplitude: al, smear: 0.0 })
+        }
+        if b[i] is .Some(l) {
+            layers.push(Layer { perms: l.perms.clone(), ox: l.ox, oy: l.oy, oz: l.oz, frequency: frequency * SECOND_LAYER, amplitude: al, smear: 0.0 })
+        }
+        frequency = frequency * 2.0
+        amplitude = amplitude * 0.5
+    }
+    Stack { layers: move layers }
+}
+
+/// Legacy blended noise using Java LCG.
+pub fn blended_legacy(mut r: rng.Old, octaves: i32, smear: f64, strength: f64) -> Stack {
+    let amplitude = strength / (two_to(octaves) - 1.0)
+    let factor = 1.0f64
+    let layers: Vec<Layer> = []
+    for _ in 0..octaves {
+        layers.push(layer_old(mut r, factor, amplitude, smear * factor))
+        factor = factor / 2.0
+        amplitude = amplitude * 2.0
+    }
+    Stack { layers: move layers }
+}
+
 /// The noise of old versions: each octave twice as wide and strong as the one before.
 pub fn blended(mut r: rng.Rng, octaves: i32, smear: f64, strength: f64) -> Stack {
     let amplitude = strength / (two_to(octaves) - 1.0)

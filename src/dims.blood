@@ -1,0 +1,190 @@
+/// Dimensions of the world: Overworld, Nether and End.
+///
+/// Why: players, blocks, block entities, creatures, items, time, weather and saves belong to a
+/// dimension, while keeping the Overworld tick free of extra lookups.
+/// Done: dimension constants, properties from official 26.3 dimension_type JSONs, and per-dimension
+/// state that swaps in O(1) with `Game`.
+/// TODO: custom dimensions from datapacks.
+/// Sources: official 26.3 `data/minecraft/dimension_type/{overworld,the_nether,the_end}.json` and
+/// measurements of the official 26.3 server.
+namespace dims
+
+pub const OVERWORLD: u8 = 0
+pub const NETHER: u8 = 1
+pub const END: u8 = 2
+pub const COUNT: u64 = 3
+
+/// Full registry name of a dimension.
+pub fn name(dim: u8) -> str {
+    match dim {
+        NETHER => "minecraft:the_nether",
+        END => "minecraft:the_end",
+        _ => "minecraft:overworld",
+    }
+}
+
+/// Folder name under `dimensions/minecraft/` in a 26.3 save.
+pub fn folder(dim: u8) -> str {
+    match dim {
+        NETHER => "the_nether",
+        END => "the_end",
+        _ => "overworld",
+    }
+}
+
+/// Looks up a dimension by full or short name.
+pub fn by_name(raw: str) -> Option<u8> {
+    let s = raw.strip_prefix("minecraft:") ?? raw
+    match s {
+        "overworld" => .Some(OVERWORLD),
+        "the_nether" => .Some(NETHER),
+        "the_end" => .Some(END),
+        _ => .None,
+    }
+}
+
+/// Lowest block Y of a dimension.
+pub fn min_y(dim: u8) -> i32 { if dim == OVERWORLD { -64 } else { 0 } }
+
+/// One above the highest block Y of a dimension.
+pub fn max_y(dim: u8) -> i32 { if dim == OVERWORLD { 320 } else { 256 } }
+
+/// Number of 16-block sections in a column of this dimension.
+pub fn sections(dim: u8) -> u64 { if dim == OVERWORLD { 24 } else { 16 } }
+
+/// Total buildable height of a dimension in blocks.
+pub fn height(dim: u8) -> u64 { sections(dim) * 16 }
+
+/// Lowest section Y index stored in chunk NBT.
+pub fn lowest_section(dim: u8) -> i32 { min_y(dim) >> 4 }
+
+/// Logical height limit (128 in the Nether for portals and chorus, 256 in the End, 384 in Overworld).
+pub fn logical_height(dim: u8) -> i32 {
+    match dim {
+        NETHER => 128,
+        END => 256,
+        _ => 384,
+    }
+}
+
+/// Whether the dimension sends sky light sections in chunk packets.
+/// Measured on official 26.3: Overworld and End have skylight, Nether does not.
+pub fn has_sky(dim: u8) -> bool { dim != NETHER }
+
+/// Whether rain, snow, and thunder occur in this dimension.
+pub fn has_weather(dim: u8) -> bool { dim == OVERWORLD }
+
+/// Whether the dimension has a bedrock ceiling (Nether).
+pub fn has_ceiling(dim: u8) -> bool { dim == NETHER }
+
+/// Coordinate scale relative to the Overworld (8.0 in Nether, 1.0 elsewhere).
+pub fn coord_scale(dim: u8) -> f64 { if dim == NETHER { 8.0 } else { 1.0 } }
+
+/// Sea level sent in login/respawn packets, matching official 26.3.
+pub fn sea_level(dim: u8, flat: bool) -> i32 {
+    match dim {
+        NETHER => 32,
+        END => 0,
+        _ => if flat { -63 } else { 63 },
+    }
+}
+
+/// Ambient light level from official 26.3 dimension_type JSONs.
+pub fn ambient_light(dim: u8) -> f32 {
+    match dim {
+        NETHER => 0.1,
+        END => 0.25,
+        _ => 0.0,
+    }
+}
+
+/// Gameplay rules from official 26.3 dimension_type attributes.
+pub fn water_evaporates(dim: u8) -> bool { dim == NETHER }
+
+pub fn fast_lava(dim: u8) -> bool { dim == NETHER }
+
+pub fn bed_works(dim: u8) -> bool { dim == OVERWORLD }
+
+pub fn anchor_works(dim: u8) -> bool { dim == NETHER }
+
+pub fn in_height(dim: u8, y: i32) -> bool { y >= min_y(dim) && y < max_y(dim) }
+
+/// All state that belongs to one dimension. Swaps in O(1) with `game.Game`'s active fields.
+pub struct State {
+    pub players: Map<i32, game.Player>
+    pub world: world.World
+    pub time: u64
+    pub sky: weather.Sky
+    pub beasts: Vec<beasts.Beast>
+    pub folk: Map<u32, villagers.Folk>
+    pub golems: Map<u32, golems.State>
+    pub traders: Map<u32, traders.Info>
+    pub trader_clock: traders.Clock
+    pub phantoms: u32
+    pub arrows: Vec<shots.Arrow>
+    pub throws: Vec<throws.Thrown>
+    pub boats: Vec<boats.Boat>
+    pub carts: Vec<carts.Cart>
+    pub riders: Vec<riding.Rider>
+    pub fallers: Vec<sand.Faller>
+    pub charges: Vec<tnt.Charge>
+    pub orbs: Vec<orbs.Orb>
+    pub living: Vec<u64>
+    pub waits: flow.Waiting
+    pub ovens: std.Set<u64>
+    pub cages: Map<u64, cages.Cage>
+    pub hoppers: Map<u64, u64>
+    pub sparks: Vec<spark.Change>
+    pub burns: Vec<(u64, u64)>
+    pub news: std.Set<u64>
+    pub acks: Map<i32, u32>
+    pub shoves: Vec<piston.Shove>
+    pub moving: Vec<piston.Moving>
+    pub clicks: Map<u64, u64>
+    pub writers: Map<u64, i32>
+    pub lying: Vec<things.Item>
+    pub eyes: Vec<end_portal.Eye>
+}
+
+pub fn State.empty(dim: u8) -> State {
+    State {
+        players: Map.new(),
+        world: world.World.new_dim(dim),
+        time: 0,
+        sky: weather.new(weather.still()),
+        beasts: [],
+        folk: Map.new(),
+        golems: Map.new(),
+        traders: Map.new(),
+        trader_clock: traders.new_clock(),
+        phantoms: 0,
+        arrows: [],
+        throws: [],
+        boats: [],
+        carts: [],
+        riders: [],
+        fallers: [],
+        charges: [],
+        orbs: [],
+        living: [],
+        waits: flow.none(),
+        ovens: std.Set.new(),
+        cages: Map.new(),
+        hoppers: Map.new(),
+        sparks: [],
+        burns: [],
+        news: std.Set.new(),
+        acks: Map.new(),
+        shoves: [],
+        moving: [],
+        clicks: Map.new(),
+        writers: Map.new(),
+        lying: [],
+        eyes: [],
+    }
+}
+
+/// Whether this dimension has anything that needs ticking.
+pub fn State.active(s: State) -> bool {
+    !s.players.is_empty() || s.world.count() > 0 || s.world.has_line() || !s.world.jobs.is_empty()
+}

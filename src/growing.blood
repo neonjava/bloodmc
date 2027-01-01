@@ -201,7 +201,7 @@ priv fn live(mut g: game.Game, at: wire.Block, state: u16) {
         .Mushroom => mushroom(mut g, at, state),
         .Leaves => fall_off(mut g, at, state),
         .Snow => { if beasts.light_at(g, at).0 > 11 { put(mut g, at, blocks.AIR) } },
-        .Ice => { if beasts.light_at(g, at).0 > 11 - g.table.opacity(state) { put_named(mut g, at, "water") } },
+        .Ice => { if beasts.light_at(g, at).0 > 11 - g.table.opacity(state) { if dims.water_evaporates(g.dim) { put(mut g, at, blocks.AIR) } else { put_named(mut g, at, "water") } } },
         .LitOre => put(mut g, at, g.table.with(state, "lit", "false")),
     }
 }

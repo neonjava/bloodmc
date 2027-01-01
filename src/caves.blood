@@ -64,6 +64,10 @@ pub struct Waters {
 pub struct Caves {
     carvers: Vec<Carver>
     seed: i64
+    min_y: i32
+    height: u64
+    lowest: i32
+    highest: i32
     pub waters: Waters
 }
 
@@ -107,9 +111,10 @@ priv fn Real.draw(v: Real, mut r: rng.Old) -> f32 {
     }
 }
 
-priv fn row_of(v: std.json.Value, key: str) -> i32 {
+priv fn row_of(v: std.json.Value, key: str, min_y: i32, max_y: i32) -> i32 {
     let one = v.get(key) catch { _ => return 0 }
-    if one.get_view("above_bottom") is .Some(_) { return chunk.MIN_Y + fn_of(one, "above_bottom").to_i32() }
+    if one.get_view("above_bottom") is .Some(_) { return min_y + fn_of(one, "above_bottom").to_i32() }
+    if one.get_view("below_top") is .Some(_) { return max_y - 1 - fn_of(one, "below_top").to_i32() }
     fn_of(one, "absolute").to_i32()
 }
 
@@ -119,8 +124,8 @@ pub fn load(mut net: density.Net, dir: str, seed: i64) -> Caves needs { std.sys.
         let v = density.json(dir, "carver", name)?
         let y = density.part(v, "y")?
         let chance = density.real(v, "probability")?.to_f32()
-        let low = row_of(y, "min_inclusive")
-        let high = row_of(y, "max_inclusive")
+        let low = row_of(y, "min_inclusive", chunk.MIN_Y, chunk.MAX_Y)
+        let high = row_of(y, "max_inclusive", chunk.MIN_Y, chunk.MAX_Y)
         if name == "canyon" {
             let s = density.part(v, "shape")?
             carvers.push(.Cleft(Ravine { chance, low, high, tilt: real_of(v, "vertical_rotation", 0.0), far: real_of(s, "distance_factor", 1.0), thick: real_of(s, "thickness", 0.0), smooth: fn_of(s, "width_smoothness").to_u32(), wide: real_of(s, "horizontal_radius_factor", 1.0), normal: fn_of(s, "vertical_radius_default_factor"), middle: fn_of(s, "vertical_radius_center_factor"), stretch: real_of(s, "y_scale", 1.0) }))
@@ -139,13 +144,40 @@ pub fn load(mut net: density.Net, dir: str, seed: i64) -> Caves needs { std.sys.
         surface: net.build(density.part(w, "surface_level")?)?,
         forks: own.forks(),
     }
-    Caves { carvers: move carvers, seed, waters }
+    Caves { carvers: move carvers, seed, min_y: chunk.MIN_Y, height: chunk.HEIGHT, lowest: LOWEST, highest: HIGHEST, waters }
+}
+
+/// Loads the Nether cave carver (`carver/nether_cave.json`) for y = 0..128.
+pub fn load_nether(dir: str, seed: i64) -> Caves needs { std.sys.Fs } fails { registry.Problem } {
+    let v = density.json(dir, "carver", "nether_cave")?
+    let y = density.part(v, "y")?
+    let chance = density.real(v, "probability")?.to_f32()
+    let low = row_of(y, "min_inclusive", 0, 128)
+    let high = row_of(y, "max_inclusive", 0, 128)
+    let carvers: Vec<Carver> = [.Worm(Cave {
+        chance, low, high,
+        most: fn_of(density.part(v, "count")?, "max_inclusive").to_u32(),
+        thick: real_of(v, "thickness", 0.0),
+        weird: false,
+        room: real_of(v, "room_vertical_radius_multiplier", 0.5),
+        wide: real_of(v, "horizontal_radius_multiplier", 1.0),
+        tall: real_of(v, "vertical_radius_multiplier", 1.0),
+        start: real_of(v, "start_vertical_radius_multiplier", 5.0),
+        floor: real_of(v, "floor_level", -0.7),
+    })]
+    let dummy_forks = rng.legacy_forks(seed)
+    let waters = Waters { barrier: 0, dry: 0, floods: 0, spread: 0, lava: 0, surface: 0, forks: dummy_forks }
+    Caves { carvers: move carvers, seed, min_y: 0, height: 128, lowest: 1, highest: 126, waters }
 }
 
 /// What is cut out of one chunk: a mark for each block, by column first.
 priv struct Cut {
     x: i32
     z: i32
+    min_y: i32
+    height: u64
+    lowest: i32
+    highest: i32
     marks: Vec<bool>
     any: bool
 }
@@ -175,24 +207,24 @@ priv fn Cut.hole(mut c: Cut, h: Hole, keeps: Keeps) {
     let x0 = c.x << 4
     let z0 = c.z << 4
     if (h.x - (x0 + 8).to_f64()).abs() > most || (h.z - (z0 + 8).to_f64()).abs() > most { return }
-    let bottom = larger(low(h.y - h.tall) - 1, LOWEST)
-    let top = smaller(low(h.y + h.tall) + 1, HIGHEST)
+    let bottom = larger(low(h.y - h.tall) - 1, c.lowest)
+    let top = smaller(low(h.y + h.tall) + 1, c.highest)
     for x in larger(low(h.x - h.wide) - x0 - 1, 0)..smaller(low(h.x + h.wide) - x0, 15) + 1 {
         let dx = ((x0 + x).to_f64() + 0.5 - h.x) / h.wide
         for z in larger(low(h.z - h.wide) - z0 - 1, 0)..smaller(low(h.z + h.wide) - z0, 15) + 1 {
             let dz = ((z0 + z).to_f64() + 0.5 - h.z) / h.wide
             let flat = dx * dx + dz * dz
             if flat >= 1.0 { continue }
-            let col = ((z << 4) + x).to_u64() * chunk.HEIGHT
+            let col = ((z << 4) + x).to_u64() * c.height
             let y = top
             while y > bottom {
                 let dy = (y.to_f64() - 0.5 - h.y) / h.tall
                 let stays = match keeps {
                     .Floor(floor) => dy <= floor || flat + dy * dy >= 1.0,
-                    .Walls(widths) => flat * widths[(y - chunk.MIN_Y - 1).to_u64()].to_f64() + dy * dy / 6.0 >= 1.0,
+                    .Walls(widths) => flat * widths[(y - c.min_y - 1).to_u64()].to_f64() + dy * dy / 6.0 >= 1.0,
                 }
                 if !stays {
-                    c.marks[col + (y - chunk.MIN_Y).to_u64()] = true
+                    c.marks[col + (y - c.min_y).to_u64()] = true
                     c.any = true
                 }
                 y -= 1
@@ -347,7 +379,7 @@ priv fn Cut.ravine(mut c: Cut, v: Ravine, mut from: rng.Old, x0: i32, z0: i32) {
 
 /// The blocks that caves and ravines cut out of a chunk, by column first. Empty if there are none.
 pub fn Caves.cut(v: Caves, x: i32, z: i32) -> Vec<bool> {
-    let c = Cut { x, z, marks: Vec.filled<bool>(chunk.LAYER * chunk.HEIGHT, false), any: false }
+    let c = Cut { x, z, min_y: v.min_y, height: v.height, lowest: v.lowest, highest: v.highest, marks: Vec.filled<bool>(chunk.LAYER * v.height, false), any: false }
     for dx in -AROUND..AROUND + 1 {
         for dz in -AROUND..AROUND + 1 {
             for i in 0..v.carvers.len() {

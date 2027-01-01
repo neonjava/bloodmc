@@ -93,8 +93,10 @@ pub struct Player {
     pub shield: u64
     pub xp: orbs.Points
     pub effects: Vec<effects.Effect>
-    /// The bed they come back to, and the one they sleep in.
+    /// The bed or anchor they come back to, and the one they sleep in.
     pub home: Option<wire.Block>
+    pub home_dim: u8
+    pub home_anchor: bool
     /// How many ticks they have not slept.
     pub awake: u32
     /// How fast the client was told that its tool digs.
@@ -111,6 +113,9 @@ pub struct Player {
     pub draws: Option<(u64, u64)>
     pub shown: Vec<items.Stack>
     pub dig: Option<hands.Dig>
+    /// Nether portal wait ticks and post-travel cooldown.
+    pub portal_ticks: u32
+    pub portal_cooldown: u32
     /// Their file as it was, for the tags that are not known here.
     file: nbt.Tag
 }
@@ -130,6 +135,11 @@ pub struct Game {
     pub conns: Map<i32, conn.Conn>
     pub players: Map<i32, Player>
     pub world: world.World
+    pub dim: u8
+    /// Dimension of every connected player, and their (name, uuid, mode) for global queries.
+    pub player_dim: Map<i32, u8>
+    pub roster: Map<i32, (str, Vec<u8>, u8)>
+    dims_state: Vec<dims.State>
     pub info: join.Info
     pub mode: u8
     pub tick: u64
@@ -206,6 +216,14 @@ pub struct Game {
     pub dice: rng.Rng
     /// Files of players that have to be written: their number and what goes in.
     pub files: Vec<(Vec<u8>, nbt.Tag)>
+    /// Portal cooldown expiry tick per non-player entity ID.
+    pub portal_cd: Map<u32, u64>
+    /// Flying Eyes of Ender in the active dimension, their entity type, and world seed.
+    pub eyes: Vec<end_portal.Eye>
+    pub eye_type: u32
+    pub seed: i64
+    /// Biome natural spawn costs (charge & energy_budget) for Soul Sand Valley and Warped Forest.
+    pub spawn_costs: dim_spawns.Costs
 }
 
 /// The armor in a player's window and in their file.
@@ -230,7 +248,7 @@ priv fn Game.file_of(g: Game, p: Player) -> nbt.Tag {
     let t = p.health.write(p.file.clone())
     t = t.put("Pos", .List([.Double(p.x), .Double(p.y), .Double(p.z)]))
     t = t.put("Rotation", .List([.Float(p.yaw), .Float(p.pitch)]))
-    t = t.put("Dimension", .Text("minecraft:overworld"))
+    t = t.put("Dimension", .Text(dims.name(g.dim)))
     t = t.put("playerGameType", .Int(p.mode.to_i32()))
     t = t.put("SelectedItemSlot", .Int(p.held.to_i32()))
     t = t.put("active_effects", effects.saved(p.effects))
@@ -239,20 +257,21 @@ priv fn Game.file_of(g: Game, p: Player) -> nbt.Tag {
     t = t.put("TimeSinceRest", .Int(p.awake.cast_signed()))
     t = t.put("XpTotal", .Int(p.xp.total.cast_signed()))
     if p.home is .Some(bed) {
-        t = t.put("respawn", .Group([nbt.field("pos", .Ints([bed.x.cast_unsigned(), bed.y.cast_unsigned(), bed.z.cast_unsigned()])), nbt.field("yaw", .Float(p.yaw)), nbt.field("pitch", .Float(0.0)), nbt.field("dimension", .Text("minecraft:overworld"))]))
+        t = t.put("respawn", .Group([nbt.field("pos", .Ints([bed.x.cast_unsigned(), bed.y.cast_unsigned(), bed.z.cast_unsigned()])), nbt.field("yaw", .Float(p.yaw)), nbt.field("pitch", .Float(0.0)), nbt.field("dimension", .Text(dims.name(p.home_dim)))]))
     }
     t = t.put("Inventory", .List(move carried))
     t.put("equipment", .Group(move worn))
 }
 
-/// Gives a player what their file says.
-priv fn restore(mut p: Player, kinds: items.Items, move file: nbt.Tag) {
+/// Gives a player what their file says, and returns the saved dimension.
+priv fn restore(mut p: Player, kinds: items.Items, move file: nbt.Tag) -> u8 {
+    let dim = dims.by_name((file.at("Dimension") ?? .Text("minecraft:overworld")).text()) ?? dims.OVERWORLD
     let at = (file.at("Pos") ?? .List([])).list()
     if at.len() == 3 {
         let x = at[0].real() ?? p.x
         let y = at[1].real() ?? p.y
         let z = at[2].real() ?? p.z
-        if x.abs() < 3.0e7 && z.abs() < 3.0e7 && y.abs() < 1.0e6 {
+        if x.is_finite() && y.is_finite() && z.is_finite() && x.abs() < 3.0e7 && z.abs() < 3.0e7 && y.abs() < 1.0e6 {
             p.x = x
             p.y = y
             p.z = z
@@ -260,8 +279,10 @@ priv fn restore(mut p: Player, kinds: items.Items, move file: nbt.Tag) {
     }
     let turned = (file.at("Rotation") ?? .List([])).list()
     if turned.len() == 2 {
-        p.yaw = (turned[0].real() ?? 0.0).to_f32()
-        p.pitch = (turned[1].real() ?? 0.0).to_f32()
+        let yaw = (turned[0].real() ?? 0.0).to_f32()
+        let pitch = (turned[1].real() ?? 0.0).to_f32()
+        if yaw.is_finite() { p.yaw = yaw }
+        if pitch.is_finite() { p.pitch = pitch.clamp(-90.0, 90.0) }
     }
     let held = (file.at("SelectedItemSlot") ?? .Int(0)).whole() ?? 0
     if held >= 0 && held < 9 { p.held = held.to_u64() }
@@ -279,12 +300,20 @@ priv fn restore(mut p: Player, kinds: items.Items, move file: nbt.Tag) {
     p.effects = effects.restored(file.at("active_effects") ?? .List([]))
     p.xp = orbs.Points { level: ((file.at("XpLevel") ?? .Int(0)).whole() ?? 0).to_i32().cast_unsigned(), progress: (file.at("XpP") ?? .Float(0.0)).real_or(0.0).to_f32(), total: ((file.at("XpTotal") ?? .Int(0)).whole() ?? 0).to_i32().cast_unsigned() }
     if p.xp.level > 1_000_000 || p.xp.progress < 0.0 || p.xp.progress >= 1.0 { p.xp = orbs.none() }
-    if (file.at("respawn") ?? .Group([])).at("pos") is .Some(there) {
-        if there is .Ints(v) { if v.len() == 3 { p.home = .Some(wire.Block { x: v[0].cast_signed(), y: v[1].cast_signed(), z: v[2].cast_signed() }) } }
+    if file.at("respawn") is .Some(resp) {
+        if resp.at("pos") is .Some(there) {
+            if there is .Ints(v) {
+                if v.len() == 3 {
+                    p.home = .Some(wire.Block { x: v[0].cast_signed(), y: v[1].cast_signed(), z: v[2].cast_signed() })
+                    p.home_dim = dims.by_name((resp.at("dimension") ?? .Text("minecraft:overworld")).text()) ?? dims.OVERWORLD
+                }
+            }
+        }
     }
     p.cx = chunk_of(p.x)
     p.cz = chunk_of(p.z)
     p.file = move file
+    dim
 }
 
 /// Hands the files of all players out, to be written.
@@ -297,10 +326,15 @@ pub fn Game.save_players(mut g: Game) {
 }
 
 pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.Table, move kinds: items.Items, move drops: loot.Loot, move herd: beasts.Book, move book: recipes.Book, move sounds: Map<str, u32>, move harms: Map<str, u32>, move lines: Map<str, u32>, move charm_rules: charms.Rules, move ops: Vec<str>, item_type: u32, seed: i64) -> Game {
+    let dims_state: Vec<dims.State> = [dims.State.empty(dims.OVERWORLD), dims.State.empty(dims.NETHER), dims.State.empty(dims.END)]
     Game {
         conns: Map.new(),
         players: Map.new(),
-        world: world.World.new(),
+        world: world.World.new_dim(dims.OVERWORLD),
+        dim: dims.OVERWORLD,
+        player_dim: Map.new(),
+        roster: Map.new(),
+        dims_state: move dims_state,
         info: move info,
         mode,
         tick: 0,
@@ -355,7 +389,82 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         dice: rng.of_seed(seed),
         items: move kinds,
         files: [],
+        portal_cd: Map.new(),
+        eyes: [],
+        eye_type: 51,
+        seed,
+        spawn_costs: dim_spawns.Costs.empty(),
     }
+}
+
+/// Total players connected across all dimensions.
+pub fn Game.online(g: Game) -> u64 { g.player_dim.len() }
+
+priv fn Game.swap_slot(mut g: Game, slot: u64) {
+    let s = std.mem.replace(mut g.dims_state[slot], dims.State.empty(slot.to_u8()))
+    std.mem.swap(mut g.players, mut s.players)
+    std.mem.swap(mut g.world, mut s.world)
+    std.mem.swap(mut g.time, mut s.time)
+    std.mem.swap(mut g.sky, mut s.sky)
+    std.mem.swap(mut g.beasts, mut s.beasts)
+    std.mem.swap(mut g.folk, mut s.folk)
+    std.mem.swap(mut g.golems, mut s.golems)
+    std.mem.swap(mut g.traders, mut s.traders)
+    std.mem.swap(mut g.trader_clock, mut s.trader_clock)
+    std.mem.swap(mut g.phantoms, mut s.phantoms)
+    std.mem.swap(mut g.arrows, mut s.arrows)
+    std.mem.swap(mut g.throws, mut s.throws)
+    std.mem.swap(mut g.boats, mut s.boats)
+    std.mem.swap(mut g.carts, mut s.carts)
+    std.mem.swap(mut g.riders, mut s.riders)
+    std.mem.swap(mut g.fallers, mut s.fallers)
+    std.mem.swap(mut g.charges, mut s.charges)
+    std.mem.swap(mut g.orbs, mut s.orbs)
+    std.mem.swap(mut g.living, mut s.living)
+    std.mem.swap(mut g.waits, mut s.waits)
+    std.mem.swap(mut g.ovens, mut s.ovens)
+    std.mem.swap(mut g.cages, mut s.cages)
+    std.mem.swap(mut g.hoppers, mut s.hoppers)
+    std.mem.swap(mut g.sparks, mut s.sparks)
+    std.mem.swap(mut g.burns, mut s.burns)
+    std.mem.swap(mut g.news, mut s.news)
+    std.mem.swap(mut g.acks, mut s.acks)
+    std.mem.swap(mut g.shoves, mut s.shoves)
+    std.mem.swap(mut g.moving, mut s.moving)
+    std.mem.swap(mut g.clicks, mut s.clicks)
+    std.mem.swap(mut g.writers, mut s.writers)
+    std.mem.swap(mut g.lying, mut s.lying)
+    std.mem.swap(mut g.eyes, mut s.eyes)
+    g.dims_state[slot] = move s
+}
+
+/// Switches the active dimension in O(1). No-op when already focused on `target`.
+pub fn Game.focus(mut g: Game, target: u8) {
+    if g.dim == target || target.to_u64() >= dims.COUNT { return }
+    let cur = g.dim.to_u64()
+    g.swap_slot(cur)
+    g.swap_slot(target.to_u64())
+    g.dim = target
+}
+
+/// Switches to the dimension of player `fd`.
+pub fn Game.focus_player(mut g: Game, fd: i32) {
+    if g.player_dim.lookup(fd) is .Some(d) { g.focus(d) }
+}
+
+/// Routes a finished worker job to its dimension's world.
+pub fn Game.take_work(mut g: Game, move done: workers.Done) {
+    let prev = g.dim
+    g.focus(done.dim())
+    g.world.take(move done, g.table)
+    g.focus(prev)
+}
+
+/// The time packet holding both overworld and end clocks.
+pub fn Game.clock_packet(g: Game) -> std.bytes.Bytes {
+    let ow = if g.dim == dims.OVERWORLD { g.time } else { g.dims_state[dims.OVERWORLD.to_u64()].time }
+    let end = if g.dim == dims.END { g.time } else { g.dims_state[dims.END.to_u64()].time }
+    join.clock(g.info, g.tick, ow, end)
 }
 
 /// Sends a packet to one client.
@@ -364,9 +473,16 @@ pub fn Game.send(mut g: Game, fd: i32, id: u32, body: [u8]) {
     g.conns.with_value_mut(i) { mut c => c.send(id, body) }
 }
 
-/// Sends a packet to every player but `except`.
+/// Sends a packet to every player in the active dimension but `except`.
 pub fn Game.tell(mut g: Game, id: u32, body: [u8], except: i32) {
     for fd in g.players.keys() {
+        if fd != except { g.send(fd, id, body) }
+    }
+}
+
+/// Sends a packet to every connected player across all dimensions but `except`.
+pub fn Game.tell_all(mut g: Game, id: u32, body: [u8], except: i32) {
+    for fd in g.player_dim.keys() {
         if fd != except { g.send(fd, id, body) }
     }
 }
@@ -389,17 +505,19 @@ priv fn chunk_of(v: f64) -> i32 { v.floor().to_i32() >> 4 }
 priv fn turn(degrees: f32) -> u8 { ((degrees.to_f64() * 256.0 / 360.0).floor().to_i64() & 255).to_u8() }
 
 /// The entry of a player in the list of all.
-priv fn listed(p: Player) -> std.bytes.Bytes {
+priv fn listed_entry(name: str, uuid: Vec<u8>, mode: u8) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()
     b.push_byte(ADD_LISTED)
     wire.put_varint(mut b, 1)
-    b.push_bytes(p.uuid)
-    wire.put_text(mut b, p.name)
+    b.push_bytes(uuid)
+    wire.put_text(mut b, name)
     wire.put_varint(mut b, 0)
-    wire.put_varint(mut b, p.mode.to_u32())
+    wire.put_varint(mut b, mode.to_u32())
     wire.put_bool(mut b, true)
     b
 }
+
+priv fn listed(p: Player) -> std.bytes.Bytes { listed_entry(p.name, p.uuid, p.mode) }
 
 priv fn Game.appearance(g: Game, p: Player) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()
@@ -423,13 +541,13 @@ pub fn Game.join(mut g: Game, fd: i32, move file: Option<nbt.Tag>) {
     g.next_entity += 1
     let mode = g.mode
     let age = g.tick
-    let time = g.time
+    let ow_time = if g.dim == dims.OVERWORLD { g.time } else { g.dims_state[dims.OVERWORLD.to_u64()].time }
+    let end_time = if g.dim == dims.END { g.time } else { g.dims_state[dims.END.to_u64()].time }
     let name = g.conns.values_view()[i].name.clone()
     let uuid = g.conns.values_view()[i].uuid.clone()
     let asked = g.conns.values_view()[i].view
     let view = (if asked < 2 { 2u32 } else if asked > g.info.view { g.info.view } else { asked }).to_i32()
     let info = g.info.clone()
-    g.conns.with_value_mut(i) { mut c => join.enter(mut c, info, entity, mode, age, time) }
     let spawn = g.info.spawn
     let steers = g.ops.contains(name)
     let p = Player {
@@ -474,6 +592,8 @@ pub fn Game.join(mut g: Game, fd: i32, move file: Option<nbt.Tag>) {
         xp: orbs.none(),
         effects: [],
         home: .None,
+        home_dim: dims.OVERWORLD,
+        home_anchor: false,
         awake: 0,
         digs: 0.0,
         charm: g.dice.long().cast_signed(),
@@ -486,25 +606,33 @@ pub fn Game.join(mut g: Game, fd: i32, move file: Option<nbt.Tag>) {
         draws: .None,
         shown: [],
         dig: .None,
+        portal_ticks: 0,
+        portal_cooldown: 0,
         file: .Group([]),
     }
-    if move file is .Some(old) { restore(mut p, g.items, old.clone()) }
+    let join_dim = dims.OVERWORLD
+    if move file is .Some(old) { join_dim = restore(mut p, g.items, old.clone()) }
+    g.focus(join_dim)
+    g.conns.with_value_mut(i) { mut c => join.enter(mut c, info, join_dim, entity, p.mode, age, ow_time, end_time) }
     let entry = listed(p)
-    let body = g.appearance(p)
-    // Everybody learns of the new one, who learns of everybody.
-    for other in g.players.keys() {
+    let p_name = p.name.clone()
+    let p_uuid = p.uuid.clone()
+    let p_mode = p.mode
+    // Everybody across all dimensions learns of the new one, who learns of everybody.
+    for other in g.player_dim.keys() {
         g.send(other, ids.PLAY_OUT_PLAYER_INFO_UPDATE, entry)
     }
     g.send(fd, ids.PLAY_OUT_PLAYER_INFO_UPDATE, entry)
-    for other in g.players.keys() {
-        let .Some(o) = g.players.lookup(other) else { continue }
-        g.send(fd, ids.PLAY_OUT_PLAYER_INFO_UPDATE, listed(o))
+    for other in g.roster.keys() {
+        let .Some(o) = g.roster.lookup(other) else { continue }
+        g.send(fd, ids.PLAY_OUT_PLAYER_INFO_UPDATE, listed_entry(o.0, o.1, o.2))
     }
+    g.player_dim.insert(fd, join_dim)
+    g.roster.insert(fd, (p_name.clone(), move p_uuid, p_mode))
     g.players.insert(fd, move p)
     g.meet(fd)
     talk.show(mut g, fd)
-    let who = [g.players.values_view()[g.players.index_of_opt(fd) ?? 0].name.clone()]
-    g.tell(ids.PLAY_OUT_SYSTEM_CHAT, talk.line("multiplayer.player.joined", who, "yellow"), -1)
+    g.tell_all(ids.PLAY_OUT_SYSTEM_CHAT, talk.line("multiplayer.player.joined", [p_name], "yellow"), -1)
     g.place(fd)
     g.recentre(fd)
     g.show_all_slots(fd)
@@ -512,6 +640,75 @@ pub fn Game.join(mut g: Game, fd: i32, move file: Option<nbt.Tag>) {
     effects.tell_all(mut g, fd)
     weather.show(mut g, fd)
     g.send(fd, ids.PLAY_OUT_CHANGE_DIFFICULTY, hard.news(g.hard))
+}
+
+/// Moves a living player to another dimension (or teleports in the same one).
+pub fn Game.transfer(mut g: Game, fd: i32, to_dim: u8, x: f64, y: f64, z: f64, yaw: f32, pitch: f32) {
+    let .Some(from_dim) = g.player_dim.lookup(fd) else { return }
+    g.focus(from_dim)
+    if from_dim == to_dim {
+        windows.leave(mut g, fd)
+        let .Some(i) = g.players.index_of_opt(fd) else { return }
+        g.players.with_value_mut(i) { mut p =>
+            p.x = x
+            p.y = y
+            p.z = z
+            p.yaw = yaw
+            p.pitch = pitch.clamp(-90.0, 90.0)
+            p.moved = true
+            p.health.land()
+        }
+        g.place(fd)
+        g.recentre(fd)
+        return
+    }
+    windows.leave(mut g, fd)
+    sleep.wake(mut g, fd)
+    riding.off(mut g, fd)
+    let .Some(p) = g.players.remove(fd) else { return }
+    // Tell players in the old dimension that this player vanished.
+    let gone = std.bytes.Bytes.new()
+    wire.put_varint(mut gone, 1)
+    wire.put_varint(mut gone, p.entity)
+    g.tell(ids.PLAY_OUT_REMOVE_ENTITIES, gone, fd)
+    p.x = x
+    p.y = y
+    p.z = z
+    p.yaw = yaw
+    p.pitch = pitch.clamp(-90.0, 90.0)
+    p.cx = chunk_of(x)
+    p.cz = chunk_of(z)
+    p.sent = std.Set.new()
+    p.queue.clear()
+    p.open_batches = 0
+    p.moved = true
+    p.health.land()
+    let mode = p.mode
+    let pcd = p.portal_cooldown
+    g.player_dim.insert(fd, to_dim)
+    g.focus(to_dim)
+    g.players.insert(fd, move p)
+    // Official 26.3 packet sequence on dimension travel: respawn(data_kept=3), difficulty,
+    // position, chunk cache center, abilities, border, time, spawn, wait_for_chunks.
+    let resp = std.bytes.Bytes.new()
+    join.put_place(mut resp, g.info, to_dim, mode, .None, pcd)
+    // KEEP_ATTRIBUTES | KEEP_METADATA = 3, measured on official 26.3.
+    resp.push_byte(3)
+    g.send(fd, ids.PLAY_OUT_RESPAWN, resp)
+    g.send(fd, ids.PLAY_OUT_CHANGE_DIFFICULTY, hard.news(g.hard))
+    g.place(fd)
+    g.recentre(fd)
+    g.send(fd, ids.PLAY_OUT_PLAYER_ABILITIES, join.abilities(mode))
+    g.send(fd, ids.PLAY_OUT_INITIALIZE_BORDER, join.border())
+    g.send(fd, ids.PLAY_OUT_SET_TIME, g.clock_packet())
+    g.send(fd, ids.PLAY_OUT_SET_DEFAULT_SPAWN_POSITION, join.spawn_pos(g.info))
+    g.send(fd, ids.PLAY_OUT_GAME_EVENT, join.event(join.WAIT_FOR_CHUNKS, 0.0))
+    weather.show(mut g, fd)
+    effects.tell_all(mut g, fd)
+    orbs.tell(mut g, fd)
+    g.show_all_slots(fd)
+    g.meet(fd)
+    health.tell(mut g, fd)
 }
 
 /// Puts the player where the server has them; the client has to confirm.
@@ -525,11 +722,17 @@ pub fn Game.place(mut g: Game, fd: i32) {
 
 /// A client is gone.
 pub fn Game.leave(mut g: Game, fd: i32) {
+    let prev = g.dim
+    if g.player_dim.remove(fd) is .Some(d) { g.focus(d) }
+    let _ = g.roster.remove(fd)
     windows.leave(mut g, fd)
     sleep.wake(mut g, fd)
     riding.off(mut g, fd)
-    let .Some(p) = g.players.remove(fd) else { return }
-    g.tell(ids.PLAY_OUT_SYSTEM_CHAT, talk.line("multiplayer.player.left", [p.name.clone()], "yellow"), fd)
+    let .Some(p) = g.players.remove(fd) else {
+        g.focus(prev)
+        return
+    }
+    g.tell_all(ids.PLAY_OUT_SYSTEM_CHAT, talk.line("multiplayer.player.left", [p.name.clone()], "yellow"), fd)
     let file = g.file_of(p)
     g.files.push((p.uuid.clone(), move file))
     let gone = std.bytes.Bytes.new()
@@ -539,7 +742,8 @@ pub fn Game.leave(mut g: Game, fd: i32) {
     let entry = std.bytes.Bytes.new()
     wire.put_varint(mut entry, 1)
     entry.push_bytes(p.uuid)
-    g.tell(ids.PLAY_OUT_PLAYER_INFO_REMOVE, entry, fd)
+    g.tell_all(ids.PLAY_OUT_PLAYER_INFO_REMOVE, entry, fd)
+    g.focus(prev)
 }
 
 /// Acts on one packet of a player.
@@ -776,6 +980,8 @@ pub fn Game.change(mut g: Game, at: wire.Block, state: u16) -> bool {
     flow.wake(mut g, at)
     spark.stir(mut g, at, old, state)
     if support.short(g.table, state) == "hopper" { hoppers.know(mut g, at) }
+    portals.on_block_changed(mut g, at, old, state)
+    end_portal.on_block_changed(mut g, at, old, state)
     golems.check_built(mut g, at, state)
     true
 }
@@ -1016,16 +1222,33 @@ priv fn Game.ask_alive(mut g: Game, fd: i32) {
     }
 }
 
-/// One twentieth of a second.
+/// One twentieth of a second across all active dimensions.
 pub fn Game.step(mut g: Game) {
     g.tick += 1
-    if g.rules.on("advance_time") { g.time += 1 }
+    let advance = g.rules.on("advance_time")
+    for d in [dims.OVERWORLD, dims.NETHER, dims.END] {
+        if d != g.dim && !g.dims_state[d.to_u64()].active() {
+            if advance && d != dims.NETHER { g.dims_state[d.to_u64()].time += 1 }
+            continue
+        }
+        g.focus(d)
+        if advance && d != dims.NETHER { g.time += 1 }
+        g.step_dim()
+    }
+    g.focus(dims.OVERWORLD)
+    if g.tick % TIME_TICKS == 0 {
+        let now = g.clock_packet()
+        g.tell_all(ids.PLAY_OUT_SET_TIME, now, -1)
+    }
+}
+
+priv fn Game.step_dim(mut g: Game) {
     // First what waited, then clients are told, then everything that moves by itself.
     spark.tick(mut g)
     flow.tick(mut g)
     sand.tick(mut g)
     growing.tick(mut g)
-    weather.tick(mut g)
+    if dims.has_weather(g.dim) { weather.tick(mut g) }
     spark.settle(mut g)
     news.tell(mut g)
     piston.shove(mut g)
@@ -1046,8 +1269,10 @@ pub fn Game.step(mut g: Game) {
     shots.tick(mut g)
     throws.tick(mut g)
     tnt.tick(mut g)
-    phantom.tick(mut g)
-    traders.tick(mut g)
+    if g.dim == dims.OVERWORLD {
+        phantom.tick(mut g)
+        traders.tick(mut g)
+    }
     hard.soothe(mut g)
     cages.tick(mut g)
     for fd in g.players.keys() { effects.feel_tool(mut g, fd) }
@@ -1056,11 +1281,9 @@ pub fn Game.step(mut g: Game) {
     piston.tick(mut g)
     spark.settle(mut g)
     orbs.tick(mut g)
-    sleep.tick(mut g)
-    if g.tick % TIME_TICKS == 0 {
-        let now = join.clock(g.info, g.tick, g.time)
-        g.tell(ids.PLAY_OUT_SET_TIME, now, -1)
-    }
+    portals.tick(mut g)
+    end_portal.tick(mut g)
+    if dims.bed_works(g.dim) { sleep.tick(mut g) }
     if g.world.has_line() { g.world.release(g.needed()) }
     if g.tick % FORGET_TICKS == 0 {
         g.forget()

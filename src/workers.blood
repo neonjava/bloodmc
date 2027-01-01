@@ -10,13 +10,13 @@ pub const LEVEL: u64 = 4
 
 pub enum Job {
     /// Reads a chunk, or makes its land.
-    Make { x: i32, z: i32 }
+    Make { dim: u8, x: i32, z: i32 }
     /// Lights a chunk among its neighbours and writes its packet.
-    Dress { version: u32, one: chunk.Chunk, around: Vec<light.Shade> }
+    Dress { dim: u8, version: u32, one: chunk.Chunk, around: Vec<light.Shade> }
     /// Lets one tree or another feature grow in a chunk.
-    Grow { one: chunk.Chunk, name: str, at: wire.Block, taken: Vec<wire.Block>, seed: u64 }
+    Grow { dim: u8, one: chunk.Chunk, name: str, at: wire.Block, taken: Vec<wire.Block>, seed: u64 }
     /// Writes a chunk into its file.
-    Save { edits: u32, one: chunk.Chunk }
+    Save { dim: u8, edits: u32, one: chunk.Chunk }
 }
 
 /// Blocks that grew: the place, what was there if it is known, and what comes there. `taken` are
@@ -29,17 +29,28 @@ pub struct Sprout {
 pub enum Done {
     /// `spill` is what grows out of the chunk into the next ones. `fresh` if it was made now and
     /// not read. `broken` if the file of the chunk could not be read.
-    Made { one: chunk.Chunk, shade: light.Shade, spill: Vec<growth.Spill>, fresh: bool, broken: bool }
-    Grown { made: Sprout }
-    Saved { x: i32, z: i32, edits: u32 }
+    Made { dim: u8, one: chunk.Chunk, shade: light.Shade, spill: Vec<growth.Spill>, fresh: bool, broken: bool }
+    Grown { dim: u8, made: Sprout }
+    Saved { dim: u8, x: i32, z: i32, edits: u32 }
     /// The whole packet, as it goes to the client.
-    Dressed { x: i32, z: i32, version: u32, packet: std.bytes.Bytes }
+    Dressed { dim: u8, x: i32, z: i32, version: u32, packet: std.bytes.Bytes }
+}
+
+pub fn Done.dim(d: Done) -> u8 {
+    match d {
+        .Made { dim, .. } => dim,
+        .Grown { dim, .. } => dim,
+        .Saved { dim, .. } => dim,
+        .Dressed { dim, .. } => dim,
+    }
 }
 
 /// What every worker reads.
 pub struct Known {
     pub table: blocks.Table
     pub land: land.Land
+    pub nether: nether.Nether
+    pub end: end_land.End
     pub biomes: u64
     pub threshold: Option<u64>
     /// The world's folder, and the names of the biomes by their numbers.
@@ -54,30 +65,35 @@ pub fn work(k: Known, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>)
     loop {
         let job = jobs.recv() catch { _ => break }
         let result: Done = match move job {
-            .Make { x, z } => {
+            .Make { dim, x, z } => {
                 let broken = false
-                let old = saves.load(k.root, x, z, k.table, k.names) catch { e => {
+                let old = saves.load_dim(k.root, dim, x, z, k.table, k.names) catch { e => {
                     std.sys.Stdio.eprintln(e.what)
                     broken = true
                     .None
                 } }
                 let fresh = old.is_none()
-                // A chunk that was read needs this too: the ones beside it may be made anew.
-                let (made, spill) = k.land.grown(x, z, k.table, mut memory)
+                let (made, spill) = if dim == dims.OVERWORLD {
+                    k.land.grown(x, z, k.table, mut memory)
+                } else if dim == dims.NETHER {
+                    k.nether.grown(x, z, k.table)
+                } else {
+                    k.end.grown(x, z, k.table)
+                }
                 let one = move old ?? made
-                let shade = light.Shade.of(one, k.table)
-                .Made { one: move one, shade: move shade, spill: move spill, fresh, broken }
+                let shade = light.Shade.of_dim(one, k.table, dims.has_sky(dim))
+                .Made { dim, one: move one, shade: move shade, spill: move spill, fresh, broken }
             },
-            .Grow { one, name, at, taken, seed } => .Grown { made: Sprout { taken: taken.clone(), blocks: k.land.sprout(one, name, at, taken, seed, k.table) } },
-            .Save { edits, one } => {
-                saves.store(k.root, one, k.table, k.names) catch { e => std.sys.Stdio.eprintln("not saved: ${e.what}") }
-                .Saved { x: one.x, z: one.z, edits }
+            .Grow { dim, one, name, at, taken, seed } => .Grown { dim, made: Sprout { taken: taken.clone(), blocks: k.land.sprout(one, name, at, taken, seed, k.table) } },
+            .Save { dim, edits, one } => {
+                saves.store_dim(k.root, dim, one, k.table, k.names) catch { e => std.sys.Stdio.eprintln("not saved: ${e.what}") }
+                .Saved { dim, x: one.x, z: one.z, edits }
             },
-            .Dress { version, one, around } => {
+            .Dress { dim, version, one, around } => {
                 let packet = std.bytes.Bytes.new()
                 let body = one.packet(k.table, light.of(around), mut scratch)
                 framing.put(mut packet, k.threshold, ids.PLAY_OUT_LEVEL_CHUNK_WITH_LIGHT, body)
-                .Dressed { x: one.x, z: one.z, version, packet: move packet }
+                .Dressed { dim, x: one.x, z: one.z, version, packet: move packet }
             },
         }
         if done.send(move result).is_err() { break }

@@ -307,7 +307,7 @@ pub fn use_on(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.M
     for c in [cx, cy, cz] { near = near && c >= -CLICK_ROOM && c <= 1.0 + CLICK_ROOM }
     if near && reaches(p, at) && p.mode != join.SPECTATOR {
         let state = g.world.block(at) ?? blocks.AIR
-        let used = !(p.sneaks && !p.hand().is_empty()) && hand == 0 && (open(mut g, fd, at, state) || village_life.ring_bell(mut g, at, state, side, cy) || signs.touch(mut g, fd, p, at, state) || spark.touch(mut g, at, state) || tools.by_hand(mut g, fd, p, at, state) || sleep.use_bed(mut g, fd, at) || windows.open(mut g, fd, at, state))
+        let used = !(p.sneaks && !p.hand().is_empty()) && (end_portal.use_frame(mut g, fd, p, hand, at, state) || sleep.use_anchor(mut g, fd, p, hand, at, state) || hand == 0 && (open(mut g, fd, at, state) || village_life.ring_bell(mut g, at, state, side, cy) || signs.touch(mut g, fd, p, at, state) || spark.touch(mut g, at, state) || tools.by_hand(mut g, fd, p, at, state) || sleep.use_bed(mut g, fd, at) || windows.open(mut g, fd, at, state)))
         if !used { used = tools.use_on(mut g, fd, p, hand, at, side) }
         if !used { used = carts.place(mut g, fd, p, hand, at) }
         if !used { put_down(mut g, fd, p, hand, place.Click { at, side, cx, cy, cz, yaw: p.yaw, pitch: p.pitch, sneaks: p.sneaks }) }
@@ -338,6 +338,11 @@ priv fn put_down(mut g: game.Game, fd: i32, p: game.Player, hand: u32, c: place.
     }
     g.settle(changed)
     for at in changed { spark.put_down(mut g, at) }
+    if dims.water_evaporates(g.dim) && g.items.kind(stack).name == "minecraft:wet_sponge" {
+        let mid = body.Place { x: edits[0].at.x.to_f64() + 0.5, y: edits[0].at.y.to_f64() + 0.5, z: edits[0].at.z.to_f64() + 0.5 }
+        let pitch = 2.6f32 + (g.dice.part() - g.dice.part()) * 0.8
+        g.noise("minecraft:block.fire.extinguish", mid, game.BLOCKS, 0.5, pitch, -1)
+    }
     treads.placed(mut g, edits[0].at, edits[0].state, fd)
     if p.mode != join.CREATIVE {
         let .Some(i) = g.players.index_of_opt(fd) else { return }

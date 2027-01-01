@@ -237,7 +237,7 @@ pub fn tick(mut g: game.Game) {
         // The stream pushes a second time after the move.
         let again = flow.current(g, i.at)
         i.v = body.Place { x: i.v.x + again.x, y: i.v.y + again.y, z: i.v.z + again.z }
-        if i.age > LASTS || i.at.y < chunk.MIN_Y.to_f64() - 64.0 {
+        if i.age > LASTS || i.at.y < g.world.min_y().to_f64() - 64.0 {
             for fd in i.seen.items_view() { g.send(fd, ids.PLAY_OUT_REMOVE_ENTITIES, gone(i.id)) }
             continue
         }

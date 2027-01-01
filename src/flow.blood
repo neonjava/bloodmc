@@ -11,6 +11,7 @@ namespace flow
 
 const WATER_WAITS: u64 = 5
 const LAVA_WAITS: u64 = 30
+const NETHER_LAVA_WAITS: u64 = 10
 const FALL_WAITS: u64 = 2
 const FULL: u8 = 8
 const FIZZ: u32 = 1501
@@ -51,7 +52,7 @@ priv fn Fluid.state(f: Fluid, t: blocks.Table) -> u16 {
     t.id("minecraft:${if f.lava { "lava" } else { "water" }}[level=$level]") ?? blocks.AIR
 }
 
-priv fn Fluid.thins(f: Fluid) -> u8 { if f.lava { 2 } else { 1 } }
+priv fn Fluid.thins(f: Fluid, fast_lava: bool) -> u8 { if f.lava && !fast_lava { 2 } else { 1 } }
 
 /// Whether a block closes one of its sides for fluids. Whole blocks are asked elsewhere.
 priv fn closes(t: blocks.Table, state: u16, side: u32) -> bool {
@@ -118,7 +119,7 @@ priv fn stir(mut g: game.Game, at: wire.Block) {
     if state == blocks.AIR { return }
     if g.table.has(state, blocks.HAS_LAVA) {
         if cool(mut g, at, state) { return }
-        g.waits.add(at, g.tick + LAVA_WAITS)
+        g.waits.add(at, g.tick + (if dims.fast_lava(g.dim) { NETHER_LAVA_WAITS } else { LAVA_WAITS }))
     } else if g.table.has(state, blocks.HAS_WATER) {
         g.waits.add(at, g.tick + WATER_WAITS)
     } else if fire.is_fire(g.table, state) {
@@ -178,7 +179,7 @@ priv fn level_at(g: game.Game, at: wire.Block, lava: bool) -> Option<Fluid> {
     }
     let above = g.world.block(face.step(at, face.UP)) ?? blocks.AIR
     if fluid_of(g.table, above) is .Some(f) { if f.lava == lava && !closes(g.table, above, face.DOWN) && !closes(g.table, own, face.UP) { return .Some(Fluid { lava, amount: FULL, falls: true, source: false }) } }
-    let thins = if lava { 2u8 } else { 1u8 }
+    let thins = if lava && !dims.fast_lava(g.dim) { 2u8 } else { 1u8 }
     if most <= thins { return .None }
     .Some(Fluid { lava, amount: most - thins, falls: false, source: false })
 }
@@ -213,7 +214,7 @@ priv fn edge(g: game.Game, from: wire.Block, start: wire.Block, lava: bool) -> O
     let _ = seen.insert(wire.pack(from))
     let _ = seen.insert(wire.pack(start))
     let ring: Vec<wire.Block> = [start]
-    for far in 0u32..(if lava { 3u32 } else { 5u32 }) {
+    for far in 0u32..(if lava && !dims.fast_lava(g.dim) { 3u32 } else { 5u32 }) {
         let next: Vec<wire.Block> = []
         for at in ring { if drops(g, at, lava) { return .Some(far) } }
         for at in ring {
@@ -263,7 +264,7 @@ priv fn spread(mut g: game.Game, at: wire.Block, f: Fluid) {
     } else if !f.source && drops(g, at, f.lava) {
         return
     }
-    if (if f.falls { FULL } else { f.amount }) <= f.thins() { return }
+    if (if f.falls { FULL } else { f.amount }) <= f.thins(dims.fast_lava(g.dim)) { return }
     let ways: Vec<(wire.Block, Fluid, u32)> = []
     let shortest = 99u32
     for side in face.SIDES {
@@ -403,8 +404,14 @@ pub fn bucket(mut g: game.Game, fd: i32, slot: u64) -> bool {
     }
     let to = spot
     if lava || g.table.value(state, "waterlogged") != "false" { to = face.step(spot, found.1) }
-    if !chunk.in_height(to.y) { return true }
+    if !g.world.in_height(to.y) { return true }
     let there = g.world.block(to) ?? return true
+    if !lava && dims.water_evaporates(g.dim) {
+        let pitch = 2.6f32 + (g.dice.part() - g.dice.part()) * 0.8
+        g.noise("minecraft:block.fire.extinguish", middle, game.BLOCKS, 0.5, pitch, -1)
+        if p.mode != join.CREATIVE { hands.use_up(mut g, fd, slot, items.Stack { item: g.items.id("minecraft:bucket") ?? 0, count: 1, damage: 0, magic: 0, work: 0 }) }
+        return true
+    }
     if !lava && g.table.value(there, "waterlogged") == "false" {
         g.change(to, g.table.with(there, "waterlogged", "true"))
     } else if takes(g.table, there) {

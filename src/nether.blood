@@ -1,0 +1,151 @@
+/// What the Nether looks like before anybody changes it.
+///
+/// Why: Nether chunks use their own noise settings (`noise_settings/nether.json`), legacy Java
+/// LCG noise seeding, 5 Nether biomes (`biome_parameters/minecraft/nether.json`), `material_rule/nether`,
+/// `carver/nether_cave`, lava sea at y < 32, and Nether features (ores, glowstone, huge fungi,
+/// vines, basalt deltas and soul sand valley pillars).
+/// Done: full density router, legacy LCG noises, all 5 biomes, material rules, nether_cave carver,
+/// lava sea, and Nether biome features.
+/// TODO: Nether structures (fortresses, bastions, ruined portals, fossils).
+/// Sources: official 26.3 data files (`noise_settings/nether.json`, `material_rule/nether.json`,
+/// `carver/nether_cave.json`, `biome_parameters/minecraft/nether.json`, `biome/*.json`) and
+/// block-by-block comparison against the official 26.3 server.
+namespace nether
+
+const NOISE_HEIGHT: u64 = 128
+const SEA: i32 = 32
+
+pub struct Nether {
+    net: density.Net
+    rules: surface.Rules
+    climate: climate.Climate
+    caves: caves.Caves
+    growth: growth.Growth
+    ground: u32
+    places: Vec<u32>
+    netherrack: u16
+    lava: u16
+    bedrock: u16
+}
+
+pub fn Nether.new(data: str, seed: i64, t: blocks.Table, r: registry.Registries) -> Nether needs { std.sys.Fs } fails { registry.Problem } {
+    let dir = "$data/generated/data/minecraft/worldgen"
+    let net = density.Net.new_for(dir, seed, true, 0, NOISE_HEIGHT)
+    let router = density.part(density.json(dir, "noise_settings", "nether")?, "noise_router")?
+    let ground = net.build(density.part(router, "final_density")?)?
+    let places: Vec<u32> = []
+    for key in ["temperature", "vegetation", "continents", "erosion", "ridges"] {
+        places.push(net.build(density.part(router, key)?)?)
+    }
+    let rules = surface.load_for(mut net, t, r, "minecraft:nether", 0, NOISE_HEIGHT.to_i32())?
+    let holes = caves.load_nether(dir, seed)?
+    let table = climate.parse(registry.read("$data/generated/reports/biome_parameters/minecraft/nether.json")?, r)?
+    let deco = growth.load_for(dir, seed, table.order(), t, r, 0, NOISE_HEIGHT.to_i32())?
+    Nether {
+        net: move net,
+        rules: move rules,
+        climate: move table,
+        caves: move holes,
+        growth: move deco,
+        ground,
+        places: move places,
+        netherrack: t.need("minecraft:netherrack")?,
+        lava: t.need("minecraft:lava")?,
+        bedrock: t.need("minecraft:bedrock")?,
+    }
+}
+
+/// Generates base Nether terrain (density + nether_cave + lava sea + surface rules + biomes).
+pub fn Nether.make(l: Nether, x: i32, z: i32, t: blocks.Table) -> chunk.Chunk {
+    let c = chunk.Chunk.empty_for(x, z, dims.min_y(dims.NETHER), dims.sections(dims.NETHER))
+    let corners = density.corners(l.net, x, z)
+    let g = density.full(l.net, x, z, mut corners)
+    let all: Vec<u32> = Vec.with_capacity(g.y.len())
+    for i in 0..g.y.len() { all.push(i.to_u32()) }
+    let solid = l.net.work(mut g, l.ground, all)
+    let cut = l.caves.cut(x, z)
+    let high = NOISE_HEIGHT
+    let raw: Vec<u16> = Vec.with_capacity(solid.len())
+    for i in 0..solid.len() {
+        let v = solid[i]
+        let y = (i % high).to_i32()
+        if v > 0.0 {
+            raw.push(l.netherrack)
+        } else if y < SEA {
+            raw.push(l.lava)
+        } else {
+            raw.push(blocks.AIR)
+        }
+    }
+
+    // Biomes for all 64 4x4x4 rows (256 blocks high; Nether biomes depend only on x, z).
+    for q in 0..16u64 {
+        let col = (q >> 2) * 5 + (q & 3)
+        let at: [f32; 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
+        for k in 0..5u64 { at[k] = l.net.one(mut corners, l.places[k], col, 0) }
+        let costs = l.climate.column(at)
+        let biome = l.climate.biome(costs, 0.0)
+        for up in 0..(dims.height(dims.NETHER) / 4) { c.biomes[up * 16 + q] = biome }
+    }
+
+    // Surface rules run BEFORE carvers (vanilla stage order: NOISE -> SURFACE -> CARVERS).
+    for col in 0..chunk.LAYER {
+        let lx = col & 15
+        let lz = col >> 4
+        let p = l.rules.column(l.net, x * 16 + lx.to_i32(), z * 16 + lz.to_i32(), 0.0)
+        let row = high
+        let bottom = high
+        while row > 0 {
+            row -= 1
+            let state = raw[col * high + row]
+            if state == blocks.AIR {
+                p.above = 0
+                p.water = surface.DRY
+                continue
+            }
+            let y = row.to_i32()
+            if state != l.netherrack {
+                if p.water == surface.DRY { p.water = y + 1 }
+                continue
+            }
+            if bottom > row {
+                bottom = row
+                while bottom > 0 && raw[col * high + bottom - 1] == l.netherrack { bottom -= 1 }
+            }
+            p.above += 1
+            p.below = (row - bottom).to_i32() + 1
+            p.y = y
+            p.biome = c.biomes[(row >> 2) * 16 + (lz >> 2) * 4 + (lx >> 2)]
+            if l.rules.at(l.net, mut p) is .Some(next) { raw[col * high + row] = next }
+            if bottom == row { bottom = high }
+        }
+    }
+
+    // Carvers run after surface rules, carving everything except bedrock/air/lava.
+    if !cut.is_empty() {
+        for i in 0..raw.len() {
+            if !cut[i] { continue }
+            let state = raw[i]
+            if state == blocks.AIR || state == l.bedrock || state == l.lava { continue }
+            let y = (i % high).to_i32()
+            raw[i] = if y < SEA { l.lava } else { blocks.AIR }
+        }
+    }
+
+    // Copy y=0..128 (8 sections) into the 16-section Nether chunk; y=128..255 stay air.
+    for i in 0..8u64 {
+        let cells: Vec<u16> = Vec.with_capacity(chunk.SECTION_CELLS)
+        for row in i * 16..i * 16 + 16 {
+            for col in 0..chunk.LAYER { cells.push(raw[col * high + row]) }
+        }
+        c.sections[i].cells = move cells
+    }
+    c.compact()
+    c
+}
+
+/// Generates a Nether chunk with all biome features decorated.
+pub fn Nether.grown(l: Nether, x: i32, z: i32, t: blocks.Table) -> (chunk.Chunk, Vec<growth.Spill>) {
+    let c = l.make(x, z, t)
+    l.growth.decorate(move c, t)
+}

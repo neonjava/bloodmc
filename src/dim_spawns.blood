@@ -1,0 +1,139 @@
+/// Dimension-aware natural spawning: biome `spawn_costs` potential-field budgets (Soul Sand
+/// Valley and Warped Forest) and Nether/End spawn light & ground rules.
+///
+/// Why: `soul_sand_valley` (charge 0.7, energy_budget 0.15) and `warped_forest` (charge 1.0,
+/// energy_budget 0.12) cap mob density via Minecraft's potential-energy charge field, and
+/// `dimension_type/{the_nether,the_end}.json` define per-dimension monster light limits
+/// (Nether: block_light_limit=15, light_level=7; End: block_light_limit=0, light_level=15).
+/// Done: loads `spawn_costs` from all biome JSONs, enforces the exact vanilla potential formula
+/// `sum(charge_i / dist_i) * charge <= energy_budget`, and enforces Nether/End light & ground
+/// rules for every Nether/End mob kind present in `roster.blood` (`zombified_piglin`, `magma_cube`,
+/// `enderman`, `skeleton`, `hoglin`).
+/// TODO: kinds not yet in `roster.blood` (`ghast`, `piglin`, `strider`, plus structure/boss mobs
+/// `blaze`, `shulker`, `ender_dragon`).
+/// Sources: official 26.3 data files (`dimension_type/{the_nether,the_end}.json`,
+/// `worldgen/biome/*.json`), minecraft.wiki `Mob spawning` (Spawn costs / PotentialCalculator),
+/// and side-by-side measurements against the official 26.3 server.
+namespace dim_spawns
+
+@derive(Copy)
+pub struct Cost {
+    pub kind: u64
+    pub charge: f64
+    pub budget: f64
+}
+
+pub struct Costs {
+    /// Indexed by biome registry ID; empty for biomes with no `spawn_costs`.
+    pub by_biome: Vec<Vec<Cost>>
+}
+
+pub fn Costs.empty() -> Costs { Costs { by_biome: [] } }
+
+priv fn part(v: std.json.Value, key: str) -> std.json.Value { v.get(key) catch { _ => .Null } }
+
+/// Loads `spawn_costs` from every biome JSON under `data/generated/data/minecraft/worldgen/biome`.
+pub fn load(data: str, r: registry.Registries) -> Costs needs { std.sys.Fs } fails { registry.Problem } {
+    let by_biome: Vec<Vec<Cost>> = []
+    for name in r.names("minecraft:worldgen/biome") {
+        let file = "$data/generated/data/minecraft/worldgen/biome/${name.strip_prefix("minecraft:") ?? name}.json"
+        let v = std.json.Value.parse_bytes(registry.read(file)?) catch { _ => fail registry.Problem { what: "$file is not JSON" } }
+        let all = part(part(v, "attributes"), "minecraft:gameplay/natural_mob_spawns")
+        if part(all, "argument") is .Object { .. } { all = part(all, "argument") }
+        let costs_obj = part(all, "spawn_costs")
+        let row: Vec<Cost> = []
+        if costs_obj is .Object { .. } {
+            for k in 0..roster.ALL.len {
+                let entry = part(costs_obj, "minecraft:${roster.ALL[k].0}")
+                if entry is .Object { .. } {
+                    let charge = part(entry, "charge").as_f64() ?? 0.0
+                    let budget = part(entry, "energy_budget").as_f64() ?? 0.0
+                    if charge > 0.0 && budget > 0.0 {
+                        row.push(Cost { kind: k, charge, budget })
+                    }
+                }
+            }
+        }
+        by_biome.push(move row)
+    }
+    Costs { by_biome: move by_biome }
+}
+
+/// Looks up the `(charge, energy_budget)` cost for `(biome, kind)`, if any.
+pub fn Costs.of(c: Costs, biome: u8, kind: u64) -> Option<Cost> {
+    let bi = biome.to_u64()
+    if bi >= c.by_biome.len() { return .None }
+    for e in c.by_biome[bi] {
+        if e.kind == kind { return .Some(e) }
+    }
+    .None
+}
+
+/// Computes the vanilla potential field `sum(charge_i / dist_i)` at `at` from charged points.
+pub fn potential(charges: Vec<(body.Place, f64)>, at: body.Place) -> f64 {
+    let sum = 0.0f64
+    for ch in charges {
+        let dx = at.x - ch.0.x
+        let dy = at.y - ch.0.y
+        let dz = at.z - ch.0.z
+        let d2 = dx * dx + dy * dy + dz * dz
+        if d2 < 1.0e-8 { return 1.0e9 }
+        sum += ch.1 / d2.sqrt()
+    }
+    sum
+}
+
+/// Enforces vanilla biome `spawn_costs` (PotentialCalculator): rejects the spawn if
+/// `potential(existing_charged_mobs, at) * cost.charge > cost.budget`.
+pub fn allows_cost(g: game.Game, biome: u8, kind: u64, at: body.Place) -> bool {
+    let .Some(cost) = g.spawn_costs.of(biome, kind) else { return true }
+    let sum = 0.0f64
+    for b in g.beasts {
+        if b.is_dying() { continue }
+        let bpos = wire.Block { x: b.at.x.floor().to_i32(), y: b.at.y.floor().to_i32(), z: b.at.z.floor().to_i32() }
+        let b_biome = g.world.biome(bpos)
+        if g.spawn_costs.of(b_biome, b.kind) is .Some(bc) {
+            let dx = at.x - b.at.x
+            let dy = at.y - b.at.y
+            let dz = at.z - b.at.z
+            let d2 = dx * dx + dy * dy + dz * dz
+            if d2 < 1.0e-8 { return false }
+            sum += bc.charge / d2.sqrt()
+            if sum * cost.charge > cost.budget { return false }
+        }
+    }
+    sum * cost.charge <= cost.budget
+}
+
+/// Dimension-specific ground rules: forbids spawning on bedrock (including the Nether roof) and
+/// forbids hoglins / zombified piglins on `nether_wart_block`.
+pub fn allows_spot(g: game.Game, name: str, at: wire.Block) -> bool {
+    let below = g.world.block(wire.Block { x: at.x, y: at.y - 1, z: at.z }) ?? return false
+    let bnm = support.short(g.table, below)
+    if bnm == "bedrock" { return false }
+    if g.dim == dims.NETHER {
+        if at.y >= dims.logical_height(dims.NETHER) { return false }
+        if (name == "hoglin" || name == "zombified_piglin") && bnm == "nether_wart_block" { return false }
+    }
+    true
+}
+
+/// Dimension-specific spawn light rules from official 26.3 `dimension_type/*.json`:
+/// - Overworld: `block_light_limit=0`, `light_level=uniform(0..7)` (existing vanilla check).
+/// - Nether: `block_light_limit=15`, `light_level=7` (`magma_cube` & `hoglin` ignore light;
+///   `zombified_piglin` allows light <= 11; other monsters allow light <= 7).
+/// - End: `block_light_limit=0`, `light_level=15` (only block light > 0 blocks `enderman`).
+pub fn allows_light(g: game.Game, name: str, group: u32, lamp: u8, sky: u8, dimmed: u8, mut r: rng.Rng) -> bool {
+    let dark = group == roster.MONSTER && name != "slime"
+    if !dark { return true }
+    if g.dim == dims.NETHER {
+        if name == "magma_cube" || name == "hoglin" { return true }
+        if name == "zombified_piglin" { return lamp <= 11 }
+        return lamp <= 7
+    }
+    if g.dim == dims.END {
+        return lamp == 0
+    }
+    // Overworld
+    !(lamp > 0 || sky.to_u32() > r.below(32) || dimmed.to_u32() > r.below(8))
+}

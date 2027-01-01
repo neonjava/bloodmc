@@ -39,6 +39,95 @@ enum Op {
     Mixed
     TopSurface
     Blended
+    /// Evaluates its input at a fixed Y coordinate (used by End islands).
+    Slice
+    /// Euclidean distance to a fixed 3D point (used by End main island).
+    Distance
+    /// Vanilla 2D Simplex outer End islands density function.
+    EndOuter
+}
+
+priv struct Simplex {
+    p: [u8; 256]
+}
+
+const SIMPLEX_GRAD: [(f64, f64); 12] = [
+    (1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0),
+    (1.0, 0.0), (-1.0, 0.0), (1.0, 0.0), (-1.0, 0.0),
+    (0.0, 1.0), (0.0, -1.0), (0.0, 1.0), (0.0, -1.0),
+]
+
+priv fn simplex_new(seed: i64) -> Simplex {
+    let r = rng.old(seed)
+    r.skip(17292)
+    let _ = r.real()
+    let _ = r.real()
+    let _ = r.real()
+    let p: [u8; 256] = [0u8; 256]
+    for i in 0..256u64 { p[i] = i.to_u8() }
+    for i in 0..256u64 {
+        let j = r.below(256 - i.to_u32()).to_u64()
+        let tmp = p[i]
+        p[i] = p[i + j]
+        p[i + j] = tmp
+    }
+    Simplex { p }
+}
+
+priv fn simplex_grad(gi: u64, x: f64, y: f64) -> f64 {
+    let t = 0.5 - x * x - y * y
+    if t < 0.0 { return 0.0 }
+    let t2 = t * t
+    let (gx, gy) = SIMPLEX_GRAD[gi]
+    t2 * t2 * (gx * x + gy * y)
+}
+
+priv fn Simplex.val2(s: Simplex, x: f64, y: f64) -> f64 {
+    let f2 = 0.5 * (3.0f64.sqrt() - 1.0)
+    let g2 = (3.0 - 3.0f64.sqrt()) / 6.0
+    let sk = (x + y) * f2
+    let i = (x + sk).floor().to_i64()
+    let j = (y + sk).floor().to_i64()
+    let t = (i + j).to_f64() * g2
+    let x0 = x - (i.to_f64() - t)
+    let y0 = y - (j.to_f64() - t)
+    let (i1, j1) = if x0 > y0 { (1i64, 0i64) } else { (0i64, 1i64) }
+    let x1 = x0 - i1.to_f64() + g2
+    let y1 = y0 - j1.to_f64() + g2
+    let x2 = x0 - 1.0 + 2.0 * g2
+    let y2 = y0 - 1.0 + 2.0 * g2
+    let ii = (i & 255).to_u64()
+    let jj = (j & 255).to_u64()
+    let gi0 = (s.p[(ii + s.p[jj].to_u64()) & 255] % 12).to_u64()
+    let gi1 = (s.p[(ii + i1.to_u64() + s.p[(jj + j1.to_u64()) & 255].to_u64()) & 255] % 12).to_u64()
+    let gi2 = (s.p[(ii + 1 + s.p[(jj + 1) & 255].to_u64()) & 255] % 12).to_u64()
+    70.0 * (simplex_grad(gi0, x0, y0) + simplex_grad(gi1, x1, y1) + simplex_grad(gi2, x2, y2))
+}
+
+/// Vanilla outer End islands height value `(f - 8.0) / 128.0` at block `(bx, bz)`.
+pub fn end_outer_at(s: Simplex, bx: i32, bz: i32) -> f32 {
+    let cx = bx / 8
+    let cz = bz / 8
+    let i = cx / 2
+    let j = cz / 2
+    let k = cx - i * 2
+    let l = cz - j * 2
+    let f = -100.0f64
+    for ox in -12i32..13 {
+        for oz in -12i32..13 {
+            let px = (i + ox).to_i64()
+            let pz = (j + oz).to_i64()
+            if px * px + pz * pz > 4096 && s.val2(px.to_f64(), pz.to_f64()) < -0.9 {
+                let g = ((px.abs() * 3439 + pz.abs() * 147) % 13 + 9).to_f64()
+                let dx = (k - ox * 2).to_f64()
+                let dz = (l - oz * 2).to_f64()
+                let h = 100.0 - (dx * dx + dz * dz).sqrt() * g
+                let clamped = if h < -100.0 { -100.0 } else if h > 80.0 { 80.0 } else { h }
+                if clamped > f { f = clamped }
+            }
+        }
+    }
+    ((f - 8.0) / 128.0).to_f32()
 }
 
 priv struct Node {
@@ -69,6 +158,13 @@ pub struct Net {
     mixed: Vec<u32>
     pub forks: rng.Forks
     pub dir: str
+    pub legacy: bool
+    pub seed: i64
+    pub min_y: i32
+    pub height: u64
+    pub cell_xz: i32
+    pub cell_y: i32
+    simplex: Simplex
 }
 
 /// Sizes of the cells of the Overworld.
@@ -79,9 +175,18 @@ const OLD_SCALE: f64 = 684.412
 const OLD_LIMIT: f64 = 0.999_984_741_210_937_5
 const OLD_MAIN: f64 = 12.75
 
-pub fn Net.new(dir: str, seed: i64) -> Net {
-    let r = rng.of_seed(seed)
-    Net { nodes: [], stacks: [], names: Map.new(), stack_names: Map.new(), mixed: [], forks: r.forks(), dir: dir.clone() }
+pub fn Net.new(dir: str, seed: i64) -> Net { Net.new_for(dir, seed, false, chunk.MIN_Y, chunk.HEIGHT) }
+
+pub fn Net.new_for(dir: str, seed: i64, legacy: bool, min_y: i32, height: u64) -> Net {
+    Net.new_cells(dir, seed, legacy, min_y, height, CELL, CELL_HIGH)
+}
+
+pub fn Net.new_cells(dir: str, seed: i64, legacy: bool, min_y: i32, height: u64, cell_xz: i32, cell_y: i32) -> Net {
+    let forks = if legacy { rng.legacy_forks(seed) } else {
+        let r = rng.of_seed(seed)
+        r.forks()
+    }
+    Net { nodes: [], stacks: [], names: Map.new(), stack_names: Map.new(), mixed: [], forks, dir: dir.clone(), legacy, seed, min_y, height, cell_xz, cell_y, simplex: simplex_new(seed) }
 }
 
 priv fn bad(what: str) -> registry.Problem { registry.Problem { what: "the files about land: $what" } }
@@ -116,9 +221,15 @@ pub fn Net.noise(mut n: Net, name: str) -> u32 needs { std.sys.Fs } fails { regi
     }
     if !weights.is_empty() && weights.len() < count { fail bad("$name has too few weights") }
     let shape = noise.Shape { octave: real(v, "base_octave")?.to_i32(), count, amplitude: real(v, "base_amplitude")?, evens_out, weights: move weights }
-    let r = n.forks.named(name)
     let id = n.stacks.len().to_u32()
-    n.stacks.push(noise.normal(shape, mut r))
+    if n.legacy && (name == "minecraft:nether/temperature" || name == "minecraft:nether/vegetation") {
+        let seed_for = if name == "minecraft:nether/temperature" { n.seed } else { n.seed.wrapping_add(1) }
+        let r = rng.old(seed_for)
+        n.stacks.push(noise.normal_legacy(shape, mut r))
+    } else {
+        let r = n.forks.named(name)
+        n.stacks.push(noise.normal(shape, mut r))
+    }
     n.stack_names.insert(name.clone(), id)
     id
 }
@@ -236,10 +347,26 @@ pub fn Net.build(mut n: Net, v: std.json.Value) -> u32 needs { std.sys.Fs } fail
         "spline" => { return n.spline(part(v, "spline")?)? },
         "interpolated" => {
             let a = n.child(v, "input")?
-            if real(v, "cell_size_xz")? != CELL.to_f64() || real(v, "cell_size_y")? != CELL_HIGH.to_f64() { fail bad("cells of another size") }
+            if real(v, "cell_size_xz")? != n.cell_xz.to_f64() || real(v, "cell_size_y")? != n.cell_y.to_f64() { fail bad("cells of another size") }
             let id = n.push(Node { op: .Mixed, a })
             n.mixed.push(id)
             return id
+        },
+        "slice" => {
+            if text(v, "axis")? != "y" { fail bad("a slice not along y") }
+            let a = n.child(v, "input")?
+            let coord = real(v, "coordinate")?.to_f32()
+            return n.push(Node { op: .Slice, a, p: coord, flat: true })
+        },
+        "distance_to_point" => {
+            let pt = part(v, "point")?
+            let px = (pt.at(0) catch { _ => .Null }).as_f64() ?? 0.0
+            let py = (pt.at(1) catch { _ => .Null }).as_f64() ?? 0.0
+            let pz = (pt.at(2) catch { _ => .Null }).as_f64() ?? 0.0
+            return n.push(Node { op: .Distance, xz: px, ys: pz, p: py.to_f32(), flat: false })
+        },
+        "end_outer_islands" => {
+            return n.push(Node { op: .EndOuter, flat: true })
         },
         "find_top_surface" => {
             let a = n.child(v, "density")?
@@ -247,15 +374,22 @@ pub fn Net.build(mut n: Net, v: std.json.Value) -> u32 needs { std.sys.Fs } fail
             return n.push(Node { op: .TopSurface, a, b, p: real(v, "lower_bound")?.to_f32(), q: real(v, "cell_height")?.to_f32(), flat: true })
         },
         "old_blended_noise" => {
-            let r = n.forks.named("minecraft:terrain")
             let xz = OLD_SCALE * real(v, "xz_scale")?
             let ys = OLD_SCALE * real(v, "y_scale")?
             let smear = ys * real(v, "smear_scale_multiplier")?
             let high = real(v, "y_factor")?
             let stack = n.stacks.len().to_u32()
-            n.stacks.push(noise.blended(mut r, 16, smear, OLD_LIMIT))
-            n.stacks.push(noise.blended(mut r, 16, smear, OLD_LIMIT))
-            n.stacks.push(noise.blended(mut r, 8, smear / high, OLD_MAIN))
+            if n.legacy {
+                let r = rng.old(n.seed)
+                n.stacks.push(noise.blended_legacy(mut r, 16, smear, OLD_LIMIT))
+                n.stacks.push(noise.blended_legacy(mut r, 16, smear, OLD_LIMIT))
+                n.stacks.push(noise.blended_legacy(mut r, 8, smear / high, OLD_MAIN))
+            } else {
+                let r = n.forks.named("minecraft:terrain")
+                n.stacks.push(noise.blended(mut r, 16, smear, OLD_LIMIT))
+                n.stacks.push(noise.blended(mut r, 16, smear, OLD_LIMIT))
+                n.stacks.push(noise.blended(mut r, 8, smear / high, OLD_MAIN))
+            }
             return n.push(Node { op: .Blended, stack, xz, ys, p: real(v, "xz_factor")?.to_f32(), q: high.to_f32() })
         },
         "add" | "sub" | "mul" | "div" | "min" | "max" => {
@@ -297,6 +431,11 @@ pub struct Grid {
     zs: Vec<i32>
     pub col: Vec<u16>
     pub y: Vec<i32>
+    min_y: i32
+    cell_xz: i32
+    cell_y: i32
+    edge: u64
+    cell_rows: u64
     /// Results by function: for columns, and for all places.
     flats: Vec<Vec<f32>>
     wholes: Vec<Vec<f32>>
@@ -304,16 +443,15 @@ pub struct Grid {
     corners: Vec<Vec<f32>>
 }
 
-/// Corners of the cells along a side of a chunk and along its height.
-const EDGE: u64 = 5
-const ROWS: u64 = 49
-
 /// The grid of the corners of a chunk's cells. Its columns are by z, then x.
-pub fn corners(n: Net, x: i32, z: i32) -> Grid { grid(n, x * 16, z * 16, EDGE, CELL, ROWS, CELL_HIGH) }
+pub fn corners(n: Net, x: i32, z: i32) -> Grid {
+    let edge = (16 / n.cell_xz + 1).to_u64()
+    grid(n, x * 16, z * 16, edge, n.cell_xz, n.height / n.cell_y.to_u64() + 1, n.cell_y)
+}
 
 /// The grid of all blocks of a chunk. Fills the grid of the corners before.
 pub fn full(n: Net, x: i32, z: i32, mut c: Grid) -> Grid {
-    let g = grid(n, x * 16, z * 16, 16, 1, chunk.HEIGHT, 1)
+    let g = grid(n, x * 16, z * 16, 16, 1, n.height, 1)
     let all: Vec<u32> = []
     for i in 0..c.y.len() { all.push(i.to_u32()) }
     for id in n.mixed { g.corners[id.to_u64()] = n.work(mut c, n.nodes[id.to_u64()].a, all) }
@@ -321,13 +459,14 @@ pub fn full(n: Net, x: i32, z: i32, mut c: Grid) -> Grid {
 }
 
 priv fn grid(n: Net, x0: i32, z0: i32, side: u64, step: i32, rows: u64, high: i32) -> Grid {
-    let g = Grid { xs: [], zs: [], col: [], y: [], flats: [], wholes: [], corners: [] }
+    let edge = (16 / n.cell_xz + 1).to_u64()
+    let g = Grid { xs: [], zs: [], col: [], y: [], min_y: n.min_y, cell_xz: n.cell_xz, cell_y: n.cell_y, edge, cell_rows: n.height / n.cell_y.to_u64() + 1, flats: [], wholes: [], corners: [] }
     for i in 0..side * side {
         g.xs.push(x0 + (i % side).to_i32() * step)
         g.zs.push(z0 + (i / side).to_i32() * step)
         for row in 0..rows {
             g.col.push(i.to_u16())
-            g.y.push(chunk.MIN_Y + row.to_i32() * high)
+            g.y.push(n.min_y + row.to_i32() * high)
         }
     }
     for _ in 0..n.nodes.len() {
@@ -461,6 +600,14 @@ pub fn Net.one(n: Net, mut g: Grid, id: u32, col: u64, y: i32) -> f32 {
             p
         },
         .Mixed => n.one(mut g, a, col, y),
+        .Slice => n.one(mut g, a, col, p.to_i32()),
+        .Distance => {
+            let dx = g.xs[col].to_f64() - n.nodes[i].xz
+            let dy = y.to_f64() - p.to_f64()
+            let dz = g.zs[col].to_f64() - n.nodes[i].ys
+            (dx * dx + dy * dy + dz * dz).sqrt().to_f32()
+        },
+        .EndOuter => end_outer_at(n.simplex, g.xs[col], g.zs[col]),
         .Add | .Sub | .Mul | .Div | .Min | .Max => joined(op, n.one(mut g, a, col, y), n.one(mut g, b, col, y)),
         _ => alone(op, n.one(mut g, a, col, y)),
     }
@@ -504,17 +651,19 @@ priv fn Net.fill(n: Net, mut g: Grid, id: u32) {
 }
 
 /// Between the corners of the cell that a block is in.
-priv fn between(v: Vec<f32>, col: u64, y: i32) -> f32 {
+priv fn between(v: Vec<f32>, col: u64, y: i32, min_y: i32, cell_xz: i32, cell_y: i32, edge: u64, rows: u64) -> f32 {
     let x = col & 15
     let z = col >> 4
-    let row = (y - chunk.MIN_Y).to_u64()
-    let base = ((z >> 2) * EDGE + (x >> 2)) * ROWS + (row >> 3)
-    let tx = (x & 3).to_f32() / 4.0
-    let ty = (row & 7).to_f32() / 8.0
-    let tz = (z & 3).to_f32() / 4.0
-    let south = EDGE * ROWS
-    let near = lerp(ty, lerp(tx, v[base], v[base + ROWS]), lerp(tx, v[base + 1], v[base + ROWS + 1]))
-    let far = lerp(ty, lerp(tx, v[base + south], v[base + south + ROWS]), lerp(tx, v[base + south + 1], v[base + south + ROWS + 1]))
+    let row = (y - min_y).to_u64()
+    let cxz = cell_xz.to_u64()
+    let cy = cell_y.to_u64()
+    let base = ((z / cxz) * edge + (x / cxz)) * rows + (row / cy)
+    let tx = (x % cxz).to_f32() / cell_xz.to_f32()
+    let ty = (row % cy).to_f32() / cell_y.to_f32()
+    let tz = (z % cxz).to_f32() / cell_xz.to_f32()
+    let south = edge * rows
+    let near = lerp(ty, lerp(tx, v[base], v[base + rows]), lerp(tx, v[base + 1], v[base + rows + 1]))
+    let far = lerp(ty, lerp(tx, v[base + south], v[base + south + rows]), lerp(tx, v[base + south + 1], v[base + south + rows + 1]))
     lerp(tz, near, far)
 }
 
@@ -546,7 +695,7 @@ pub fn Net.work(n: Net, mut g: Grid, id: u32, at: [u32]) -> Vec<f32> {
         },
         .Mixed => {
             if g.corners[i].is_empty() { return n.work(mut g, a, at) }
-            for k in at { out.push(between(g.corners[i], g.col[k.to_u64()].to_u64(), g.y[k.to_u64()])) }
+            for k in at { out.push(between(g.corners[i], g.col[k.to_u64()].to_u64(), g.y[k.to_u64()], g.min_y, g.cell_xz, g.cell_y, g.edge, g.cell_rows)) }
         },
         .Add | .Sub | .Mul | .Div | .Min | .Max => {
             let left = n.work(mut g, a, at)

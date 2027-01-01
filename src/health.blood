@@ -477,7 +477,7 @@ priv fn die(mut g: game.Game, fd: i32, words: str, by: Option<fight.Striker>) {
     if by is .Some(who) { names.push(who.name.clone()) }
     wire.put_filled(mut kill, words, names, "")
     g.send(fd, ids.PLAY_OUT_PLAYER_COMBAT_KILL, kill)
-    if g.rules.on("show_death_messages") { g.tell(ids.PLAY_OUT_SYSTEM_CHAT, talk.line(words, names, ""), -1) }
+    if g.rules.on("show_death_messages") { g.tell_all(ids.PLAY_OUT_SYSTEM_CHAT, talk.line(words, names, ""), -1) }
     if g.rules.on("keep_inventory") {
         event(mut g, entity, at, EVENT_DIES, -1)
         return
@@ -516,42 +516,70 @@ priv fn bury(mut g: game.Game, fd: i32) {
     g.tell(ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(entity), fd)
 }
 
-/// A dead player comes back at the start of the world.
+/// A dead player comes back at their home (bed/anchor) or at Overworld spawn.
 pub fn respawn(mut g: game.Game, fd: i32) {
+    let from_dim = g.dim
     let .Some(p) = g.players.lookup(fd) else { return }
     if p.alive() { return }
     bury(mut g, fd)
+    let death_pos = wire.Block { x: low(p.x), y: low(p.y), z: low(p.z) }
+    let target_dim = dims.OVERWORLD
     let spawn = body.Place { x: g.info.spawn.x.to_f64() + 0.5, y: g.info.spawn.y.to_f64(), z: g.info.spawn.z.to_f64() + 0.5 }
     if p.home is .Some(bed) {
-        if sleep.way_home(g, p) is .Some(to) { spawn = to } else if g.world.block(bed) is .Some(_) {
-            // The bed is gone.
-            if g.players.index_of_opt(fd) is .Some(i) { g.players.with_value_mut(i) { mut q => q.home = .None } }
+        let hdim = p.home_dim
+        g.focus(hdim)
+        let is_anchor = p.home_anchor || support.short(g.table, g.world.block(bed) ?? blocks.AIR) == "respawn_anchor"
+        let found = if is_anchor { sleep.way_anchor(mut g, bed) } else { sleep.way_home(g, p) }
+        if found is .Some(to) {
+            spawn = to
+            target_dim = hdim
+        } else if g.world.block(bed) is .Some(_) {
+            // The bed/anchor is gone or uncharged.
+            g.focus(from_dim)
+            if g.players.index_of_opt(fd) is .Some(i) {
+                g.players.with_value_mut(i) { mut q =>
+                    q.home = .None
+                    q.home_dim = dims.OVERWORLD
+                    q.home_anchor = false
+                }
+            }
             g.send(fd, ids.PLAY_OUT_GAME_EVENT, join.event(0, 0.0))
-        } else { spawn = body.Place { x: bed.x.to_f64() + 0.5, y: bed.y.to_f64() + 0.6, z: bed.z.to_f64() + 0.5 } }
+        } else {
+            spawn = body.Place { x: bed.x.to_f64() + 0.5, y: bed.y.to_f64() + 0.6, z: bed.z.to_f64() + 0.5 }
+            target_dim = hdim
+        }
+        g.focus(from_dim)
     }
-    let .Some(i) = g.players.index_of_opt(fd) else { return }
-    g.players.with_value_mut(i) { mut q =>
-        q.health = new()
-        q.effects.clear()
-        q.x = spawn.x
-        q.y = spawn.y
-        q.z = spawn.z
-        q.sent = std.Set.new()
-        q.queue.clear()
-        q.sprints = false
-        q.sneaks = false
-        q.moved = true
-    }
+    let .Some(moved_p) = g.players.remove(fd) else { return }
+    moved_p.health = new()
+    moved_p.effects.clear()
+    moved_p.x = spawn.x
+    moved_p.y = spawn.y
+    moved_p.z = spawn.z
+    moved_p.cx = low(spawn.x) >> 4
+    moved_p.cz = low(spawn.z) >> 4
+    moved_p.sent = std.Set.new()
+    moved_p.queue.clear()
+    moved_p.open_batches = 0
+    moved_p.sprints = false
+    moved_p.sneaks = false
+    moved_p.moved = true
+    let mode = moved_p.mode
+    g.player_dim.insert(fd, target_dim)
+    g.focus(target_dim)
+    g.players.insert(fd, move moved_p)
     let b = std.bytes.Bytes.new()
-    join.put_place(mut b, g.info, p.mode)
+    join.put_place(mut b, g.info, target_dim, mode, .Some((from_dim, death_pos)), 0)
     // Nothing of the old life is kept.
     b.push_byte(0)
     g.send(fd, ids.PLAY_OUT_RESPAWN, b)
-    g.send(fd, ids.PLAY_OUT_PLAYER_ABILITIES, join.abilities(p.mode))
+    g.send(fd, ids.PLAY_OUT_CHANGE_DIFFICULTY, hard.news(g.hard))
+    g.send(fd, ids.PLAY_OUT_PLAYER_ABILITIES, join.abilities(mode))
     g.place(fd)
-    g.send(fd, ids.PLAY_OUT_SET_TIME, join.clock(g.info, g.tick, g.time))
+    g.send(fd, ids.PLAY_OUT_SET_TIME, g.clock_packet())
     g.send(fd, ids.PLAY_OUT_GAME_EVENT, join.event(join.WAIT_FOR_CHUNKS, 0.0))
     g.recentre(fd)
+    weather.show(mut g, fd)
     windows.show(mut g, fd)
     orbs.tell(mut g, fd)
     // The client forgot everybody, and everybody saw the body vanish.
@@ -635,7 +663,7 @@ pub fn use_item(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire
     let s = p.slots[slot]
     if s.is_empty() { return }
     let k = g.items.kind(s)
-    if fight.put_on(mut g, fd, slot) || shots.draw(mut g, fd, slot) || throws.throw(mut g, fd, slot) || shield.raise(mut g, fd, slot) || boats.place(mut g, fd, slot) || flow.bucket(mut g, fd, slot) || flow.bottle(mut g, fd, slot) { return }
+    if fight.put_on(mut g, fd, slot) || shots.draw(mut g, fd, slot) || end_portal.throw_eye(mut g, fd, slot) || throws.throw(mut g, fd, slot) || shield.raise(mut g, fd, slot) || boats.place(mut g, fd, slot) || flow.bucket(mut g, fd, slot) || flow.bottle(mut g, fd, slot) { return }
     if k.eats == 0 || k.nutrition > 0 && !k.always && p.health.food >= FULL && p.mode != join.CREATIVE { return }
     let meal = Meal { slot, item: s.item, left: k.eats }
     let .Some(i) = g.players.index_of_opt(fd) else { return }
@@ -763,7 +791,7 @@ pub fn tick(mut g: game.Game, fd: i32) {
             }
             q.health = h
         }
-        if harmed && p.y < VOID && g.tick % 10 == 0 { hits.push((4.0, "out_of_world")) }
+        if harmed && p.y < g.world.min_y().to_f64() - 64.0 && g.tick % 10 == 0 { hits.push((4.0, "out_of_world")) }
     }
     for one in hits {
         if one.1 == "drown" { event(mut g, p.entity, body.Place { x: p.x, y: p.y, z: p.z }, EVENT_DROWNS, -1) }

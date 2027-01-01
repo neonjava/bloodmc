@@ -378,7 +378,7 @@ pub fn think(mut b: beasts.Beast, mut g: game.Game) -> bool {
     // Melt in warm biomes (> 1.0) or water or rain.
     if (b.age + b.id) % 20 == 0 {
         let in_water = g.table.has(g.world.block(here) ?? blocks.AIR, blocks.HAS_WATER)
-        if temp > 1.0 {
+        if temp > 1.0 || dims.water_evaporates(g.dim) {
             if beasts.number(g, b.id) is .Some(bi) { let _ = beasts.hurt(mut g, bi, 1.0, "on_fire", .None) }
         } else if in_water || weather.wets(g, here) {
             if beasts.number(g, b.id) is .Some(bi) { let _ = beasts.hurt(mut g, bi, 1.0, "drown", .None) }

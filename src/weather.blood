@@ -70,7 +70,7 @@ priv fn along(now: f32, on: bool) -> f32 { (if on { now + STEP } else { now - ST
 
 /// What a client has to know when it joins.
 pub fn show(mut g: game.Game, fd: i32) {
-    if !is_raining(g) { return }
+    if !dims.has_weather(g.dim) || !is_raining(g) { return }
     let rain = g.sky.rain
     let thunder = g.sky.thunder
     g.send(fd, ids.PLAY_OUT_GAME_EVENT, join.event(STARTS, 0.0))
@@ -110,10 +110,10 @@ priv fn warmth(g: game.Game, at: wire.Block) -> f64 {
 pub fn is_cold(g: game.Game, at: wire.Block) -> bool { warmth(g, at) < FREEZES }
 
 /// Whether rain, not snow, falls on a place.
-pub fn wets(g: game.Game, at: wire.Block) -> bool { is_raining(g) && g.herd.climes[g.world.biome(at).to_u64()].1 && !is_cold(g, at) && is_open(g, at) }
+pub fn wets(g: game.Game, at: wire.Block) -> bool { dims.has_weather(g.dim) && is_raining(g) && g.herd.climes[g.world.biome(at).to_u64()].1 && !is_cold(g, at) && is_open(g, at) }
 
 priv fn is_open(g: game.Game, at: wire.Block) -> bool {
-    for y in at.y + 1..chunk.MAX_Y { if stops(g, g.world.block(wire.Block { x: at.x, y, z: at.z }) ?? return false) { return false } }
+    for y in at.y + 1..g.world.max_y() { if stops(g, g.world.block(wire.Block { x: at.x, y, z: at.z }) ?? return false) { return false } }
     true
 }
 
@@ -121,8 +121,8 @@ priv fn stops(g: game.Game, state: u16) -> bool { state != blocks.AIR && (g.tabl
 
 /// The highest block of a column that stops rain.
 priv fn top(g: game.Game, x: i32, z: i32) -> Option<i32> {
-    let y = chunk.MAX_Y - 1
-    while y > chunk.MIN_Y {
+    let y = g.world.max_y() - 1
+    while y > g.world.min_y() {
         if stops(g, g.world.block(wire.Block { x, y, z }) ?? return .None) { return .Some(y) }
         y -= 1
     }

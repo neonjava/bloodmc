@@ -50,6 +50,14 @@ pub fn use_bed(mut g: game.Game, fd: i32, at: wire.Block) -> bool {
     let .Some(bed) = halves(g, at) else { return false }
     let .Some(p) = g.players.lookup(fd) else { return true }
     if p.nap is .Some(_) { return true }
+    if !dims.bed_works(g.dim) {
+        let _ = g.change(bed.0, blocks.AIR)
+        let _ = g.change(bed.1, blocks.AIR)
+        let mid = body.Place { x: bed.0.x.to_f64() + 0.5, y: bed.0.y.to_f64() + 0.5, z: bed.0.z.to_f64() + 0.5 }
+        let striker = fight.Striker { entity: 0, name: "Intentional Game Design", at: mid }
+        blast.go_fire(mut g, mid, 5.0, striker, .Some, true, "bad_respawn_point", "death.attack.badRespawnPoint.message")
+        return true
+    }
     if g.table.value(g.world.block(bed.0) ?? blocks.AIR, "occupied") == "true" {
         above_bar(mut g, fd, "block.minecraft.bed.occupied", [])
         return true
@@ -64,8 +72,15 @@ pub fn use_bed(mut g: game.Game, fd: i32, at: wire.Block) -> bool {
             return true
         }
     }
-    if p.home != .Some(bed.0) {
-        if g.players.index_of_opt(fd) is .Some(i) { g.players.with_value_mut(i) { mut q => q.home = .Some(bed.0) } }
+    if p.home != .Some(bed.0) || p.home_dim != g.dim || p.home_anchor {
+        let cur_dim = g.dim
+        if g.players.index_of_opt(fd) is .Some(i) {
+            g.players.with_value_mut(i) { mut q =>
+                q.home = .Some(bed.0)
+                q.home_dim = cur_dim
+                q.home_anchor = false
+            }
+        }
         g.send(fd, ids.PLAY_OUT_SYSTEM_CHAT, talk.line("block.minecraft.set_spawn", [], ""))
     }
     if !is_dark(g) {
@@ -144,6 +159,65 @@ priv fn beside(g: game.Game, at: wire.Block) -> Option<body.Place> {
     .Some(body.Place { x: bed.0.x.to_f64() + 0.5, y: bed.0.y.to_f64() + 0.6, z: bed.0.z.to_f64() + 0.5 })
 }
 
+/// A click on a respawn anchor: charge with glowstone, set spawn in the Nether, or blow up outside.
+pub fn use_anchor(mut g: game.Game, fd: i32, p: game.Player, hand: u32, at: wire.Block, state: u16) -> bool {
+    if support.short(g.table, state) != "respawn_anchor" { return false }
+    let charges = std.num.parse_u32(g.table.value(state, "charges")) ?? 0
+    let slot = if hand == 0 { game.BAR + p.held } else { game.SLOTS - 1 }
+    let held = p.slots[slot]
+    let is_glowstone = !held.is_empty() && g.items.kind(held).name == "minecraft:glowstone"
+    let mid = body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 }
+    if is_glowstone && charges < 4 {
+        let next = charges + 1
+        let _ = g.change(at, g.table.with(state, "charges", "$next"))
+        hands.use_up(mut g, fd, slot, items.NOTHING)
+        g.noise("minecraft:block.respawn_anchor.charge", mid, game.BLOCKS, 1.0, 1.0, -1)
+        return true
+    }
+    if hand != 0 || charges == 0 { return true }
+    if dims.anchor_works(g.dim) {
+        if p.home != .Some(at) || p.home_dim != g.dim || !p.home_anchor {
+            let cur_dim = g.dim
+            if g.players.index_of_opt(fd) is .Some(i) {
+                g.players.with_value_mut(i) { mut q =>
+                    q.home = .Some(at)
+                    q.home_dim = cur_dim
+                    q.home_anchor = true
+                }
+            }
+            g.send(fd, ids.PLAY_OUT_SYSTEM_CHAT, talk.line("block.minecraft.set_spawn", [], ""))
+            g.noise("minecraft:block.respawn_anchor.set_spawn", mid, game.BLOCKS, 1.0, 1.0, -1)
+        }
+        return true
+    }
+    let _ = g.change(at, blocks.AIR)
+    let striker = fight.Striker { entity: 0, name: "Intentional Game Design", at: mid }
+    blast.go_fire(mut g, mid, 5.0, striker, .Some, true, "bad_respawn_point", "death.attack.badRespawnPoint.message")
+    true
+}
+
+/// Respawning at a charged respawn anchor: decrements charge, plays sound, and finds a safe spot.
+pub fn way_anchor(mut g: game.Game, at: wire.Block) -> Option<body.Place> {
+    let state = g.world.block(at) ?? return .None
+    if support.short(g.table, state) != "respawn_anchor" { return .None }
+    let charges = std.num.parse_u32(g.table.value(state, "charges")) ?? 0
+    if charges == 0 { return .None }
+    let next = charges - 1
+    let _ = g.change(at, g.table.with(state, "charges", "$next"))
+    let mid = body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 }
+    g.noise("minecraft:block.respawn_anchor.deplete", mid, game.BLOCKS, 1.0, 1.0, -1)
+    for y in [0i32, -1, 1] {
+        for side in face.SIDES {
+            let to = face.step(at, side)
+            let stand = wire.Block { x: to.x, y: to.y + y, z: to.z }
+            if paths.stands(g, stand.x, stand.y, stand.z, 2) {
+                return .Some(body.Place { x: to.x.to_f64() + 0.5, y: stand.y.to_f64(), z: to.z.to_f64() + 0.5 })
+            }
+        }
+    }
+    .Some(body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 1.0, z: at.z.to_f64() + 0.5 })
+}
+
 /// Where a player comes back to life: beside their bed. Nothing if it is gone; the chunk of the
 /// bed must be loaded to know.
 pub fn way_home(g: game.Game, p: game.Player) -> Option<body.Place> { beside(g, p.home ?? return .None) }
@@ -189,8 +263,8 @@ pub fn tick(mut g: game.Game) {
     if deep >= needed(g, all) {
         g.time = (g.time / DAY + 1) * DAY
         weather.clear_up(mut g)
-        let now = join.clock(g.info, g.tick, g.time)
-        g.tell(ids.PLAY_OUT_SET_TIME, now, -1)
+        let now = g.clock_packet()
+        g.tell_all(ids.PLAY_OUT_SET_TIME, now, -1)
         for fd in nappers { wake(mut g, fd) }
         return
     }

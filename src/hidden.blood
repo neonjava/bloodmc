@@ -58,6 +58,18 @@ pub enum Kind {
     /// Moss or clay on the ground of a cave, with plants on it. `up` for the ceiling.
     Patch { state: u16, onto: str, plant: u32, chance: f32, wide: growth.Number, tall: i32, up: bool, wet: bool }
     Column { pieces: Vec<Piece>, onto: Ask, up: bool, tip: bool }
+    /// Glowstone blobs and weeping-vine wart clusters (`random_neighbor_spread`).
+    Spread { state: u16, neighbors: Vec<u16>, attempts: u32, xz: growth.Number, y: growth.Number }
+    /// Huge crimson and warped fungi.
+    Fungus { stem: u16, hat: u16, decor: u16, base: u16, weeping: u16, weeping_plant: u16 }
+    /// Basalt delta lava pools with magma rims.
+    Delta { fluid: u16, rim: u16, size: growth.Number, rim_size: growth.Number }
+    /// Basalt columns (`stepped_column_cluster`).
+    BasaltCluster { state: u16, reach: i32, col_reach: i32, height: growth.Number, count: u32 }
+    /// Soul sand valley basalt pillars (`single_block_pillar`).
+    Pillar { state: u16, chance: f32 }
+    /// Basalt and blackstone blobs in basalt deltas (`netherrack_replace_blobs`).
+    ReplaceBlob { state: u16, target: u16, radius: growth.Number }
 }
 
 /// The numbers `[x, y, z]` that a question is moved by.
@@ -453,6 +465,35 @@ pub fn Kind.put(k: Kind, mut s: growth.Site, t: blocks.Table, at: wire.Block, mu
                 }
             }
         },
+        .Spread { state, neighbors, attempts, xz, y } => {
+            if !s.inside(at.x, at.z) || !t.has(s.look(at), blocks.IS_AIR) { return [] }
+            s.put(at, state)
+            for _ in 0..attempts {
+                let dx = growth.draw(xz, mut r)
+                let dy = growth.draw(y, mut r)
+                let dz = growth.draw(xz, mut r)
+                let p = wire.Block { x: at.x + dx, y: at.y + dy, z: at.z + dz }
+                if !s.in_height(p.y) || !s.inside(p.x, p.z) || !t.has(s.look(p), blocks.IS_AIR) { continue }
+                let touch = 0u32
+                for side in face.ALL {
+                    let nb = face.step(p, side)
+                    if s.inside(nb.x, nb.z) && neighbors.contains(t.block(s.look(nb))) { touch += 1 }
+                }
+                if touch == 1 { s.put(p, state) }
+            }
+        },
+        .Fungus { stem, hat, decor, base, weeping, weeping_plant } => huge_fungus(mut s, t, at, stem, hat, decor, base, weeping, weeping_plant, mut r),
+        .Delta { fluid, rim, size, rim_size } => delta_pool(mut s, t, at, fluid, rim, size, rim_size, mut r),
+        .BasaltCluster { state, reach, col_reach, height, count } => basalt_cluster(mut s, t, at, state, reach, col_reach, height, count, mut r),
+        .Pillar { state, chance } => {
+            let cur = at
+            while s.in_height(cur.y) && s.inside(cur.x, cur.z) && t.has(s.look(cur), blocks.IS_AIR) {
+                s.put(cur, state)
+                if r.part() >= chance { break }
+                cur = at_up(cur, -1)
+            }
+        },
+        .ReplaceBlob { state, target, radius } => replace_blob(mut s, t, at, state, target, radius, mut r),
     }
     []
 }
@@ -590,6 +631,160 @@ priv fn geode(mut s: growth.Site, t: blocks.Table, at: wire.Block, layers: [u16]
             let next = face.step(place, side)
             if r.part() >= 0.35 || !s.inside(next.x, next.z) || s.look(next) != AIR { continue }
             s.put(next, t.with(buds[r.below(buds.len().to_u32()).to_u64()], "facing", face.name(side)))
+        }
+    }
+}
+
+/// Huge crimson or warped fungus (stem + wart hat + shroomlights + occasional weeping vines).
+priv fn huge_fungus(mut s: growth.Site, t: blocks.Table, at: wire.Block, stem: u16, hat: u16, decor: u16, base: u16, weeping: u16, weeping_plant: u16, mut r: rng.Rng) {
+    if !s.inside(at.x, at.z) || t.block(s.look(at_up(at, -1))) != t.block(base) { return }
+    let height = 4 + r.below(10).to_i32()
+    if r.below(12) == 0 { height *= 2 }
+    if at.y + height + 1 >= 127 { return }
+    let thick = r.part() < 0.06
+    // Stem.
+    for dy in 0..height {
+        let span = if thick { 2i32 } else { 1i32 }
+        for dx in 0..span {
+            for dz in 0..span {
+                let p = wire.Block { x: at.x + dx, y: at.y + dy, z: at.z + dz }
+                let cur = s.look(p)
+                if t.has(cur, blocks.IS_AIR) || t.has(cur, blocks.REPLACEABLE) { s.put(p, stem) }
+            }
+        }
+    }
+    // Hat.
+    let hat_bottom = if height > 8 { height - 3 } else { height - 2 }
+    if hat_bottom < 4 { hat_bottom = 4 }
+    let radius = if thick { 2i32 } else { 1i32 + (if r.below(3) == 0 { 1i32 } else { 0i32 }) }
+    for dy in hat_bottom..height + 2 {
+        let rad = if dy == height + 1 { radius - 1 } else { radius }
+        if rad < 1 { rad = 1 }
+        for dx in -rad..rad + 1 {
+            for dz in -rad..rad + 1 {
+                let edge = dx.abs() == rad && dz.abs() == rad
+                if edge && (dy == height + 1 || r.below(4) == 0) { continue }
+                let p = wire.Block { x: at.x + dx, y: at.y + dy, z: at.z + dz }
+                if !s.in_height(p.y) { continue }
+                if s.inside(p.x, p.z) && t.has(s.look(p), blocks.SOLID) { continue }
+                let is_decor = dy < height && !edge && r.part() < 0.06
+                s.put(p, if is_decor { decor } else { hat })
+                if dy == hat_bottom && weeping != AIR && r.part() < 0.15 {
+                    let len = 1 + r.below(5).to_i32()
+                    for k in 1..len + 1 {
+                        let vp = wire.Block { x: p.x, y: p.y - k, z: p.z }
+                        if !s.in_height(vp.y) || !s.inside(vp.x, vp.z) || !t.has(s.look(vp), blocks.IS_AIR) { break }
+                        s.put(vp, if k == len { weeping } else { weeping_plant })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Basalt delta lava pool with magma rim.
+priv fn delta_pool(mut s: growth.Site, t: blocks.Table, at: wire.Block, fluid: u16, rim: u16, size: growth.Number, rim_size: growth.Number, mut r: rng.Rng) {
+    if !s.inside(at.x, at.z) || !t.has(s.look(at), blocks.IS_AIR) { return }
+    let floor = at_up(at, -1)
+    if !t.has(s.look(floor), blocks.SOLID) { return }
+    let rx = growth.draw(size, mut r)
+    let rz = growth.draw(size, mut r)
+    let rim_x = growth.draw(rim_size, mut r)
+    let rim_z = growth.draw(rim_size, mut r)
+    let max_x = rx + rim_x
+    let max_z = rz + rim_z
+    for dx in -max_x..max_x + 1 {
+        for dz in -max_z..max_z + 1 {
+            if dx.abs() + dz.abs() > max_x + max_z - 1 { continue }
+            let p = wire.Block { x: floor.x + dx, y: floor.y, z: floor.z + dz }
+            if !s.inside(p.x, p.z) { continue }
+            let cur = s.look(p)
+            let name = support.short(t, cur)
+            if name == "bedrock" || name == "nether_bricks" || name == "chest" || name == "spawner" { continue }
+            if !t.has(cur, blocks.SOLID) { continue }
+            if !t.has(s.look(at_up(p, 1)), blocks.IS_AIR) { continue }
+            let in_pool = dx.abs() <= rx && dz.abs() <= rz && dx.abs() + dz.abs() <= (rx + rz) / 2 + 1
+            if in_pool {
+                // Ensure neighbors around lava are solid so lava stays contained.
+                let walled = true
+                for side in face.SIDES {
+                    let nb = face.step(p, side)
+                    if !s.inside(nb.x, nb.z) || !t.has(s.look(nb), blocks.SOLID | blocks.HAS_LAVA) { walled = false }
+                }
+                if walled { s.put(p, fluid) }
+            } else {
+                s.put(p, rim)
+            }
+        }
+    }
+}
+
+/// Stepped basalt column cluster (`small_basalt_columns` / `large_basalt_columns`).
+priv fn basalt_cluster(mut s: growth.Site, t: blocks.Table, at: wire.Block, state: u16, reach: i32, col_reach: i32, height: growth.Number, count: u32, mut r: rng.Rng) {
+    if !s.inside(at.x, at.z) { return }
+    let placed = 0u32
+    let tries = if count > 40 { 40u32 } else { count }
+    for _ in 0..tries {
+        let dx = r.below((reach * 2 + 1).to_u32()).to_i32() - reach
+        let dz = r.below((reach * 2 + 1).to_u32()).to_i32() - reach
+        let cx = at.x + dx
+        let cz = at.z + dz
+        if !s.inside(cx, cz) { continue }
+        // Find surface near at.y.
+        let y = at.y
+        let found = false
+        for dy in 0..6i32 {
+            let up = y + dy
+            if s.in_height(up) && t.has(s.look(wire.Block { x: cx, y: up, z: cz }), blocks.IS_AIR) && t.has(s.look(wire.Block { x: cx, y: up - 1, z: cz }), blocks.SOLID) {
+                y = up
+                found = true
+                break
+            }
+            let dn = y - dy
+            if dn > 1 && t.has(s.look(wire.Block { x: cx, y: dn, z: cz }), blocks.IS_AIR) && t.has(s.look(wire.Block { x: cx, y: dn - 1, z: cz }), blocks.SOLID) {
+                y = dn
+                found = true
+                break
+            }
+        }
+        if !found { continue }
+        let h = growth.draw(height, mut r)
+        for ox in -col_reach..col_reach + 1 {
+            for oz in -col_reach..col_reach + 1 {
+                if ox.abs() + oz.abs() > col_reach { continue }
+                let px = cx + ox
+                let pz = cz + oz
+                if !s.inside(px, pz) { continue }
+                let col_h = h - (ox.abs() + oz.abs())
+                for k in 0..col_h {
+                    let p = wire.Block { x: px, y: y + k, z: pz }
+                    if !s.in_height(p.y) || !t.has(s.look(p), blocks.IS_AIR | blocks.HAS_LAVA) { break }
+                    s.put(p, state)
+                }
+            }
+        }
+        placed += 1
+        if placed >= 8 { break }
+    }
+}
+
+/// Ellipsoidal replacement of netherrack with basalt or blackstone.
+priv fn replace_blob(mut s: growth.Site, t: blocks.Table, at: wire.Block, state: u16, target: u16, radius: growth.Number, mut r: rng.Rng) {
+    if !s.inside(at.x, at.z) { return }
+    let y = at.y
+    while y > 1 && t.block(s.look(wire.Block { x: at.x, y, z: at.z })) != t.block(target) { y -= 1 }
+    if t.block(s.look(wire.Block { x: at.x, y, z: at.z })) != t.block(target) { return }
+    let rx = growth.draw(radius, mut r)
+    let ry = growth.draw(radius, mut r)
+    let rz = growth.draw(radius, mut r)
+    let limit = if rx > ry { if rx > rz { rx } else { rz } } else { if ry > rz { ry } else { rz } }
+    for dx in -rx..rx + 1 {
+        for dy in -ry..ry + 1 {
+            for dz in -rz..rz + 1 {
+                if dx.abs() + dy.abs() + dz.abs() > limit { continue }
+                let p = wire.Block { x: at.x + dx, y: y + dy, z: at.z + dz }
+                if s.in_height(p.y) && s.inside(p.x, p.z) && t.block(s.look(p)) == t.block(target) { s.put(p, state) }
+            }
         }
     }
 }

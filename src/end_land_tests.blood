@@ -1,0 +1,37 @@
+/// Unit tests for End terrain, seed-shuffled obsidian pillars, and End biome classification.
+namespace end_land_tests
+
+test "obsidian pillars for seed 2026 match official 26.3 exact coordinates, radii, heights and cages" {
+    let ps = end_land.pillars_for(2026)
+    assert ps.len() == 10
+    let found_tallest = false
+    let guarded_count = 0i32
+    let found_neg42 = false
+    for p in ps {
+        if p.cx == 42 && p.cz == 0 {
+            assert p.radius == 5 && p.height == 103 && !p.guarded
+            found_tallest = true
+        }
+        if p.cx == -42 && p.cz == -1 {
+            assert p.radius == 4 && p.height == 94 && !p.guarded
+            found_neg42 = true
+        }
+        if p.guarded {
+            assert (p.cx == 33 && p.cz == 24 && p.height == 79) || (p.cx == 12 && p.cz == -40 && p.height == 82)
+            guarded_count += 1
+        }
+    }
+    assert found_tallest
+    assert found_neg42
+    assert guarded_count == 2
+}
+
+test "different seeds produce different pillar height permutations" {
+    let a = end_land.pillars_for(2026)
+    let b = end_land.pillars_for(123456)
+    let same = true
+    for i in 0..10u64 {
+        if a[i].height != b[i].height { same = false }
+    }
+    assert !same
+}

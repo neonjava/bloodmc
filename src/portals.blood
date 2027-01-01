@@ -1,0 +1,528 @@
+/// Nether portals: frame detection (4x5 to 23x23), lighting, breaking, 1:8 coordinate scaling,
+/// search and building on the other side (with air platforms), and player/mob/item/cart travel.
+///
+/// Why: players and entities travel between Overworld and Nether through obsidian frames of any
+/// valid size, with survival delay by gamerule and 300-tick entity cooldown.
+/// Done: all frame sizes 4x5..23x23 (with optional corners), lighting via fire/flint/charge/spread/
+/// lightning/dispensers, breaking on frame or portal block removal, survival/creative wait rules,
+/// 1:8 scaling, search (16 in Nether, 128 in Overworld), building with air platform, travel for
+/// players, creatures, items and minecarts, portal travel level event/sound.
+/// TODO: zombie piglin spawning inside Overworld portal blocks; entities riding minecarts across
+/// portals together without dismounting.
+/// Sources: minecraft.wiki `Nether portal`; measurements of the official 26.3 server.
+namespace portals
+
+pub const MIN_WIDTH: i32 = 2
+pub const MAX_WIDTH: i32 = 21
+pub const MIN_HEIGHT: i32 = 3
+pub const MAX_HEIGHT: i32 = 21
+
+const WORLD_BORDER_CLAMP: i32 = 29_999_872
+const ENTITY_COOLDOWN: u64 = 300
+const PLAYER_COOLDOWN: u32 = 10
+const PORTAL_TRAVEL_EVENT: u32 = 1032
+
+/// A valid empty obsidian portal interior ready to be lit.
+@derive(Copy, Eq)
+pub struct Frame {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub width: i32
+    pub height: i32
+    pub axis_x: bool
+}
+
+priv fn is_obsidian(t: blocks.Table, state: u16) -> bool { support.short(t, state) == "obsidian" }
+
+priv fn is_empty(t: blocks.Table, state: u16) -> bool {
+    t.has(state, blocks.IS_AIR) || fire.is_fire(t, state)
+}
+
+priv fn is_portal(t: blocks.Table, state: u16) -> bool { support.short(t, state) == "nether_portal" }
+
+priv fn step_axis(at: wire.Block, axis_x: bool, delta: i32) -> wire.Block {
+    if axis_x { wire.Block { x: at.x + delta, y: at.y, z: at.z } } else { wire.Block { x: at.x, y: at.y, z: at.z + delta } }
+}
+
+/// Checks whether `start` lies inside a valid 4x5..23x23 obsidian frame along `axis_x`.
+/// Corners are optional (not required), matching vanilla Minecraft.
+pub fn find_frame(w: world.World, t: blocks.Table, start: wire.Block, axis_x: bool) -> Option<Frame> {
+    let here = w.block(start) ?? return .None
+    if !is_empty(t, here) { return .None }
+
+    // 1. Walk down to the obsidian floor.
+    let y = start.y
+    let walked = 0i32
+    while walked <= MAX_HEIGHT {
+        let below = w.block(wire.Block { x: start.x, y: y - 1, z: start.z }) ?? return .None
+        if is_obsidian(t, below) { break }
+        if !is_empty(t, below) { return .None }
+        y -= 1
+        walked += 1
+    }
+    if walked > MAX_HEIGHT { return .None }
+
+    // 2. Walk in -axis direction to the left obsidian wall.
+    let left = wire.Block { x: start.x, y, z: start.z }
+    let lwalk = 0i32
+    while lwalk <= MAX_WIDTH {
+        let prev = step_axis(left, axis_x, -1)
+        let st = w.block(prev) ?? return .None
+        if is_obsidian(t, st) { break }
+        if !is_empty(t, st) { return .None }
+        let floor = w.block(wire.Block { x: prev.x, y: y - 1, z: prev.z }) ?? return .None
+        if !is_obsidian(t, floor) { return .None }
+        left = prev
+        lwalk += 1
+    }
+    if lwalk > MAX_WIDTH { return .None }
+
+    // 3. Measure width in +axis direction to the right obsidian wall.
+    let width = 0i32
+    while width <= MAX_WIDTH {
+        let cur = step_axis(left, axis_x, width)
+        let st = w.block(cur) ?? return .None
+        if is_obsidian(t, st) { break }
+        if !is_empty(t, st) { return .None }
+        let floor = w.block(wire.Block { x: cur.x, y: y - 1, z: cur.z }) ?? return .None
+        if !is_obsidian(t, floor) { return .None }
+        width += 1
+    }
+    if width < MIN_WIDTH || width > MAX_WIDTH { return .None }
+
+    // 4. Measure height upward, checking side walls and interior emptiness until obsidian ceiling.
+    let height = 0i32
+    while height <= MAX_HEIGHT {
+        let top_ok = true
+        for dx in 0..width {
+            let cur = step_axis(wire.Block { x: left.x, y: y + height, z: left.z }, axis_x, dx)
+            let st = w.block(cur) ?? return .None
+            if !is_obsidian(t, st) {
+                top_ok = false
+                break
+            }
+        }
+        if top_ok { break }
+        if height == MAX_HEIGHT { return .None }
+        // Verify left wall, right wall, and interior row are valid.
+        let lw = w.block(step_axis(wire.Block { x: left.x, y: y + height, z: left.z }, axis_x, -1)) ?? return .None
+        let rw = w.block(step_axis(wire.Block { x: left.x, y: y + height, z: left.z }, axis_x, width)) ?? return .None
+        if !is_obsidian(t, lw) || !is_obsidian(t, rw) { return .None }
+        for dx in 0..width {
+            let cur = step_axis(wire.Block { x: left.x, y: y + height, z: left.z }, axis_x, dx)
+            let st = w.block(cur) ?? return .None
+            if !is_empty(t, st) { return .None }
+        }
+        height += 1
+    }
+    if height < MIN_HEIGHT || height > MAX_HEIGHT { return .None }
+    .Some(Frame { x: left.x, y, z: left.z, width, height, axis_x })
+}
+
+/// Attempts to light a Nether portal at `at`. True if a portal was created.
+pub fn try_light(mut g: game.Game, at: wire.Block) -> bool {
+    if g.dim != dims.OVERWORLD && g.dim != dims.NETHER { return false }
+    let frame = find_frame(g.world, g.table, at, true) ?? find_frame(g.world, g.table, at, false) ?? return false
+    let axis = if frame.axis_x { "x" } else { "z" }
+    let base = g.table.id("minecraft:nether_portal[axis=$axis]") ?? return false
+    for dy in 0..frame.height {
+        for dx in 0..frame.width {
+            let pos = step_axis(wire.Block { x: frame.x, y: frame.y + dy, z: frame.z }, frame.axis_x, dx)
+            let _ = g.change(pos, base)
+        }
+    }
+    true
+}
+
+/// Checks whether a portal block at `at` still has valid neighbors on its axis and vertical faces.
+priv fn portal_still_valid(g: game.Game, at: wire.Block, state: u16) -> bool {
+    let axis_x = g.table.value(state, "axis") != "z"
+    let up = g.world.block(wire.Block { x: at.x, y: at.y + 1, z: at.z }) ?? blocks.AIR
+    let down = g.world.block(wire.Block { x: at.x, y: at.y - 1, z: at.z }) ?? blocks.AIR
+    let left = g.world.block(step_axis(at, axis_x, -1)) ?? blocks.AIR
+    let right = g.world.block(step_axis(at, axis_x, 1)) ?? blocks.AIR
+    for nb in [up, down, left, right] {
+        if !(is_obsidian(g.table, nb) || is_portal(g.table, nb) && g.table.value(nb, "axis") == g.table.value(state, "axis")) {
+            return false
+        }
+    }
+    true
+}
+
+/// Breaks all connected nether_portal blocks when a frame obsidian or portal block is removed.
+pub fn on_block_changed(mut g: game.Game, at: wire.Block, old_state: u16, new_state: u16) {
+    if old_state == new_state { return }
+    let was_portal = is_portal(g.table, old_state)
+    let was_obsidian = is_obsidian(g.table, old_state)
+    if !was_portal && !was_obsidian { return }
+    let queue: Vec<wire.Block> = []
+    for side in face.ALL {
+        let nb = face.step(at, side)
+        let st = g.world.block(nb) ?? continue
+        if is_portal(g.table, st) && !portal_still_valid(g, nb, st) { queue.push(nb) }
+    }
+    let idx = 0u64
+    while idx < queue.len() && idx < 512 {
+        let cur = queue[idx]
+        idx += 1
+        let st = g.world.block(cur) ?? continue
+        if !is_portal(g.table, st) { continue }
+        let axis_x = g.table.value(st, "axis") != "z"
+        let _ = g.world.set(cur, blocks.AIR, g.table)
+        news.note(mut g, cur)
+        for nb in [
+            wire.Block { x: cur.x, y: cur.y + 1, z: cur.z },
+            wire.Block { x: cur.x, y: cur.y - 1, z: cur.z },
+            step_axis(cur, axis_x, -1),
+            step_axis(cur, axis_x, 1),
+        ] {
+            let nst = g.world.block(nb) ?? continue
+            if is_portal(g.table, nst) && g.table.value(nst, "axis") == g.table.value(st, "axis") {
+                queue.push(nb)
+            }
+        }
+    }
+}
+
+/// Computes the 1:8 scaled destination coordinates in `to_dim`.
+pub fn scaled_target(from_dim: u8, to_dim: u8, x: f64, z: f64) -> (i32, i32) {
+    let factor = dims.coord_scale(from_dim) / dims.coord_scale(to_dim)
+    let tx = (x * factor).floor().to_i32()
+    let tz = (z * factor).floor().to_i32()
+    let cx = if tx < -WORLD_BORDER_CLAMP { -WORLD_BORDER_CLAMP } else if tx > WORLD_BORDER_CLAMP { WORLD_BORDER_CLAMP } else { tx }
+    let cz = if tz < -WORLD_BORDER_CLAMP { -WORLD_BORDER_CLAMP } else if tz > WORLD_BORDER_CLAMP { WORLD_BORDER_CLAMP } else { tz }
+    (cx, cz)
+}
+
+/// Ensures the 3x3 chunk area around `(tx, tz)` in `to_dim` is ordered, returning true when loaded.
+priv fn ensure_area(mut g: game.Game, to_dim: u8, tx: i32, tz: i32) -> bool {
+    let prev = g.dim
+    g.focus(to_dim)
+    let cx = tx >> 4
+    let cz = tz >> 4
+    let ready = true
+    for dz in -1i32..2 {
+        for dx in -1i32..2 {
+            ready = g.world.want(cx + dx, cz + dz) && ready
+        }
+    }
+    if !ready && g.world.has_line() {
+        let need: std.Set<u64> = std.Set.new()
+        for dz in -1i32..2 {
+            for dx in -1i32..2 { let _ = need.insert(world.key(cx + dx, cz + dz)) }
+        }
+        g.world.release(need)
+    }
+    g.focus(prev)
+    ready
+}
+
+/// Searches for the nearest existing `nether_portal` block in the active dimension within `radius`.
+priv fn find_existing(g: game.Game, tx: i32, ty: i32, tz: i32, radius: i32) -> Option<body.Place> {
+    let portal_id = g.table.block(g.table.id("minecraft:nether_portal") ?? return .None)
+    let hits = g.world.scan_blocks(wire.Block { x: tx, y: ty, z: tz }, radius, 256, 2048) { st => g.table.block(st) == portal_id }
+    if hits.is_empty() { return .None }
+    let best = hits[0]
+    let best_d2 = std.i64.MAX
+    for b in hits {
+        let dx = (b.x - tx).to_i64()
+        let dz = (b.z - tz).to_i64()
+        let d2 = dx * dx + dz * dz
+        if d2 < best_d2 || (d2 == best_d2 && b.y < best.y) {
+            best_d2 = d2
+            best = b
+        }
+    }
+    // Walk down to the bottom interior block of this portal.
+    let y = best.y
+    while y > g.world.min_y() && is_portal(g.table, g.world.block(wire.Block { x: best.x, y: y - 1, z: best.z }) ?? blocks.AIR) {
+        y -= 1
+    }
+    .Some(body.Place { x: best.x.to_f64() + 0.5, y: y.to_f64(), z: best.z.to_f64() + 0.5 })
+}
+
+priv fn can_build_at(g: game.Game, bx: i32, by: i32, bz: i32, axis_x: bool, wide_clear: bool) -> bool {
+    let side_span = if wide_clear { 1i32 } else { 0i32 }
+    // Check solid floor under the 2 portal base blocks and air in interior.
+    for along in 0..2i32 {
+        for side in -side_span..side_span + 1 {
+            let x = if axis_x { bx + along } else { bx + side }
+            let z = if axis_x { bz + side } else { bz + along }
+            let floor = g.world.block(wire.Block { x, y: by - 1, z }) ?? return false
+            if !g.table.has(floor, blocks.SOLID) { return false }
+            for dy in 0..4i32 {
+                let st = g.world.block(wire.Block { x, y: by + dy, z }) ?? return false
+                if !g.table.has(st, blocks.IS_AIR | blocks.REPLACEABLE) || g.table.has(st, blocks.LIQUID) { return false }
+            }
+        }
+    }
+    true
+}
+
+/// Builds a 4x5 Nether portal at `(bx, by, bz)` along `axis_x`. If `air_platform` is true, also
+/// places the 2x2 obsidian side ledges at `y = by - 1` and carves air clearance on both sides.
+priv fn build_portal(mut g: game.Game, bx: i32, by: i32, bz: i32, axis_x: bool, air_platform: bool) -> body.Place {
+    let obsidian = g.table.id("minecraft:obsidian") ?? blocks.AIR
+    let axis = if axis_x { "x" } else { "z" }
+    let portal = g.table.id("minecraft:nether_portal[axis=$axis]") ?? blocks.AIR
+
+    if air_platform {
+        // Obsidian side platforms + 3-tall air pocket on both sides of the portal.
+        for along in 0..2i32 {
+            for side in [-1i32, 1i32] {
+                let x = if axis_x { bx + along } else { bx + side }
+                let z = if axis_x { bz + side } else { bz + along }
+                let _ = g.change(wire.Block { x, y: by - 1, z }, obsidian)
+                for dy in 0..3i32 {
+                    let _ = g.change(wire.Block { x, y: by + dy, z }, blocks.AIR)
+                }
+            }
+        }
+    }
+
+    // 4x5 obsidian frame (14 blocks, including corners) + 6 portal blocks.
+    for along in -1..3i32 {
+        for dy in -1..4i32 {
+            let x = if axis_x { bx + along } else { bx }
+            let z = if axis_x { bz } else { bz + along }
+            let border = along == -1 || along == 2 || dy == -1 || dy == 3
+            let _ = g.change(wire.Block { x, y: by + dy, z }, if border { obsidian } else { portal })
+        }
+    }
+    body.Place { x: bx.to_f64() + 0.5, y: by.to_f64(), z: bz.to_f64() + 0.5 }
+}
+
+/// Finds an existing portal or builds a new one (with air platform if needed) in the active dimension.
+priv fn find_or_build(mut g: game.Game, tx: i32, ty: i32, tz: i32, axis_x: bool) -> body.Place {
+    let radius = if g.dim == dims.NETHER { 16i32 } else { 128i32 }
+    if find_existing(g, tx, ty, tz, radius) is .Some(found) { return found }
+
+    let lo_y = if g.dim == dims.NETHER { 5i32 } else { g.world.min_y() + 5 }
+    let hi_y = dims.logical_height(g.dim) - 10
+    let best_d2 = std.i64.MAX
+    let best_pos = Option<wire.Block>.None
+    let fallback_d2 = std.i64.MAX
+    let fallback_pos = Option<wire.Block>.None
+
+    for r in 0..17i32 {
+        if best_pos is .Some(_) && (r * r).to_i64() > best_d2 { break }
+        for dz in -r..r + 1 {
+            for dx in -r..r + 1 {
+                if dx.abs() != r && dz.abs() != r { continue }
+                let px = tx + dx
+                let pz = tz + dz
+                let d2 = (dx * dx + dz * dz).to_i64()
+                let y = hi_y
+                while y >= lo_y {
+                    if can_build_at(g, px, y, pz, axis_x, true) {
+                        if d2 < best_d2 {
+                            best_d2 = d2
+                            best_pos = .Some(wire.Block { x: px, y, z: pz })
+                        }
+                        break
+                    }
+                    if fallback_pos is .None || d2 < fallback_d2 {
+                        if can_build_at(g, px, y, pz, axis_x, false) {
+                            fallback_d2 = d2
+                            fallback_pos = .Some(wire.Block { x: px, y, z: pz })
+                        }
+                    }
+                    y -= 1
+                }
+            }
+        }
+    }
+    if best_pos is .Some(p) { return build_portal(mut g, p.x, p.y, p.z, axis_x, false) }
+    if fallback_pos is .Some(p) { return build_portal(mut g, p.x, p.y, p.z, axis_x, true) }
+    let air_y = if ty < 70 { 70 } else if ty > hi_y { hi_y } else { ty }
+    build_portal(mut g, tx, air_y, tz, axis_x, true)
+}
+
+/// Checks if a box overlaps a `nether_portal` block, returning its axis (`true` for x) if so.
+priv fn touching_portal(g: game.Game, x: f64, y: f64, z: f64, half: f64, tall: f64) -> Option<bool> {
+    let x0 = (x - half).floor().to_i32()
+    let x1 = (x + half).floor().to_i32()
+    let y0 = y.floor().to_i32()
+    let y1 = (y + tall - 0.01).floor().to_i32()
+    let z0 = (z - half).floor().to_i32()
+    let z1 = (z + half).floor().to_i32()
+    for by in y0..y1 + 1 {
+        for bz in z0..z1 + 1 {
+            for bx in x0..x1 + 1 {
+                let st = g.world.block(wire.Block { x: bx, y: by, z: bz }) ?? continue
+                if is_portal(g.table, st) { return .Some(g.table.value(st, "axis") != "z") }
+            }
+        }
+    }
+    .None
+}
+
+priv fn send_travel_event(mut g: game.Game, fd: i32, at: body.Place) {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(PORTAL_TRAVEL_EVENT)
+    b.push_u64_be(wire.pack(wire.Block { x: at.x.floor().to_i32(), y: at.y.floor().to_i32(), z: at.z.floor().to_i32() }))
+    b.push_u32_be(0)
+    b.push_byte(0)
+    g.send(fd, ids.PLAY_OUT_LEVEL_EVENT, b)
+}
+
+/// Ticks Nether portals for players, creatures, items and minecarts in the active dimension.
+pub fn tick(mut g: game.Game) {
+    if g.dim != dims.OVERWORLD && g.dim != dims.NETHER { return }
+    if !g.rules.on("allow_entering_nether_using_portals") { return }
+    let from_dim = g.dim
+    let to_dim = if from_dim == dims.OVERWORLD { dims.NETHER } else { dims.OVERWORLD }
+
+    // 1. Players.
+    let surv_delay = (g.rules.number("players_nether_portal_default_delay") ?? 80).to_u32()
+    let crea_delay = (g.rules.number("players_nether_portal_creative_delay") ?? 0).to_u32()
+    let to_move: Vec<(i32, f64, f64, f64, f32, f32, bool)> = []
+    for fd in g.players.keys() {
+        let .Some(i) = g.players.index_of_opt(fd) else { continue }
+        let alive = g.players.values_view()[i].alive()
+        let mode = g.players.values_view()[i].mode
+        if !alive || mode == join.SPECTATOR { continue }
+        let px = g.players.values_view()[i].x
+        let py = g.players.values_view()[i].y
+        let pz = g.players.values_view()[i].z
+        let pyaw = g.players.values_view()[i].yaw
+        let ppitch = g.players.values_view()[i].pitch
+        let pcd = g.players.values_view()[i].portal_cooldown
+        let pticks = g.players.values_view()[i].portal_ticks
+        let hit = touching_portal(g, px, py, pz, 0.3, 1.8)
+        match hit {
+            .Some(axis_x) => {
+                if pcd > 0 {
+                    g.players.with_value_mut(i) { mut q => q.portal_cooldown = PLAYER_COOLDOWN }
+                    continue
+                }
+                let next_ticks = pticks + 1
+                g.players.with_value_mut(i) { mut q => q.portal_ticks = next_ticks }
+                let (tx, tz) = scaled_target(from_dim, to_dim, px, pz)
+                // Pre-load destination chunks while the player waits!
+                let ready = ensure_area(mut g, to_dim, tx, tz)
+                let delay = if mode == join.CREATIVE { crea_delay } else { surv_delay }
+                if next_ticks > delay && ready {
+                    to_move.push((fd, px, py, pz, pyaw, ppitch, axis_x))
+                }
+            },
+            .None => {
+                if pticks > 0 || pcd > 0 {
+                    g.players.with_value_mut(i) { mut q =>
+                        q.portal_ticks = 0
+                        if q.portal_cooldown > 0 { q.portal_cooldown -= 1 }
+                    }
+                }
+            },
+        }
+    }
+    for m in to_move {
+        let (tx, tz) = scaled_target(from_dim, to_dim, m.1, m.3)
+        g.focus(to_dim)
+        let dest = find_or_build(mut g, tx, m.2.floor().to_i32(), tz, m.6)
+        g.focus(from_dim)
+        if g.players.index_of_opt(m.0) is .Some(pi) {
+            g.players.with_value_mut(pi) { mut q =>
+                q.portal_ticks = 0
+                q.portal_cooldown = PLAYER_COOLDOWN
+            }
+        }
+        g.transfer(m.0, to_dim, dest.x, dest.y, dest.z, m.4, m.5)
+        g.focus(to_dim)
+        send_travel_event(mut g, m.0, dest)
+        g.focus(from_dim)
+    }
+
+    // 2. Creatures (`beasts`).
+    let beast_moves: Vec<(u64, bool)> = []
+    for i in 0..g.beasts.len() {
+        let b = g.beasts[i]
+        if b.is_dying() || (g.portal_cd.lookup(b.id) ?? 0) > g.tick { continue }
+        if touching_portal(g, b.at.x, b.at.y, b.at.z, 0.3, 0.9) is .Some(axis_x) {
+            let (tx, tz) = scaled_target(from_dim, to_dim, b.at.x, b.at.z)
+            if ensure_area(mut g, to_dim, tx, tz) { beast_moves.push((i, axis_x)) }
+        }
+    }
+    let bm = beast_moves.len()
+    while bm > 0 {
+        bm -= 1
+        let (idx, axis_x) = beast_moves[bm]
+        if idx >= g.beasts.len() { continue }
+        let b = g.beasts.remove(idx) ?? continue
+        for fd in b.seen.items_view() { g.send(fd, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(b.id)) }
+        let folk_entry = g.folk.remove(b.id)
+        let golem_entry = g.golems.remove(b.id)
+        let trader_entry = g.traders.remove(b.id)
+        let (tx, tz) = scaled_target(from_dim, to_dim, b.at.x, b.at.z)
+        g.focus(to_dim)
+        let dest = find_or_build(mut g, tx, b.at.y.floor().to_i32(), tz, axis_x)
+        b.at = dest
+        b.peak = dest.y
+        b.seen = std.Set.new()
+        let bid = b.id
+        g.beasts.push(move b)
+        if folk_entry is .Some(fe) { g.folk.insert(bid, move fe) }
+        if golem_entry is .Some(ge) { g.golems.insert(bid, move ge) }
+        if trader_entry is .Some(te) { g.traders.insert(bid, move te) }
+        g.portal_cd.insert(bid, g.tick + ENTITY_COOLDOWN)
+        g.focus(from_dim)
+    }
+
+    // 3. Items on the ground (`lying`).
+    let item_moves: Vec<(u64, bool)> = []
+    for i in 0..g.lying.len() {
+        let it = g.lying[i]
+        if (g.portal_cd.lookup(it.id) ?? 0) > g.tick { continue }
+        if touching_portal(g, it.at.x, it.at.y, it.at.z, 0.125, 0.25) is .Some(axis_x) {
+            let (tx, tz) = scaled_target(from_dim, to_dim, it.at.x, it.at.z)
+            if ensure_area(mut g, to_dim, tx, tz) { item_moves.push((i, axis_x)) }
+        }
+    }
+    let im = item_moves.len()
+    while im > 0 {
+        im -= 1
+        let (idx, axis_x) = item_moves[im]
+        if idx >= g.lying.len() { continue }
+        let it = g.lying.remove(idx) ?? continue
+        for fd in it.seen.items_view() { g.send(fd, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(it.id)) }
+        let (tx, tz) = scaled_target(from_dim, to_dim, it.at.x, it.at.z)
+        g.focus(to_dim)
+        let dest = find_or_build(mut g, tx, it.at.y.floor().to_i32(), tz, axis_x)
+        it.at = dest
+        it.lies = false
+        it.seen = std.Set.new()
+        let iid = it.id
+        g.lying.push(move it)
+        g.portal_cd.insert(iid, g.tick + ENTITY_COOLDOWN)
+        g.focus(from_dim)
+    }
+
+    // 4. Minecarts (`carts`).
+    let cart_moves: Vec<(u64, bool)> = []
+    for i in 0..g.carts.len() {
+        let c = g.carts[i]
+        if (g.portal_cd.lookup(c.id) ?? 0) > g.tick { continue }
+        if touching_portal(g, c.at.x, c.at.y, c.at.z, 0.45, 0.7) is .Some(axis_x) {
+            let (tx, tz) = scaled_target(from_dim, to_dim, c.at.x, c.at.z)
+            if ensure_area(mut g, to_dim, tx, tz) { cart_moves.push((i, axis_x)) }
+        }
+    }
+    let cm = cart_moves.len()
+    while cm > 0 {
+        cm -= 1
+        let (idx, axis_x) = cart_moves[cm]
+        if idx >= g.carts.len() { continue }
+        let c = g.carts.remove(idx) ?? continue
+        for fd in c.seen.items_view() { g.send(fd, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(c.id)) }
+        let (tx, tz) = scaled_target(from_dim, to_dim, c.at.x, c.at.z)
+        g.focus(to_dim)
+        let dest = find_or_build(mut g, tx, c.at.y.floor().to_i32(), tz, axis_x)
+        c.at = dest
+        c.seen = std.Set.new()
+        let cid = c.id
+        g.carts.push(move c)
+        g.portal_cd.insert(cid, g.tick + ENTITY_COOLDOWN)
+        g.focus(from_dim)
+    }
+}

@@ -44,6 +44,7 @@ pub struct Section {
 pub struct Chunk {
     pub x: i32
     pub z: i32
+    pub min_y: i32
     pub sections: Vec<Section>
     /// A biome for each cube of 4 blocks, by row, z and x, from the bottom up.
     pub biomes: Vec<u8>
@@ -56,31 +57,43 @@ pub struct Chunk {
     pub stirs: Vec<wire.Block>
 }
 
-/// A chunk without blocks.
-pub fn Chunk.empty(x: i32, z: i32) -> Chunk {
+/// A chunk without blocks (Overworld height).
+pub fn Chunk.empty(x: i32, z: i32) -> Chunk { Chunk.empty_for(x, z, MIN_Y, SECTIONS) }
+
+/// A chunk without blocks for any dimension height.
+pub fn Chunk.empty_for(x: i32, z: i32, min_y: i32, section_count: u64) -> Chunk {
     let sections: Vec<Section> = []
-    for _ in 0..SECTIONS { sections.push(Section { all: blocks.AIR, cells: [] }) }
-    Chunk { x, z, sections: move sections, biomes: Vec.filled<u8>(SECTIONS * SECTION_BIOMES, 0), tags: [], mobs: [], live: false, stirs: [] }
+    for _ in 0..section_count { sections.push(Section { all: blocks.AIR, cells: [] }) }
+    Chunk { x, z, min_y, sections: move sections, biomes: Vec.filled<u8>(section_count * SECTION_BIOMES, 0), tags: [], mobs: [], live: false, stirs: [] }
 }
+
+/// One above the highest row of this chunk.
+pub fn Chunk.max_y(c: Chunk) -> i32 { c.min_y + (c.sections.len() * 16).to_i32() }
+
+/// Height of this chunk in blocks.
+pub fn Chunk.height(c: Chunk) -> u64 { c.sections.len() * 16 }
+
+/// Whether this row belongs to this chunk.
+pub fn Chunk.in_height(c: Chunk, y: i32) -> bool { y >= c.min_y && y < c.max_y() }
 
 /// Where a block is in its section. `x` and `z` may be of the whole world.
 fn cell(x: i32, y: i32, z: i32) -> u64 { ((y & 15) << 8 | (z & 15) << 4 | x & 15).to_u64() }
 
-/// Whether this row belongs to the world.
+/// Whether this row belongs to the Overworld.
 pub fn in_height(y: i32) -> bool { y >= MIN_Y && y < MAX_Y }
 
 /// The block at a place; air above and below the world. `x` and `z` may be of the whole world.
 pub fn Chunk.get(c: Chunk, x: i32, y: i32, z: i32) -> u16 {
-    if !in_height(y) { return blocks.AIR }
-    let i = ((y - MIN_Y) >> 4).to_u64()
+    if !c.in_height(y) { return blocks.AIR }
+    let i = ((y - c.min_y) >> 4).to_u64()
     if c.sections[i].cells.is_empty() { return c.sections[i].all }
     c.sections[i].cells[cell(x, y, z)]
 }
 
 /// Changes a block; does nothing above and below the world.
 pub fn Chunk.set(mut c: Chunk, x: i32, y: i32, z: i32, state: u16) {
-    if !in_height(y) { return }
-    let i = ((y - MIN_Y) >> 4).to_u64()
+    if !c.in_height(y) { return }
+    let i = ((y - c.min_y) >> 4).to_u64()
     if c.sections[i].cells.is_empty() {
         if c.sections[i].all == state { return }
         c.sections[i].cells = Vec.filled<u16>(SECTION_CELLS, c.sections[i].all)
@@ -91,7 +104,8 @@ pub fn Chunk.set(mut c: Chunk, x: i32, y: i32, z: i32, state: u16) {
 /// Fills whole rows, `from` up to and without `to`.
 pub fn Chunk.fill_rows(mut c: Chunk, from: i32, to: i32, state: u16) {
     for y in from..to {
-        let i = ((y - MIN_Y) >> 4).to_u64()
+        if !c.in_height(y) { continue }
+        let i = ((y - c.min_y) >> 4).to_u64()
         if c.sections[i].cells.is_empty() && c.sections[i].all == state { continue }
         for at in 0..LAYER.to_i32() { c.set(at & 15, y, at >> 4, state) }
     }
@@ -99,7 +113,7 @@ pub fn Chunk.fill_rows(mut c: Chunk, from: i32, to: i32, state: u16) {
 
 /// Gives up the lists of sections that became one kind of block.
 pub fn Chunk.compact(mut c: Chunk) {
-    for i in 0..SECTIONS {
+    for i in 0..c.sections.len() {
         if c.sections[i].cells.is_empty() { continue }
         let first = c.sections[i].cells[0]
         let same = true
@@ -117,7 +131,7 @@ pub fn Chunk.compact(mut c: Chunk) {
 pub fn Chunk.heights(c: Chunk, t: blocks.Table, flags: u16) -> Vec<u16> {
     let out = Vec.filled<u16>(LAYER, 0)
     let left = LAYER
-    let i = SECTIONS
+    let i = c.sections.len()
     while i > 0 && left > 0 {
         i -= 1
         let base = (i * 16).to_u16()
@@ -221,7 +235,7 @@ pub fn Chunk.packet(c: Chunk, t: blocks.Table, lit: light.Light, mut scratch: Sc
     }
     let entities: Vec<(u8, i32, u32)> = []
     let body = std.bytes.Bytes.new()
-    for i in 0..SECTIONS { c.put_section(i, t, mut body, mut entities, mut scratch) }
+    for i in 0..c.sections.len() { c.put_section(i, t, mut body, mut entities, mut scratch) }
     wire.put_varint(mut out, body.len().to_u32())
     out.push_bytes(body)
     wire.put_varint(mut out, entities.len().to_u32())
@@ -252,7 +266,7 @@ pub fn Chunk.packet(c: Chunk, t: blocks.Table, lit: light.Light, mut scratch: Sc
 pub fn Chunk.surface(c: Chunk, t: blocks.Table) -> Vec<u16> {
     let out = Vec.filled<u16>(LAYER, 0)
     let i = 0u64
-    while i < SECTIONS {
+    while i < c.sections.len() {
         if !(c.sections[i].cells.is_empty() && t.has(c.sections[i].all, blocks.IS_AIR)) {
             for at in 0..SECTION_CELLS {
                 let state = if c.sections[i].cells.is_empty() { c.sections[i].all } else { c.sections[i].cells[at] }
@@ -279,7 +293,7 @@ priv fn Chunk.put_section(c: Chunk, i: u64, t: blocks.Table, mut body: std.bytes
             if !t.has(state, blocks.IS_AIR) { filled += 1 }
             if t.has(state, blocks.HAS_WATER | blocks.HAS_LAVA) { wet += 1 }
             if t.entity(state) is .Some(kind) {
-                let y = MIN_Y + (i * 16 + (at >> 8)).to_i32()
+                let y = c.min_y + (i * 16 + (at >> 8)).to_i32()
                 entities.push((((at & 15) << 4 | at >> 4 & 15).to_u8(), y, kind))
             }
         }

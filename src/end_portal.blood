@@ -1,0 +1,556 @@
+/// End portals, Eyes of Ender, the End obsidian spawn platform, End gateways and chorus plant
+/// breaking.
+///
+/// Why: players activate the 12-frame End portal ring with Eyes of Ender, throw Eyes of Ender to
+/// locate strongholds, arrive in the End on the 5x5 obsidian platform at (100, 48, 0), use End
+/// gateways between main and outer islands, return to Overworld spawn through exit End portals,
+/// and break chorus plants with upward cascading drops.
+/// Done: End portal frame eye insertion + 12-frame 3x3 portal activation + global sound, throwing
+/// Eye of Ender with 80-tick flight and 80%/20% drop/shatter, obsidian platform building at
+/// (100, 48, 0), End portal travel (Overworld <-> End) for players/mobs/items/carts, End gateway
+/// teleportation (main <-> outer islands), and chorus plant cascade breaking.
+/// TODO: stronghold structure generation (thrown eyes aim at deterministic vanilla-ring coordinates
+/// derived from world seed); End credits screen packet on first exit from the End.
+/// Sources: minecraft.wiki `End portal`, `Eye of Ender`, `End gateway`, `Obsidian platform`,
+/// `Chorus Plant`; measurements of the official 26.3 server.
+namespace end_portal
+
+const PLATFORM_X: i32 = 100
+const PLATFORM_Y: i32 = 48
+const PLATFORM_Z: i32 = 0
+const END_PORTAL_SPAWN_EVENT: u32 = 1038
+const EYE_SHATTER_EVENT: u32 = 2003
+const EYE_LIFE: u32 = 80
+const GATEWAY_COOLDOWN: u32 = 20
+const ENTITY_COOLDOWN: u64 = 300
+const PI: f64 = 3.141592653589793
+
+/// A flying Eye of Ender entity.
+pub struct Eye {
+    pub id: u32
+    pub uuid: (u64, u64)
+    pub at: body.Place
+    pub tx: f64
+    pub ty: f64
+    pub tz: f64
+    pub age: u32
+    pub survives: bool
+    pub seen: std.Set<i32>
+}
+
+priv fn frame_ok(w: world.World, t: blocks.Table, x: i32, y: i32, z: i32, want: str) -> bool {
+    let st = w.block(wire.Block { x, y, z }) ?? return false
+    support.short(t, st) == "end_portal_frame" && t.value(st, "eye") == "true" && t.value(st, "facing") == want
+}
+
+/// Checks whether the 12 `end_portal_frame` blocks centered at `(cx, y, cz)` all have `eye=true`
+/// and face inward toward the 3x3 interior.
+pub fn ring_valid(w: world.World, t: blocks.Table, cx: i32, y: i32, cz: i32) -> bool {
+    for d in -1i32..2 {
+        if !frame_ok(w, t, cx + d, y, cz - 2, "south") { return false }
+        if !frame_ok(w, t, cx + d, y, cz + 2, "north") { return false }
+        if !frame_ok(w, t, cx - 2, y, cz + d, "east") { return false }
+        if !frame_ok(w, t, cx + 2, y, cz + d, "west") { return false }
+    }
+    true
+}
+
+/// Finds the center `(cx, cz)` of a complete 12-frame End portal ring containing `at`.
+pub fn find_ring_center(w: world.World, t: blocks.Table, at: wire.Block) -> Option<(i32, i32)> {
+    let st = w.block(at) ?? return .None
+    if support.short(t, st) != "end_portal_frame" { return .None }
+    let facing = t.value(st, "facing")
+    for d in -1i32..2 {
+        let (cx, cz) = match facing {
+            "south" => (at.x + d, at.z + 2),
+            "north" => (at.x + d, at.z - 2),
+            "east" => (at.x + 2, at.z + d),
+            "west" => (at.x - 2, at.z + d),
+            _ => continue,
+        }
+        if ring_valid(w, t, cx, at.y, cz) { return .Some((cx, cz)) }
+    }
+    .None
+}
+
+/// Right-clicking an empty `end_portal_frame` with an `ender_eye` fills it and lights the 3x3
+/// `end_portal` if all 12 frames are filled and facing inward.
+pub fn use_frame(mut g: game.Game, fd: i32, p: game.Player, hand: u32, at: wire.Block, state: u16) -> bool {
+    if support.short(g.table, state) != "end_portal_frame" { return false }
+    if g.table.value(state, "eye") == "true" { return false }
+    let slot = if hand == 0 { game.BAR + p.held } else { game.SLOTS - 1 }
+    let stack = p.slots[slot]
+    if stack.is_empty() || g.items.kind(stack).name != "minecraft:ender_eye" { return false }
+
+    let facing = g.table.value(state, "facing")
+    let filled = g.table.id("minecraft:end_portal_frame[eye=true,facing=$facing]") ?? return false
+    let _ = g.change(at, filled)
+    let mid = body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 }
+    g.noise("minecraft:block.end_portal_frame.fill", mid, game.BLOCKS, 1.0, 1.0, -1)
+
+    if p.mode != join.CREATIVE {
+        let rest = if stack.count == 1 { items.NOTHING } else { stack.with_count(stack.count - 1) }
+        hands.use_up(mut g, fd, slot, rest)
+    }
+
+    if find_ring_center(g.world, g.table, at) is .Some((cx, cz)) {
+        let portal = g.table.id("minecraft:end_portal") ?? blocks.AIR
+        for dz in -1i32..2 {
+            for dx in -1i32..2 {
+                let _ = g.change(wire.Block { x: cx + dx, y: at.y, z: cz + dz }, portal)
+            }
+        }
+        // Global level event 1038 (END_PORTAL_SPAWN).
+        let b = std.bytes.Bytes.new()
+        b.push_u32_be(END_PORTAL_SPAWN_EVENT)
+        b.push_u64_be(wire.pack(wire.Block { x: cx, y: at.y, z: cz }))
+        b.push_u32_be(0)
+        b.push_byte(1)
+        g.tell_all(ids.PLAY_OUT_LEVEL_EVENT, b, -1)
+    }
+    true
+}
+
+/// Computes the nearest of 3 first-ring stronghold coordinates from `seed` (radius 1408..2688).
+pub fn nearest_stronghold(seed: i64, x: f64, z: f64) -> (f64, f64) {
+    let r = rng.old(seed)
+    let angle = r.real() * 2.0 * PI
+    let best_x = 0.0f64
+    let best_z = 0.0f64
+    let best_d2 = 1.0e30f64
+    for i in 0..3u64 {
+        let dist = 1408.0 + r.real() * 1280.0
+        let a = angle + 2.0 * PI * i.to_f64() / 3.0
+        let sx = (a.cos() * dist).floor() + 0.5
+        let sz = (a.sin() * dist).floor() + 0.5
+        let dx = sx - x
+        let dz = sz - z
+        let d2 = dx * dx + dz * dz
+        if d2 < best_d2 {
+            best_d2 = d2
+            best_x = sx
+            best_z = sz
+        }
+    }
+    (best_x, best_z)
+}
+
+/// Throwing an Eye of Ender from the hand in the Overworld.
+pub fn throw_eye(mut g: game.Game, fd: i32, slot: u64) -> bool {
+    let .Some(p) = g.players.lookup(fd) else { return false }
+    let stack = p.slots[slot]
+    if stack.is_empty() || g.items.kind(stack).name != "minecraft:ender_eye" { return false }
+    if g.dim != dims.OVERWORLD { return true }
+
+    let (sx, sz) = nearest_stronghold(g.seed, p.x, p.z)
+    let dx = sx - p.x
+    let dz = sz - p.z
+    let dist = (dx * dx + dz * dz).sqrt()
+    let (tx, ty, tz) = if dist > 12.0 {
+        (p.x + dx / dist * 12.0, p.y + 8.0, p.z + dz / dist * 12.0)
+    } else {
+        (sx, p.y + 2.0, sz)
+    }
+    let from = body.Place { x: p.x, y: p.y + 1.0, z: p.z }
+    let id = g.new_entity()
+    let survives = g.dice.below(5) != 0
+    g.eyes.push(Eye {
+        id,
+        uuid: (g.dice.long(), g.dice.long()),
+        at: from,
+        tx,
+        ty,
+        tz,
+        age: 0,
+        survives,
+        seen: std.Set.new(),
+    })
+    let pitch = 0.4f32 / (g.dice.part() * 0.4 + 0.8)
+    g.noise("minecraft:entity.ender_eye.launch", from, game.PLAYERS, 0.5, pitch, -1)
+    if p.mode != join.CREATIVE {
+        let rest = if stack.count == 1 { items.NOTHING } else { stack.with_count(stack.count - 1) }
+        hands.use_up(mut g, fd, slot, rest)
+    }
+    true
+}
+
+priv fn Eye.show(mut e: Eye, mut g: game.Game) {
+    let place = world.key(e.at.x.floor().to_i32() >> 4, e.at.z.floor().to_i32() >> 4)
+    for fd in g.players.keys() {
+        let sees = match g.players.get_view(fd) {
+            .Some(p) => p.sees(place),
+            .None => false,
+        }
+        if sees && e.seen.insert(fd) {
+            let out = std.bytes.Bytes.new()
+            wire.put_varint(mut out, e.id)
+            out.push_u64_be(e.uuid.0)
+            out.push_u64_be(e.uuid.1)
+            wire.put_varint(mut out, g.eye_type)
+            for part in [e.at.x, e.at.y, e.at.z] { wire.put_f64(mut out, part) }
+            body.put_speed(mut out, body.Place { x: 0.0, y: 0.0, z: 0.0 })
+            out.push_bytes([0u8, 0u8, 0u8])
+            wire.put_varint(mut out, 0)
+            g.send(fd, ids.PLAY_OUT_ADD_ENTITY, out)
+        } else if !sees && e.seen.remove(fd) {
+            g.send(fd, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(e.id))
+        }
+    }
+}
+
+priv fn tick_eyes(mut g: game.Game) {
+    if g.eyes.is_empty() { return }
+    let eye_item = g.items.id("minecraft:ender_eye") ?? 1u16
+    let keep: Vec<Eye> = []
+    let old = std.mem.take(mut g.eyes)
+    while !old.is_empty() {
+        let e = old.pop() catch { _ => break }
+        e.age += 1
+        let dx = e.tx - e.at.x
+        let dy = e.ty - e.at.y
+        let dz = e.tz - e.at.z
+        let horiz = (dx * dx + dz * dz).sqrt()
+        let speed = 0.25f64
+        let vx = if horiz > 0.2 { dx / horiz * speed } else { dx * 0.1 }
+        let vz = if horiz > 0.2 { dz / horiz * speed } else { dz * 0.1 }
+        let vy = if e.age < 40 { dy * 0.08 + 0.04 } else { dy * 0.03 }
+        e.at = body.Place { x: e.at.x + vx, y: e.at.y + vy, z: e.at.z + vz }
+        e.show(mut g)
+        if e.age >= EYE_LIFE {
+            for fd in e.seen.items_view() { g.send(fd, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(e.id)) }
+            if e.survives {
+                let stk = items.Stack { item: eye_item, count: 1, damage: 0, magic: 0, work: 0, dye: 0 }
+                things.toss(mut g, stk, e.at, body.Place { x: 0.0, y: 0.0, z: 0.0 })
+            } else {
+                let b = std.bytes.Bytes.new()
+                b.push_u32_be(EYE_SHATTER_EVENT)
+                b.push_u64_be(wire.pack(wire.Block { x: e.at.x.floor().to_i32(), y: e.at.y.floor().to_i32(), z: e.at.z.floor().to_i32() }))
+                b.push_u32_be(0)
+                b.push_byte(0)
+                g.tell_all(ids.PLAY_OUT_LEVEL_EVENT, b, -1)
+                g.noise("minecraft:entity.ender_eye.death", e.at, 6, 1.0, 1.0, -1)
+            }
+        } else {
+            let sync = std.bytes.Bytes.new()
+            wire.put_varint(mut sync, e.id)
+            wire.put_varint(mut sync, 0)
+            for v in [e.at.x, e.at.y, e.at.z] { wire.put_f64(mut sync, v) }
+            wire.put_f32(mut sync, 0.0)
+            wire.put_f32(mut sync, 0.0)
+            sync.push_byte(0)
+            for fd in e.seen.items_view() { g.send(fd, ids.PLAY_OUT_ENTITY_POSITION_SYNC, sync) }
+            keep.push(move e)
+        }
+    }
+    g.eyes = move keep
+}
+
+/// Builds the vanilla 5x5 obsidian platform at `(100, 48, 0)` and clears 3 blocks of air above it.
+/// Must be called with `g.dim == dims.END`.
+pub fn build_platform(mut g: game.Game) {
+    let obsidian = g.table.id("minecraft:obsidian") ?? blocks.AIR
+    for dz in -2i32..3 {
+        for dx in -2i32..3 {
+            let _ = g.change(wire.Block { x: PLATFORM_X + dx, y: PLATFORM_Y, z: PLATFORM_Z + dz }, obsidian)
+            for dy in 1i32..4 {
+                let _ = g.change(wire.Block { x: PLATFORM_X + dx, y: PLATFORM_Y + dy, z: PLATFORM_Z + dz }, blocks.AIR)
+            }
+        }
+    }
+}
+
+priv fn ensure_area(mut g: game.Game, to_dim: u8, tx: i32, tz: i32) -> bool {
+    let prev = g.dim
+    g.focus(to_dim)
+    let cx = tx >> 4
+    let cz = tz >> 4
+    let ready = true
+    for dz in -1i32..2 {
+        for dx in -1i32..2 { ready = g.world.want(cx + dx, cz + dz) && ready }
+    }
+    if !ready && g.world.has_line() {
+        let need: std.Set<u64> = std.Set.new()
+        for dz in -1i32..2 {
+            for dx in -1i32..2 { let _ = need.insert(world.key(cx + dx, cz + dz)) }
+        }
+        g.world.release(need)
+    }
+    g.focus(prev)
+    ready
+}
+
+/// Returns `1` if touching `end_portal`, `2` if touching `end_gateway`, `0` otherwise.
+priv fn touching_end_block(g: game.Game, x: f64, y: f64, z: f64, half: f64, tall: f64) -> u8 {
+    let x0 = (x - half).floor().to_i32()
+    let x1 = (x + half).floor().to_i32()
+    let y0 = y.floor().to_i32()
+    let y1 = (y + tall - 0.01).floor().to_i32()
+    let z0 = (z - half).floor().to_i32()
+    let z1 = (z + half).floor().to_i32()
+    for by in y0..y1 + 1 {
+        for bz in z0..z1 + 1 {
+            for bx in x0..x1 + 1 {
+                let st = g.world.block(wire.Block { x: bx, y: by, z: bz }) ?? continue
+                let nm = support.short(g.table, st)
+                if nm == "end_portal" { return 1 }
+                if nm == "end_gateway" { return 2 }
+            }
+        }
+    }
+    0
+}
+
+/// Computes the target `(tx, tz)` for an End gateway at `(gx, gz)` in the End.
+pub fn gateway_target(gx: f64, gz: f64) -> (i32, i32, bool) {
+    let r2 = gx * gx + gz * gz
+    if r2 <= 512.0 * 512.0 {
+        // Main island gateway -> outer islands along same ray at radius 1024.
+        let r = r2.sqrt()
+        let (dx, dz): (f64, f64) = if r > 1.0 { (gx / r, gz / r) } else { (1.0, 0.0) }
+        ((dx * 1024.0).floor().to_i32(), (dz * 1024.0).floor().to_i32(), true)
+    } else {
+        // Outer return gateway -> main island obsidian platform.
+        (PLATFORM_X, PLATFORM_Z, false)
+    }
+}
+
+priv fn find_gateway_landing(mut g: game.Game, tx: i32, tz: i32, to_outer: bool) -> body.Place {
+    if !to_outer {
+        build_platform(mut g)
+        return body.Place { x: PLATFORM_X.to_f64() + 0.5, y: (PLATFORM_Y + 2).to_f64(), z: PLATFORM_Z.to_f64() + 0.5 }
+    }
+    for r in 0..17i32 {
+        for dz in -r..r + 1 {
+            for dx in -r..r + 1 {
+                if dx.abs() != r && dz.abs() != r { continue }
+                let px = tx + dx
+                let pz = tz + dz
+                let y = 120i32
+                while y >= 10 {
+                    let st = g.world.block(wire.Block { x: px, y, z: pz }) ?? blocks.AIR
+                    if g.table.has(st, blocks.SOLID) && support.short(g.table, st) != "bedrock" {
+                        let a1 = g.world.block(wire.Block { x: px, y: y + 1, z: pz }) ?? blocks.AIR
+                        let a2 = g.world.block(wire.Block { x: px, y: y + 2, z: pz }) ?? blocks.AIR
+                        if g.table.has(a1, blocks.IS_AIR) && g.table.has(a2, blocks.IS_AIR) {
+                            return body.Place { x: px.to_f64() + 0.5, y: (y + 1).to_f64(), z: pz.to_f64() + 0.5 }
+                        }
+                        break
+                    }
+                    y -= 1
+                }
+            }
+        }
+    }
+    // Over pure void: place a safe 3x3 end_stone perch at y=64.
+    let es = g.table.id("minecraft:end_stone") ?? blocks.AIR
+    for dz in -1i32..2 {
+        for dx in -1i32..2 {
+            let _ = g.change(wire.Block { x: tx + dx, y: 64, z: tz + dz }, es)
+        }
+    }
+    body.Place { x: tx.to_f64() + 0.5, y: 65.0, z: tz.to_f64() + 0.5 }
+}
+
+/// Ticks flying Eyes of Ender, `end_portal` transfers and `end_gateway` teleports.
+pub fn tick(mut g: game.Game) {
+    tick_eyes(mut g)
+    let from_dim = g.dim
+
+    // 1. Players.
+    let moves: Vec<(i32, u8, f64, f64, f64)> = []
+    for fd in g.players.keys() {
+        let .Some(i) = g.players.index_of_opt(fd) else { continue }
+        let alive = g.players.values_view()[i].alive()
+        let mode = g.players.values_view()[i].mode
+        if !alive || mode == join.SPECTATOR { continue }
+        let px = g.players.values_view()[i].x
+        let py = g.players.values_view()[i].y
+        let pz = g.players.values_view()[i].z
+        let pcd = g.players.values_view()[i].portal_cooldown
+        let hit = touching_end_block(g, px, py, pz, 0.3, 1.8)
+        if hit == 1 {
+            moves.push((fd, 1, px, py, pz))
+        } else if hit == 2 && pcd == 0 && from_dim == dims.END {
+            moves.push((fd, 2, px, py, pz))
+        }
+    }
+    for m in moves {
+        if m.1 == 1 {
+            if from_dim != dims.END {
+                if !ensure_area(mut g, dims.END, PLATFORM_X, PLATFORM_Z) { continue }
+                g.focus(dims.END)
+                build_platform(mut g)
+                g.focus(from_dim)
+                g.transfer(m.0, dims.END, PLATFORM_X.to_f64() + 0.5, (PLATFORM_Y + 1).to_f64(), PLATFORM_Z.to_f64() + 0.5, 90.0, 0.0)
+                g.focus(from_dim)
+            } else {
+                // Return to Overworld spawn (or player's Overworld respawn point).
+                let dest = body.Place { x: g.info.spawn.x.to_f64() + 0.5, y: g.info.spawn.y.to_f64(), z: g.info.spawn.z.to_f64() + 0.5 }
+                if g.players.get_view(m.0) is .Some(p) {
+                    if p.home is .Some(b) && p.home_dim == dims.OVERWORLD {
+                        dest = body.Place { x: b.x.to_f64() + 0.5, y: b.y.to_f64() + 1.0, z: b.z.to_f64() + 0.5 }
+                    }
+                }
+                if !ensure_area(mut g, dims.OVERWORLD, dest.x.floor().to_i32(), dest.z.floor().to_i32()) { continue }
+                g.transfer(m.0, dims.OVERWORLD, dest.x, dest.y, dest.z, 0.0, 0.0)
+                g.focus(from_dim)
+            }
+        } else {
+            let (tx, tz, to_outer) = gateway_target(m.2, m.4)
+            if !ensure_area(mut g, dims.END, tx, tz) { continue }
+            let land = find_gateway_landing(mut g, tx, tz, to_outer)
+            if g.players.index_of_opt(m.0) is .Some(pi) {
+                g.players.with_value_mut(pi) { mut q =>
+                    q.x = land.x
+                    q.y = land.y
+                    q.z = land.z
+                    q.portal_cooldown = GATEWAY_COOLDOWN
+                }
+                g.place(m.0)
+                g.recentre(m.0)
+            }
+        }
+    }
+
+    // 2. Creatures (`beasts`) entering `end_portal` or `end_gateway`.
+    let b_moves: Vec<(u64, u8)> = []
+    for i in 0..g.beasts.len() {
+        let b = g.beasts[i]
+        if b.is_dying() || (g.portal_cd.lookup(b.id) ?? 0) > g.tick { continue }
+        let hit = touching_end_block(g, b.at.x, b.at.y, b.at.z, 0.3, 0.9)
+        if hit == 1 || (hit == 2 && from_dim == dims.END) { b_moves.push((i, hit)) }
+    }
+    let bi = b_moves.len()
+    while bi > 0 {
+        bi -= 1
+        let (idx, hit) = b_moves[bi]
+        if idx >= g.beasts.len() { continue }
+        if hit == 1 {
+            let to_dim = if from_dim == dims.END { dims.OVERWORLD } else { dims.END }
+            let (tx, tz) = if to_dim == dims.END { (PLATFORM_X, PLATFORM_Z) } else { (g.info.spawn.x, g.info.spawn.z) }
+            if !ensure_area(mut g, to_dim, tx, tz) { continue }
+            let b = g.beasts.remove(idx) ?? continue
+            for fd in b.seen.items_view() { g.send(fd, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(b.id)) }
+            let bid = b.id
+            g.focus(to_dim)
+            if to_dim == dims.END { build_platform(mut g) }
+            b.at = if to_dim == dims.END {
+                body.Place { x: PLATFORM_X.to_f64() + 0.5, y: (PLATFORM_Y + 1).to_f64(), z: PLATFORM_Z.to_f64() + 0.5 }
+            } else {
+                body.Place { x: g.info.spawn.x.to_f64() + 0.5, y: g.info.spawn.y.to_f64(), z: g.info.spawn.z.to_f64() + 0.5 }
+            }
+            b.peak = b.at.y
+            b.seen = std.Set.new()
+            g.beasts.push(move b)
+            g.portal_cd.insert(bid, g.tick + ENTITY_COOLDOWN)
+            g.focus(from_dim)
+        } else {
+            let bx = g.beasts[idx].at.x
+            let bz = g.beasts[idx].at.z
+            let (tx, tz, to_outer) = gateway_target(bx, bz)
+            if !ensure_area(mut g, dims.END, tx, tz) { continue }
+            let land = find_gateway_landing(mut g, tx, tz, to_outer)
+            let bid = g.beasts[idx].id
+            g.beasts[idx].at = land
+            g.portal_cd.insert(bid, g.tick + GATEWAY_COOLDOWN.to_u64())
+        }
+    }
+
+    // 3. Dropped items (`lying`) entering `end_portal`.
+    let i_moves: Vec<u64> = []
+    for i in 0..g.lying.len() {
+        let it = g.lying[i]
+        if (g.portal_cd.lookup(it.id) ?? 0) > g.tick { continue }
+        if touching_end_block(g, it.at.x, it.at.y, it.at.z, 0.125, 0.25) == 1 { i_moves.push(i) }
+    }
+    let ii = i_moves.len()
+    while ii > 0 {
+        ii -= 1
+        let idx = i_moves[ii]
+        if idx >= g.lying.len() { continue }
+        let to_dim = if from_dim == dims.END { dims.OVERWORLD } else { dims.END }
+        let (tx, tz) = if to_dim == dims.END { (PLATFORM_X, PLATFORM_Z) } else { (g.info.spawn.x, g.info.spawn.z) }
+        if !ensure_area(mut g, to_dim, tx, tz) { continue }
+        let it = g.lying.remove(idx) ?? continue
+        for fd in it.seen.items_view() { g.send(fd, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(it.id)) }
+        let iid = it.id
+        g.focus(to_dim)
+        if to_dim == dims.END { build_platform(mut g) }
+        it.at = if to_dim == dims.END {
+            body.Place { x: PLATFORM_X.to_f64() + 0.5, y: (PLATFORM_Y + 1).to_f64(), z: PLATFORM_Z.to_f64() + 0.5 }
+        } else {
+            body.Place { x: g.info.spawn.x.to_f64() + 0.5, y: g.info.spawn.y.to_f64(), z: g.info.spawn.z.to_f64() + 0.5 }
+        }
+        it.lies = false
+        it.seen = std.Set.new()
+        g.lying.push(move it)
+        g.portal_cd.insert(iid, g.tick + ENTITY_COOLDOWN)
+        g.focus(from_dim)
+    }
+}
+
+priv fn is_chorus(t: blocks.Table, st: u16) -> bool {
+    let nm = support.short(t, st)
+    nm == "chorus_plant" || nm == "chorus_flower"
+}
+
+priv fn chorus_supported(g: game.Game, at: wire.Block, st: u16) -> bool {
+    let nm = support.short(g.table, st)
+    let below = g.world.block(wire.Block { x: at.x, y: at.y - 1, z: at.z }) ?? blocks.AIR
+    let bnm = support.short(g.table, below)
+    if bnm == "end_stone" || bnm == "chorus_plant" { return true }
+    if nm == "chorus_flower" {
+        let horiz = 0i32
+        for side in [face.NORTH, face.SOUTH, face.EAST, face.WEST] {
+            let nb = g.world.block(face.step(at, side)) ?? blocks.AIR
+            let nnm = support.short(g.table, nb)
+            if nnm == "chorus_plant" { horiz += 1 } else if !g.table.has(nb, blocks.IS_AIR) { return false }
+        }
+        return horiz == 1
+    }
+    // Chorus plant horizontal branch check: needs a horizontal chorus_plant neighbor that sits on end_stone/chorus_plant.
+    for side in [face.NORTH, face.SOUTH, face.EAST, face.WEST] {
+        let npos = face.step(at, side)
+        let nb = g.world.block(npos) ?? blocks.AIR
+        if support.short(g.table, nb) == "chorus_plant" {
+            let nbelow = g.world.block(wire.Block { x: npos.x, y: npos.y - 1, z: npos.z }) ?? blocks.AIR
+            let nbnm = support.short(g.table, nbelow)
+            if nbnm == "end_stone" || nbnm == "chorus_plant" { return true }
+        }
+    }
+    false
+}
+
+/// Cascades breakage upward when a `chorus_plant` or `end_stone` supporting a chorus tree is broken.
+pub fn on_block_changed(mut g: game.Game, at: wire.Block, old_state: u16, new_state: u16) {
+    if old_state == new_state { return }
+    let old_nm = support.short(g.table, old_state)
+    if old_nm != "chorus_plant" && old_nm != "chorus_flower" && old_nm != "end_stone" { return }
+    let fruit = g.items.id("minecraft:chorus_fruit")
+    let queue: Vec<wire.Block> = []
+    for side in face.ALL {
+        let nb = face.step(at, side)
+        let st = g.world.block(nb) ?? continue
+        if is_chorus(g.table, st) && !chorus_supported(g, nb, st) { queue.push(nb) }
+    }
+    let idx = 0u64
+    while idx < queue.len() && idx < 256 {
+        let cur = queue[idx]
+        idx += 1
+        let st = g.world.block(cur) ?? continue
+        if !is_chorus(g.table, st) || chorus_supported(g, cur, st) { continue }
+        let was_plant = support.short(g.table, st) == "chorus_plant"
+        let _ = g.world.set(cur, blocks.AIR, g.table)
+        news.note(mut g, cur)
+        if was_plant && g.dice.below(2) == 0 {
+            if fruit is .Some(fid) {
+                things.pop(mut g, cur, items.Stack { item: fid, count: 1, damage: 0, magic: 0, work: 0, dye: 0 })
+            }
+        }
+        for side in face.ALL {
+            let nb = face.step(cur, side)
+            let nst = g.world.block(nb) ?? continue
+            if is_chorus(g.table, nst) && !chorus_supported(g, nb, nst) { queue.push(nb) }
+        }
+    }
+}

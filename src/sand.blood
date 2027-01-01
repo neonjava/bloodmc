@@ -93,7 +93,7 @@ priv fn Faller.fall(mut f: Faller, mut g: game.Game) -> bool {
     f.y = m.at.y
     f.v *= DRAG
     let at = wire.Block { x: f.from.x, y: f.y.floor().to_i32(), z: f.from.z }
-    let here = g.world.block(at) ?? return f.age < LASTS && f.y > chunk.MIN_Y.to_f64() - 64.0
+    let here = g.world.block(at) ?? return f.age < LASTS && f.y > g.world.min_y().to_f64() - 64.0
     let wet = g.table.has(here, blocks.HAS_WATER) && g.table.block_name(f.state).ends_with("_concrete_powder")
     if !m.landed && !wet { return f.age < LASTS }
     // It takes the block it ended in, unless something stands there or nothing is below.

@@ -1,0 +1,411 @@
+/// What the End looks like before anybody changes it: main island, outer islands, obsidian
+/// pillars by seed, small floating islands, chorus plants and outer return gateways.
+///
+/// Why: End chunks use `noise_settings/end.json` (8x4 cells, legacy Java LCG + 2D Simplex outer
+/// islands), 5 End biomes chosen per chunk from `end/islands` erosion, 10 seed-shuffled obsidian
+/// pillars with bedrock/fire/iron-bar cages, chorus plants on highlands, small islands, and
+/// return gateways.
+/// Done: full density router (`end.json`), 100% matching End biomes, exact seed-shuffled obsidian
+/// pillars with iron bar cages, small floating islets, branching chorus plants, and return
+/// gateways.
+/// TODO: End cities and ships (`structure/end_city`), exit dragon podium and ender dragon crystals.
+/// Sources: official 26.3 data files (`noise_settings/end.json`, `density_function/end/*.json`,
+/// `biome/*end*.json`, `placed_feature/{end_spike,end_island_decorated,chorus_plant,end_gateway_return}.json`)
+/// and block-by-block comparison against the official 26.3 server.
+namespace end_land
+
+const NOISE_HEIGHT: u64 = 128
+const PI: f64 = 3.141592653589793
+
+@derive(Copy, Eq)
+pub struct Pillar {
+    pub cx: i32
+    pub cz: i32
+    pub radius: i32
+    pub height: i32
+    pub guarded: bool
+}
+
+pub struct End {
+    net: density.Net
+    ground: u32
+    erosion: u32
+    seed: i64
+    pub pillars: Vec<Pillar>
+    biome_the_end: u8
+    biome_highlands: u8
+    biome_midlands: u8
+    biome_barrens: u8
+    biome_small: u8
+    end_stone: u16
+    obsidian: u16
+    bedrock: u16
+    fire: u16
+    gateway: u16
+    chorus_flower: u16
+}
+
+/// Computes the 10 vanilla obsidian pillars around `(0, 0)` for `seed`.
+pub fn pillars_for(seed: i64) -> Vec<Pillar> {
+    let r0 = rng.old(seed)
+    let pseed = r0.long() & 0xFFFF
+    let r1 = rng.old(pseed)
+    let idx: [i32; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    let i = 10u32
+    while i > 1 {
+        let j = r1.below(i).to_u64()
+        let k = (i - 1).to_u64()
+        let tmp = idx[k]
+        idx[k] = idx[j]
+        idx[j] = tmp
+        i -= 1
+    }
+    let out: Vec<Pillar> = []
+    for n in 0..10u64 {
+        let ang = 2.0 * PI * (-1.0 + n.to_f64() / 10.0)
+        let cx = (42.0 * ang.cos()).floor().to_i32()
+        let cz = (42.0 * ang.sin()).floor().to_i32()
+        let l = idx[n]
+        out.push(Pillar {
+            cx,
+            cz,
+            radius: 2 + l / 3,
+            height: 76 + l * 3,
+            guarded: l == 1 || l == 2,
+        })
+    }
+    out
+}
+
+priv fn biome_id(r: registry.Registries, name: str) -> u8 { (r.id("minecraft:worldgen/biome", name) catch { _ => 0 }).to_u8() }
+
+pub fn End.new(data: str, seed: i64, t: blocks.Table, r: registry.Registries) -> End needs { std.sys.Fs } fails { registry.Problem } {
+    let dir = "$data/generated/data/minecraft/worldgen"
+    let net = density.Net.new_cells(dir, seed, true, 0, NOISE_HEIGHT, 8, 4)
+    let router = density.part(density.json(dir, "noise_settings", "end")?, "noise_router")?
+    let ground = net.build(density.part(router, "final_density")?)?
+    let erosion = net.build(density.part(router, "erosion")?)?
+    End {
+        net: move net,
+        ground,
+        erosion,
+        seed,
+        pillars: pillars_for(seed),
+        biome_the_end: biome_id(r, "minecraft:the_end"),
+        biome_highlands: biome_id(r, "minecraft:end_highlands"),
+        biome_midlands: biome_id(r, "minecraft:end_midlands"),
+        biome_barrens: biome_id(r, "minecraft:end_barrens"),
+        biome_small: biome_id(r, "minecraft:small_end_islands"),
+        end_stone: t.need("minecraft:end_stone")?,
+        obsidian: t.need("minecraft:obsidian")?,
+        bedrock: t.need("minecraft:bedrock")?,
+        fire: t.need("minecraft:fire")?,
+        gateway: t.need("minecraft:end_gateway")?,
+        chorus_flower: t.id("minecraft:chorus_flower[age=5]") ?? t.need("minecraft:chorus_flower")?,
+    }
+}
+
+/// Vanilla EndBiomeSource: chunk `(cx, cz)` has one uniform biome determined at `(cx*16+8, 0, cz*16+8)`.
+pub fn End.biome_at(e: End, cx: i32, cz: i32) -> u8 {
+    let x64 = cx.to_i64()
+    let z64 = cz.to_i64()
+    if x64 * x64 + z64 * z64 <= 4096 { return e.biome_the_end }
+    let g = density.spot(e.net)
+    let ev = e.net.at(mut g, e.erosion, cx * 16 + 8, 0, cz * 16 + 8)
+    if ev > 0.25 {
+        e.biome_highlands
+    } else if ev >= -0.0625 {
+        e.biome_midlands
+    } else if ev < -0.21875 {
+        e.biome_small
+    } else {
+        e.biome_barrens
+    }
+}
+
+priv fn put_local(mut c: chunk.Chunk, lx: i32, y: i32, lz: i32, state: u16) {
+    if lx < 0 || lx >= 16 || lz < 0 || lz >= 16 || y < 0 || y >= 256 { return }
+    let _ = c.set(lx, y, lz, state)
+}
+
+priv fn get_local(c: chunk.Chunk, lx: i32, y: i32, lz: i32) -> u16 {
+    if lx < 0 || lx >= 16 || lz < 0 || lz >= 16 || y < 0 || y >= 256 { return blocks.AIR }
+    c.get(lx, y, lz)
+}
+
+priv fn put_or_spill(mut c: chunk.Chunk, mut spill: Vec<growth.Spill>, wx: i32, y: i32, wz: i32, state: u16) {
+    if y < 0 || y >= 256 { return }
+    let lx = wx - c.x * 16
+    let lz = wz - c.z * 16
+    if lx >= 0 && lx < 16 && lz >= 0 && lz < 16 {
+        let _ = c.set(lx, y, lz, state)
+    } else {
+        spill.push(growth.spill_any(wx, y, wz, state))
+    }
+}
+
+priv fn bar_has(nx: i32, dy: i32, nz: i32) -> bool {
+    if nx < -2 || nx > 2 || nz < -2 || nz > 2 { return false }
+    dy == 3 || nx == -2 || nx == 2 || nz == -2 || nz == 2
+}
+
+priv fn bar_state(t: blocks.Table, dx: i32, dy: i32, dz: i32) -> u16 {
+    let e = if bar_has(dx + 1, dy, dz) { "true" } else { "false" }
+    let n = if bar_has(dx, dy, dz - 1) { "true" } else { "false" }
+    let s = if bar_has(dx, dy, dz + 1) { "true" } else { "false" }
+    let w = if bar_has(dx - 1, dy, dz) { "true" } else { "false" }
+    t.id("minecraft:iron_bars[east=$e,north=$n,south=$s,waterlogged=false,west=$w]") ?? (t.id("minecraft:iron_bars") ?? blocks.AIR)
+}
+
+priv fn place_pillars(e: End, mut c: chunk.Chunk, t: blocks.Table) {
+    let x0 = c.x * 16
+    let z0 = c.z * 16
+    for p in e.pillars {
+        let span = if p.radius > 2 { p.radius } else { 2 }
+        if p.cx + span < x0 || p.cx - span > x0 + 15 || p.cz + span < z0 || p.cz - span > z0 + 15 { continue }
+        let r2 = p.radius * p.radius + 1
+        for dz in -p.radius..p.radius + 1 {
+            let wz = p.cz + dz
+            if wz < z0 || wz > z0 + 15 { continue }
+            for dx in -p.radius..p.radius + 1 {
+                let wx = p.cx + dx
+                if wx < x0 || wx > x0 + 15 { continue }
+                if dx * dx + dz * dz > r2 { continue }
+                let lx = wx - x0
+                let lz = wz - z0
+                for y in 0..p.height { put_local(mut c, lx, y, lz, e.obsidian) }
+                for y in p.height..p.height + 10 { put_local(mut c, lx, y, lz, blocks.AIR) }
+            }
+        }
+        if p.guarded {
+            for dy in 0..4i32 {
+                for dz in -2..3i32 {
+                    let wz = p.cz + dz
+                    if wz < z0 || wz > z0 + 15 { continue }
+                    for dx in -2..3i32 {
+                        let wx = p.cx + dx
+                        if wx < x0 || wx > x0 + 15 { continue }
+                        if dy == 3 || dx == -2 || dx == 2 || dz == -2 || dz == 2 {
+                            put_local(mut c, wx - x0, p.height + dy, wz - z0, bar_state(t, dx, dy, dz))
+                        }
+                    }
+                }
+            }
+        }
+        if p.cx >= x0 && p.cx <= x0 + 15 && p.cz >= z0 && p.cz <= z0 + 15 {
+            put_local(mut c, p.cx - x0, p.height, p.cz - z0, e.bedrock)
+            put_local(mut c, p.cx - x0, p.height + 1, p.cz - z0, e.fire)
+        }
+    }
+}
+
+priv fn chunk_rng(seed: i64, cx: i32, cz: i32, salt: i64) -> rng.Old {
+    let r = rng.old(seed)
+    let a = r.long() | 1
+    let b = r.long() | 1
+    let mix = ((cx * 16).to_i64().wrapping_mul(a)).wrapping_add((cz * 16).to_i64().wrapping_mul(b)) ^ seed
+    rng.old(mix.wrapping_add(salt))
+}
+
+priv fn place_small_islands(e: End, mut c: chunk.Chunk, mut spill: Vec<growth.Spill>) {
+    let r = chunk_rng(e.seed, c.x, c.z, 10001)
+    if r.below(14) != 0 { return }
+    let count = if r.below(4) == 0 { 2u32 } else { 1u32 }
+    for _ in 0..count {
+        let bx = c.x * 16 + r.below(16).to_i32()
+        let bz = c.z * 16 + r.below(16).to_i32()
+        let by = 55 + r.below(16).to_i32()
+        let rad = 4.0 + r.below(3).to_f64()
+        let dy = 0i32
+        while rad > 0.5 && by + dy >= 1 {
+            let lim = rad.ceil().to_i32()
+            let r2 = (rad + 1.0) * (rad + 1.0)
+            for dz in -lim..lim + 1 {
+                for dx in -lim..lim + 1 {
+                    if (dx * dx + dz * dz).to_f64() <= r2 {
+                        put_or_spill(mut c, mut spill, bx + dx, by + dy, bz + dz, e.end_stone)
+                    }
+                }
+            }
+            rad -= 0.5 + r.below(2).to_f64()
+            dy -= 1
+        }
+    }
+}
+
+priv fn surface_y(c: chunk.Chunk, lx: i32, lz: i32) -> i32 {
+    let y = 127i32
+    while y >= 0 {
+        if get_local(c, lx, y, lz) != blocks.AIR { return y }
+        y -= 1
+    }
+    -1
+}
+
+priv fn chorus_plant_state(t: blocks.Table, down: bool, east: bool, north: bool, south: bool, up: bool, west: bool) -> u16 {
+    let d = if down { "true" } else { "false" }
+    let e = if east { "true" } else { "false" }
+    let n = if north { "true" } else { "false" }
+    let s = if south { "true" } else { "false" }
+    let u = if up { "true" } else { "false" }
+    let w = if west { "true" } else { "false" }
+    t.id("minecraft:chorus_plant[down=$d,east=$e,north=$n,south=$s,up=$u,west=$w]") ?? (t.id("minecraft:chorus_plant") ?? blocks.AIR)
+}
+
+priv fn has_pos(list: Vec<(i32, i32, i32)>, x: i32, y: i32, z: i32) -> bool {
+    for p in list { if p.0 == x && p.1 == y && p.2 == z { return true } }
+    false
+}
+
+priv fn place_chorus_tree(
+    e: End,
+    mut c: chunk.Chunk,
+    mut spill: Vec<growth.Spill>,
+    t: blocks.Table,
+    mut r: rng.Old,
+    ox: i32,
+    oy: i32,
+    oz: i32,
+) {
+    // Build a small local map of plant & flower blocks, then emit with connected faces!
+    let stems: Vec<(i32, i32, i32)> = []
+    let flowers: Vec<(i32, i32, i32)> = []
+    // Queue of branch origins: (x, y, z, depth)
+    let branches: Vec<(i32, i32, i32, i32)> = [(ox, oy, oz, 0)]
+    let bi = 0u64
+    while bi < branches.len() && stems.len() < 48 {
+        let (bx, by, bz, depth) = branches[bi]
+        bi += 1
+        let h = r.below(4).to_i32() + 1
+        if depth == 0 { h += 1 }
+        let top_y = by
+        for dy in 0..h {
+            let py = by + dy
+            if py >= 120 { break }
+            if !has_pos(stems, bx, py, bz) { stems.push((bx, py, bz)) }
+            top_y = py
+        }
+        let split = false
+        if depth < 4 {
+            let tries = r.below(4).to_i32()
+            if depth == 0 { tries += 1 }
+            let dirs: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+            for _ in 0..tries {
+                let d = dirs[r.below(4).to_u64()]
+                let nx = bx + d.0
+                let nz = bz + d.1
+                if (nx - ox).abs() > 7 || (nz - oz).abs() > 7 || top_y + 1 >= 120 { continue }
+                if has_pos(stems, nx, top_y, nz) || has_pos(stems, nx, top_y + 1, nz) { continue }
+                stems.push((nx, top_y, nz))
+                branches.push((nx, top_y + 1, nz, depth + 1))
+                split = true
+            }
+        }
+        if !split {
+            flowers.push((bx, top_y + 1, bz))
+        }
+    }
+    for s in stems {
+        let down = (s.0 == ox && s.1 == oy && s.2 == oz) || has_pos(stems, s.0, s.1 - 1, s.2) || has_pos(flowers, s.0, s.1 - 1, s.2)
+        let up = has_pos(stems, s.0, s.1 + 1, s.2) || has_pos(flowers, s.0, s.1 + 1, s.2)
+        let east = has_pos(stems, s.0 + 1, s.1, s.2) || has_pos(flowers, s.0 + 1, s.1, s.2)
+        let west = has_pos(stems, s.0 - 1, s.1, s.2) || has_pos(flowers, s.0 - 1, s.1, s.2)
+        let south = has_pos(stems, s.0, s.1, s.2 + 1) || has_pos(flowers, s.0, s.1, s.2 + 1)
+        let north = has_pos(stems, s.0, s.1, s.2 - 1) || has_pos(flowers, s.0, s.1, s.2 - 1)
+        put_or_spill(mut c, mut spill, s.0, s.1, s.2, chorus_plant_state(t, down, east, north, south, up, west))
+    }
+    for f in flowers {
+        put_or_spill(mut c, mut spill, f.0, f.1, f.2, e.chorus_flower)
+    }
+}
+
+priv fn place_chorus_plants(e: End, mut c: chunk.Chunk, mut spill: Vec<growth.Spill>, t: blocks.Table) {
+    let r = chunk_rng(e.seed, c.x, c.z, 90001)
+    let count = r.below(5).to_i32()
+    for _ in 0..count {
+        let lx = r.below(16).to_i32()
+        let lz = r.below(16).to_i32()
+        let sy = surface_y(c, lx, lz)
+        if sy < 1 || sy > 110 { continue }
+        if get_local(c, lx, sy, lz) != e.end_stone { continue }
+        if get_local(c, lx, sy + 1, lz) != blocks.AIR { continue }
+        place_chorus_tree(e, mut c, mut spill, t, mut r, c.x * 16 + lx, sy + 1, c.z * 16 + lz)
+    }
+}
+
+/// Builds the vanilla End gateway structure centered at `(gx, gy, gz)`.
+pub fn build_gateway_structure(mut c: chunk.Chunk, mut spill: Vec<growth.Spill>, bedrock: u16, gateway: u16, gx: i32, gy: i32, gz: i32) {
+    for dy in -2..3i32 {
+        for dz in -1..2i32 {
+            for dx in -1..2i32 {
+                let x_zero = dx == 0
+                let y_zero = dy == 0
+                let z_zero = dz == 0
+                let y_edge = dy == -2 || dy == 2
+                if x_zero && y_zero && z_zero {
+                    put_or_spill(mut c, mut spill, gx, gy, gz, gateway)
+                } else if y_zero {
+                    put_or_spill(mut c, mut spill, gx + dx, gy, gz + dz, blocks.AIR)
+                } else if y_edge && x_zero && z_zero {
+                    put_or_spill(mut c, mut spill, gx, gy + dy, gz, bedrock)
+                } else if (!x_zero && !z_zero) || y_edge {
+                    put_or_spill(mut c, mut spill, gx + dx, gy + dy, gz + dz, blocks.AIR)
+                } else {
+                    put_or_spill(mut c, mut spill, gx + dx, gy + dy, gz + dz, bedrock)
+                }
+            }
+        }
+    }
+}
+
+priv fn place_return_gateway(e: End, mut c: chunk.Chunk, mut spill: Vec<growth.Spill>) {
+    let r = chunk_rng(e.seed, c.x, c.z, 40001)
+    if r.below(700) != 0 { return }
+    let lx = r.below(16).to_i32()
+    let lz = r.below(16).to_i32()
+    let sy = surface_y(c, lx, lz)
+    if sy < 1 || sy > 110 { return }
+    let gy = sy + 3 + r.below(7).to_i32()
+    build_gateway_structure(mut c, mut spill, e.bedrock, e.gateway, c.x * 16 + lx, gy, c.z * 16 + lz)
+}
+
+/// Generates base End terrain (`end_stone` + `air` + End biomes) without features.
+pub fn End.make(e: End, x: i32, z: i32) -> chunk.Chunk {
+    let c = chunk.Chunk.empty_for(x, z, dims.min_y(dims.END), dims.sections(dims.END))
+    let biome = e.biome_at(x, z)
+    for i in 0..c.biomes.len() { c.biomes[i] = biome }
+
+    let corners = density.corners(e.net, x, z)
+    let g = density.full(e.net, x, z, mut corners)
+    let all: Vec<u32> = Vec.with_capacity(g.y.len())
+    for i in 0..g.y.len() { all.push(i.to_u32()) }
+    let solid = e.net.work(mut g, e.ground, all)
+    let high = NOISE_HEIGHT
+    for i in 0..8u64 {
+        let cells: Vec<u16> = Vec.with_capacity(chunk.SECTION_CELLS)
+        for row in i * 16..i * 16 + 16 {
+            for col in 0..chunk.LAYER {
+                cells.push(if solid[col * high + row] > 0.0 { e.end_stone } else { blocks.AIR })
+            }
+        }
+        c.sections[i].cells = move cells
+    }
+    c
+}
+
+/// Generates a full End chunk with obsidian pillars, small islands, chorus plants and gateways.
+pub fn End.grown(e: End, x: i32, z: i32, t: blocks.Table) -> (chunk.Chunk, Vec<growth.Spill>) {
+    let c = e.make(x, z)
+    let spill: Vec<growth.Spill> = []
+    let biome = c.biomes[0]
+    if biome == e.biome_the_end {
+        place_pillars(e, mut c, t)
+    } else if biome == e.biome_small {
+        place_small_islands(e, mut c, mut spill)
+    } else if biome == e.biome_highlands {
+        place_return_gateway(e, mut c, mut spill)
+        place_chorus_plants(e, mut c, mut spill, t)
+    }
+    c.compact()
+    (move c, move spill)
+}

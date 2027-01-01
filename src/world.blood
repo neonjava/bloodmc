@@ -29,6 +29,7 @@ pub struct Loaded {
 }
 
 pub struct World {
+    pub dim: u8
     chunks: Map<u64, Loaded>
     making: std.Set<u64>
     /// Work for the threads that was not handed out yet.
@@ -48,7 +49,15 @@ pub struct World {
 /// How much land the threads may have at once.
 const MOST_BUSY: u32 = 128
 
-pub fn World.new() -> World { World { chunks: Map.new(), making: std.Set.new(), jobs: [], line: [], busy: 0, burning: [], cages: [], new: [], grown: [] } }
+pub fn World.new() -> World { World.new_dim(dims.OVERWORLD) }
+
+pub fn World.new_dim(dim: u8) -> World { World { dim, chunks: Map.new(), making: std.Set.new(), jobs: [], line: [], busy: 0, burning: [], cages: [], new: [], grown: [] } }
+
+pub fn World.min_y(w: World) -> i32 { dims.min_y(w.dim) }
+
+pub fn World.max_y(w: World) -> i32 { dims.max_y(w.dim) }
+
+pub fn World.in_height(w: World, y: i32) -> bool { dims.in_height(w.dim, y) }
 
 /// One number for a chunk's place.
 pub fn key(x: i32, z: i32) -> u64 { x.cast_unsigned().to_u64() << 32 | z.cast_unsigned().to_u64() }
@@ -84,7 +93,7 @@ pub fn World.packet(mut w: World, x: i32, z: i32) -> Option<std.bytes.Bytes> {
             if w.chunks.get_view(key(x + dx, z + dz)) is .Some(next) { around.push(next.shade.clone()) }
         }
     }
-    w.jobs.push(.Dress { version: c.version, one: c.one.clone(), around: move around })
+    w.jobs.push(.Dress { dim: w.dim, version: c.version, one: c.one.clone(), around: move around })
     w.chunks.with_value_mut(i) { mut v => v.dressing = true }
     .None
 }
@@ -92,7 +101,7 @@ pub fn World.packet(mut w: World, x: i32, z: i32) -> Option<std.bytes.Bytes> {
 /// Takes finished work from the threads.
 pub fn World.take(mut w: World, move done: workers.Done, t: blocks.Table) {
     match move done {
-        .Made { one, shade, spill, fresh, broken } => {
+        .Made { one, shade, spill, fresh, broken, .. } => {
             let x = one.x
             let z = one.z
             let k = key(x, z)
@@ -113,15 +122,15 @@ pub fn World.take(mut w: World, move done: workers.Done, t: blocks.Table) {
                 }
             }
         },
-        .Grown { made } => w.grown.push(move made),
-        .Saved { x, z, edits } => {
+        .Grown { made, .. } => w.grown.push(move made),
+        .Saved { x, z, edits, .. } => {
             let .Some(i) = w.chunks.index_of_opt(key(x, z)) else { return }
             w.chunks.with_value_mut(i) { mut v =>
                 v.saving = false
                 v.saved = edits
             }
         },
-        .Dressed { x, z, version, packet } => {
+        .Dressed { x, z, version, packet, .. } => {
             let .Some(i) = w.chunks.index_of_opt(key(x, z)) else { return }
             let current = w.chunks.values_view()[i].version == version
             w.chunks.with_value_mut(i) { mut v => v.dressing = false }
@@ -161,7 +170,7 @@ priv fn World.set_packet(mut w: World, i: u64, move packet: std.bytes.Bytes) {
 pub fn World.order(mut w: World, name: str, at: wire.Block, taken: Vec<wire.Block>, seed: u64) {
     let .Some(c) = w.chunks.get_view(key(at.x >> 4, at.z >> 4)) else { return }
     let one = c.one.clone()
-    w.jobs.push(.Grow { one: move one, name: name.clone(), at, taken: taken.clone(), seed })
+    w.jobs.push(.Grow { dim: w.dim, one: move one, name: name.clone(), at, taken: taken.clone(), seed })
 }
 
 pub fn World.take_grown(mut w: World) -> Vec<workers.Sprout> {
@@ -173,7 +182,7 @@ pub fn World.take_grown(mut w: World) -> Vec<workers.Sprout> {
 /// Picks some random blocks of a chunk and keeps those that live.
 pub fn World.pick(w: World, place: u64, ways: [growing.Way], speed: u32, mut r: rng.Rng, mut out: Vec<(wire.Block, u16)>) {
     let .Some(c) = w.chunks.get_view(place) else { return }
-    let y = chunk.MIN_Y
+    let y = c.one.min_y
     for s in c.one.sections {
         let bottom = y
         y += 16
@@ -202,18 +211,20 @@ pub fn World.scan_blocks(w: World, at: wire.Block, radius: i32, y_radius: i32, l
     let max_x = at.x + radius
     let min_z = at.z - radius
     let max_z = at.z + radius
-    let min_y = if at.y - y_radius < chunk.MIN_Y { chunk.MIN_Y } else { at.y - y_radius }
-    let max_y = if at.y + y_radius >= chunk.MAX_Y { chunk.MAX_Y - 1 } else { at.y + y_radius }
+    let lo_y = dims.min_y(w.dim)
+    let hi_y = dims.max_y(w.dim)
+    let min_y = if at.y - y_radius < lo_y { lo_y } else { at.y - y_radius }
+    let max_y = if at.y + y_radius >= hi_y { hi_y - 1 } else { at.y + y_radius }
     let r2 = radius * radius
     for cz in (min_z >> 4)..(max_z >> 4) + 1 {
         for cx in (min_x >> 4)..(max_x >> 4) + 1 {
             let .Some(c) = w.chunks.get_view(key(cx, cz)) else { continue }
-            let s0 = ((min_y - chunk.MIN_Y) >> 4).to_u64()
-            let s1 = ((max_y - chunk.MIN_Y) >> 4).to_u64()
+            let s0 = ((min_y - lo_y) >> 4).to_u64()
+            let s1 = ((max_y - lo_y) >> 4).to_u64()
             for si in s0..s1 + 1 {
                 if si >= c.one.sections.len() { break }
                 let sec = c.one.sections[si]
-                let base_y = chunk.MIN_Y + si.to_i32() * 16
+                let base_y = lo_y + si.to_i32() * 16
                 if sec.cells.is_empty() {
                     if !want(sec.all) { continue }
                     let ly0 = if min_y > base_y { min_y - base_y } else { 0 }
@@ -264,7 +275,7 @@ pub fn World.scan_blocks(w: World, at: wire.Block, radius: i32, y_radius: i32, l
 
 /// Changes a block. False where that is not possible.
 pub fn World.set(mut w: World, at: wire.Block, state: u16, t: blocks.Table) -> bool {
-    if !chunk.in_height(at.y) { return false }
+    if !w.in_height(at.y) { return false }
     let .Some(i) = w.chunks.index_of_opt(key(at.x >> 4, at.z >> 4)) else { return false }
     let old = w.chunks.values_view()[i].one.get(at.x, at.y, at.z)
     if old == state { return true }
@@ -349,7 +360,9 @@ pub fn World.touch(mut w: World, x: i32, z: i32) {
 
 pub fn World.biome(w: World, at: wire.Block) -> u8 {
     let .Some(c) = w.chunks.get_view(key(at.x >> 4, at.z >> 4)) else { return 0 }
-    let row = ((if at.y < chunk.MIN_Y { chunk.MIN_Y } else if at.y >= chunk.MAX_Y { chunk.MAX_Y - 1 } else { at.y }) - chunk.MIN_Y) >> 2
+    let lo = c.one.min_y
+    let hi = c.one.max_y()
+    let row = ((if at.y < lo { lo } else if at.y >= hi { hi - 1 } else { at.y }) - lo) >> 2
     c.one.biomes[(row * 16 + ((at.z & 15) >> 2) * 4 + ((at.x & 15) >> 2)).to_u64()]
 }
 
@@ -409,7 +422,7 @@ priv fn World.save_one(mut w: World, i: u64) -> bool {
     let c = w.chunks.values_view()[i]
     if c.edits == c.saved || c.broken { return false }
     if !c.saving {
-        w.jobs.push(.Save { edits: c.edits, one: c.one.clone() })
+        w.jobs.push(.Save { dim: w.dim, edits: c.edits, one: c.one.clone() })
         w.chunks.with_value_mut(i) { mut v => v.saving = true }
     }
     true
@@ -449,7 +462,7 @@ pub fn World.release(mut w: World, needed: std.Set<u64>) {
             let _ = w.making.remove(k)
         } else if w.busy < MOST_BUSY {
             w.busy += 1
-            w.jobs.push(.Make { x: x_of(k), z: z_of(k) })
+            w.jobs.push(.Make { dim: w.dim, x: x_of(k), z: z_of(k) })
         } else {
             w.line.push(k)
         }

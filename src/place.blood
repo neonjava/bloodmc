@@ -199,7 +199,7 @@ pub fn plan(t: blocks.Table, w: world.World, block: u16, c: Click) -> Vec<Edit> 
     }
     let inside = gives_way(t, clicked) && !same
     let at = if inside { c.at } else { face.step(c.at, c.side) }
-    if !chunk.in_height(at.y) { return [] }
+    if !w.in_height(at.y) { return [] }
     let .Some(there) = w.block(at) else { return [] }
     if t.block(there) == t.block(block) && !inside {
         if t.is(block, "slabs") && t.value(there, "type") != "double" {
@@ -241,11 +241,14 @@ pub fn plan(t: blocks.Table, w: world.World, block: u16, c: Click) -> Vec<Edit> 
     state = t.with(state, "half", "lower")
     if shape.partner(t, state, at) is .Some(other) {
         let .Some(room) = w.block(other) else { return [] }
-        if !gives_way(t, room) || !chunk.in_height(other.y) { return [] }
+        if !gives_way(t, room) || !w.in_height(other.y) { return [] }
         if !t.is(state, "beds") && !support.stays(t, w, at, state) { return [] }
         let second = t.with(t.with(state, "half", "upper"), "part", "head")
         second = t.with(second, "waterlogged", if is_source(t, room) { "true" } else { "false" })
         return [Edit { at, state }, Edit { at: other, state: second }]
+    }
+    if dims.water_evaporates(w.dim) && support.short(t, state) == "wet_sponge" {
+        if t.id("minecraft:sponge") is .Some(dry) { state = dry }
     }
     [Edit { at, state: shape.fit(t, w, at, state) }]
 }

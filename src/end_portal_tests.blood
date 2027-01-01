@@ -1,0 +1,15 @@
+/// Unit tests for End gateway routing and stronghold ring coordinate generation.
+namespace end_portal_tests
+
+test "gateway target routes main island to radius 1024 and outer island back to (100, 0)" {
+    let (ox, oz, outer) = end_portal.gateway_target(96.0, 0.0)
+    assert outer && ox == 1024 && oz == 0
+    let (rx, rz, outer2) = end_portal.gateway_target(1200.0, -300.0)
+    assert !outer2 && rx == 100 && rz == 0
+}
+
+test "nearest stronghold lies within vanilla first ring radius 1408..2688" {
+    let (sx, sz) = end_portal.nearest_stronghold(2026, 0.0, 0.0)
+    let r = (sx * sx + sz * sz).sqrt()
+    assert r >= 1400.0 && r <= 2700.0
+}

@@ -18,13 +18,45 @@ pub struct Rng {
     hi: u64
     /// Draws the way the official game does for all that grows: one long for up to 32 bits.
     split: bool
+    /// Legacy Java LCG mode used by Nether and End noise/surface rules.
+    legacy: bool
 }
 
 /// Makes a generator for each name or place.
 @derive(Copy)
 pub struct Forks {
-    lo: u64
+    pub lo: u64
     hi: u64
+    pub legacy: bool
+}
+
+priv fn step_old(mut state: u64, count: u64) -> u32 {
+    state = state.wrapping_mul(OLD_STEP).wrapping_add(11) & OLD_BITS
+    (state >> (48 - count)).to_u32()
+}
+
+pub fn java_hash(s: str) -> i64 {
+    let h = 0i32
+    let b = std.bytes.of_str(s)
+    for byte in b { h = h.wrapping_mul(31).wrapping_add(byte.to_i32()) }
+    h.to_i64()
+}
+
+pub fn mth_seed(x: i32, y: i32, z: i32) -> i64 {
+    let a = x.wrapping_mul(3_129_871).to_i64()
+    let b = z.to_i64().wrapping_mul(116_129_781)
+    let s = a ^ b ^ y.to_i64()
+    let mixed = s.wrapping_mul(s).wrapping_mul(42_317_861).wrapping_add(s.wrapping_mul(11))
+    mixed >> 16
+}
+
+pub fn of_legacy(seed: i64) -> Rng {
+    Rng { lo: (seed.cast_unsigned() ^ OLD_STEP) & OLD_BITS, hi: 0, split: false, legacy: true }
+}
+
+pub fn legacy_forks(seed: i64) -> Forks {
+    let r = old(seed)
+    Forks { lo: r.long().cast_unsigned(), hi: 0, legacy: true }
 }
 
 priv fn mix(value: u64) -> u64 {
@@ -35,7 +67,7 @@ priv fn mix(value: u64) -> u64 {
 }
 
 pub fn of_state(lo: u64, hi: u64) -> Rng {
-    if lo == 0 && hi == 0 { Rng { lo: GOLDEN, hi: SILVER, split: false } } else { Rng { lo, hi, split: false } }
+    if lo == 0 && hi == 0 { Rng { lo: GOLDEN, hi: SILVER, split: false, legacy: false } } else { Rng { lo, hi, split: false, legacy: false } }
 }
 
 pub fn of_seed(seed: i64) -> Rng {
@@ -44,6 +76,10 @@ pub fn of_seed(seed: i64) -> Rng {
 }
 
 pub fn Rng.long(mut r: Rng) -> u64 {
+    if r.legacy {
+        let high = step_old(mut r.lo, 32).cast_signed().to_i64() << 32
+        return high.wrapping_add(step_old(mut r.lo, 32).cast_signed().to_i64()).cast_unsigned()
+    }
     let a = r.lo
     let b = r.hi
     let out = a.wrapping_add(b).rotate_left(17).wrapping_add(a)
@@ -55,6 +91,14 @@ pub fn Rng.long(mut r: Rng) -> u64 {
 
 /// A number from 0 up to and without `bound`.
 pub fn Rng.below(mut r: Rng, bound: u32) -> u32 {
+    if r.legacy {
+        if bound == 0 { return 0 }
+        if bound & bound - 1 == 0 { return (bound.to_u64() * step_old(mut r.lo, 31).to_u64() >> 31).to_u32() }
+        let last = 0x8000_0000 / bound * bound
+        let drawn = step_old(mut r.lo, 31)
+        while drawn >= last { drawn = step_old(mut r.lo, 31) }
+        return drawn % bound
+    }
     if r.split { return r.below_split(bound) }
     let n = bound.to_u64()
     let product = (r.long() & 0xFFFF_FFFF) * n
@@ -80,23 +124,38 @@ priv fn Rng.below_split(mut r: Rng, bound: u32) -> u32 {
 }
 
 pub fn Rng.real(mut r: Rng) -> f64 {
+    if r.legacy {
+        let high = step_old(mut r.lo, 26).to_u64() << 27
+        return (high + step_old(mut r.lo, 27).to_u64()).to_f64() * DOUBLE_STEP
+    }
     if !r.split { return (r.long() >> 11).to_f64() * DOUBLE_STEP }
     let high = r.long() >> 38 << 27
     (high + (r.long() >> 37)).to_f64() * DOUBLE_STEP
 }
 
-pub fn Rng.part(mut r: Rng) -> f32 { (r.long() >> 40).to_f32() * FLOAT_STEP }
+pub fn Rng.part(mut r: Rng) -> f32 {
+    if r.legacy { return step_old(mut r.lo, 24).to_f32() * FLOAT_STEP }
+    (r.long() >> 40).to_f32() * FLOAT_STEP
+}
 
-pub fn Rng.coin(mut r: Rng) -> bool { if r.split { r.long() >> 63 != 0 } else { r.long() & 1 != 0 } }
+pub fn Rng.coin(mut r: Rng) -> bool {
+    if r.legacy { return step_old(mut r.lo, 1) != 0 }
+    if r.split { r.long() >> 63 != 0 } else { r.long() & 1 != 0 }
+}
 
 pub fn Rng.forks(mut r: Rng) -> Forks {
+    if r.legacy {
+        let s = r.long()
+        return Forks { lo: s, hi: 0, legacy: true }
+    }
     let lo = r.long()
     let hi = r.long()
-    Forks { lo, hi }
+    Forks { lo, hi, legacy: false }
 }
 
 /// The generator for a name.
 pub fn Forks.named(f: Forks, name: str) -> Rng {
+    if f.legacy { return of_legacy(java_hash(name) ^ f.lo.cast_signed()) }
     let hash = std.crypto.md5(std.bytes.of_str(name))
     let r = std.bytes.Reader.new(hash)
     let lo = r.u64_be() ?? 0
@@ -106,11 +165,9 @@ pub fn Forks.named(f: Forks, name: str) -> Rng {
 
 /// The generator for a place.
 pub fn Forks.at(f: Forks, x: i32, y: i32, z: i32) -> Rng {
-    let a = x.wrapping_mul(3_129_871).to_i64()
-    let b = z.to_i64().wrapping_mul(116_129_781)
-    let s = a ^ b ^ y.to_i64()
-    let mixed = s.wrapping_mul(s).wrapping_mul(42_317_861).wrapping_add(s.wrapping_mul(11))
-    of_state((mixed >> 16).cast_unsigned() ^ f.lo, f.hi)
+    let mixed = mth_seed(x, y, z)
+    if f.legacy { return of_legacy(mixed ^ f.lo.cast_signed()) }
+    of_state(mixed.cast_unsigned() ^ f.lo, f.hi)
 }
 
 /// The seed of all that grows in the chunk whose corner is at x and z.
@@ -131,7 +188,7 @@ priv fn Rng.wide(mut r: Rng) -> i64 {
 /// The numbers for one feature of a chunk, by its place in the order of its step.
 pub fn of_feature(seed: i64, place: u32, step: u32) -> Rng {
     let r = of_seed(seed.wrapping_add(place.to_i64()).wrapping_add(step.to_i64() * 10_000))
-    Rng { lo: r.lo, hi: r.hi, split: true }
+    Rng { lo: r.lo, hi: r.hi, split: true, legacy: false }
 }
 
 /// The older generator, which caves are still made with.
@@ -172,3 +229,12 @@ pub fn Old.long(mut r: Old) -> i64 {
 }
 
 pub fn Old.part(mut r: Old) -> f32 { r.bits(24).to_f32() * FLOAT_STEP }
+
+pub fn Old.real(mut r: Old) -> f64 {
+    let high = r.bits(26).to_u64() << 27
+    (high + r.bits(27).to_u64()).to_f64() * DOUBLE_STEP
+}
+
+pub fn Old.skip(mut r: Old, count: u64) {
+    for _ in 0..count { let _ = r.bits(32) }
+}

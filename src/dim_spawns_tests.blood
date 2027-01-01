@@ -1,0 +1,19 @@
+/// Unit tests for biome spawn_costs potential-field budgets and Nether/End spawn light rules.
+namespace dim_spawns_tests
+
+test "soul sand valley and warped forest potential-field math enforces vanilla charge/budget" {
+    // Warped Forest enderman: charge=1.0, energy_budget=0.12 -> potential * 1.0 <= 0.12 -> min dist = 1 / 0.12 = 8.33 blocks.
+    let origin = body.Place { x: 0.0, y: 64.0, z: 0.0 }
+    let near = body.Place { x: 5.0, y: 64.0, z: 0.0 }
+    let far = body.Place { x: 10.0, y: 64.0, z: 0.0 }
+    let p_near = dim_spawns.potential([(origin, 1.0)], near)
+    let p_far = dim_spawns.potential([(origin, 1.0)], far)
+    assert p_near * 1.0 > 0.12
+    assert p_far * 1.0 <= 0.12
+
+    // Soul Sand Valley skeleton/enderman: charge=0.7, energy_budget=0.15 -> 0.7*0.7 / d <= 0.15 -> min dist = 3.27 blocks.
+    let p_ssv_close = dim_spawns.potential([(origin, 0.7)], body.Place { x: 3.0, y: 64.0, z: 0.0 })
+    let p_ssv_ok = dim_spawns.potential([(origin, 0.7)], body.Place { x: 4.0, y: 64.0, z: 0.0 })
+    assert p_ssv_close * 0.7 > 0.15
+    assert p_ssv_ok * 0.7 <= 0.15
+}

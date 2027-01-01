@@ -55,6 +55,8 @@ pub struct Rules {
     bands_shift: u32
     bands: Vec<u16>
     forks: rng.Forks
+    min_y: i32
+    max_y: i32
 }
 
 /// No liquid above.
@@ -86,11 +88,16 @@ pub struct Spot {
 priv fn bad(what: str) -> registry.Problem { registry.Problem { what: "the rules of the ground: $what" } }
 
 pub fn load(mut n: density.Net, t: blocks.Table, r: registry.Registries) -> Rules needs { std.sys.Fs } fails { registry.Problem } {
+    load_for(mut n, t, r, "minecraft:overworld", chunk.MIN_Y, chunk.MAX_Y)?
+}
+
+pub fn load_for(mut n: density.Net, t: blocks.Table, r: registry.Registries, rule_name: str, min_y: i32, max_y: i32) -> Rules needs { std.sys.Fs } fails { registry.Problem } {
     let ground = n.noise("minecraft:surface")?
     let second = n.noise("minecraft:surface_secondary")?
     let shift = n.noise("minecraft:clay_bands_offset")?
-    let s = Rules { rules: [], names: Map.new(), root: 0, ground, second, bands_shift: shift, bands: bands(n, t)?, forks: n.forks }
-    s.root = s.named(mut n, t, r, "material_rule", "minecraft:overworld")?
+    let clay = if rule_name == "minecraft:overworld" { bands(n, t)? } else { [] }
+    let s = Rules { rules: [], names: Map.new(), root: 0, ground, second, bands_shift: shift, bands: move clay, forks: n.forks, min_y, max_y }
+    s.root = s.named(mut n, t, r, "material_rule", rule_name)?
     s
 }
 
@@ -107,10 +114,10 @@ priv fn Rules.named(mut s: Rules, mut n: density.Net, t: blocks.Table, r: regist
     id
 }
 
-priv fn height(v: std.json.Value) -> i32 fails { registry.Problem } {
+priv fn Rules.height(s: Rules, v: std.json.Value) -> i32 fails { registry.Problem } {
     if v.get_view("absolute") is .Some(at) { return (at.as_i64() ?? 0).to_i32() }
-    if v.get_view("above_bottom") is .Some(up) { return chunk.MIN_Y + (up.as_i64() ?? 0).to_i32() }
-    if v.get_view("below_top") is .Some(down) { return chunk.MAX_Y - 1 - (down.as_i64() ?? 0).to_i32() }
+    if v.get_view("above_bottom") is .Some(up) { return s.min_y + (up.as_i64() ?? 0).to_i32() }
+    if v.get_view("below_top") is .Some(down) { return s.max_y - 1 - (down.as_i64() ?? 0).to_i32() }
     fail bad("a height is missing")
 }
 
@@ -170,11 +177,11 @@ priv fn Rules.condition(mut s: Rules, mut n: density.Net, t: blocks.Table, r: re
         },
         "minecraft:vertical_gradient" => {
             let own = n.forks.named(density.text(v, "random_name")?)
-            Rule { op: .Gradient, from: height(density.part(v, "true_at_and_below")?)?, to: height(density.part(v, "false_at_and_above")?)?, forks: .Some(own.forks()) }
+            Rule { op: .Gradient, from: s.height(density.part(v, "true_at_and_below")?)?, to: s.height(density.part(v, "false_at_and_above")?)?, forks: .Some(own.forks()) }
         },
         "minecraft:y_above" => Rule {
             op: .Above,
-            from: height(density.part(v, "anchor")?)?,
+            from: s.height(density.part(v, "anchor")?)?,
             times: density.real(v, "surface_depth_multiplier")?.to_i32(),
             adds: flag(v, "add_stone_depth"),
         },

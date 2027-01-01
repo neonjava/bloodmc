@@ -586,8 +586,8 @@ priv fn Beast.leap(mut b: Beast, mut g: game.Game, near: Option<body.Place>) -> 
         let x = from.x + (g.dice.real() - 0.5) * spread
         let z = from.z + (g.dice.real() - 0.5) * spread
         let y = low(from.y + (g.dice.real() - 0.5) * spread)
-        if y > chunk.MAX_Y - 4 { y = chunk.MAX_Y - 4 }
-        while y > chunk.MIN_Y + 1 && !g.table.has(g.world.block(wire.Block { x: low(x), y: y - 1, z: low(z) }) ?? blocks.AIR, blocks.MOTION) { y -= 1 }
+        if y > g.world.max_y() - 4 { y = g.world.max_y() - 4 }
+        while y > g.world.min_y() + 1 && !g.table.has(g.world.block(wire.Block { x: low(x), y: y - 1, z: low(z) }) ?? blocks.AIR, blocks.MOTION) { y -= 1 }
         let to = body.Place { x, y: y.to_f64(), z }
         let there = g.world.block(wire.Block { x: low(x), y, z: low(z) }) ?? continue
         let under = g.world.block(wire.Block { x: low(x), y: y - 1, z: low(z) }) ?? continue
@@ -799,14 +799,15 @@ priv fn Beast.roam(mut b: Beast, mut g: game.Game, wide: u32, haste: f64) {
 
 /// Is it day, so that the sun burns and spiders are calm?
 pub fn is_day(g: game.Game) -> bool {
-    if weather.is_thundering(g) { return false }
+    if g.dim != dims.OVERWORLD || weather.is_thundering(g) { return false }
     let now = g.time % 24_000
     now < 12_542 || now > 23_460
 }
 
 /// Whether the sky is right above a place.
 pub fn is_open(g: game.Game, at: wire.Block) -> bool {
-    for y in at.y..chunk.MAX_Y { if g.table.opacity(g.world.block(wire.Block { x: at.x, y, z: at.z }) ?? blocks.AIR) > 0 { return false } }
+    if !dims.has_sky(g.dim) { return false }
+    for y in at.y..g.world.max_y() { if g.table.opacity(g.world.block(wire.Block { x: at.x, y, z: at.z }) ?? blocks.AIR) > 0 { return false } }
     true
 }
 
@@ -1348,8 +1349,9 @@ priv fn Beast.move_on(mut b: Beast, mut g: game.Game) {
     b.landed = m.landed
 }
 
-/// Hoglins and piglins do not stand this world for long.
+/// Hoglins and piglins do not stand this world for long (outside the Nether).
 priv fn Beast.sour(mut b: Beast, mut g: game.Game) {
+    if g.dim == dims.NETHER { return }
     let into = foes.turns_into(g.herd.kinds[b.kind].name)
     if into == "" || b.dying > 0 { return }
     b.soured += 1
@@ -1586,8 +1588,8 @@ priv fn settle(mut g: game.Game) {
 
 /// The block above the highest one that something can stand on.
 priv fn top(g: game.Game, x: i32, z: i32) -> Option<i32> {
-    let y = chunk.MAX_Y - 1
-    while y > chunk.MIN_Y {
+    let y = g.world.max_y() - 1
+    while y > g.world.min_y() {
         let state = g.world.block(wire.Block { x, y, z }) ?? return .None
         if g.table.has(state, blocks.MOTION_NO_LEAVES) { return .Some(y + 1) }
         y -= 1
@@ -1612,7 +1614,7 @@ pub fn light_at(g: game.Game, at: wire.Block) -> (u8, u8) {
             if sky == 0 && is_open(g, one) { sky = 15 - far }
             for side in 0..6u32 {
                 let to = face.step(one, side)
-                if chunk.in_height(to.y) && known.insert(wire.pack(to)) { next.push(to) }
+                if g.world.in_height(to.y) && known.insert(wire.pack(to)) { next.push(to) }
             }
         }
         edge = move next
@@ -1646,7 +1648,7 @@ priv fn appear_of(mut g: game.Game, group: u32) {
         let x = world.x_of(k) * 16 + g.dice.below(16).to_i32()
         let z = world.z_of(k) * 16 + g.dice.below(16).to_i32()
         let .Some(high) = top(g, x, z) else { continue }
-        let y = chunk.MIN_Y + g.dice.below((high - chunk.MIN_Y + 2).to_u32()).to_i32()
+        let y = g.world.min_y() + g.dice.below((high - g.world.min_y() + 2).to_u32()).to_i32()
         if g.table.has(g.world.block(wire.Block { x, y, z }) ?? continue, blocks.OPAQUE) { continue }
         let .Some(c) = draw(g.herd.wild[g.world.biome(wire.Block { x, y, z }).to_u64()][group.to_u64()], mut g.dice) else { continue }
         let bx = x
@@ -1660,15 +1662,15 @@ priv fn appear_of(mut g: game.Game, group: u32) {
             let name = g.herd.kinds[c.kind].name.clone()
             let swims = g.herd.kinds[c.kind].gait == .Swims || name == "drowned"
             if close is .Some(_) || !swims && !paths.stands(g, bx, y, bz, 2) { continue }
-            if !roster.suits(g, name, group, place, mut g.dice) { continue }
+            if !roster.suits(g, name, group, place, mut g.dice) || !dim_spawns.allows_spot(g, name, place) { continue }
+            if !dim_spawns.allows_cost(g, g.world.biome(place), c.kind, at) { continue }
             let half = g.herd.kinds[c.kind].half
             let tall = g.herd.kinds[c.kind].tall
             if !body.free(g.table, g.world, at, half, tall) { continue }
             looks += 1
             let (lamp, sky) = light_at(g, wire.Block { x: bx, y, z: bz })
             let dimmed = if is_day(g) { sky } else if sky > 11 { sky - 11 } else { 0 }
-            let dark = group == roster.MONSTER && name != "slime"
-            if dark && (lamp > 0 || sky.to_u32() > g.dice.below(32) || dimmed.to_u32() > g.dice.below(8)) { continue }
+            if !dim_spawns.allows_light(g, name, group, lamp, sky, dimmed, mut g.dice) { continue }
             if name == "glow_squid" && (lamp > 0 || sky > 0) { continue }
             if name == "bat" && lamp.to_u32() + dimmed.to_u32() > g.dice.below(4) { continue }
             let calf = group == roster.MONSTER && g.herd.kinds[c.kind].breeds && g.dice.below(20) == 0

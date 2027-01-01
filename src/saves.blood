@@ -30,6 +30,7 @@ pub struct Level {
     pub seed: i64
     pub age: u64
     pub time: u64
+    pub end_time: u64
     pub sky: weather.Clocks
     pub hard: u8
     pub rules: Vec<nbt.Field>
@@ -41,12 +42,18 @@ priv fn damaged(path: str, what: str) -> Trouble { Trouble { what: "$path is dam
 
 /// Makes the folders of a world.
 pub fn prepare(root: str) needs { std.sys.Fs } fails { Trouble } {
-    for dir in ["dimensions/minecraft/overworld/region", "dimensions/minecraft/overworld/entities", "players/data", "bloodmc"] {
+    for dim in [dims.OVERWORLD, dims.NETHER, dims.END] {
+        let f = dims.folder(dim)
+        for kind in ["region", "entities"] {
+            std.sys.Fs.make_dir_all("$root/dimensions/minecraft/$f/$kind") catch { e => fail trouble(root, e) }
+        }
+    }
+    for dir in ["players/data", "bloodmc"] {
         std.sys.Fs.make_dir_all("$root/$dir") catch { e => fail trouble(root, e) }
     }
 }
 
-priv fn region_path(root: str, kind: str, x: i32, z: i32) -> str { "$root/dimensions/minecraft/overworld/$kind/r.${x >> 5}.${z >> 5}.mca" }
+priv fn region_path(root: str, dim: u8, kind: str, x: i32, z: i32) -> str { "$root/dimensions/minecraft/${dims.folder(dim)}/$kind/r.${x >> 5}.${z >> 5}.mca" }
 
 /// The place of a chunk in the tables of its region.
 priv fn slot(x: i32, z: i32) -> u64 { ((z & 31) * 32 + (x & 31)).to_u64() * 4 }
@@ -86,8 +93,8 @@ priv fn open(path: str, writes: bool) -> std.os.Fd needs { std.sys.Fs } fails { 
     }
 }
 
-priv fn read_tag(root: str, kind: str, x: i32, z: i32) -> Option<nbt.Tag> needs { std.sys.Fs } fails { Trouble } {
-    let path = region_path(root, kind, x, z)
+priv fn read_tag(root: str, dim: u8, kind: str, x: i32, z: i32) -> Option<nbt.Tag> needs { std.sys.Fs } fails { Trouble } {
+    let path = region_path(root, dim, kind, x, z)
     if !(std.sys.Fs.exists(path) catch { e => fail trouble(path, e) }) { return .None }
     let fd = open(path, false)?
     let raw = try read_raw(fd, path, x, z)
@@ -142,8 +149,8 @@ priv fn write_raw(fd: std.os.Fd, path: str, x: i32, z: i32, packed: Vec<u8>) nee
     let _ = std.sys.Fs.write_at(fd, slot(x, z), entry)?
 }
 
-priv fn write_tag(root: str, kind: str, x: i32, z: i32, tag: nbt.Tag) needs { std.sys.Fs } fails { Trouble } {
-    let path = region_path(root, kind, x, z)
+priv fn write_tag(root: str, dim: u8, kind: str, x: i32, z: i32, tag: nbt.Tag) needs { std.sys.Fs } fails { Trouble } {
+    let path = region_path(root, dim, kind, x, z)
     let packed = std.compress.deflate.deflate_zlib_level(nbt.write(tag), LEVEL)
     let fd = open(path, true)?
     // The file is closed whatever happens.
@@ -251,17 +258,25 @@ priv fn contents(tag: nbt.Tag, n: u64, least: u64, value: nbt.Tag -> Option<u16>
 
 const BLOCK_BITS: u64 = 4
 
-/// A saved chunk, if there is a finished one.
+/// A saved chunk of the Overworld, if there is a finished one.
 pub fn load(root: str, x: i32, z: i32, t: blocks.Table, biomes: Vec<str>) -> Option<chunk.Chunk> needs { std.sys.Fs } fails { Trouble } {
-    let .Some(tag) = read_tag(root, "region", x, z)? else { return .None }
+    load_dim(root, dims.OVERWORLD, x, z, t, biomes)?
+}
+
+/// A saved chunk of any dimension, if there is a finished one.
+pub fn load_dim(root: str, dim: u8, x: i32, z: i32, t: blocks.Table, biomes: Vec<str>) -> Option<chunk.Chunk> needs { std.sys.Fs } fails { Trouble } {
+    let .Some(tag) = read_tag(root, dim, "region", x, z)? else { return .None }
     let status = (tag.at("Status") ?? .Text("")).text()
     if status != "minecraft:full" && status != "full" { return .None }
-    let c = chunk.Chunk.empty(x, z)
+    let min_y = dims.min_y(dim)
+    let secs = dims.sections(dim)
+    let lowest = dims.lowest_section(dim)
+    let c = chunk.Chunk.empty_for(x, z, min_y, secs)
     try {
         for s in (tag.at("sections") ?? .List([])).list() {
             let row = (s.at("Y") ?? .Byte(127)).whole() ?? 127
-            let i = row - LOWEST_SECTION.to_i64()
-            if i < 0 || i >= chunk.SECTIONS.to_i64() { continue }
+            let i = row - lowest.to_i64()
+            if i < 0 || i >= secs.to_i64() { continue }
             if s.at("block_states") is .Some(states) {
                 c.sections[i.to_u64()].cells = contents(states, chunk.SECTION_CELLS, BLOCK_BITS) { e => state_of(t, e) }?
             }
@@ -277,23 +292,30 @@ pub fn load(root: str, x: i32, z: i32, t: blocks.Table, biomes: Vec<str>) -> Opt
                 for k in 0..chunk.SECTION_BIOMES { c.biomes[i.to_u64() * chunk.SECTION_BIOMES + k] = found[k].to_u8() }
             }
         }
-    } catch { nbt.Damaged { what } => fail damaged(region_path(root, "region", x, z), what) }
+    } catch { nbt.Damaged { what } => fail damaged(region_path(root, dim, "region", x, z), what) }
     c.tags = (tag.at("block_entities") ?? .List([])).list()
-    if read_tag(root, "entities", x, z)? is .Some(mobs) { c.mobs = (mobs.at("Entities") ?? .List([])).list() }
+    if read_tag(root, dim, "entities", x, z)? is .Some(mobs) { c.mobs = (mobs.at("Entities") ?? .List([])).list() }
     c.compact()
     .Some(move c)
 }
 
-/// Saves a chunk; what else the file says about it stays.
+/// Saves an Overworld chunk; what else the file says about it stays.
 pub fn store(root: str, c: chunk.Chunk, t: blocks.Table, biomes: Vec<str>) needs { std.sys.Fs } fails { Trouble } {
-    let tag = read_tag(root, "region", c.x, c.z)? ?? .Group([])
+    store_dim(root, dims.OVERWORLD, c, t, biomes)?
+}
+
+/// Saves a chunk of any dimension; what else the file says about it stays.
+pub fn store_dim(root: str, dim: u8, c: chunk.Chunk, t: blocks.Table, biomes: Vec<str>) needs { std.sys.Fs } fails { Trouble } {
+    let tag = read_tag(root, dim, "region", c.x, c.z)? ?? .Group([])
+    let secs = dims.sections(dim)
+    let lowest = dims.lowest_section(dim)
     let sections: Vec<nbt.Tag> = []
-    for i in 0..chunk.SECTIONS {
+    for i in 0..secs {
         let cells = if c.sections[i].cells.is_empty() { Vec.filled<u16>(1, c.sections[i].all) } else { c.sections[i].cells.clone() }
         let layer: Vec<u16> = []
         for k in 0..chunk.SECTION_BIOMES { layer.push(c.biomes[i * chunk.SECTION_BIOMES + k].to_u16()) }
         sections.push(.Group([
-            nbt.field("Y", .Byte((i.to_i32() + LOWEST_SECTION & 255).to_u8())),
+            nbt.field("Y", .Byte((i.to_i32() + lowest & 255).to_u8())),
             nbt.field("block_states", container(cells, BLOCK_BITS) { v => entry_of(t.name(v)) }),
             nbt.field("biomes", container(layer, 0) { v => .Text(biomes[v.to_u64()].clone()) }),
         ]))
@@ -302,15 +324,15 @@ pub fn store(root: str, c: chunk.Chunk, t: blocks.Table, biomes: Vec<str>) needs
     tag = tag.put("DataVersion", .Int(DATA_VERSION))
     tag = tag.put("xPos", .Int(c.x))
     tag = tag.put("zPos", .Int(c.z))
-    tag = tag.put("yPos", .Int(LOWEST_SECTION))
+    tag = tag.put("yPos", .Int(lowest))
     tag = tag.put("Status", .Text("minecraft:full"))
     tag = tag.put("isLightOn", .Byte(0))
     tag = tag.put("block_entities", .List(c.tags.clone()))
     tag = tag.put("sections", .List(move sections))
-    write_tag(root, "region", c.x, c.z, tag)?
-    if c.mobs.is_empty() && read_tag(root, "entities", c.x, c.z)? is .None { return }
+    write_tag(root, dim, "region", c.x, c.z, tag)?
+    if c.mobs.is_empty() && read_tag(root, dim, "entities", c.x, c.z)? is .None { return }
     let place: Vec<u32> = [c.x.cast_unsigned(), c.z.cast_unsigned()]
-    write_tag(root, "entities", c.x, c.z, .Group([nbt.field("DataVersion", .Int(DATA_VERSION)), nbt.field("Position", .Ints(move place)), nbt.field("Entities", .List(c.mobs.clone()))]))?
+    write_tag(root, dim, "entities", c.x, c.z, .Group([nbt.field("DataVersion", .Int(DATA_VERSION)), nbt.field("Position", .Ints(move place)), nbt.field("Entities", .List(c.mobs.clone()))]))?
 }
 
 /// Reads a small packed file. None if there is none.
@@ -330,11 +352,29 @@ priv fn number(tag: nbt.Tag, name: str) -> i64 { (tag.at(name) ?? .Long(0)).whol
 /// The seed and clock. A world of the official game brings its own seed; a new one gets `seed`.
 pub fn level(root: str, seed: i64) -> Level needs { std.sys.Fs } fails { Trouble } {
     if read_small("$root/bloodmc/level.dat")? is .Some(own) {
-        return Level { seed: number(own, "Seed"), age: number(own, "Time").cast_unsigned(), time: number(own, "DayTime").cast_unsigned(), sky: weather.restored(own.at("Weather") ?? .Group([])), hard: (((own.at("Difficulty") ?? .Byte(hard.NORMAL)).whole() ?? 2) & 3).to_u8(), rules: rules.read(own.at("Rules") ?? .Group([])).saved() }
+        let time = number(own, "DayTime").cast_unsigned()
+        let end_time = if own.at("EndTime") is .Some(e) { (e.whole() ?? 0).cast_unsigned() } else { time }
+        return Level { seed: number(own, "Seed"), age: number(own, "Time").cast_unsigned(), time, end_time, sky: weather.restored(own.at("Weather") ?? .Group([])), hard: (((own.at("Difficulty") ?? .Byte(hard.NORMAL)).whole() ?? 2) & 3).to_u8(), rules: rules.read(own.at("Rules") ?? .Group([])).saved() }
     }
-    let found = Level { seed, age: 0, time: 0, sky: weather.still(), hard: hard.NORMAL, rules: [] }
+    let found = Level { seed, age: 0, time: 0, end_time: 0, sky: weather.still(), hard: hard.NORMAL, rules: [] }
     if read_small("$root/data/minecraft/world_gen_settings.dat")? is .Some(official) {
         if official.at("data") is .Some(data) && data.at("seed") is .Some(own) { found.seed = own.whole() ?? seed }
+    }
+    if read_small("$root/data/minecraft/world_clocks.dat")? is .Some(clocks) {
+        if clocks.at("data") is .Some(data) {
+            if data.at("minecraft:overworld") is .Some(ow) {
+                found.time = number(ow, "total_ticks").cast_unsigned()
+                found.age = found.time
+            }
+            if data.at("minecraft:the_end") is .Some(en) {
+                found.end_time = number(en, "total_ticks").cast_unsigned()
+            } else {
+                found.end_time = found.time
+            }
+        }
+    }
+    if read_small("$root/data/minecraft/weather.dat")? is .Some(w) {
+        if w.at("data") is .Some(data) { found.sky = weather.restored(data) }
     }
     found
 }
@@ -345,6 +385,7 @@ pub fn store_level(root: str, l: Level) needs { std.sys.Fs } fails { Trouble } {
         nbt.field("Seed", .Long(l.seed.cast_unsigned())),
         nbt.field("Time", .Long(l.age)),
         nbt.field("DayTime", .Long(l.time)),
+        nbt.field("EndTime", .Long(l.end_time)),
         nbt.field("Weather", .Group(weather.saved(l.sky))),
         nbt.field("Difficulty", .Byte(l.hard)),
         nbt.field("Rules", .Group(l.rules.clone())),

@@ -97,22 +97,29 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Poll
         let lines: Map<str, u32> = Map.new()
         for name in registries.names("minecraft:chat_type") { lines.insert(name.clone(), registries.id("minecraft:chat_type", name)?) }
         let herd = beasts.load(o.data, registries)?
+        let spawn_costs = dim_spawns.load(o.data, registries)?
         let drops = loot.load(o.data, registries)?
         let charm_rules = charms.load(o.data, registries)?
         let trade_book = trades.load(o.data, registries)
         saves.prepare(o.world)?
         let level = saves.level(o.world, o.seed)?
         let ground = land.Land.new(o.data, level.seed, o.flat, table, registries)?
+        let nether_gen = nether.Nether.new(o.data, level.seed, table, registries)?
+        let end_gen = end_land.End.new(o.data, level.seed, table, registries)?
         let info = join.info(registries, level.seed, o.players, o.view.to_u32(), o.view.to_u32(), ground.spawn(), o.flat)?
         let .Some(player_type) = registries.number("minecraft:entity_type", "minecraft:player") else { fail registry.Problem { what: "there is no player" } }
         let .Some(item_type) = registries.number("minecraft:entity_type", "minecraft:item") else { fail registry.Problem { what: "there is no item" } }
-        let known = workers.Known { table: move table, land: move ground, biomes: registries.count("minecraft:worldgen/biome"), threshold: .Some(DEFAULT_THRESHOLD), root: o.world.clone(), names: registries.names("minecraft:worldgen/biome") }
+        let eye_type = registries.number("minecraft:entity_type", "minecraft:eye_of_ender") ?? 51
+        let known = workers.Known { table: move table, land: move ground, nether: move nether_gen, end: move end_gen, biomes: registries.count("minecraft:worldgen/biome"), threshold: .Some(DEFAULT_THRESHOLD), root: o.world.clone(), names: registries.names("minecraft:worldgen/biome") }
         let s = server.Server.new(
             server.Settings { port: o.port.to_u16(), motd: o.motd.clone(), max_players: o.players, threshold: .Some(DEFAULT_THRESHOLD), root: o.world.clone() },
             move registries,
             game.Game.new(move info, o.mode, player_type, known.table, move kinds, move drops, move herd, move book, move sounds, move harms, move lines, move charm_rules, o.ops.clone(), item_type, level.seed.wrapping_add(level.age.to_i64())),
         )
-        s.set_clock(level.age, level.time, level.sky)
+        s.g.eye_type = eye_type
+        s.g.seed = level.seed
+        s.g.spawn_costs = move spawn_costs
+        s.set_clock(level.age, level.time, level.end_time, level.sky)
         s.g.hard = level.hard
         s.g.rules = rules.read(.Group(level.rules.clone()))
         s.g.trade_book = move trade_book

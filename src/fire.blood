@@ -55,8 +55,9 @@ priv fn state_at(g: game.Game, at: wire.Block, age: u32) -> u16 {
     state
 }
 
-/// Sets a place on fire. False if fire cannot be there.
+/// Sets a place on fire (or lights a Nether portal if inside an obsidian frame). False if fire cannot be there.
 pub fn set(mut g: game.Game, at: wire.Block, age: u32) -> bool {
+    if portals.try_light(mut g, at) { return true }
     if g.world.block(at) != .Some(blocks.AIR) || !holds(g, at) { return false }
     g.change(at, state_at(g, at, age))
 }
@@ -83,7 +84,8 @@ pub fn burn(mut g: game.Game, at: wire.Block, state: u16) {
         }
     }
     let below = g.world.block(face.step(at, face.DOWN)) ?? return
-    let lasts = g.table.is(below, "infiniburn_overworld")
+    let infiniburn = if g.dim == dims.NETHER { "infiniburn_nether" } else if g.dim == dims.END { "infiniburn_end" } else { "infiniburn_overworld" }
+    let lasts = g.table.is(below, infiniburn)
     let age = std.num.parse_u32(g.table.value(state, "age")) ?? 0
     let older = age + g.dice.below(3) / 2
     if older > 15 { older = 15 }

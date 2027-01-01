@@ -205,7 +205,7 @@ pub fn tick(mut g: game.Game) {
                 continue
             }
         }
-        if o.age > LASTS || o.at.y < chunk.MIN_Y.to_f64() - 64.0 || g.table.has(here, blocks.HAS_LAVA) {
+        if o.age > LASTS || o.at.y < g.world.min_y().to_f64() - 64.0 || g.table.has(here, blocks.HAS_LAVA) {
             for fd in o.seen.items_view() { g.send(fd, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(o.id)) }
             continue
         }

@@ -1,0 +1,21 @@
+namespace nether
+
+test "legacy java hash and mth_seed match Java String.hashCode and Mth.getSeed" {
+    assert rng.java_hash("a") == 97
+    assert rng.java_hash("ab") == 97 * 31 + 98
+    assert rng.java_hash("minecraft:bedrock_floor") == 2_042_456_806
+    let f = rng.legacy_forks(2026)
+    let named = f.named("minecraft:bedrock_floor")
+    let own = named.forks()
+    let r = own.at(0, 1, 0)
+    let v = r.part()
+    assert v >= 0.0 && v < 1.0
+}
+
+test "legacy normal noise produces deterministic non-zero values" {
+    let r = rng.old(2026)
+    let s = noise.normal_legacy(noise.Shape { octave: -7, count: 2, amplitude: 0.9494731054427981, evens_out: true, weights: [] }, mut r)
+    let a = s.at(0.0, 0.0, 0.0)
+    let b = s.at(100.0, 0.0, 100.0)
+    assert a != b
+}

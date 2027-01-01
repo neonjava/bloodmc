@@ -49,7 +49,7 @@ pub fn news(level: u8) -> std.bytes.Bytes {
 /// Changes it for all.
 pub fn set(mut g: game.Game, level: u8) {
     g.hard = level
-    g.tell(ids.PLAY_OUT_CHANGE_DIFFICULTY, news(level), -1)
+    g.tell_all(ids.PLAY_OUT_CHANGE_DIFFICULTY, news(level), -1)
 }
 
 /// In a peaceful world players heal and get no hungrier.
