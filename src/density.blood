@@ -47,7 +47,7 @@ enum Op {
     EndOuter
 }
 
-priv struct Simplex {
+pub struct Simplex {
     p: [u8; 256]
 }
 
@@ -57,9 +57,18 @@ const SIMPLEX_GRAD: [(f64, f64); 12] = [
     (0.0, 1.0), (0.0, -1.0), (0.0, 1.0), (0.0, -1.0),
 ]
 
+/// The noise that says where there is more or less of some plants. It is the same in every world.
+/// Measured: of 53 chunks of an official world of plains only, 3 have five tufts and the others ten,
+/// and of the seeds that explain this, the smallest foretold 11 of 11 further chunks.
+pub fn plant_noise() -> Simplex { simplex_of(mut rng.old(2345)) }
+
 priv fn simplex_new(seed: i64) -> Simplex {
     let r = rng.old(seed)
     r.skip(17292)
+    simplex_of(mut r)
+}
+
+priv fn simplex_of(mut r: rng.Old) -> Simplex {
     let _ = r.real()
     let _ = r.real()
     let _ = r.real()
@@ -82,7 +91,7 @@ priv fn simplex_grad(gi: u64, x: f64, y: f64) -> f64 {
     t2 * t2 * (gx * x + gy * y)
 }
 
-priv fn Simplex.val2(s: Simplex, x: f64, y: f64) -> f64 {
+pub fn Simplex.val2(s: Simplex, x: f64, y: f64) -> f64 {
     let f2 = 0.5 * (3.0f64.sqrt() - 1.0)
     let g2 = (3.0 - 3.0f64.sqrt()) / 6.0
     let sk = (x + y) * f2
