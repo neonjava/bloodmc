@@ -20,6 +20,7 @@ pub enum Open {
     /// An enchanting table.
     Magic { at: wire.Block }
     Anvil { at: wire.Block }
+    Cart { id: u32, size: u64 }
 }
 
 /// The items that are moved through several slots with a held button.
@@ -70,7 +71,7 @@ priv fn Pane.is_output(p: Pane, slot: u64) -> bool {
     match p.open {
         .Own | .Bench { .. } => slot == 0,
         .Oven { .. } | .Anvil { .. } => slot == 2,
-        .Box { .. } | .Stand { .. } | .Magic { .. } => false,
+        .Box { .. } | .Stand { .. } | .Magic { .. } | .Cart { .. } => false,
     }
 }
 
@@ -142,7 +143,7 @@ priv fn Pane.route(p: Pane, g: game.Game, slot: u64, s: items.Stack) -> (u64, u6
     let end = start + CARRIED
     let next = if slot < bar { (bar, end, false) } else { (start, bar, false) }
     match p.open {
-        .Box { .. } => if slot < start { (start, end, true) } else { (0, start, false) },
+        .Box { .. } | .Cart { .. } => if slot < start { (start, end, true) } else { (0, start, false) },
         .Oven { at } => {
             if slot == 2 { return (start, end, true) }
             if slot < start { return (start, end, false) }
@@ -441,6 +442,7 @@ priv fn pane(g: game.Game, p: game.Player) -> Pane {
             out.slots = stored(g, at, room(g, at))
             if other is .Some(half) { for s in stored(g, half, BOX) { out.slots.push(s) } }
         },
+        .Cart { id, size } => { out.slots = carts.slots_of(g, id, size) },
     }
     out.front = out.slots.len()
     for i in 9..game.SLOTS - 1 { out.slots.push(p.slots[i]) }
@@ -465,6 +467,10 @@ priv fn put_back(mut g: game.Game, fd: i32, p: Pane) {
             let size = p.front / (if other is .Some(_) { 2u64 } else { 1u64 })
             keep(mut g, at, p.slots[0..size])
             if other is .Some(half) { keep(mut g, half, p.slots[BOX..BOX * 2]) }
+            show_others(mut g, fd, p.open)
+        },
+        .Cart { id, size } => {
+            carts.set_slots(mut g, id, p.slots[0..size])
             show_others(mut g, fd, p.open)
         },
         .Oven { at } => {
@@ -498,7 +504,7 @@ pub fn refresh(mut g: game.Game, at: wire.Block) {
     for fd in g.players.keys() {
         let looks = match g.players.get_view(fd) {
             .Some(p) => match p.open {
-                .Own | .Bench { .. } | .Magic { .. } | .Anvil { .. } => false,
+                .Own | .Bench { .. } | .Magic { .. } | .Anvil { .. } | .Cart { .. } => false,
                 .Oven { at: there } => there == at,
                 .Stand { at: there } => there == at,
                 .Box { at: there, other } => there == at || other == .Some(at),
@@ -704,6 +710,37 @@ priv fn lid(mut g: game.Game, at: wire.Block, other: Option<wire.Block>, opened:
     if opened && count == 1 || !opened && count == 0 {
         let kind = if g.table.block_name(state) == "minecraft:barrel" { "barrel" } else { "chest" }
         g.sound("minecraft:block.$kind.${if opened { "open" } else { "close" }}", at, 0.5, 0.9 + g.dice.part() * 0.1)
+    }
+}
+
+/// Opens a container minecart window for `fd`.
+pub fn open_cart(mut g: game.Game, fd: i32, id: u32, size: u64, screen: u32, title: str) {
+    leave(mut g, fd)
+    let .Some(i) = g.players.index_of_opt(fd) else { return }
+    g.players.with_value_mut(i) { mut p =>
+        p.window = p.window % 100 + 1
+        p.open = .Cart { id, size }
+    }
+    let window = g.players.values_view()[i].window
+    let b = std.bytes.Bytes.new()
+    wire.put_varint(mut b, window)
+    wire.put_varint(mut b, screen)
+    wire.put_translated(mut b, title)
+    g.send(fd, ids.PLAY_OUT_OPEN_SCREEN, b)
+    show(mut g, fd)
+}
+
+/// Refreshes any player currently viewing container cart `id`.
+pub fn refresh_cart(mut g: game.Game, id: u32) {
+    for fd in g.players.keys() {
+        let looks = match g.players.get_view(fd) {
+            .Some(p) => match p.open {
+                .Cart { id: cid, .. } => cid == id,
+                _ => false,
+            },
+            .None => false,
+        }
+        if looks { show(mut g, fd) }
     }
 }
 
@@ -936,8 +973,22 @@ pub fn tick(mut g: game.Game) {
     }
     for fd in g.players.keys() {
         let .Some(p) = g.players.get_view(fd) else { continue }
+        if p.open is .Cart { id, .. } {
+            let ok = match carts.number(g, id) {
+                .Some(ci) => {
+                    let c = g.carts[ci]
+                    let dx = p.x - c.at.x
+                    let dy = p.y + 1.6 - c.at.y
+                    let dz = p.z - c.at.z
+                    dx * dx + dy * dy + dz * dz <= REACH * REACH
+                },
+                .None => false,
+            }
+            if !ok { shut(mut g, fd) }
+            continue
+        }
         let place = match p.open {
-            .Own => continue,
+            .Own | .Cart { .. } => continue,
             .Bench { at } => at,
             .Box { at, .. } => at,
             .Oven { at } => at,

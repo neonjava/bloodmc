@@ -230,12 +230,8 @@ pub fn line_powered(g: game.Game, at: wire.Block, name: str, state: u16) -> bool
     false
 }
 
-/// Comparator signal for a detector rail (0 until container carts are added).
-pub fn detector_signal(g: game.Game, at: wire.Block) -> u8 {
-    let _ = g
-    let _ = at
-    0
-}
+/// Comparator signal for a detector rail from any container cart on it.
+pub fn detector_signal(g: game.Game, at: wire.Block) -> u8 { carts.detector_signal(g, at) }
 
 /// Updates a detector rail when its timer fires or a cart touches it.
 pub fn check_detector(mut g: game.Game, at: wire.Block) {

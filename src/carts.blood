@@ -24,6 +24,8 @@ pub struct Cart {
     harm: f32
     pub on_rail: bool
     pub passenger: Option<u32>
+    pub items: Vec<items.Stack>
+    pub enabled: bool
     seen: std.Set<i32>
     told: body.Place
     told_yaw: f32
@@ -57,6 +59,7 @@ pub fn kind_of(g: game.Game, name: str) -> Option<u64> {
 /// Spawns a minecart at `at` and returns its entity id.
 pub fn add(mut g: game.Game, kind: u64, at: body.Place) -> u32 {
     let id = g.new_entity()
+    let cap = if kind == 1 { 27u64 } else if kind == 2 { 5u64 } else { 0u64 }
     let c = Cart {
         id,
         uuid: (g.dice.long(), g.dice.long()),
@@ -70,6 +73,8 @@ pub fn add(mut g: game.Game, kind: u64, at: body.Place) -> u32 {
         harm: 0.0,
         on_rail: false,
         passenger: .None,
+        items: Vec.filled<items.Stack>(cap, items.NOTHING),
+        enabled: true,
         seen: std.Set.new(),
         told: at,
         told_yaw: 0.0,
@@ -113,6 +118,93 @@ pub fn place(mut g: game.Game, fd: i32, p: game.Player, hand: u32, at: wire.Bloc
     true
 }
 
+/// Returns a copy of a container cart's slots.
+pub fn slots_of(g: game.Game, id: u32, size: u64) -> Vec<items.Stack> {
+    let .Some(i) = number(g, id) else { return Vec.filled<items.Stack>(size, items.NOTHING) }
+    if g.carts[i].items.len() == size { return g.carts[i].items.clone() }
+    Vec.filled<items.Stack>(size, items.NOTHING)
+}
+
+/// Replaces a container cart's slots and updates any nearby detector rail comparators.
+pub fn set_slots(mut g: game.Game, id: u32, slots: [items.Stack]) {
+    let .Some(i) = number(g, id) else { return }
+    g.carts[i].items = slots.to_vec()
+    let at = wire.Block { x: g.carts[i].at.x.floor().to_i32(), y: g.carts[i].at.y.floor().to_i32(), z: g.carts[i].at.z.floor().to_i32() }
+    spark.count(mut g, at)
+}
+
+/// Comparator fullness signal (0..15) for any container cart on the detector rail at `at`.
+pub fn detector_signal(g: game.Game, at: wire.Block) -> u8 {
+    let x0 = at.x.to_f64() + 0.2
+    let x1 = at.x.to_f64() + 0.8
+    let y0 = at.y.to_f64()
+    let y1 = at.y.to_f64() + 0.8
+    let z0 = at.z.to_f64() + 0.2
+    let z1 = at.z.to_f64() + 0.8
+    for c in g.carts {
+        if c.items.is_empty() { continue }
+        if c.at.x + HALF > x0 && c.at.x - HALF < x1 && c.at.z + HALF > z0 && c.at.z - HALF < z1 && c.at.y + TALL > y0 && c.at.y < y1 {
+            let part = 0.0f64
+            for s in c.items { if !s.is_empty() { part += s.count.to_f64() / g.items.kind(s).stack.to_f64() } }
+            return if part == 0.0 { 0u8 } else { (1.0 + part / c.items.len().to_f64() * 14.0).floor().to_u8() }
+        }
+    }
+    0
+}
+
+/// Lets a hopper block at `at` pull one item from a container cart directly above it.
+pub fn take_above(mut g: game.Game, at: wire.Block, mut own: Vec<items.Stack>) -> bool {
+    let x0 = at.x.to_f64()
+    let x1 = x0 + 1.0
+    let y0 = at.y.to_f64() + 0.8
+    let y1 = y0 + 1.2
+    let z0 = at.z.to_f64()
+    let z1 = z0 + 1.0
+    for ci in 0..g.carts.len() {
+        let c = g.carts[ci].clone()
+        if c.items.is_empty() { continue }
+        if c.at.x < x0 || c.at.x > x1 || c.at.z < z0 || c.at.z > z1 || c.at.y < y0 || c.at.y > y1 { continue }
+        let slots = c.items.clone()
+        for k in 0..slots.len() {
+            let s = slots[k]
+            if s.is_empty() { continue }
+            if !hoppers.drop_in(mut own, 0, hoppers.SIZE, s, g.items.kind(s).stack, false) { continue }
+            slots[k] = if s.count < 2 { items.NOTHING } else { items.Stack { item: s.item, count: s.count - 1, damage: s.damage, magic: s.magic, work: s.work } }
+            g.carts[ci].items = move slots
+            windows.refresh_cart(mut g, c.id)
+            return true
+        }
+    }
+    false
+}
+
+/// Lets a hopper block push one item into a container cart at `to`.
+pub fn put_into(mut g: game.Game, to: wire.Block, mut own: Vec<items.Stack>) -> bool {
+    let x0 = to.x.to_f64()
+    let x1 = x0 + 1.0
+    let y0 = to.y.to_f64() - 0.1
+    let y1 = to.y.to_f64() + 1.1
+    let z0 = to.z.to_f64()
+    let z1 = z0 + 1.0
+    for ci in 0..g.carts.len() {
+        let c = g.carts[ci].clone()
+        if c.items.is_empty() { continue }
+        if c.at.x < x0 || c.at.x > x1 || c.at.z < z0 || c.at.z > z1 || c.at.y < y0 || c.at.y > y1 { continue }
+        let slots = c.items.clone()
+        let len = slots.len()
+        for i in 0..hoppers.SIZE {
+            let s = own[i]
+            if s.is_empty() { continue }
+            if !hoppers.drop_in(mut slots, 0, len, s, g.items.kind(s).stack, false) { continue }
+            own[i] = if s.count < 2 { items.NOTHING } else { items.Stack { item: s.item, count: s.count - 1, damage: s.damage, magic: s.magic, work: s.work } }
+            g.carts[ci].items = move slots
+            windows.refresh_cart(mut g, c.id)
+            return true
+        }
+    }
+    false
+}
+
 /// A player right-clicks a minecart. False if `id` is not a cart.
 pub fn touch(mut g: game.Game, fd: i32, id: u32) -> bool {
     let .Some(i) = number(g, id) else { return false }
@@ -120,8 +212,13 @@ pub fn touch(mut g: game.Game, fd: i32, id: u32) -> bool {
     let c = g.carts[i]
     let far = (p.x - c.at.x) * (p.x - c.at.x) + (p.y - c.at.y) * (p.y - c.at.y) + (p.z - c.at.z) * (p.z - c.at.z)
     if far > 36.0 || p.mode == join.SPECTATOR { return true }
-    if g.herd.carts[c.kind].0 == "minecart" && !p.sneaks && riding.count(g, id) == 0 {
+    let name = g.herd.carts[c.kind].0.clone()
+    if name == "minecart" && !p.sneaks && riding.count(g, id) == 0 {
         riding.enter(mut g, fd, id)
+    } else if name == "chest_minecart" {
+        windows.open_cart(mut g, fd, id, 27, 2, "entity.minecraft.chest_minecart")
+    } else if name == "hopper_minecart" {
+        windows.open_cart(mut g, fd, id, 5, 16, "entity.minecraft.hopper_minecart")
     }
     true
 }
@@ -168,6 +265,7 @@ pub fn strike(mut g: game.Game, id: u32, harm: f32, creative: bool, from: body.P
             if g.items.id("minecraft:${g.herd.carts[c.kind].0}") is .Some(item) {
                 things.scatter(mut g, c.at, items.Stack { item, count: 1, damage: 0, magic: 0, work: 0 })
             }
+            for s in c.items { if !s.is_empty() { things.scatter(mut g, c.at, s) } }
         }
         remove_at(mut g, i)
     } else {
@@ -340,28 +438,39 @@ priv fn Cart.along_rail(mut c: Cart, mut g: game.Game, cell: wire.Block, state: 
         }
     }
 
-    // Natural friction: 0.997 with a rider, 0.96 empty.
+    // Natural friction: 0.997 with a rider, 0.98..0.965 for container carts, 0.96 empty.
     let has_rider = riding.count(g, c.id) > 0 || c.passenger is .Some(_)
-    let drag: f64 = if has_rider { 0.997 } else { 0.96 }
+    let drag: f64 = if has_rider {
+        0.997
+    } else if !c.items.is_empty() {
+        let part = 0.0f64
+        for s in c.items { if !s.is_empty() { part += s.count.to_f64() / g.items.kind(s).stack.to_f64() } }
+        0.98 - (part / c.items.len().to_f64()) * 0.015
+    } else {
+        0.96
+    }
     if wet { drag = drag * 0.95 }
     c.v.x *= drag
     c.v.y = 0.0
     c.v.z *= drag
 
-    // Powered activator rail ejects riders from a normal minecart.
-    if name == "activator_rail" && powered && c.kind == 0 {
-        if riding.count(g, c.id) > 0 || c.passenger is .Some(_) {
-            c.shakes = SHAKES
-            c.side = !c.side
-            riding.eject(mut g, c.id)
-            if c.passenger is .Some(_) {
-                c.passenger = .None
-                let b = std.bytes.Bytes.new()
-                wire.put_varint(mut b, c.id)
-                wire.put_varint(mut b, 0)
-                g.tell(ids.PLAY_OUT_SET_PASSENGERS, b, -1)
+    // Powered activator rail ejects riders from normal carts and disables hopper carts.
+    if name == "activator_rail" {
+        if c.kind == 2 { c.enabled = !powered }
+        if powered && c.kind == 0 {
+            if riding.count(g, c.id) > 0 || c.passenger is .Some(_) {
+                c.shakes = SHAKES
+                c.side = !c.side
+                riding.eject(mut g, c.id)
+                if c.passenger is .Some(_) {
+                    c.passenger = .None
+                    let b = std.bytes.Bytes.new()
+                    wire.put_varint(mut b, c.id)
+                    wire.put_varint(mut b, 0)
+                    g.tell(ids.PLAY_OUT_SET_PASSENGERS, b, -1)
+                }
+                c.tell(mut g, ids.PLAY_OUT_SET_ENTITY_DATA, c.looks())
             }
-            c.tell(mut g, ids.PLAY_OUT_SET_ENTITY_DATA, c.looks())
         }
     }
 
@@ -470,6 +579,61 @@ priv fn collide_carts(mut list: Vec<Cart>) {
     }
 }
 
+/// Hopper minecart pulls loose items and items from a container directly above it.
+priv fn Cart.hopper_suck(mut c: Cart, mut g: game.Game) {
+    let changed = false
+    // 1. Pull from container directly above.
+    let above = wire.Block { x: c.at.x.floor().to_i32(), y: c.at.y.floor().to_i32() + 1, z: c.at.z.floor().to_i32() }
+    if chunk.in_height(above.y) {
+        let name = support.short(g.table, g.world.block(above) ?? blocks.AIR)
+        let sz = hoppers.size(name)
+        if sz > 0 {
+            for place in hoppers.parts(g, above, name) {
+                let slots = windows.stored(g, place, sz)
+                let took = false
+                for i in 0..slots.len() {
+                    let s = slots[i]
+                    if s.is_empty() { continue }
+                    if !hoppers.drop_in(mut c.items, 0, c.items.len(), s, g.items.kind(s).stack, false) { continue }
+                    slots[i] = if s.count < 2 { items.NOTHING } else { items.Stack { item: s.item, count: s.count - 1, damage: s.damage, magic: s.magic, work: s.work } }
+                    windows.keep(mut g, place, slots)
+                    windows.refresh(mut g, place)
+                    took = true
+                    changed = true
+                    break
+                }
+                if took { break }
+            }
+        }
+    }
+    // 2. Pull loose items lying near or above the cart.
+    if !changed {
+        let x0 = c.at.x - 1.0
+        let x1 = c.at.x + 1.0
+        let y0 = c.at.y - 0.5
+        let y1 = c.at.y + 1.5
+        let z0 = c.at.z - 1.0
+        let z1 = c.at.z + 1.0
+        for i in 0..g.lying.len() {
+            let one = g.lying[i].clone()
+            if one.stack.is_empty() || one.at.x < x0 || one.at.x > x1 || one.at.z < z0 || one.at.z > z1 || one.at.y < y0 || one.at.y > y1 { continue }
+            let left = one.stack
+            while !left.is_empty() && hoppers.drop_in(mut c.items, 0, c.items.len(), left, g.items.kind(left).stack, false) {
+                left = if left.count < 2 { items.NOTHING } else { items.Stack { item: left.item, count: left.count - 1, damage: left.damage, magic: left.magic, work: left.work } }
+            }
+            if left.count == one.stack.count { continue }
+            things.shrink(mut g, i, left)
+            changed = true
+            break
+        }
+    }
+    if changed {
+        windows.refresh_cart(mut g, c.id)
+        let cell = wire.Block { x: c.at.x.floor().to_i32(), y: c.at.y.floor().to_i32(), z: c.at.z.floor().to_i32() }
+        spark.count(mut g, cell)
+    }
+}
+
 priv fn Cart.tell(c: Cart, mut g: game.Game, id: u32, what: [u8]) {
     for fd in c.seen.items_view() { g.send(fd, id, what) }
 }
@@ -563,6 +727,8 @@ pub fn tick(mut g: game.Game) {
                     c.passenger = .None
                 }
             }
+            // Hopper minecart pulls items from loose drops and containers directly above.
+            if c.kind == 2 && c.enabled { c.hopper_suck(mut g) }
         }
         let shook = c.shakes > 0
         if c.shakes > 0 { c.shakes -= 1 }
