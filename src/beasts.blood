@@ -501,6 +501,10 @@ pub fn hurt(mut g: game.Game, i: u64, harm: f32, kind: str, by: Option<fight.Str
         b.sits = false
     }
     if b.health <= 0.0 {
+        if villagers.try_infect(mut g, mut b, by) {
+            g.beasts[i] = move b
+            return true
+        }
         b.health = 0.0
         b.dying = 1
         b.path.clear()
@@ -1306,10 +1310,14 @@ pub fn tick(mut g: game.Game) {
                 }
             }
             b.think(mut g)
+            if b.id == 0 {
+                g.beasts[i] = move b
+                continue
+            }
             b.move_on(mut g)
             b.suffer(mut g)
             b.news(mut g)
-            if leaves && b.leaves(mut g) {
+            if leaves && !villagers.stays(g, b.id) && b.leaves(mut g) {
                 b.tell(mut g, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(b.id))
                 villagers.forget(mut g, b.id)
                 b.id = 0

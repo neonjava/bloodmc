@@ -285,6 +285,10 @@ priv fn Thrown.splash(t: Thrown, mut g: game.Game, what: Vec<effects.Effect>, pl
     }
     for one in struck {
         for e in what {
+            if effects.KINDS[e.kind.to_u64()].0 == "weakness" && e.left > 1 {
+                villagers.weaken(mut g, one.0, (e.left.to_f64() * one.1).to_u32())
+                continue
+            }
             if e.left != 1 { continue }
             let .Some(i) = beasts.number(g, one.0) else { continue }
             let strength = (1u32 << (if e.strength > 20 { 20u32 } else { e.strength.to_u32() })).to_f64()

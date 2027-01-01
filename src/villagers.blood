@@ -8,8 +8,10 @@
 /// exclusivity within 48 blocks, losing job when workstation breaks (when XP == 0), working
 /// particles and sounds, job site memory saving. Piece 3 — trading window, offers from official
 /// 26.3 data files, restocking, XP & level-ups, demand/reputation/HotV pricing, gossip hook.
-/// TODO: daily schedule, beds, bells, farming, breeding and gossip sharing (Piece 4),
-/// zombie conversion/curing and lightning (Piece 5).
+/// Piece 4 — daily schedule, beds, bells, farming, food sharing, breeding, gossip sharing/decay.
+/// Piece 5 — zombie infection by difficulty, zombie villager preserving trades/data, weakness +
+/// golden apple curing with iron bars/beds speed-up and curing gossip, lightning -> witch.
+/// TODO: iron and snow golems (Piece 6), wandering traders and llamas (Piece 7).
 /// Sources: minecraft.wiki `Villager`, `Java Edition protocol/Entity metadata`; official 26.3
 /// registries and live server measurements.
 namespace villagers
@@ -64,11 +66,15 @@ const POI_RANGE: i32 = 48
 const POI_Y_RANGE: i32 = 16
 /// Ticks between work sessions at a workstation.
 const WORK_COOLDOWN: u64 = 300
-/// Entity event IDs for villager particles.
+/// Entity event IDs for villager particles and zombie villager cure sound.
 pub const EVENT_HEARTS: u8 = 12
 pub const EVENT_ANGRY: u8 = 13
 pub const EVENT_HAPPY: u8 = 14
+pub const EVENT_CURE_START: u8 = 16
 pub const EVENT_SPLASH: u8 = 42
+/// Level event IDs for zombie infection and zombie villager conversion.
+const LEVEL_INFECT: u32 = 1_026
+const LEVEL_CONVERTED: u32 = 1_027
 
 /// Gossip types and their vanilla weights (major_negative=-5, minor_negative=-1,
 /// minor_positive=+1, major_positive=+5, trading=+1).
@@ -138,6 +144,10 @@ pub struct Folk {
     /// Food level for breeding (12 points required to be willing) and 8-slot inventory.
     pub food_level: u32
     pub inv: Vec<items.Stack>
+    /// Zombie villager curing state: remaining weakness ticks, conversion countdown (-1 = inactive), curer UUID.
+    pub weakness: u32
+    pub cure_time: i32
+    pub curer: Vec<u8>
 }
 
 pub fn default_folk(biome: u32) -> Folk {
@@ -168,6 +178,9 @@ pub fn default_folk(biome: u32) -> Folk {
         last_gossip_decay: 0,
         food_level: 0,
         inv: [],
+        weakness: 0,
+        cure_time: -1,
+        curer: [],
     }
 }
 
@@ -356,6 +369,7 @@ pub fn state(g: game.Game, id: u32) -> u32 {
     let h = f.biome | (f.job << 4) | (f.level << 9)
     if f.head_shake > 0 { h = h | (1u32 << 14) }
     if f.sleeping is .Some(_) { h = h | (1u32 << 15) }
+    if f.cure_time > 0 { h = h | (1u32 << 16) }
     h
 }
 
@@ -365,13 +379,6 @@ pub fn looks(g: game.Game, b: beasts.Beast, mut out: std.bytes.Bytes) {
     if !has_data(name) { return }
     let f = g.folk.lookup(b.id) ?? default_folk(PLAINS)
     if name == "villager" {
-        if f.sleeping is .Some(bed) {
-            // Index 6: Pose (type 20) = 2 (SLEEPING); Index 14: sleeping_pos (type 11 = Optional<BlockPos>)
-            out.push_bytes([6u8, 20u8, 2u8, 14u8, 11u8, 1u8])
-            out.push_u64_be(wire.pack(bed))
-        } else {
-            out.push_bytes([6u8, 20u8, 0u8, 14u8, 11u8, 0u8])
-        }
         // Index 18: unhappy_counter (VarInt); Index 19: VillagerData (type 18); Index 20: VillagerDataFinalized (bool)
         if f.head_shake > 0 {
             out.push_bytes([18u8, 1u8])
@@ -382,9 +389,16 @@ pub fn looks(g: game.Game, b: beasts.Beast, mut out: std.bytes.Bytes) {
         wire.put_varint(mut out, f.job)
         wire.put_varint(mut out, f.level)
         out.push_bytes([20u8, 8u8, 1u8])
+        // Index 6: Pose (type 20: 0=STANDING, 2=SLEEPING); Index 14: sleeping_pos (type 11: Optional<BlockPos>)
+        if f.sleeping is .Some(bed) {
+            out.push_bytes([6u8, 20u8, 2u8, 14u8, 11u8, 1u8])
+            out.push_u64_be(wire.pack(bed))
+        } else {
+            out.push_bytes([6u8, 20u8, 0u8, 14u8, 11u8, 0u8])
+        }
     } else if name == "zombie_villager" {
         // Index 19: is_converting (bool); Index 20: VillagerData; Index 21: VillagerDataFinalized
-        out.push_bytes([19u8, 8u8, 0u8])
+        out.push_bytes([19u8, 8u8, if f.cure_time > 0 { 1u8 } else { 0u8 }])
         out.push_bytes([20u8, META_VILLAGER_DATA])
         wire.put_varint(mut out, f.biome)
         wire.put_varint(mut out, f.job)
@@ -402,9 +416,105 @@ pub fn sound(mut g: game.Game, b: beasts.Beast, what: str) {
     g.noise("minecraft:entity.villager.$what", b.at, 6, 1.0, pitch, -1)
 }
 
-/// Handles player right-click on a villager. True if handled.
+/// Sends a level event at `at` (e.g. 1026 zombie infect, 1027 zombie villager converted).
+priv fn level_event(mut g: game.Game, at: body.Place, event_id: u32) {
+    let blk = wire.Block { x: at.x.floor().to_i32(), y: at.y.floor().to_i32(), z: at.z.floor().to_i32() }
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(event_id)
+    b.push_u64_be(wire.pack(blk))
+    b.push_u32_be(0)
+    b.push_byte(0)
+    g.tell_near(blk.x >> 4, blk.z >> 4, ids.PLAY_OUT_LEVEL_EVENT, b, -1)
+}
+
+/// Whether a zombie killing a villager infects it on `difficulty`: Easy 0%, Normal 50%, Hard 100%.
+pub fn infects(difficulty: u8, mut r: rng.Rng) -> bool {
+    if difficulty == hard.HARD { true } else if difficulty == hard.NORMAL { r.coin() } else { false }
+}
+
+/// Attempts to convert a villager killed by a zombie into a zombie_villager keeping its trades & data.
+/// Returns true if converted (so normal death animation/drops are skipped).
+pub fn try_infect(mut g: game.Game, mut b: beasts.Beast, by: Option<fight.Striker>) -> bool {
+    if !is_villager(g.herd.kinds[b.kind].name) { return false }
+    let .Some(who) = by else { return false }
+    let killer = (who.name.strip_prefix("entity.minecraft.") ?? who.name).clone()
+    if !is_threat(killer) { return false }
+    if !infects(g.hard, mut g.dice) { return false }
+    let .Some(zv_kind) = beasts.known(g, "zombie_villager") else { return false }
+    let old_folk = g.folk.lookup(b.id) ?? default_folk(biome_at(g, b.at))
+    if old_folk.sleeping is .Some(bed) {
+        village_life.set_bed_occupied(mut g, bed, false)
+        old_folk.sleeping = .None
+    }
+    old_folk.customer = .None
+    old_folk.job_site = .None
+    old_folk.potential_site = .None
+    old_folk.home = .None
+    windows.close_merchant(mut g, b.id)
+    let _ = g.folk.remove(b.id)
+    let is_baby = b.grown < 0
+    let zv_id = beasts.add(mut g, zv_kind, b.at, is_baby)
+    if beasts.number(g, zv_id) is .Some(zi) {
+        g.beasts[zi].yaw = b.yaw
+        g.beasts[zi].head = b.head
+        if is_baby { g.beasts[zi].grown = std.i32.MIN + 1 }
+    }
+    g.folk.insert(zv_id, move old_folk)
+    level_event(mut g, b.at, LEVEL_INFECT)
+    b.tell(mut g, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(b.id))
+    b.id = 0
+    true
+}
+
+/// Applies Weakness duration (from a splash potion) to a zombie_villager.
+pub fn weaken(mut g: game.Game, id: u32, ticks: u32) {
+    if ticks == 0 { return }
+    let .Some(bi) = beasts.number(g, id) else { return }
+    if g.herd.kinds[g.beasts[bi].kind].name != "zombie_villager" { return }
+    let f = g.folk.lookup(id) ?? default_folk(PLAINS)
+    if ticks > f.weakness { f.weakness = ticks }
+    g.folk.insert(id, move f)
+}
+
+/// Whether a zombie_villager should be kept from despawning (converting or holds traded data).
+pub fn stays(g: game.Game, id: u32) -> bool {
+    let .Some(f) = g.folk.get_view(id) else { return false }
+    f.cure_time > 0 || f.xp > 0 || !f.offers.is_empty()
+}
+
+/// Replaces a villager struck by lightning with a witch (on non-peaceful difficulties).
+pub fn on_lightning(mut g: game.Game, id: u32) -> bool {
+    if g.hard == hard.PEACEFUL { return false }
+    let .Some(bi) = beasts.number(g, id) else { return false }
+    let b = g.beasts[bi].clone()
+    if b.dying > 0 || !is_villager(g.herd.kinds[b.kind].name) { return false }
+    let .Some(witch_kind) = beasts.known(g, "witch") else { return false }
+    forget(mut g, b.id)
+    b.tell(mut g, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(b.id))
+    g.beasts[bi].id = 0
+    let wid = beasts.add(mut g, witch_kind, b.at, false)
+    if beasts.number(g, wid) is .Some(wi) {
+        g.beasts[wi].yaw = b.yaw
+        g.beasts[wi].head = b.head
+    }
+    true
+}
+
+/// Handles player right-click on a villager or zombie_villager. True if handled.
 pub fn interact(mut g: game.Game, fd: i32, p: game.Player, mut b: beasts.Beast, slot: u64) -> bool {
     let name = g.herd.kinds[b.kind].name
+    if name == "zombie_villager" {
+        let s = p.slots[slot]
+        if s.is_empty() || g.items.kind(s).name != "minecraft:golden_apple" { return false }
+        let f = g.folk.lookup(b.id) ?? default_folk(biome_at(g, b.at))
+        if f.weakness == 0 || f.cure_time > 0 { return false }
+        f.cure_time = (3_600 + g.dice.below(2_401)).to_i32()
+        f.curer = p.uuid.clone()
+        g.folk.insert(b.id, move f)
+        hands.use_up(mut g, fd, slot, items.NOTHING)
+        b.event(mut g, EVENT_CURE_START)
+        return true
+    }
     if !is_villager(name) { return false }
     let s = p.slots[slot]
     // Spawn egg on a villager spawns a baby villager (handled by beasts.interact).
@@ -791,10 +901,75 @@ priv fn step_job(mut b: beasts.Beast, mut g: game.Game, mut f: Folk) -> bool {
     false
 }
 
+/// Counts curing speed-up bonus from nearby iron bars and beds in a 9x9x9 cube (max 14 blocks).
+priv fn cure_progress(mut g: game.Game, at: body.Place) -> i32 {
+    let step = 1i32
+    if g.dice.below(100) != 0 { return step }
+    let cx = at.x.floor().to_i32()
+    let cy = at.y.floor().to_i32()
+    let cz = at.z.floor().to_i32()
+    let found = 0u32
+    for dy in -4i32..5 {
+        for dz in -4i32..5 {
+            for dx in -4i32..5 {
+                if found >= 14 { return step }
+                let st = g.world.block(wire.Block { x: cx + dx, y: cy + dy, z: cz + dz }) ?? continue
+                if support.short(g.table, st) == "iron_bars" || g.table.is(st, "beds") {
+                    if g.dice.part() < 0.3 { step += 1 }
+                    found += 1
+                }
+            }
+        }
+    }
+    step
+}
+
+/// Ticks a zombie_villager's weakness and curing countdown, converting it back to a villager at 0.
+/// Returns true if the zombie_villager was converted (and removed) or has NoAI.
+priv fn step_zombie_villager(mut b: beasts.Beast, mut g: game.Game) -> bool {
+    let .Some(f) = g.folk.lookup(b.id) else { return false }
+    if f.weakness > 0 { f.weakness -= 1 }
+    if f.cure_time > 0 {
+        f.cure_time -= cure_progress(mut g, b.at)
+        if f.cure_time <= 0 {
+            if beasts.known(g, "villager") is .Some(v_kind) {
+                let is_baby = b.grown < 0
+                let vid = beasts.add(mut g, v_kind, b.at, is_baby)
+                if beasts.number(g, vid) is .Some(vi) {
+                    g.beasts[vi].yaw = b.yaw
+                    g.beasts[vi].head = b.head
+                }
+                f.cure_time = -1
+                f.weakness = 0
+                let curer = f.curer.clone()
+                f.curer = []
+                if curer.len() == 16 {
+                    add_gossip(mut f, curer, GOSSIP_MAJOR_POS, 20, 100)
+                    add_gossip(mut f, curer, GOSSIP_MINOR_POS, 25, 200)
+                }
+                let _ = g.folk.remove(b.id)
+                g.folk.insert(vid, move f)
+                level_event(mut g, b.at, LEVEL_CONVERTED)
+                b.tell(mut g, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(b.id))
+                b.id = 0
+                return true
+            }
+        }
+    }
+    let no_ai = f.no_ai
+    g.folk.insert(b.id, move f)
+    if no_ai {
+        b.path.clear()
+        return true
+    }
+    false
+}
+
 /// One AI tick for a villager. Returns true if handled (so generic beast AI is skipped).
 pub fn think(mut b: beasts.Beast, mut g: game.Game) -> bool {
     let name = g.herd.kinds[b.kind].name
     if !is_villager(name) {
+        if name == "zombie_villager" && step_zombie_villager(mut b, mut g) { return true }
         // Also let zombies see and chase villagers if not chasing a player or another mob.
         if is_threat(name) && b.prey is .None && b.foe is .None && (b.age + b.id) % 10 == 0 {
             let best = 35.0f64
@@ -922,6 +1097,16 @@ pub fn saved(g: game.Game, b: beasts.Beast, mut out: Vec<nbt.Field>) {
     ])))
     out.push(nbt.field("VillagerDataFinalized", .Byte(1)))
     if f.no_ai { out.push(nbt.field("NoAI", .Byte(1))) }
+    if name == "zombie_villager" {
+        out.push(nbt.field("ConversionTime", .Int(f.cure_time)))
+        if f.curer.len() == 16 {
+            let parts: Vec<u32> = []
+            for k in 0..4u64 { parts.push(f.curer[k * 4].to_u32() << 24 | f.curer[k * 4 + 1].to_u32() << 16 | f.curer[k * 4 + 2].to_u32() << 8 | f.curer[k * 4 + 3].to_u32()) }
+            out.push(nbt.field("ConversionPlayer", .Ints(move parts)))
+        }
+        out.push(nbt.field("Xp", .Int(f.xp.to_i32())))
+        if !f.offers.is_empty() { out.push(nbt.field("Offers", trades.saved(g.items, f.offers))) }
+    }
     if name == "villager" {
         out.push(nbt.field("Xp", .Int(f.xp.to_i32())))
         out.push(nbt.field("FoodLevel", .Byte(f.food_level.to_u8())))
@@ -1024,6 +1209,17 @@ pub fn restore_folk(tag: nbt.Tag, fallback_biome: u32) -> Folk {
         }
     }
     if tag.at("NoAI") is .Some(n) { f.no_ai = (n.whole() ?? 0) != 0 }
+    if tag.at("ConversionTime") is .Some(ct) {
+        let n = ct.whole() ?? -1
+        f.cure_time = if n < 0 { -1 } else if n > 100_000 { 100_000 } else { n.to_i32() }
+    }
+    if tag.at("ConversionPlayer") is .Some(.Ints(parts)) {
+        if parts.len() == 4 {
+            let uid = std.bytes.Bytes.new()
+            for one in parts { uid.push_u32_be(one) }
+            f.curer = uid.view_of().to_vec()
+        }
+    }
     if (tag.at("Brain") ?? .Group([])).at("memories") is .Some(mems) {
         if (mems.at("minecraft:job_site") ?? .Group([])).at("value") is .Some(val) {
             if val.at("pos") is .Some(.Ints(coords)) {
@@ -1147,6 +1343,11 @@ pub fn apply_summon(mut g: game.Game, id: u32, raw: str) {
         }
         if snbt_value(raw, "NoAI") is .Some(v) {
             if parse_int(v) is .Some(flag) { f.no_ai = flag != 0 }
+        }
+        if snbt_value(raw, "ConversionTime") is .Some(v) {
+            if parse_int(v) is .Some(ct) {
+                f.cure_time = if ct < 0 { -1 } else if ct > 100_000 { 100_000 } else { ct.to_i32() }
+            }
         }
         g.folk.insert(id, move f)
     }

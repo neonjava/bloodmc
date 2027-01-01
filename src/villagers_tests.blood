@@ -135,3 +135,18 @@ test "food points and gossip reputation work accurately" {
     add_gossip(mut f, uid, GOSSIP_MINOR_NEG, 25, 200)
     assert reputation(f, uid) == 100
 }
+
+test "zombie infection chance follows difficulty" {
+    let r = rng.of_seed(42)
+    let easy_hits = 0u32
+    let normal_hits = 0u32
+    let hard_hits = 0u32
+    for _ in 0..100u32 {
+        if infects(hard.EASY, mut r) { easy_hits += 1 }
+        if infects(hard.NORMAL, mut r) { normal_hits += 1 }
+        if infects(hard.HARD, mut r) { hard_hits += 1 }
+    }
+    assert easy_hits == 0
+    assert hard_hits == 100
+    assert normal_hits > 30 && normal_hits < 70
+}
