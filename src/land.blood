@@ -17,9 +17,6 @@ const GRASS_AT: i32 = -61
 const SEA: i32 = 63
 const LAVA: i32 = -54
 
-/// Rain is snow below this warmth.
-const FREEZES: f64 = 0.15
-
 /// How far from the middle a dry place to appear is looked for, in chunks.
 const SPAWN_SEARCH: i32 = 24
 
@@ -36,20 +33,15 @@ priv struct Hills {
     caves: caves.Caves
     /// The five other numbers that choose a biome.
     places: Vec<u32>
-    /// By biome: whether it snows.
-    cold: Vec<bool>
 }
 
 pub struct Land {
     bedrock: u16
     dirt: u16
     grass: u16
-    snowy_grass: u16
     stone: u16
     water: u16
     lava: u16
-    ice: u16
-    snow: u16
     plains: u8
     hills: Option<Hills>
     growth: Option<growth.Growth>
@@ -63,12 +55,9 @@ pub fn Land.new(data: str, seed: i64, flat: bool, t: blocks.Table, r: registry.R
         bedrock: t.need("minecraft:bedrock")?,
         dirt: t.need("minecraft:dirt")?,
         grass,
-        snowy_grass: t.with(grass, "snowy", "true"),
         stone: t.need("minecraft:stone")?,
         water: t.need("minecraft:water")?,
         lava: t.need("minecraft:lava")?,
-        ice: t.need("minecraft:ice")?,
-        snow: t.need("minecraft:snow")?,
         plains: r.id("minecraft:worldgen/biome", "minecraft:plains")?.to_u8(),
         hills: .None,
         growth: .None,
@@ -90,13 +79,8 @@ pub fn Land.new(data: str, seed: i64, flat: bool, t: blocks.Table, r: registry.R
     let rules = surface.load(mut net, t, r)?
     let holes = caves.load(mut net, dir, seed)?
     let table = climate.parse(registry.read("$data/generated/reports/biome_parameters/minecraft/overworld.json")?, r)?
-    let cold: Vec<bool> = []
-    for name in r.names("minecraft:worldgen/biome") {
-        let warmth = density.real(density.json(dir, "biome", name)?, "temperature")?
-        cold.push(warmth < FREEZES)
-    }
     l.growth = .Some(growth.load(dir, seed, table.order(), t, r)?)
-    l.hills = .Some(Hills { net: move net, rules: move rules, climate: move table, caves: move holes, ground, depth, guess, places: move places, cold: move cold })
+    l.hills = .Some(Hills { net: move net, rules: move rules, climate: move table, caves: move holes, ground, depth, guess, places: move places })
     l.start = l.find_start(t)
     l
 }
@@ -264,7 +248,6 @@ priv fn Land.shape(l: Land, h: Hills, mut c: chunk.Chunk, t: blocks.Table, mut m
         raw[i] = left
         if t.is(was, "grass_blocks") && i % high > 0 && raw[i - 1] == l.dirt { raw[i - 1] = was }
     }
-    for col in 0..chunk.LAYER { l.freeze(h, mut raw, c.biomes, col, t) }
 
     for i in 0..chunk.SECTIONS {
         let cells: Vec<u16> = Vec.with_capacity(chunk.SECTION_CELLS)
@@ -274,21 +257,4 @@ priv fn Land.shape(l: Land, h: Hills, mut c: chunk.Chunk, t: blocks.Table, mut m
         c.sections[i].cells = move cells
     }
     c.compact()
-}
-
-/// Snow on the ground and ice on the water of a cold column.
-priv fn Land.freeze(l: Land, h: Hills, mut raw: Vec<u16>, biomes: Vec<u8>, col: u64, t: blocks.Table) {
-    let base = col * chunk.HEIGHT
-    let row = chunk.HEIGHT - 1
-    while row > 0 && raw[base + row] == blocks.AIR { row -= 1 }
-    if row + 1 >= chunk.HEIGHT { return }
-    let q = (col >> 6) * 4 + (col >> 2 & 3)
-    if !h.cold[biomes[(row >> 2) * 16 + q].to_u64()] { return }
-    let top = raw[base + row]
-    if top == l.water {
-        raw[base + row] = l.ice
-    } else if t.has(top, blocks.SOLID) && top != l.ice && !t.is(top, "cannot_support_snow_layer") {
-        raw[base + row + 1] = l.snow
-        if top == l.grass { raw[base + row] = l.snowy_grass }
-    }
 }

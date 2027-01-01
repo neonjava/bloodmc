@@ -85,6 +85,8 @@ priv enum Kind {
     Weighted { parts: Vec<(u32, u32)> }
     All { parts: Vec<u32> }
     Hidden { of: hidden.Kind }
+    /// Snow and ice for the whole chunk.
+    Freeze
     Nothing
 }
 
@@ -108,6 +110,7 @@ pub struct Growth {
     max_y: i32
     /// Where there is more or less of some plants.
     spread: density.Simplex
+    frost: frost.Frost
 }
 
 /// Where a spilled block may go.
@@ -328,9 +331,11 @@ pub fn load(dir: str, seed: i64, order: Vec<u8>, t: blocks.Table, r: registry.Re
 
 /// Reads what every biome grows for a dimension with height `[min_y, max_y)`.
 pub fn load_for(dir: str, seed: i64, order: Vec<u8>, t: blocks.Table, r: registry.Registries, min_y: i32, max_y: i32) -> Growth needs { std.sys.Fs } fails { registry.Problem } {
-    let g = Growth { placed: [], names: Map.new(), alone: Map.new(), of_biome: [], order: [], seed, dir: dir.clone(), min_y, max_y, spread: density.plant_noise() }
+    let g = Growth { placed: [], names: Map.new(), alone: Map.new(), of_biome: [], order: [], seed, dir: dir.clone(), min_y, max_y, spread: density.plant_noise(), frost: frost.new(t)? }
     for biome in r.names("minecraft:worldgen/biome") {
-        let list = view_or(density.json(dir, "biome", biome)?, "features")
+        let about = density.json(dir, "biome", biome)?
+        g.frost.add(about)
+        let list = view_or(about, "features")
         let steps: Vec<Vec<u32>> = []
         for i in 0..list.len() {
             let step = list.at(i) catch { _ => .Null }
@@ -470,6 +475,7 @@ priv fn Growth.feature(mut g: Growth, v: std.json.Value, name: str, t: blocks.Ta
             let hid = density.real(v, "discard_chance_on_air_exposure")?.to_f32()
             if kind == "minecraft:scattered_ore" { .ScatteredOre { size: sz, hidden: hid, targets: move targets } } else { .Ore { size: sz, hidden: hid, targets: move targets } }
         },
+        "minecraft:freeze_top_layer" => .Freeze,
         "minecraft:simple_block" => {
             let from = density.part(v, "to_place")?
             if from.as_str() is .Some(plain) { if state_of(from, t) is .None { from = density.json(g.dir, "block_state_provider", plain)? } }
@@ -890,6 +896,11 @@ priv fn Growth.run(g: Growth, mut s: Site, t: blocks.Table, id: u32, root: u32, 
             s.failed = false
             for one in parts { if !s.failed { g.run(mut s, t, one, root, 0, at, mut r, step) } }
             s.failed = false
+        },
+        .Freeze => {
+            for z in at.z..at.z + 16 {
+                for x in at.x..at.x + 16 { g.frost.column(mut s.c, t, x, s.top(t, x, z, false), z) }
+            }
         },
         .Hidden(of) => {
             let places = of.put(mut s, t, at, mut r)

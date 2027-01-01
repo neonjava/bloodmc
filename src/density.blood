@@ -62,6 +62,14 @@ const SIMPLEX_GRAD: [(f64, f64); 12] = [
 /// and of the seeds that explain this, the smallest foretold 11 of 11 further chunks.
 pub fn plant_noise() -> Simplex { simplex_of(mut rng.old(2345)) }
 
+/// So many noises, one after the other from the same seed.
+pub fn seeded(seed: i64, count: u32) -> Vec<Simplex> {
+    let r = rng.old(seed)
+    let out: Vec<Simplex> = []
+    for _ in 0..count { out.push(simplex_of(mut r)) }
+    out
+}
+
 priv fn simplex_new(seed: i64) -> Simplex {
     let r = rng.old(seed)
     r.skip(17292)

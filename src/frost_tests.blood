@@ -1,0 +1,14 @@
+namespace frost
+
+test "it freezes by warmth, and high up also in mild places" {
+    let line = density.seeded(1234, 1)
+    let f = Frost { snow: 1, ice: 2, water: 3, line: line.pop() ?? density.plant_noise(), patches: density.seeded(3456, 3), edge: density.plant_noise(), warmth: [] }
+    f.warmth.push((0.0, false))
+    f.warmth.push((0.2, false))
+    f.warmth.push((0.8, false))
+    assert f.cold(0, 5, 63, 5)
+    assert !f.cold(1, 5, 80, 5)
+    assert !f.cold(1, 5, 111, 5)
+    assert f.cold(1, 5, 129, 5)
+    assert !f.cold(2, 5, 300, 5)
+}

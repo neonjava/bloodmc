@@ -1,0 +1,78 @@
+/// Snow on the ground and ice on the water of cold places.
+///
+/// Why: it is the last thing that happens to a new chunk, so trees and grass stand before it snows.
+/// Done: the warmth of a place by its height, the warm patches of frozen oceans, snow on leaves.
+/// Missing: nothing stays free of snow because of light.
+/// Sources: minecraft.wiki `Biome` and `Snowfall` for the height and the sizes. The noises are measured,
+/// see below; they are the same in every world.
+namespace frost
+
+/// Rain is snow and water is ice below this warmth.
+const FREEZES: f64 = 0.15
+/// Above this height it gets colder by this much with each block.
+const MILD: f64 = 80.0
+const COLDER: f64 = 0.00125
+/// The warmth of a warm patch in a frozen ocean.
+const PATCH: f64 = 0.2
+
+/// Measured: of 240,000 seeds only 1234 explains the snow line of official windswept hills, with 8,649 of
+/// 8,697 columns and no snow where it is too warm. The patches are 37,000 of 37,000 columns, apart from
+/// those where a plant keeps the snow away.
+pub struct Frost {
+    snow: u16
+    ice: u16
+    water: u16
+    line: density.Simplex
+    /// Large patches, from fine to coarse.
+    patches: Vec<density.Simplex>
+    edge: density.Simplex
+    /// By biome: its warmth, and whether it has warm patches.
+    warmth: Vec<(f64, bool)>
+}
+
+pub fn new(t: blocks.Table) -> Frost fails { registry.Problem } {
+    let line = density.seeded(1234, 1)
+    Frost {
+        snow: t.need("minecraft:snow")?, ice: t.need("minecraft:ice")?, water: t.need("minecraft:water")?,
+        line: line.pop() ?? density.plant_noise(), patches: density.seeded(3456, 3), edge: density.plant_noise(), warmth: [],
+    }
+}
+
+/// Learns the next biome.
+pub fn Frost.add(mut f: Frost, biome: std.json.Value) {
+    f.warmth.push((growth.view_or(biome, "temperature").as_f64() ?? 0.5, growth.view_or(biome, "temperature_modifier").as_str() == .Some("frozen")))
+}
+
+priv fn Frost.patch(f: Frost, x: f64, z: f64) -> bool {
+    let sum = 0.0f64
+    let scale = 0.05f64
+    let weight = 1.0f64
+    for one in f.patches {
+        sum += one.val2(x * scale, z * scale) * weight
+        scale = scale / 2.0
+        weight = weight * 2.0
+    }
+    sum + f.edge.val2(x * 0.2, z * 0.2) < 0.3 && f.edge.val2(x * 0.09, z * 0.09) < 0.8
+}
+
+/// Whether it is cold enough for snow at a place.
+pub fn Frost.cold(f: Frost, biome: u8, x: i32, y: i32, z: i32) -> bool {
+    let (warmth, patches) = f.warmth[biome.to_u64()]
+    if patches && f.patch(x.to_f64(), z.to_f64()) { warmth = PATCH }
+    if y.to_f64() > MILD { warmth -= (f.line.val2(x.to_f64() / 8.0, z.to_f64() / 8.0) * 8.0 + y.to_f64() - MILD) * COLDER }
+    warmth < FREEZES
+}
+
+/// Lets a column freeze. `top` is the first free row above the ground or the water.
+pub fn Frost.column(f: Frost, mut a: area.Area, t: blocks.Table, x: i32, top: i32, z: i32) {
+    let below = a.get(x, top - 1, z)
+    if below == f.water {
+        if a.biome(x, top - 1, z) is .Some(biome) { if f.cold(biome, x, top - 1, z) { a.set(x, top - 1, z, f.ice) } }
+        return
+    }
+    let .Some(biome) = a.biome(x, top, z) else { return }
+    if !f.cold(biome, x, top, z) || !a.in_height(top) || a.get(x, top, z) != blocks.AIR { return }
+    if !t.has(below, blocks.SOLID) || t.is(below, "cannot_support_snow_layer") { return }
+    a.set(x, top, z, f.snow)
+    if t.value(below, "snowy") == "false" { a.set(x, top - 1, z, t.with(below, "snowy", "true")) }
+}
