@@ -26,10 +26,13 @@ fn is_button(name: str) -> bool { name.ends_with("_button") }
 /// Whether anything here has to do with power.
 fn is_part(name: str) -> bool {
     match name {
-        "redstone_wire" | "redstone_torch" | "redstone_wall_torch" | "repeater" | "comparator" | "redstone_lamp" | "tnt" | "hopper" | "dropper" | "dispenser" | "piston" | "sticky_piston" | "piston_head" => true,
+        "redstone_wire" | "redstone_torch" | "redstone_wall_torch" | "repeater" | "comparator" | "redstone_lamp" | "tnt" | "hopper" | "dropper" | "dispenser" | "piston" | "sticky_piston" | "piston_head" | "rail" | "powered_rail" | "activator_rail" | "detector_rail" => true,
         _ => name.ends_with("_door") || name.ends_with("_trapdoor") || name.ends_with("_fence_gate"),
     }
 }
+
+/// Whether any redstone power reaches `at`.
+pub fn powered(g: game.Game, at: wire.Block) -> bool { comes(g, at, true) > 0 }
 
 /// The side on which a lever, a button or a torch is held.
 priv fn held(g: game.Game, state: u16) -> u32 {
@@ -266,6 +269,7 @@ priv fn react(mut g: game.Game, at: wire.Block) {
             if piston.torn(mut g, at, name, state) || name == "piston_head" { return }
             if !g.clicks.contains(wire.pack(at)) && piston.starts(mut g, at, state, pushed(g, at, state)) { later(mut g, at, 2) }
         },
+        "rail" | "powered_rail" | "activator_rail" | "detector_rail" => rails.react(mut g, at, name, state),
         _ => swing(mut g, at, name, state),
     }
 }

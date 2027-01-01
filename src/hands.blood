@@ -331,6 +331,9 @@ priv fn put_down(mut g: game.Game, fd: i32, p: game.Player, hand: u32, c: place.
         g.change(e.at, e.state)
         changed.push(e.at)
     }
+    for at in changed {
+        if rails.is_rail(g.table, g.world.block(at) ?? blocks.AIR) { rails.placed(mut g, at) }
+    }
     g.settle(changed)
     if p.mode != join.CREATIVE {
         let .Some(i) = g.players.index_of_opt(fd) else { return }
