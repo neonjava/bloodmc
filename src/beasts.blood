@@ -105,6 +105,9 @@ pub struct Beast {
     struck: u32
     /// Whether it was pushed since the last tick.
     shoved: bool
+    /// For how long an archer has seen its prey, and how it walks around it: ahead and to the right.
+    watches: u32
+    sway: (f64, f64)
     /// For how long it has been in a world that it cannot stand.
     soured: u32
     /// How far it walked since its last step was heard.
@@ -178,6 +181,11 @@ const RESTS: u32 = 6_000
 const DIES_FOR: u32 = 20
 const TELL_EVERY: u32 = 3
 const SEES: f64 = 35.0
+/// How archers circle: after how many ticks of sight, how near and how far, and how fast each way.
+const CIRCLES_AFTER: u32 = 20
+const CIRCLE_NEAR: f64 = 7.5
+const CIRCLE_FAR: f64 = 12.99
+const HALF_PACE: f64 = 0.5
 /// The chunks for which those numbers count.
 const FULL_VIEW: u64 = 289
 const NEAREST: f64 = 24.0
@@ -331,6 +339,8 @@ pub fn add(mut g: game.Game, kind: u64, at: body.Place, calf: bool) -> u32 {
         flees: 0,
         struck: 0,
         shoved: false,
+        watches: 0,
+        sway: (0.0, 0.0),
         soured: 0,
         trod: 0.0,
         pressed: false,
@@ -966,10 +976,18 @@ priv fn Beast.hunt(mut b: Beast, mut g: game.Game, eyes: body.Place) {
     if k.bursts && b.swell(mut g, far, sees_it) { return }
     if k.brews && b.brew(mut g, fd, far, eyes) { return }
     if shoots && sees_it {
-        b.path.clear()
+        b.watches += 1
         b.aim(mut g, eyes, to)
+        if b.watches >= CIRCLES_AFTER {
+            b.path.clear()
+            b.circle(mut g, far)
+        } else if b.path.is_empty() {
+            b.walk_to(g, wire.Block { x: low(to.x), y: low(to.y + 0.2), z: low(to.z) }, 1.0)
+        }
         return
     }
+    b.watches = 0
+    b.sway = (0.0, 0.0)
     b.aims = 0
     let k = g.herd.kinds[b.kind]
     let own = foes.haste(k.name)
@@ -1006,6 +1024,22 @@ priv fn Beast.hunt(mut b: Beast, mut g: game.Game, eyes: body.Place) {
         if health.struck(mut g, fd, harm, "mob_attack", "death.attack.mob", .Some(me)) { effects.bite(mut g, fd, k.name) }
         let _ = entity
     }
+}
+
+/// Walks around its prey with the bow: to the side, back when it is near and closer when it is far.
+/// Once a second it may think again about both.
+priv fn Beast.circle(mut b: Beast, mut g: game.Game, far: f64) {
+    let (ahead, side) = b.sway
+    if side == 0.0 {
+        ahead = HALF_PACE
+        side = HALF_PACE
+    } else if (b.watches - CIRCLES_AFTER) % 20 == 0 {
+        if g.dice.below(10) < 3 { side = -side }
+        if g.dice.below(10) < 3 { ahead = -ahead }
+    }
+    if far > CIRCLE_FAR { ahead = HALF_PACE } else if far < CIRCLE_NEAR { ahead = -HALF_PACE }
+    b.sway = (ahead, side)
+    b.yaw = b.head
 }
 
 /// Runs after its prey. Once it got there it gives up, and it starts anew at most once a second,
@@ -1233,6 +1267,21 @@ priv fn Beast.move_on(mut b: Beast, mut g: game.Game) {
             }
             b.stuck += 1
             if b.stuck > 60 { b.path.clear() }
+        }
+    }
+    if b.sway.1 != 0.0 && b.path.is_empty() && b.dying == 0 && b.prey is .Some(_) {
+        let pace = k.speed * k.speed / GRIP
+        let turned = b.yaw.to_f64() * std.f64.PI / 180.0
+        let (ahead, side) = b.sway
+        let sx = (-turned.sin() * ahead - turned.cos() * side) * pace
+        let sz = (turned.cos() * ahead - turned.sin() * side) * pace
+        // It does not step where it would fall.
+        let on = wire.Block { x: low(b.at.x + sx * 5.0), y: low(b.at.y - 0.5), z: low(b.at.z + sz * 5.0) }
+        if g.table.has(g.world.block(on) ?? blocks.AIR, blocks.SOLID) {
+            x = sx
+            z = sz
+        } else {
+            b.sway = (HALF_PACE, side)
         }
     }
     // The speed of this tick moves it first; the ground, the air and its weight slow it after.
