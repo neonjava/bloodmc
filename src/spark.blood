@@ -61,6 +61,10 @@ priv fn gives(g: game.Game, at: wire.Block, side: u32, strong: bool, wires: bool
         let level = std.num.parse_u32(g.table.value(state, "power")) ?? (if g.table.value(state, "powered") == "true" { 15u32 } else { 0u32 })
         return if !strong || side == face.DOWN { level.to_u8() } else { 0 }
     }
+    if name == "detector_rail" {
+        if g.table.value(state, "powered") != "true" { return 0 }
+        return if !strong || side == face.DOWN { FULL } else { 0 }
+    }
     if name == "redstone_torch" || name == "redstone_wall_torch" {
         if g.table.value(state, "lit") != "true" { return 0 }
         if strong { return if side == face.UP { FULL } else { 0 } }
@@ -131,7 +135,7 @@ priv fn joins(g: game.Game, at: wire.Block, side: u32) -> bool {
     if name == "repeater" { return face.axis(held(g, state)) == face.axis(side) }
     if name == "observer" { return g.table.value(state, "facing") == face.name(side) }
     match name {
-        "redstone_wire" | "redstone_torch" | "redstone_wall_torch" | "redstone_block" | "lever" | "comparator" | "daylight_detector" | "tripwire_hook" | "target" | "lectern" | "trapped_chest" => true,
+        "redstone_wire" | "redstone_torch" | "redstone_wall_torch" | "redstone_block" | "lever" | "comparator" | "daylight_detector" | "tripwire_hook" | "target" | "lectern" | "trapped_chest" | "detector_rail" => true,
         _ => is_button(name) || is_plate(name),
     }
 }
@@ -168,6 +172,7 @@ priv fn fullness(g: game.Game, at: wire.Block) -> Option<u8> {
     let (name, state) = name_at(g, at)
     if name == "composter" { return .Some((std.num.parse_u32(g.table.value(state, "level")) ?? 0).to_u8()) }
     if name == "cake" { return .Some((14 - 2 * (std.num.parse_u32(g.table.value(state, "bites")) ?? 0)).to_u8()) }
+    if name == "detector_rail" { return .Some(rails.detector_signal(g, at)) }
     let size = hoppers.size(name)
     if size == 0 { return .None }
     let part = 0.0f64
@@ -217,6 +222,8 @@ pub fn stir(mut g: game.Game, at: wire.Block) { g.sparks.push(at) }
 priv fn later(mut g: game.Game, at: wire.Block, ticks: u64) {
     if !g.clicks.contains(wire.pack(at)) { g.clicks.insert(wire.pack(at), g.tick + ticks) }
 }
+
+pub fn delay(mut g: game.Game, at: wire.Block, ticks: u64) { later(mut g, at, ticks) }
 
 /// A repeater or a torch as it should be.
 priv fn should(g: game.Game, at: wire.Block, name: str, state: u16) -> bool {
@@ -380,6 +387,7 @@ priv fn act(mut g: game.Game, at: wire.Block) {
             let _ = g.change(at, g.table.with(state, "powered", if was { "false" } else { "true" }))
             if !was { later(mut g, at, 2) }
         },
+        "detector_rail" => rails.check_detector(mut g, at),
         _ => {
             if is_button(name) && g.table.value(state, "powered") == "true" {
                 let _ = g.change(at, g.table.with(state, "powered", "false"))

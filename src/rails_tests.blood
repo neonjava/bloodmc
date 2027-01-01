@@ -35,3 +35,8 @@ test "rail ends match shapes" {
     assert c == wire.Block { x: 10, y: -60, z: 9 }
     assert d == wire.Block { x: 11, y: -60, z: 10 }
 }
+
+test "rail axis check" {
+    assert is_ns("north_south") && is_ns("ascending_north") && is_ns("ascending_south")
+    assert !is_ns("east_west") && !is_ns("ascending_east") && !is_ns("ascending_west")
+}

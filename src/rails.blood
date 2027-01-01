@@ -1,12 +1,19 @@
-/// Rails: shapes, curves, slopes, and T-junctions switched by redstone.
+/// Rails: shapes, curves, slopes, powered/activator/detector rail redstone.
 ///
-/// Why: rails join their neighbours when placed, climb one block up, and turn at T-junctions
-/// when redstone power reaches them.
+/// Why: rails join their neighbours when placed, climb one block up, turn at T-junctions
+/// when redstone power reaches them, and carry or emit redstone power.
 /// Done: flat, curved and ascending shapes for all four rail kinds; joining neighbours on
-/// placement; T-junction switching by redstone.
-/// TODO: powered rail and activator rail power lines, detector rail output and comparators.
-/// Sources: minecraft.wiki `Rail`; measurements on the official 26.3 server.
+/// placement; T-junction switching by redstone; powered and activator rail 8-block lines;
+/// detector rail output and 20-tick hold.
+/// TODO: detector rail cart sensing (wired once minecarts exist).
+/// Sources: minecraft.wiki `Rail`, `Powered Rail`, `Detector Rail`, `Activator Rail`;
+/// measurements on the official 26.3 server.
 namespace rails
+
+/// Maximum blocks power travels along a line of powered or activator rails (9 rails total).
+pub const MAX_POWER_REACH: u32 = 8
+/// Ticks a detector rail stays powered after a cart is sensed.
+pub const DETECTOR_HOLD: u64 = 20
 
 /// Whether a block state is any kind of rail.
 pub fn is_rail(t: blocks.Table, state: u16) -> bool { t.is(state, "rails") }
@@ -169,8 +176,86 @@ pub fn placed(mut g: game.Game, at: wire.Block) {
     }
 }
 
-/// Reacts to a redstone change on a rail (T-junction switching for normal rails).
+/// Whether a rail shape runs along the north-south axis.
+pub fn is_ns(shape: str) -> bool {
+    shape == "north_south" || shape == "ascending_north" || shape == "ascending_south"
+}
+
+/// Steps one rail along a powered or activator rail line in direction `forward` (true = +axis, false = -axis).
+priv fn next_in_line(t: blocks.Table, w: world.World, at: wire.Block, name: str, shape: str, forward: bool) -> Option<(wire.Block, str)> {
+    let ns = is_ns(shape)
+    let step = if ns {
+        if forward { face.step(at, face.SOUTH) } else { face.step(at, face.NORTH) }
+    } else {
+        if forward { face.step(at, face.EAST) } else { face.step(at, face.WEST) }
+    }
+    let rising = ns && (forward && shape == "ascending_south" || !forward && shape == "ascending_north")
+        || !ns && (forward && shape == "ascending_east" || !forward && shape == "ascending_west")
+    let target = if rising { face.step(step, face.UP) } else { step }
+    if chunk.in_height(target.y) {
+        let st = w.block(target) ?? blocks.AIR
+        if support.short(t, st) == name {
+            let sh = t.value(st, "shape").clone()
+            if is_ns(sh) == ns { return .Some((target, sh)) }
+        }
+    }
+    // Check one block down (descending onto an ascending rail) when stepping off a flat end.
+    if !rising {
+        let down = face.step(step, face.DOWN)
+        if chunk.in_height(down.y) {
+            let st = w.block(down) ?? blocks.AIR
+            if support.short(t, st) == name {
+                let sh = t.value(st, "shape").clone()
+                if is_ns(sh) == ns && points_to(t, w, down, at) { return .Some((down, sh)) }
+            }
+        }
+    }
+    .None
+}
+
+/// Whether a powered or activator rail at `at` receives power directly or along its line (up to 8 blocks).
+pub fn line_powered(g: game.Game, at: wire.Block, name: str, state: u16) -> bool {
+    if spark.powered(g, at) { return true }
+    let start_shape = g.table.value(state, "shape").clone()
+    for forward in [true, false] {
+        let cur = at
+        let sh = start_shape.clone()
+        for _ in 0..MAX_POWER_REACH {
+            let .Some(next) = next_in_line(g.table, g.world, cur, name, sh, forward) else { break }
+            if spark.powered(g, next.0) { return true }
+            cur = next.0
+            sh = next.1
+        }
+    }
+    false
+}
+
+/// Comparator signal for a detector rail (0 until container carts are added).
+pub fn detector_signal(g: game.Game, at: wire.Block) -> u8 {
+    let _ = g
+    let _ = at
+    0
+}
+
+/// Updates a detector rail when its timer fires or a cart touches it.
+pub fn check_detector(mut g: game.Game, at: wire.Block) {
+    let state = g.world.block(at) ?? return
+    if support.short(g.table, state) != "detector_rail" { return }
+    let active = false
+    let next = g.table.with(state, "powered", if active { "true" } else { "false" })
+    if next != state { let _ = g.change(at, next) }
+    if active { spark.delay(mut g, at, DETECTOR_HOLD) }
+    spark.count(mut g, at)
+}
+
+/// Reacts to a redstone change on a rail.
 pub fn react(mut g: game.Game, at: wire.Block, name: str, state: u16) {
+    if name == "powered_rail" || name == "activator_rail" {
+        let on = line_powered(g, at, name, state)
+        let next = g.table.with(state, "powered", if on { "true" } else { "false" })
+        if next != state { let _ = g.change(at, next) }
+        return
+    }
     if name != "rail" { return }
     let n = match neighbour(g.table, g.world, at, face.NORTH) { .Some(nb) => can_join(g.table, g.world, nb, at), .None => false }
     let s = match neighbour(g.table, g.world, at, face.SOUTH) { .Some(nb) => can_join(g.table, g.world, nb, at), .None => false }
