@@ -50,7 +50,7 @@ blood build bloodmc.main -o bloodmc-server
 - **No Mojang code or data.** Do not use decompiled code, and do not add files
   from the game or its server.
 - **No code from other servers**, such as Paper, Folia, Spigot or Pumpkin. Their
-  licences differ, and this project is written from scratch.
+  licences differ, and this project has none of it.
 - Good sources are [minecraft.wiki](https://minecraft.wiki), the official data
   files read on your own computer, and watching the official server run.
 - **No secrets** in code, logs or pictures.

@@ -7,7 +7,7 @@
 > This is an **experimental project** and **no release is planned**.
 > Do not run it on the open internet, and do not use it for a world you care about.
 
-BloodMC is Minecraft server software written from scratch in
+BloodMC is a rewrite of Minecraft server software in
 [Blood](https://github.com/anomalyco/blood), a young programming language. It is
 the same kind of program as Paper or Folia: you run it, and players join it with
 the normal game. It is for Minecraft: Java Edition **26.3** (protocol 777).
