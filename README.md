@@ -17,8 +17,9 @@ It does not run their plugins.
 
 ## Goals
 
-1. **Play like the official game.** Survival should feel the same as on the
-   official server: land, creatures, fights, farming, redstone.
+1. **100 % vanilla.** Everything should behave exactly as on the official server:
+   the same numbers, times, chances, sounds and order of things. This is the main
+   goal, and it is not reached yet.
 2. **Be light.** It should run well on small and old machines, with little memory.
 3. **Be simple to read and change.** One file for each part of the game, in plain
    words.
@@ -26,15 +27,24 @@ It does not run their plugins.
 
 Not goals for now: plugins, a release, use on public servers.
 
+### How a part becomes finished
+
+"Works" in the table below means that it was tried on a running server. It does
+not mean that it is exactly vanilla. A part is finished only when the same steps
+were done on the official 26.3 server and on BloodMC, and every difference was
+removed or is written down here.
+
 ### What comes next
 
 1. Bugs that players find
-2. Villages, villagers and trading
-3. The Nether and its portals
-4. Minecarts and powered rails
-5. The End and the dragon
-6. Sorting the code into folders by topic
-7. Comparing everything with the official server and removing the differences
+2. Comparing what exists with the official server, part by part
+3. Villages, villagers and trading
+4. Minecarts and all rails
+5. The Nether and its portals
+6. The End and the dragon
+7. Sorting the code into folders by topic
+
+Each new part is compared with the official server before the next one starts.
 
 Help is welcome: see [CONTRIBUTING.md](CONTRIBUTING.md).
 

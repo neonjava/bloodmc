@@ -32,8 +32,9 @@ blood build bloodmc.main -o bloodmc-server
 1. Fork the repository and make a branch.
 2. Make one change at a time. Small pull requests are easier to check.
 3. Run `blood check` and `blood test`. Both must pass.
-4. Try it on a running server with the real game, and say in the pull request
-   what you tried.
+4. Do the same steps on the official 26.3 server and on BloodMC. The goal is
+   100 % vanilla, so say in the pull request what you compared and what still
+   differs.
 5. Change the "What works" table in the README if your change makes it wrong.
 6. Open the pull request and say what it does and why.
 
