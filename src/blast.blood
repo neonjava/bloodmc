@@ -337,3 +337,22 @@ pub fn go_fire(mut g: game.Game, at: body.Place, power: f32, who: fight.Striker,
         g.send(fd, ids.PLAY_OUT_EXPLODE, b)
     }
 }
+
+/// Shows one player a burst of wind, which pushes them if `push` says so.
+pub fn puff(mut g: game.Game, fd: i32, at: body.Place, power: f64, push: Option<body.Place>) {
+    let b = std.bytes.Bytes.new()
+    for v in [at.x, at.y, at.z] { wire.put_f64(mut b, v) }
+    wire.put_f32(mut b, power.to_f32())
+    b.push_u32_be(0)
+    if push is .Some(v) {
+        b.push_byte(1)
+        for part in [v.x, v.y, v.z] { wire.put_f64(mut b, part) }
+    } else {
+        b.push_byte(0)
+    }
+    wire.put_varint(mut b, g.herd.gust)
+    wire.put_varint(mut b, (g.sounds.lookup("minecraft:entity.breeze.wind_burst") ?? 0) + 1)
+    wire.put_varint(mut b, 0)
+    b.push_byte(1)
+    g.send(fd, ids.PLAY_OUT_EXPLODE, b)
+}

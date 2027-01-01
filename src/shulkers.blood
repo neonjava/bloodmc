@@ -1,0 +1,60 @@
+/// Shulkers, which sit in their box and send bullets.
+///
+/// Why: they never walk, and what they send seeks its way.
+/// Done: opening, bullets after 18 ticks and then every 20 to 110, closing, the hard shell, leaping away
+/// when they are hurt badly.
+/// TODO: sitting on walls and ceilings, colours, new ones from a bullet that hits a shulker.
+/// Sources: watched on the official 26.3 server; minecraft.wiki `Shulker`.
+namespace shulkers
+
+pub const NAME: str = "shulker"
+const OPEN: u32 = 100
+const PEEKS: u32 = 30
+const FIRST: u32 = 18
+const REACH: f64 = 20.0
+/// The armor of the closed box.
+pub const SHELL: f32 = 20.0
+
+/// What it does with its prey: `spell` is how far it is open, `clock` counts down to the next bullet.
+pub fn shoot(mut b: beasts.Beast, mut g: game.Game, fd: i32, far: f64, eyes: body.Place) {
+    let .Some(p) = g.players.get_view(fd) else { return }
+    let sees = beasts.sees(g, eyes, body.Place { x: p.x, y: p.y + 1.62, z: p.z })
+    if b.spell != OPEN {
+        if !sees { return }
+        b.spell = OPEN
+        b.clock = FIRST
+        b.cry(mut g, "open")
+        return
+    }
+    if b.clock > 0 { b.clock -= 1 }
+    if b.clock > 0 || far > REACH || !sees { return }
+    b.clock = 20 + g.dice.below(10) * 10
+    b.cry(mut g, "shoot")
+    let me = fight.Striker { entity: b.id, name: "entity.minecraft.shulker", at: b.at }
+    embers.launch(mut g, me, .Bullet(fd), body.Place { x: b.at.x, y: b.at.y + 0.5 + 0.5, z: b.at.z }, body.Place { x: 0.0, y: 1.0, z: 0.0 })
+}
+
+/// A shulker at peace peeks out now and then.
+pub fn idle(mut b: beasts.Beast, mut g: game.Game) {
+    if b.spell == OPEN || b.spell != 0 && b.clock == 0 {
+        b.spell = 0
+        b.cry(mut g, "close")
+    } else if b.spell != 0 { b.clock -= 1 } else if g.dice.below(40) == 0 && g.dice.below(10) == 0 {
+        b.spell = PEEKS
+        b.clock = 20 * (1 + g.dice.below(3))
+        b.cry(mut g, "open")
+    }
+}
+
+/// Leaps to another place near by, if there is one. True if it did.
+pub fn leap(mut b: beasts.Beast, mut g: game.Game) -> bool {
+    for _ in 0..5 {
+        let at = wire.Block { x: b.at.x.floor().to_i32() + g.dice.below(17).to_i32() - 8, y: b.at.y.floor().to_i32() + g.dice.below(17).to_i32() - 8, z: b.at.z.floor().to_i32() + g.dice.below(17).to_i32() - 8 }
+        if g.world.block(at) != .Some(blocks.AIR) || !support.is_full(g.table, g.world.block(face.step(at, face.DOWN)) ?? blocks.AIR) { continue }
+        g.noise("minecraft:entity.shulker.teleport", b.at, game.HOSTILE, 1.0, 1.0, -1)
+        b.at = body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64(), z: at.z.to_f64() + 0.5 }
+        b.spell = 0
+        return true
+    }
+    false
+}

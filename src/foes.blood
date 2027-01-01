@@ -111,8 +111,16 @@ pub fn fears_water(name: str) -> bool {
     }
 }
 
+/// Those that raid villages together.
+pub fn is_raider(name: str) -> bool {
+    match name {
+        "pillager" | "vindicator" | "evoker" | "vex" | "ravager" | "witch" | "illusioner" => true,
+        _ => false,
+    }
+}
+
 /// Whether one never fights the other, even when it is hit by it.
-pub fn are_kin(a: str, b: str) -> bool { a.starts_with("piglin") && b.starts_with("piglin") || a == "blaze" && b == "blaze" }
+pub fn are_kin(a: str, b: str) -> bool { a.starts_with("piglin") && b.starts_with("piglin") || a == "blaze" && b == "blaze" || is_raider(a) && is_raider(b) }
 
 /// How high its eyes are, as a part of its height.
 pub fn eyes(name: str) -> f64 {
@@ -133,6 +141,7 @@ pub fn holds(name: str, mut r: rng.Rng) -> str {
         "piglin" => if r.below(2) == 0 { "crossbow" } else { "golden_sword" },
         "zombified_piglin" => if r.below(20) == 0 { "warped_fungus_on_a_stick" } else { "golden_sword" },
         "pillager" => "crossbow",
+        "vex" => "iron_sword",
         "illusioner" => "bow",
         _ => "",
     }

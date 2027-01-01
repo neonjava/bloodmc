@@ -1,0 +1,135 @@
+/// Breezes: they slide, shoot wind and leap around their prey.
+///
+/// Why: each of their moves has a pose and a time of its own.
+/// Done: sliding near, breathing in and shooting, breathing in and leaping under one of five angles,
+/// turning arrows back.
+/// TODO: sliding along walls, whirling away from somebody who is close.
+/// Sources: watched on the official 26.3 server; minecraft.wiki `Breeze`.
+namespace breezes
+
+pub const NAME: str = "breeze"
+const STANDS: u32 = 0
+const LEAPS: u32 = 6
+const SLIDES: u32 = 15
+const SHOOTS: u32 = 16
+const BREATHES: u32 = 17
+/// Ticks: from the pose to the shot, until it is over, and of breathing before a leap.
+const SHOT: u32 = 15
+const SHOT_ENDS: u32 = 21
+const BREATH: u32 = 11
+const ANGLES: [f64; 5] = [40.0, 55.0, 60.0, 75.0, 80.0]
+const GRAVITY: f64 = 0.08
+const FASTEST: f64 = 1.4
+const SLIDE: f64 = 0.6
+/// It aims for a ring around its prey.
+const NEAR: f64 = 4.0
+const WIDE: f64 = 4.0
+const STRAYS: f64 = 0.017_227_5
+
+/// What it does with its prey; `spell` is its pose, `clock` how long it has it. True always: it never walks up to it.
+pub fn whirl(mut b: beasts.Beast, mut g: game.Game, fd: i32, far: f64) {
+    let .Some(p) = g.players.get_view(fd) else { return }
+    let to = body.Place { x: p.x, y: p.y, z: p.z }
+    b.clock += 1
+    match b.spell {
+        SLIDES => if b.path.is_empty() || b.clock > 60 {
+            b.path.clear()
+            pose(mut b, STANDS)
+        },
+        SHOOTS => {
+            b.path.clear()
+            if b.clock == SHOT { shoot(b, mut g, to) }
+            if b.clock >= SHOT_ENDS { pose(mut b, STANDS) }
+        },
+        BREATHES => if b.clock >= BREATH { leap(mut b, mut g, to) },
+        LEAPS => if b.landed && b.clock > 2 {
+            b.cry(mut g, "land")
+            b.v = body.Place { x: 0.0, y: 0.0, z: 0.0 }
+            b.turns = 0
+            pose(mut b, STANDS)
+        },
+        _ => if b.clock >= 2 && b.landed {
+            if b.turns == 0 && b.later.0 == 0 && far > NEAR {
+                // At first it slides to its place.
+                b.later.0 = 1
+                let at = around(mut g, to)
+                b.walk_to(g, wire.Block { x: at.x.floor().to_i32(), y: to.y.floor().to_i32(), z: at.z.floor().to_i32() }, SLIDE)
+                if !b.path.is_empty() {
+                    b.cry(mut g, "slide")
+                    pose(mut b, SLIDES)
+                    return
+                }
+            }
+            if b.turns == 0 {
+                b.turns = 1
+                b.cry(mut g, "inhale")
+                pose(mut b, SHOOTS)
+            } else {
+                b.cry(mut g, "charge")
+                pose(mut b, BREATHES)
+            }
+        },
+    }
+}
+
+priv fn pose(mut b: beasts.Beast, to: u32) {
+    b.spell = to
+    b.clock = 0
+}
+
+priv fn around(mut g: game.Game, to: body.Place) -> body.Place {
+    let angle = g.dice.real() * std.f64.PI * 2.0
+    let far = NEAR + g.dice.real() * WIDE
+    body.Place { x: to.x + angle.cos() * far, y: to.y, z: to.z + angle.sin() * far }
+}
+
+priv fn shoot(b: beasts.Beast, mut g: game.Game, to: body.Place) {
+    b.cry(mut g, "shoot")
+    let x = to.x - b.at.x
+    let z = to.z - b.at.z
+    let from = body.Place { x: b.at.x, y: b.at.y + 1.19, z: b.at.z }
+    let y = to.y + 0.54 - from.y
+    let far = (x * x + y * y + z * z).sqrt()
+    let stray = STRAYS * 6.0 * far
+    let way = body.Place { x: x + stray * shots.chance(mut g), y: y + stray * shots.chance(mut g), z: z + stray * shots.chance(mut g) }
+    embers.launch(mut g, fight.Striker { entity: b.id, name: "entity.minecraft.breeze", at: b.at }, .Wind, from, way)
+}
+
+/// How fast something must leave under an angle to land `far` away, ahead and up.
+fn leaves(far: f64, angle: f64) -> (f64, f64) {
+    let a = angle * std.f64.PI / 180.0
+    let speed = (far * GRAVITY / (a * 2.0).sin()).sqrt()
+    if speed > FASTEST { speed = FASTEST }
+    (a.cos() * speed, a.sin() * speed)
+}
+
+priv fn leap(mut b: beasts.Beast, mut g: game.Game, to: body.Place) {
+    let at = around(mut g, to)
+    let x = at.x - b.at.x
+    let z = at.z - b.at.z
+    let far = (x * x + z * z).sqrt() + 0.001
+    let (ahead, up) = leaves(far, ANGLES[g.dice.below(5).to_u64()])
+    b.v = body.Place { x: x / far * ahead, y: up, z: z / far * ahead }
+    b.landed = false
+    b.cry(mut g, "jump")
+    pose(mut b, LEAPS)
+}
+
+/// One tick of a leap, which the air does not slow. False if it does not leap now.
+pub fn fly(mut b: beasts.Beast, mut g: game.Game) -> bool {
+    if b.spell != LEAPS || b.dying > 0 { return false }
+    let m = body.go(g.table, g.world, b.at, b.half(g), b.tall(g), b.v)
+    b.at = m.at
+    b.landed = m.landed
+    b.peak = b.at.y
+    b.v.y = if m.landed || m.hit_head { 0.0 } else { b.v.y - GRAVITY }
+    true
+}
+
+test "a leap is as fast and as high as officially measured" {
+    let (ahead, up) = leaves(15.3, 60.0)
+    assert((ahead - 0.59).abs() < 0.03)
+    assert((up - 1.03).abs() < 0.03)
+    let (_, steep) = leaves(4.7, 80.0)
+    assert((steep - 1.03).abs() < 0.03)
+}

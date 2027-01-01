@@ -1,0 +1,86 @@
+/// Guardians and their elders, with the beam.
+///
+/// Why: a beam that follows and hurts at its end is like nothing else.
+/// Done: choosing somebody, the beam, its time and harm, swimming on between two beams, spikes that
+/// hurt who strikes them, the tiredness that elders bring.
+/// TODO: squids as prey, sounds of the beam for others, guarding a place.
+/// Sources: watched on the official 26.3 server; minecraft.wiki `Guardian` and `Elder Guardian`.
+namespace guardians
+
+const LOCKS: u32 = 10
+const BEAM: u32 = 82
+const ELDER_BEAM: u32 = 61
+const TOO_CLOSE: f64 = 3.0
+const EVENT_BEAM: u8 = 21
+const SPIKES: f32 = 2.0
+const TIRES_EVERY: u32 = 1_200
+const TIRES_WITHIN: f64 = 50.0
+const EVENT_GHOST: u8 = 10
+
+pub fn is_one(name: str) -> bool { name == "guardian" || name == "elder_guardian" }
+
+/// How it goes on with its prey; `clock` counts the beam, `spell` says that one is there.
+pub fn beam(mut b: beasts.Beast, mut g: game.Game, fd: i32, far: f64, eyes: body.Place) {
+    let .Some(p) = g.players.get_view(fd) else { return }
+    let elder = g.herd.kinds[b.kind].name == "elder_guardian"
+    let sees = beasts.sees(g, eyes, body.Place { x: p.x, y: p.y + 1.62, z: p.z })
+    if b.spell == 0 {
+        if b.later.0 > b.age || !sees || !elder && far < TOO_CLOSE { return }
+        b.spell = 1
+        b.clock = 0
+        b.event(mut g, EVENT_BEAM)
+        return
+    }
+    if !sees || far > 21.0 {
+        rest(mut b, mut g)
+        return
+    }
+    b.clock += 1
+    if b.clock < (if elder { ELDER_BEAM } else { BEAM }) { return }
+    let me = fight.Striker { entity: b.id, name: "entity.minecraft.${g.herd.kinds[b.kind].name}", at: b.at }
+    // First a little magic, then the blow.
+    let _ = health.struck(mut g, fd, if elder { 3.0 } else { 1.0 }, "indirect_magic", "death.attack.indirectMagic", .Some(me.clone()))
+    let _ = health.struck(mut g, fd, g.herd.kinds[b.kind].harm, "mob_attack", "death.attack.mob", .Some(me))
+    rest(mut b, mut g)
+}
+
+priv fn rest(mut b: beasts.Beast, mut g: game.Game) {
+    b.spell = 0
+    b.clock = 0
+    b.turns = 0
+    b.later.0 = b.age + LOCKS + g.dice.below(18)
+}
+
+/// The number of whom its beam is on, for its looks.
+pub fn aims_at(b: beasts.Beast, g: game.Game) -> u32 {
+    if b.spell == 0 { return 0 }
+    let .Some(fd) = b.prey else { return 0 }
+    match g.players.get_view(fd) {
+        .Some(p) => p.entity,
+        .None => 0,
+    }
+}
+
+/// Its spikes are out while it stands still.
+pub fn pricks(b: beasts.Beast, mut g: game.Game, by: u32) {
+    if b.spell == 0 { return }
+    for fd in g.players.keys() {
+        let .Some(p) = g.players.get_view(fd) else { continue }
+        if p.entity == by { let _ = health.struck(mut g, fd, SPIKES, "thorns", "death.attack.thorns", .Some(fight.Striker { entity: b.id, name: "entity.minecraft.${g.herd.kinds[b.kind].name}", at: b.at })) }
+    }
+}
+
+/// Elders tire everybody around once a minute.
+pub fn tire(b: beasts.Beast, mut g: game.Game) {
+    if (b.age + b.id) % TIRES_EVERY != 0 || g.herd.kinds[b.kind].name != "elder_guardian" { return }
+    for fd in g.players.keys() {
+        let .Some(p) = g.players.get_view(fd) else { continue }
+        if !health.hurts(p.mode) || beasts.away(body.Place { x: p.x, y: p.y, z: p.z }, b.at) > TIRES_WITHIN { continue }
+        if effects.level(p, "mining_fatigue") >= 3 { continue }
+        effects.bite(mut g, fd, "elder_guardian")
+        let out = std.bytes.Bytes.new()
+        out.push_byte(EVENT_GHOST)
+        wire.put_f32(mut out, 1.0)
+        g.send(fd, ids.PLAY_OUT_GAME_EVENT, out)
+    }
+}

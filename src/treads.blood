@@ -186,7 +186,7 @@ pub fn placed(mut g: game.Game, at: wire.Block, state: u16, by: i32) {
 /// Creatures that go without a sound.
 priv fn is_quiet(name: str) -> bool {
     match name {
-        "silverfish" | "endermite" | "slime" | "magma_cube" | "rabbit" | "turtle" | "giant" => true,
+        "breeze" | "silverfish" | "endermite" | "slime" | "magma_cube" | "rabbit" | "turtle" | "giant" => true,
         _ => false,
     }
 }

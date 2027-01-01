@@ -124,6 +124,7 @@ pub struct State {
     pub arrows: Vec<shots.Arrow>
     pub throws: Vec<throws.Thrown>
     pub embers: Vec<embers.Ember>
+    pub fangs: Vec<evokers.Fang>
     pub boats: Vec<boats.Boat>
     pub carts: Vec<carts.Cart>
     pub riders: Vec<riding.Rider>
@@ -162,6 +163,7 @@ pub fn State.empty(dim: u8) -> State {
         arrows: [],
         throws: [],
         embers: [],
+        fangs: [],
         boats: [],
         carts: [],
         riders: [],

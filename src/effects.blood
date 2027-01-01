@@ -327,6 +327,8 @@ pub fn bite(mut g: game.Game, fd: i32, name: str) {
         "stray" => ("slowness", 0, 600),
         "pufferfish" => ("poison", 0, 120),
         "wither_skeleton" => ("wither", 0, 200),
+        "shulker" => ("levitation", 0, 200),
+        "elder_guardian" => ("mining_fatigue", 2, 6_000),
         _ => return,
     }
     if number(one.0) is .Some(kind) { let _ = give(mut g, fd, Effect { kind, strength: one.1, left: one.2 }) }
