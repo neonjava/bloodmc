@@ -1038,6 +1038,7 @@ pub fn think(mut b: beasts.Beast, mut g: game.Game) -> bool {
     // 1. Flee from zombies or after being hurt (wakes from sleep if threatened).
     if nearest_threat(g, b) is .Some(threat) {
         if f.sleeping is .Some(_) { village_life.wake(mut g, mut b, mut f) }
+        if (b.age + b.id) % 100 == 0 { let _ = golems.try_villager_summon(mut g, b.at, true) }
         if b.path.is_empty() || b.haste < FLEE_HASTE || (b.age + b.id) % 10 == 0 { flee_from(mut b, mut g, threat) }
         trim_path(mut b)
         // Immediately check door on newly planned flee path.

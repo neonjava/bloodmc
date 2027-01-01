@@ -532,6 +532,7 @@ pub fn share_and_decay_gossip(b: beasts.Beast, mut g: game.Game, mut f: villager
             if transferred > 0 { villagers.add_gossip(mut of, gs.target, gs.kind, transferred, cap) }
         }
         g.folk.insert(other.id, move of)
+        let _ = golems.try_villager_summon(mut g, b.at, false)
         return
     }
 }

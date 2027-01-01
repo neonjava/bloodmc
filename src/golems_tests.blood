@@ -1,0 +1,18 @@
+namespace golems
+
+test "iron golem crack stages match vanilla health thresholds" {
+    assert crack_stage(100.0) == 0
+    assert crack_stage(75.0) == 0
+    assert crack_stage(74.9) == 1
+    assert crack_stage(50.0) == 1
+    assert crack_stage(49.9) == 2
+    assert crack_stage(25.0) == 2
+    assert crack_stage(24.9) == 3
+    assert crack_stage(1.0) == 3
+}
+
+test "golem helper checks" {
+    assert is_iron("iron_golem") && is_golem("iron_golem") && !is_snow("iron_golem")
+    assert is_snow("snow_golem") && is_golem("snow_golem") && !is_iron("snow_golem")
+    assert !is_golem("villager")
+}
