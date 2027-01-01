@@ -3,7 +3,7 @@
 ///
 /// Why: the files about land name these by kind and give their sizes; the shapes are made here.
 /// Done: all kinds that the Overworld uses but those below.
-/// TODO: fossils, icebergs, coral, sculk patches, azalea roots. The places are not those
+/// TODO: fossils, icebergs, coral, azalea roots. The places are not those
 /// of the official game, only how often and where in general.
 /// Sources: minecraft.wiki `Feature` and the pages of the blocks; the official data files.
 namespace hidden
@@ -48,7 +48,8 @@ pub enum Kind {
     Geode { shell: u16, middle: u16, inner: u16, budding: u16, buds: Vec<u16>, wide: growth.Number }
     Magma { state: u16 }
     /// Lichen: a thin layer on the faces of blocks.
-    Faces { state: u16, onto: Vec<u16>, far: u32 }
+    Faces { of: Film }
+    Sculk { of: Creep }
     Spike { of: Stone }
     Cluster { of: Stone, radius: growth.Number, high: growth.Number, thick: growth.Number, dense: Range }
     Cone { of: Stone, radius: growth.Number, scale: Range, share: f32 }
@@ -70,6 +71,33 @@ pub enum Kind {
     Pillar { state: u16, chance: f32 }
     /// Basalt and blackstone blobs in basalt deltas (`netherrack_replace_blobs`).
     ReplaceBlob { state: u16, target: u16, radius: growth.Number }
+}
+
+/// A thin layer on the faces of blocks, such as glow lichen.
+pub struct Film {
+    state: u16
+    onto: Vec<u16>
+    /// The faces it may be put on, in the order in which the official game shuffles them.
+    sides: Vec<u32>
+    /// How often it goes on to a second face.
+    spreads: f32
+}
+
+/// Sculk that creeps over the walls of a cave.
+pub struct Creep {
+    sculk: u16
+    vein: u16
+    charges: u32
+    amount: u32
+    steps: u32
+}
+
+pub fn film_of(v: std.json.Value, t: blocks.Table) -> Film fails { registry.Problem } {
+    let sides: Vec<u32> = []
+    if may(v, "can_place_on_ceiling") { sides.push(face.UP) }
+    if may(v, "can_place_on_floor") { sides.push(face.DOWN) }
+    if may(v, "can_place_on_wall") { for side in [face.NORTH, face.EAST, face.SOUTH, face.WEST] { sides.push(side) } }
+    Film { state: t.need(density.text(v, "block")?)?, onto: list_of(growth.view_or(v, "can_be_placed_on"), t), sides: move sides, spreads: (growth.view_or(v, "chance_of_spreading").as_f64() ?? 0.5).to_f32() }
 }
 
 /// The numbers `[x, y, z]` that a question is moved by.
@@ -250,21 +278,13 @@ pub fn Kind.put(k: Kind, mut s: growth.Site, t: blocks.Table, at: wire.Block, mu
                 }
             }
         },
-        .Faces { state, onto, far } => {
-            if !open(t, s.look(at)) || !s.inside(at.x, at.z) { return [] }
-            let place = at
-            let way = face.ALL[r.below(6).to_u64()]
-            for _ in 0..far {
-                if cling(mut s, t, state, onto, place, mut r) {
-                    if r.coin() {
-                        let next = face.step(place, face.ALL[r.below(6).to_u64()])
-                        let _ = cling(mut s, t, state, onto, next, mut r)
-                    }
-                    return []
-                }
-                place = face.step(place, way)
-                if !s.inside(place.x, place.z) || !open(t, s.look(place)) { return [] }
-            }
+        .Faces(of) => film(mut s, t, of, at, mut r),
+        .Sculk(of) => {
+            let wall = false
+            for side in face.ALL { if t.has(s.look(face.step(at, side)), blocks.OPAQUE) { wall = true } }
+            if !wall || !open(t, s.look(at)) { return [] }
+            creep(mut s, t, of, at, mut r)
+            return [at]
         },
         .Spike(of) => {
             if !s.inside(at.x, at.z) || !open(t, s.look(at)) { return [] }
@@ -508,22 +528,6 @@ priv fn walled(s: growth.Site, t: blocks.Table, at: wire.Block) -> bool {
         if !t.has(there, blocks.SOLID) && !t.has(there, blocks.HAS_WATER) { return false }
     }
     true
-}
-
-/// Puts a thin layer at a place on one of the faces around it.
-priv fn cling(mut s: growth.Site, t: blocks.Table, state: u16, onto: Vec<u16>, at: wire.Block, mut r: rng.Rng) -> bool {
-    if !s.inside(at.x, at.z) || !chunk.in_height(at.y) || !open(t, s.look(at)) { return false }
-    let first = r.below(6)
-    for i in 0..6u32 {
-        let side = face.ALL[((first + i) % 6).to_u64()]
-        if side == face.DOWN { continue }
-        let next = face.step(at, side)
-        if !s.inside(next.x, next.z) || !onto.contains(t.block(s.look(next))) { continue }
-        let wet = t.has(s.look(at), blocks.HAS_WATER)
-        s.put(at, t.with(t.with(state, face.name(side), "true"), "waterlogged", if wet { "true" } else { "false" }))
-        return true
-    }
-    false
 }
 
 /// Some round holes that touch, filled to the middle, with a rim of rock.
@@ -787,4 +791,130 @@ priv fn replace_blob(mut s: growth.Site, t: blocks.Table, at: wire.Block, state:
             }
         }
     }
+}
+
+priv fn mixed(from: Vec<u32>, mut r: rng.Rng) -> Vec<u32> {
+    let list = from.clone()
+    let i = list.len()
+    while i > 1 {
+        let k = r.below(i.to_u32()).to_u64()
+        i -= 1
+        let other = list[k]
+        list[k] = list[i]
+        list[i] = other
+    }
+    list
+}
+
+/// Adds a face to a thin layer, or begins one, where the block behind it allows that.
+priv fn coat(mut s: growth.Site, t: blocks.Table, of: Film, at: wire.Block, side: u32) -> bool {
+    let there = s.look(at)
+    let same = t.block(there) == t.block(of.state)
+    if !same && !open(t, there) || same && t.value(there, face.name(side)) == "true" { return false }
+    if !of.onto.contains(t.block(s.look(face.step(at, side)))) { return false }
+    let wet = t.has(there, blocks.HAS_WATER)
+    let base = if same { there } else { t.with(of.state, "waterlogged", if wet { "true" } else { "false" }) }
+    s.put(at, t.with(base, face.name(side), "true"))
+    true
+}
+
+/// Puts a thin layer on the first of `sides` that holds it, and now and then on one more face next to it:
+/// of the same block, of the next one, or around the corner.
+priv fn settle(mut s: growth.Site, t: blocks.Table, of: Film, at: wire.Block, sides: Vec<u32>, mut r: rng.Rng) -> bool {
+    for side in sides {
+        if !coat(mut s, t, of, at, side) { continue }
+        if r.part() >= of.spreads { return true }
+        for way in mixed(face.ALL.to_vec(), mut r) {
+            if way == side || way == face.opposite(side) { continue }
+            if coat(mut s, t, of, at, way) { return true }
+            let next = face.step(at, way)
+            if coat(mut s, t, of, next, side) || coat(mut s, t, of, face.step(next, side), face.opposite(way)) { return true }
+        }
+        return true
+    }
+    false
+}
+
+/// A thin layer at a place, or one step from it. It goes no further, whatever range the data names:
+/// measured on all glow lichen of 36 official chunks, of which this gives 156 of 159 faces.
+priv fn film(mut s: growth.Site, t: blocks.Table, of: Film, at: wire.Block, mut r: rng.Rng) {
+    if !open(t, s.look(at)) { return }
+    let sides = mixed(of.sides, mut r)
+    if settle(mut s, t, of, at, sides, mut r) { return }
+    for way in sides {
+        let back = face.opposite(way)
+        let others: Vec<u32> = []
+        for side in of.sides { if side != back { others.push(side) } }
+        let order = mixed(others, mut r)
+        let next = face.step(at, way)
+        if open(t, s.look(next)) && settle(mut s, t, of, next, order, mut r) { return }
+    }
+}
+
+/// Lets charges wander over the walls around a place. Each turns the stone behind a vein into sculk,
+/// puts veins around it and goes on to a vein or sculk beside it.
+priv fn creep(mut s: growth.Site, t: blocks.Table, of: Creep, from: wire.Block, mut r: rng.Rng) {
+    let charges: Vec<(wire.Block, u32)> = []
+    for _ in 0..of.charges { charges.push((from, of.amount)) }
+    for _ in 0..of.steps {
+        for i in 0..charges.len() {
+            let (at, left) = charges[i]
+            if left == 0 { continue }
+            let there = s.look(at)
+            if t.block(there) != of.sculk {
+                let turned = false
+                for side in mixed(face.ALL.to_vec(), mut r) {
+                    let behind = face.step(at, side)
+                    if !t.is(s.look(behind), "sculk_replaceable_world_gen") { continue }
+                    s.put(behind, of.sculk)
+                    for other in face.ALL {
+                        let next = face.step(behind, other)
+                        for face_of in face.ALL { vein_on(mut s, t, of, next, face_of) }
+                    }
+                    bare_vein(mut s, t, of, at)
+                    charges[i].1 = left - 1
+                    turned = true
+                    break
+                }
+                if turned { continue }
+            }
+            // On to one of the 18 places that share a side or an edge.
+            for _ in 0..8 {
+                let next = wire.Block { x: at.x + r.below(3).to_i32() - 1, y: at.y + r.below(3).to_i32() - 1, z: at.z + r.below(3).to_i32() - 1 }
+                let far = (next.x - at.x).abs() + (next.y - at.y).abs() + (next.z - at.z).abs()
+                if far == 0 || far == 3 { continue }
+                let block = t.block(s.look(next))
+                if block != of.sculk && block != t.block(of.vein) { continue }
+                charges[i].0 = next
+                break
+            }
+        }
+    }
+}
+
+/// A vein on stone that can still become sculk.
+priv fn vein_on(mut s: growth.Site, t: blocks.Table, of: Creep, at: wire.Block, side: u32) {
+    let there = s.look(at)
+    let same = t.block(there) == t.block(of.vein)
+    if !same && !open(t, there) { return }
+    if !t.is(s.look(face.step(at, side)), "sculk_replaceable_world_gen") { return }
+    let wet = t.has(there, blocks.HAS_WATER)
+    let base = if same { there } else { t.with(of.vein, "waterlogged", if wet { "true" } else { "false" }) }
+    s.put(at, t.with(base, face.name(side), "true"))
+}
+
+priv fn may(v: std.json.Value, key: str) -> bool { growth.view_or(v, key).as_bool() ?? false }
+
+/// Takes the faces of a vein away that lie on sculk.
+priv fn bare_vein(mut s: growth.Site, t: blocks.Table, of: Creep, at: wire.Block) {
+    for side in face.ALL {
+        let place = at
+        let there = s.look(place)
+        if t.block(there) != t.block(of.vein) { return }
+        if t.value(there, face.name(side)) == "true" && t.block(s.look(face.step(place, side))) == of.sculk { s.put(place, t.with(there, face.name(side), "false")) }
+    }
+    let there = s.look(at)
+    if t.block(there) != t.block(of.vein) { return }
+    for side in face.ALL { if t.value(there, face.name(side)) == "true" { return } }
+    s.put(at, if t.has(there, blocks.HAS_WATER) { t.id("minecraft:water") ?? AIR } else { AIR })
 }

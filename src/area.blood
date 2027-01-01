@@ -12,6 +12,8 @@ pub struct Raw {
     pub c: chunk.Chunk
     /// The first row above the ground of each column, by z and x.
     pub floor: Vec<i32>
+    /// The same with water and lava counted as ground.
+    pub surface: Vec<i32>
 }
 
 pub struct Area {
@@ -25,17 +27,20 @@ pub struct Area {
 
 pub fn Raw.new(move c: chunk.Chunk, t: blocks.Table) -> Raw {
     let floor: Vec<i32> = []
+    let surface: Vec<i32> = []
     // Empty sections at the top are left out at once.
     let high = c.sections.len()
-    while high > 0 && c.sections[high - 1].cells.is_empty() && !t.has(c.sections[high - 1].all, blocks.SOLID) { high -= 1 }
+    while high > 0 && c.sections[high - 1].cells.is_empty() && c.sections[high - 1].all == blocks.AIR { high -= 1 }
     for z in 0i32..16 {
         for x in 0i32..16 {
             let y = c.min_y + high.to_i32() * 16
+            while y > c.min_y && !t.has(c.get(x, y - 1, z), blocks.SOLID | blocks.LIQUID) { y -= 1 }
+            surface.push(y)
             while y > c.min_y && !t.has(c.get(x, y - 1, z), blocks.SOLID) { y -= 1 }
             floor.push(y)
         }
     }
-    Raw { c: move c, floor: move floor }
+    Raw { c: move c, floor: move floor, surface: move surface }
 }
 
 /// `parts` are the nine chunks around the middle by z and x.
@@ -90,6 +95,12 @@ pub fn Area.biome(a: Area, x: i32, y: i32, z: i32) -> Option<u8> {
 pub fn Area.floor(a: Area, x: i32, z: i32) -> Option<i32> {
     let .Some(i) = a.part(x, z) else { return .None }
     .Some(a.parts[i].floor[((z & 15) * 16 + (x & 15)).to_u64()])
+}
+
+/// The first row above the ground and the water before anything grew.
+pub fn Area.surface(a: Area, x: i32, z: i32) -> Option<i32> {
+    let .Some(i) = a.part(x, z) else { return .None }
+    .Some(a.parts[i].surface[((z & 15) * 16 + (x & 15)).to_u64()])
 }
 
 /// All biomes of the chunk in the middle.

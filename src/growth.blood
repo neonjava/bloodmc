@@ -15,7 +15,9 @@ pub enum Number {
     Even { low: i32, high: i32 }
     /// More often small.
     Low { low: i32, high: i32 }
-    /// More often in the middle.
+    /// More often in the middle: one draw less another. Measured on the grass of an official world.
+    Around { low: i32, high: i32 }
+    /// More often in the middle, for heights.
     Middle { low: i32, high: i32, flat: i32 }
     Weighted { list: Vec<(i32, u32)> }
     Bound { low: i32, high: i32, of: Vec<Number> }
@@ -32,7 +34,8 @@ priv enum Step {
     Square
     Height { n: Number }
     /// To the first free row above: ground without water, or with it.
-    Top { floor: bool }
+    /// On the ground, or on the water too; `bare` before anything grew, `leafless` through leaves.
+    Top { floor: bool, bare: bool, leafless: bool }
     Biome
     Shallow { most: i32 }
     Offset { x: Number, y: Number, z: Number }
@@ -156,9 +159,11 @@ pub fn number_for(v: std.json.Value, min_y: i32, max_y: i32) -> Number {
         "constant" => .Fixed(whole(v, "value", 0)),
         "biased_to_bottom" | "very_biased_to_bottom" => .Low { low: row_for(low, min_y, max_y), high: row_for(high, min_y, max_y) },
         "trapezoid" => {
+            let flat = whole(v, "plateau", 0)
+            if low.is_null() && flat == 0 { return .Around { low: whole(v, "min", 0), high: whole(v, "max", 0) } }
             let from = if low.is_null() { whole(v, "min", 0) } else { row_for(low, min_y, max_y) }
             let to = if high.is_null() { whole(v, "max", 0) } else { row_for(high, min_y, max_y) }
-            .Middle { low: from, high: to, flat: whole(v, "plateau", 0) }
+            .Middle { low: from, high: to, flat }
         },
         "clamped" => .Bound { low: row_for(low, min_y, max_y), high: row_for(high, min_y, max_y), of: [number_for(view_or(v, "source"), min_y, max_y)] },
         "weighted_list" => {
@@ -187,6 +192,11 @@ pub fn draw(n: Number, mut r: rng.Rng) -> i32 {
         .Fixed(n) => n,
         .Even { low, high } => if high < low { low } else { low + r.below((high - low + 1).to_u32()).to_i32() },
         .Low { low, high } => if high < low { low } else { low + r.below(r.below((high - low + 1).to_u32()) + 1).to_i32() },
+        .Around { low, high } => {
+            let half = (high - low) / 2
+            if half < 0 { return low }
+            low + half + r.below((half + 1).to_u32()).to_i32() - r.below((half + 1).to_u32()).to_i32()
+        },
         .Middle { low, high, flat } => {
             let wide = high - low
             if wide < 0 { return low }
@@ -418,7 +428,10 @@ priv fn Growth.place(mut g: Growth, v: std.json.Value, name: str, t: blocks.Tabl
             "minecraft:rarity_filter" => .Rarely(whole(s, "chance", 1).to_u32()),
             "minecraft:in_square" => .Square,
             "minecraft:height_range" => .Height(number_for(view_or(s, "height"), g.min_y, g.max_y)),
-            "minecraft:heightmap" => .Top(density.text(s, "heightmap")?.starts_with("OCEAN_FLOOR")),
+            "minecraft:heightmap" => {
+                let map = density.text(s, "heightmap")?
+                .Top { floor: map.starts_with("OCEAN_FLOOR"), bare: map.ends_with("_WG"), leafless: map.ends_with("_NO_LEAVES") }
+            },
             "minecraft:biome" => .Biome,
             "minecraft:surface_water_depth_filter" => .Shallow(whole(s, "max_water_depth", 0)),
             "minecraft:offset" => .Offset { x: number_for(view_or(s, "x"), g.min_y, g.max_y), y: number_for(view_or(s, "y"), g.min_y, g.max_y), z: number_for(view_or(s, "z"), g.min_y, g.max_y) },
@@ -575,7 +588,8 @@ priv fn Growth.feature(mut g: Growth, v: std.json.Value, name: str, t: blocks.Ta
         },
         "minecraft:monster_room" => .Hidden(.Room(cages.stones(t)?)),
         "minecraft:underwater_magma" => .Hidden(.Magma(t.need("minecraft:magma_block")?)),
-        "minecraft:multiface_growth" => .Hidden(.Faces { state: t.need(density.text(v, "block")?)?, onto: hidden.list_of(view_or(v, "can_be_placed_on"), t), far: whole(v, "search_range", 10).to_u32() }),
+        "minecraft:multiface_growth" => .Hidden(.Faces(hidden.film_of(v, t)?)),
+        "minecraft:sculk_patch" => .Hidden(.Sculk(hidden.Creep { sculk: t.need("minecraft:sculk")?, vein: t.need("minecraft:sculk_vein")?, charges: whole(v, "charge_count", 1).to_u32(), amount: whole(v, "amount_per_charge", 1).to_u32(), steps: whole(v, "spread_attempts", 1).to_u32() })),
         "minecraft:speleothem" | "minecraft:speleothem_cluster" | "minecraft:large_dripstone" => {
             let .Some(of) = hidden.stone(v, t) else { return .Nothing }
             if kind == "minecraft:speleothem" { return .Hidden(.Spike(move of)) }
@@ -608,7 +622,11 @@ priv fn pick_part(parts: Vec<(u32, u32)>, mut r: rng.Rng) -> Option<u32> {
 }
 
 /// A chunk that is being decorated, with those around it.
-pub struct Site { c: area.Area }
+pub struct Site {
+    c: area.Area
+    /// Whether sculk found no wall, so that no catalyst comes after it.
+    failed: bool = false
+}
 
 fn Site.inside(s: Site, x: i32, z: i32) -> bool { s.c.has(x, z) }
 
@@ -690,7 +708,7 @@ pub fn Growth.decorate(g: Growth, move c: area.Area, t: blocks.Table) -> (chunk.
 pub fn Growth.alone(g: Growth, move c: chunk.Chunk, t: blocks.Table, name: str, at: wire.Block, seed: u64) -> Vec<(wire.Block, Option<u16>, u16)> {
     let .Some(id) = g.alone.lookup_str(name) else { return [] }
     let before = c.clone()
-    let s = Site { c: area.Area.new([area.Raw { c: move c, floor: Vec.filled<i32>(256, at.y) }]) }
+    let s = Site { c: area.Area.new([area.Raw { c: move c, floor: Vec.filled<i32>(256, at.y), surface: Vec.filled<i32>(256, at.y) }]) }
     let r = rng.of_seed(seed.cast_signed())
     g.run(mut s, t, id, id, 0, at, mut r, 0)
     let out: Vec<(wire.Block, Option<u16>, u16)> = []
@@ -724,9 +742,11 @@ priv fn Growth.run(g: Growth, mut s: Site, t: blocks.Table, id: u32, root: u32, 
             .Rarely(chance) => { if r.part() >= 1.0 / chance.to_f32() { return } },
             .Square => { at = wire.Block { x: at.x + r.below(16).to_i32(), y: at.y, z: at.z + r.below(16).to_i32() } },
             .Height(n) => { at = wire.Block { x: at.x, y: draw(n, mut r), z: at.z } },
-            .Top(floor) => {
+            .Top { floor, bare, leafless } => {
                 if !s.inside(at.x, at.z) { return }
-                at = wire.Block { x: at.x, y: s.top(t, at.x, at.z, floor), z: at.z }
+                let y = if !bare { s.top(t, at.x, at.z, floor) } else if floor { s.c.floor(at.x, at.z) ?? at.y } else { s.c.surface(at.x, at.z) ?? at.y }
+                while leafless && y > s.c.min_y && !(t.has(s.c.get(at.x, y - 1, at.z), blocks.SOLID | blocks.LIQUID) && !t.is(s.c.get(at.x, y - 1, at.z), "leaves")) { y -= 1 }
+                at = wire.Block { x: at.x, y, z: at.z }
             },
             .Biome => {
                 // What begins below or above the world counts as in its lowest or highest row.
@@ -844,9 +864,14 @@ priv fn Growth.run(g: Growth, mut s: Site, t: blocks.Table, id: u32, root: u32, 
             let which = pick_part(parts, mut r) ?? return
             g.run(mut s, t, which, root, 0, at, mut r, step)
         },
-        .All(parts) => { for one in parts { g.run(mut s, t, one, root, 0, at, mut r, step) } },
+        .All(parts) => {
+            s.failed = false
+            for one in parts { if !s.failed { g.run(mut s, t, one, root, 0, at, mut r, step) } }
+            s.failed = false
+        },
         .Hidden(of) => {
             let places = of.put(mut s, t, at, mut r)
+            if of is .Sculk(_) { s.failed = places.is_empty() }
             if of is .Patch { plant, .. } { for place in places { g.run(mut s, t, plant, root, 0, place, mut r, step) } }
         },
         .Nothing => (),
