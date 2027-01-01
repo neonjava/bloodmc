@@ -6,8 +6,9 @@
 /// normal walking and wooden doors, fleeing from zombies, `/summon` NBT, spawn egg, 26.3 NBT
 /// saving and safe loading. Piece 2 — all 13 professions and nitwit, workstation claiming and
 /// exclusivity within 48 blocks, losing job when workstation breaks (when XP == 0), working
-/// particles and sounds, job site memory saving.
-/// TODO: trading (Piece 3), daily schedule, beds, bells, farming, breeding and gossip (Piece 4),
+/// particles and sounds, job site memory saving. Piece 3 — trading window, offers from official
+/// 26.3 data files, restocking, XP & level-ups, demand/reputation/HotV pricing, gossip hook.
+/// TODO: daily schedule, beds, bells, farming, breeding and gossip sharing (Piece 4),
 /// zombie conversion/curing and lightning (Piece 5).
 /// Sources: minecraft.wiki `Villager`, `Java Edition protocol/Entity metadata`; official 26.3
 /// registries and live server measurements.
@@ -69,6 +70,23 @@ pub const EVENT_ANGRY: u8 = 13
 pub const EVENT_HAPPY: u8 = 14
 pub const EVENT_SPLASH: u8 = 42
 
+/// Gossip types and their vanilla weights (major_negative=-5, minor_negative=-1,
+/// minor_positive=+1, major_positive=+5, trading=+1).
+pub const GOSSIP_MAJOR_NEG: u8 = 0
+pub const GOSSIP_MINOR_NEG: u8 = 1
+pub const GOSSIP_MINOR_POS: u8 = 2
+pub const GOSSIP_MAJOR_POS: u8 = 3
+pub const GOSSIP_TRADING: u8 = 4
+const MAX_GOSSIPS: u64 = 128
+/// Minimum ticks between restocks (2 minutes = 2400 ticks; up to 2 per day).
+const RESTOCK_COOLDOWN: u64 = 2_400
+
+pub struct Gossip {
+    pub target: Vec<u8>
+    pub kind: u8
+    pub value: i32
+}
+
 /// Metadata serializer ID for VillagerData (3 VarInts: type, profession, level) in 26.3.
 const META_VILLAGER_DATA: u8 = 18
 
@@ -96,6 +114,19 @@ pub struct Folk {
     pub last_worked: u64
     /// Tick when this villager last scanned far-away POIs.
     pub last_poi_scan: u64
+    /// Active merchant trade offers.
+    pub offers: Vec<trades.Offer>
+    /// Player currently viewing this villager's trade screen.
+    pub customer: Option<i32>
+    /// Number of restocks performed today (max 2).
+    pub restocks_today: u32
+    /// Tick of last restock, and day number of last restock.
+    pub last_restock: u64
+    pub last_restock_day: u64
+    /// Ticks remaining before completing a queued level-up (40 ticks in vanilla).
+    pub level_up_timer: u32
+    /// Reputation gossips about players.
+    pub gossips: Vec<Gossip>
 }
 
 pub fn default_folk(biome: u32) -> Folk {
@@ -111,7 +142,48 @@ pub fn default_folk(biome: u32) -> Folk {
         potential_site: .None,
         last_worked: 0,
         last_poi_scan: 0,
+        offers: [],
+        customer: .None,
+        restocks_today: 0,
+        last_restock: 0,
+        last_restock_day: 0,
+        level_up_timer: 0,
+        gossips: [],
     }
+}
+
+/// Adds or increases a gossip entry for `target` (capped at `cap`).
+pub fn add_gossip(mut f: Folk, target: [u8], kind: u8, amount: i32, cap: i32) {
+    if target.len != 16 || amount <= 0 { return }
+    for i in 0..f.gossips.len() {
+        if f.gossips[i].kind == kind && f.gossips[i].target == target.to_vec() {
+            let next = f.gossips[i].value + amount
+            f.gossips[i].value = if next > cap { cap } else { next }
+            return
+        }
+    }
+    if f.gossips.len() < MAX_GOSSIPS {
+        let v = if amount > cap { cap } else { amount }
+        f.gossips.push(Gossip { target: target.to_vec(), kind, value: v })
+    }
+}
+
+/// Computes a player's net gossip reputation with this villager.
+pub fn reputation(f: Folk, target: [u8]) -> i32 {
+    let sum = 0i32
+    for g in f.gossips {
+        if g.target != target.to_vec() { continue }
+        let weight = match g.kind {
+            GOSSIP_MAJOR_NEG => -5i32,
+            GOSSIP_MINOR_NEG => -1i32,
+            GOSSIP_MINOR_POS => 1i32,
+            GOSSIP_MAJOR_POS => 5i32,
+            GOSSIP_TRADING => 1i32,
+            _ => 0i32,
+        }
+        sum += g.value * weight
+    }
+    sum
 }
 
 /// The profession a workstation block grants, or none if it is not a job site block.
@@ -192,7 +264,61 @@ pub fn on_add(mut g: game.Game, id: u32, name: str, at: body.Place) {
 
 /// Removes villager state when an entity leaves the world.
 pub fn forget(mut g: game.Game, id: u32) {
+    windows.close_merchant(mut g, id)
     let _ = g.folk.remove(id)
+}
+
+/// Called when a villager is hurt by a player (records minor_negative gossip).
+pub fn on_hurt(mut g: game.Game, id: u32, attacker: Option<fight.Striker>) {
+    let .Some(who) = attacker else { return }
+    let .Some(f) = g.folk.lookup(id) else { return }
+    for fd in g.players.keys() {
+        if g.players.get_view(fd) is .Some(p) {
+            if p.entity == who.entity {
+                add_gossip(mut f, p.uuid, GOSSIP_MINOR_NEG, 25, 200)
+                g.folk.insert(id, move f)
+                return
+            }
+        }
+    }
+}
+
+/// Called when a villager dies: closes any open trade screen and records major_negative gossip nearby.
+pub fn on_die(mut g: game.Game, id: u32, at: body.Place, attacker: Option<fight.Striker>) {
+    windows.close_merchant(mut g, id)
+    let .Some(who) = attacker else { return }
+    let killer_uuid: Vec<u8> = []
+    for fd in g.players.keys() {
+        if g.players.get_view(fd) is .Some(p) {
+            if p.entity == who.entity { killer_uuid = p.uuid.clone() }
+        }
+    }
+    if killer_uuid.len() != 16 { return }
+    // Nearby villagers witness the murder (major_negative +25, cap 100).
+    for other in g.beasts {
+        if other.id == id || other.dying > 0 || !is_villager(g.herd.kinds[other.kind].name) { continue }
+        if beasts.away(other.at, at) <= 16.0 {
+            if g.folk.lookup(other.id) is .Some(of) {
+                add_gossip(mut of, killer_uuid, GOSSIP_MAJOR_NEG, 25, 100)
+                g.folk.insert(other.id, move of)
+            }
+        }
+    }
+}
+
+/// Called when a player closes a merchant window.
+pub fn on_close_trade(mut g: game.Game, fd: i32, entity: u32) {
+    let .Some(f) = g.folk.lookup(entity) else { return }
+    if f.customer == .Some(fd) { f.customer = .None }
+    let next_lv = trades.level_for_xp(f.xp)
+    if next_lv > f.level && f.level_up_timer == 0 {
+        f.level_up_timer = 40
+        if beasts.number(g, entity) is .Some(bi) {
+            let b = g.beasts[bi]
+            b.event(mut g, EVENT_HAPPY)
+        }
+    }
+    g.folk.insert(entity, move f)
 }
 
 /// Encodes villager state into the metadata change hash.
@@ -246,15 +372,35 @@ pub fn interact(mut g: game.Game, fd: i32, p: game.Player, mut b: beasts.Beast, 
     let s = p.slots[slot]
     // Spawn egg on a villager spawns a baby villager (handled by beasts.interact).
     if !s.is_empty() && g.items.kind(s).name == "minecraft:villager_spawn_egg" { return false }
-    // Only react on main hand when no trade window opens.
+    // Only react on main hand.
     if slot >= game.SLOTS - 1 { return true }
     let f = g.folk.lookup(b.id) ?? default_folk(biome_at(g, b.at))
-    // In Piece 1, villagers have no trades yet; unemployed/nitwit/baby shake their head and say no.
-    f.head_shake = HEAD_SHAKE_TICKS
-    g.folk.insert(b.id, move f)
-    sound(mut g, b, "no")
     let eyes = body.Place { x: b.at.x, y: b.at.y + b.tall(g) * 0.85, z: b.at.z }
     b.face(body.Place { x: p.x, y: p.y + 1.62, z: p.z }, eyes)
+    // Baby, unemployed, or nitwit villagers cannot trade -> shake head and say no.
+    if b.grown < 0 || f.job == NONE || f.job == NITWIT {
+        f.head_shake = HEAD_SHAKE_TICKS
+        g.folk.insert(b.id, move f)
+        sound(mut g, b, "no")
+        return true
+    }
+    // Generate initial offers lazily if needed (e.g., summoned with profession).
+    if f.offers.is_empty() {
+        for lv in 1..f.level + 1 {
+            for o in trades.roll_level(mut g, f.job, lv, f.biome) { f.offers.push(o) }
+        }
+    }
+    let job_name = JOBS[f.job.to_u64()]
+    g.folk.insert(b.id, move f)
+    if trades.open_screen(mut g, fd, b.id, "entity.minecraft.villager.$job_name") {
+        sound(mut g, b, "trade")
+    } else {
+        if g.folk.lookup(b.id) is .Some(nf) {
+            nf.head_shake = HEAD_SHAKE_TICKS
+            g.folk.insert(b.id, move nf)
+        }
+        sound(mut g, b, "no")
+    }
     true
 }
 
@@ -505,6 +651,7 @@ priv fn step_job(mut b: beasts.Beast, mut g: game.Game, mut f: Folk) -> bool {
         if f.job != NONE && f.job_site is .None && f.xp == 0 {
             f.job = NONE
             f.level = 1
+            f.offers.clear()
         }
         // Validate potential_site still exists and is free.
         if f.potential_site is .Some(site) {
@@ -542,6 +689,9 @@ priv fn step_job(mut b: beasts.Beast, mut g: game.Game, mut f: Folk) -> bool {
                         f.job = j
                         f.job_site = .Some(site)
                         f.potential_site = .None
+                        if f.offers.is_empty() {
+                            for o in trades.roll_level(mut g, j, 1, f.biome) { f.offers.push(o) }
+                        }
                         // First work sound happens ~1s (20 ticks) after claiming, matching vanilla.
                         f.last_worked = if g.tick + 20 > WORK_COOLDOWN { g.tick + 20 - WORK_COOLDOWN } else { 0 }
                         b.path.clear()
@@ -566,9 +716,28 @@ priv fn step_job(mut b: beasts.Beast, mut g: game.Game, mut f: Folk) -> bool {
         }
         return true
     }
-    // 4. Work at claimed job_site during work hours.
+    // 4. Work at claimed job_site during work hours (and restock up to twice per day).
     if f.job_site is .Some(site) && f.job != NONE {
+        let today = g.time / 24_000
+        if today != f.last_restock_day {
+            f.restocks_today = 0
+            f.last_restock_day = today
+        }
+        let needs_restock = false
+        for o in f.offers { if o.uses > 0 { needs_restock = true } }
+        let can_restock = needs_restock && f.restocks_today < 2 && (f.last_restock == 0 || g.tick >= f.last_restock + RESTOCK_COOLDOWN)
         if near_site(b, site) {
+            if can_restock {
+                if trades.restock_offers(mut f.offers) {
+                    f.restocks_today += 1
+                    f.last_restock = g.tick
+                    f.last_worked = g.tick
+                    let eyes = body.Place { x: b.at.x, y: b.at.y + b.tall(g) * 0.85, z: b.at.z }
+                    b.face(body.Place { x: site.x.to_f64() + 0.5, y: site.y.to_f64() + 0.5, z: site.z.to_f64() + 0.5 }, eyes)
+                    sound(mut g, b, "work_${JOBS[f.job.to_u64()]}")
+                    return true
+                }
+            }
             if g.tick >= f.last_worked + WORK_COOLDOWN {
                 f.last_worked = g.tick
                 let eyes = body.Place { x: b.at.x, y: b.at.y + b.tall(g) * 0.85, z: b.at.z }
@@ -576,7 +745,7 @@ priv fn step_job(mut b: beasts.Beast, mut g: game.Game, mut f: Folk) -> bool {
                 sound(mut g, b, "work_${JOBS[f.job.to_u64()]}")
                 return true
             }
-        } else if g.tick >= f.last_worked + WORK_COOLDOWN && (b.path.is_empty() || (b.age + b.id) % 20 == 0) {
+        } else if (can_restock || g.tick >= f.last_worked + WORK_COOLDOWN) && (b.path.is_empty() || (b.age + b.id) % 20 == 0) {
             let goal = stand_beside(g, b, site) ?? site
             walk_to(mut b, g, goal, WALK_HASTE)
             return true
@@ -608,10 +777,48 @@ pub fn think(mut b: beasts.Beast, mut g: game.Game) -> bool {
     }
     let f = g.folk.lookup(b.id) ?? default_folk(biome_at(g, b.at))
     if f.head_shake > 0 { f.head_shake -= 1 }
+    // Process queued level-up (40 ticks after closing trade window).
+    if f.level_up_timer > 0 {
+        f.level_up_timer -= 1
+        if f.level_up_timer % 10 == 0 { b.event(mut g, EVENT_HAPPY) }
+        if f.level_up_timer == 0 {
+            let target_lv = trades.level_for_xp(f.xp)
+            while f.level < target_lv && f.level < 5 {
+                f.level += 1
+                for o in trades.roll_level(mut g, f.job, f.level, f.biome) { f.offers.push(o) }
+            }
+            // Level-up heals villager (equivalent to 10s of Regeneration I).
+            let most = g.herd.kinds[b.kind].health
+            b.health = if b.health + 4.0 > most { most } else { b.health + 4.0 }
+            sound(mut g, b, "celebrate")
+            b.event(mut g, EVENT_HAPPY)
+        }
+    }
     if f.no_ai {
         b.path.clear()
         g.folk.insert(b.id, move f)
         return true
+    }
+    // Stand still and face the customer while a trade window is open.
+    if f.customer is .Some(cfd) {
+        let active = match g.players.get_view(cfd) {
+            .Some(p) => {
+                if p.open == (windows.Open.Merchant { entity: b.id }) {
+                    let eyes = body.Place { x: b.at.x, y: b.at.y + b.tall(g) * 0.85, z: b.at.z }
+                    b.face(body.Place { x: p.x, y: p.y + 1.62, z: p.z }, eyes)
+                    true
+                } else {
+                    false
+                }
+            },
+            .None => false,
+        }
+        if active {
+            b.path.clear()
+            g.folk.insert(b.id, move f)
+            return true
+        }
+        f.customer = .None
     }
     trim_path(mut b)
     // Check and handle wooden doors along path.
@@ -671,6 +878,30 @@ pub fn saved(g: game.Game, b: beasts.Beast, mut out: Vec<nbt.Field>) {
     if f.no_ai { out.push(nbt.field("NoAI", .Byte(1))) }
     if name == "villager" {
         out.push(nbt.field("Xp", .Int(f.xp.to_i32())))
+        out.push(nbt.field("RestocksToday", .Int(f.restocks_today.to_i32())))
+        out.push(nbt.field("LastRestock", .Long(f.last_restock)))
+        if !f.offers.is_empty() { out.push(nbt.field("Offers", trades.saved(g.items, f.offers))) }
+        if !f.gossips.is_empty() {
+            let glist: Vec<nbt.Tag> = []
+            for gs in f.gossips {
+                if gs.target.len() != 16 { continue }
+                let kind_name = match gs.kind {
+                    GOSSIP_MAJOR_NEG => "major_negative",
+                    GOSSIP_MINOR_NEG => "minor_negative",
+                    GOSSIP_MINOR_POS => "minor_positive",
+                    GOSSIP_MAJOR_POS => "major_positive",
+                    _ => "trading",
+                }
+                let parts: Vec<u32> = []
+                for k in 0..4u64 { parts.push(gs.target[k * 4].to_u32() << 24 | gs.target[k * 4 + 1].to_u32() << 16 | gs.target[k * 4 + 2].to_u32() << 8 | gs.target[k * 4 + 3].to_u32()) }
+                glist.push(.Group([
+                    nbt.field("Target", .Ints(move parts)),
+                    nbt.field("Type", .Text(kind_name.clone())),
+                    nbt.field("Value", .Int(gs.value)),
+                ]))
+            }
+            out.push(nbt.field("Gossips", .List(move glist)))
+        }
         if f.job_site is .Some(site) {
             let pos: Vec<u32> = [site.x.cast_unsigned(), site.y.cast_unsigned(), site.z.cast_unsigned()]
             let mem = nbt.field("minecraft:job_site", .Group([
@@ -699,6 +930,33 @@ pub fn restore_folk(tag: nbt.Tag, fallback_biome: u32) -> Folk {
         let xp = x.whole() ?? 0
         f.xp = if xp < 0 { 0 } else if xp > 1_000_000 { 1_000_000 } else { xp.to_u32() }
     }
+    if tag.at("RestocksToday") is .Some(rt) {
+        let n = rt.whole() ?? 0
+        f.restocks_today = if n < 0 { 0 } else if n > 2 { 2 } else { n.to_u32() }
+    }
+    if tag.at("LastRestock") is .Some(lr) {
+        let n = lr.whole() ?? 0
+        if n > 0 { f.last_restock = n.cast_unsigned() }
+    }
+    if tag.at("Gossips") is .Some(gl) {
+        for entry in gl.list() {
+            if f.gossips.len() >= MAX_GOSSIPS { break }
+            let .Some(.Ints(parts)) = entry.at("Target") else { continue }
+            if parts.len() != 4 { continue }
+            let uid = std.bytes.Bytes.new()
+            for one in parts { uid.push_u32_be(one) }
+            let kind = match (entry.at("Type") ?? .Text("")).text() {
+                "major_negative" => GOSSIP_MAJOR_NEG,
+                "minor_negative" => GOSSIP_MINOR_NEG,
+                "minor_positive" => GOSSIP_MINOR_POS,
+                "major_positive" => GOSSIP_MAJOR_POS,
+                "trading" => GOSSIP_TRADING,
+                _ => continue,
+            }
+            let val = (entry.at("Value") ?? .Int(0)).whole() ?? 0
+            if val > 0 && val <= 200 { f.gossips.push(Gossip { target: uid.view_of().to_vec(), kind, value: val.to_i32() }) }
+        }
+    }
     if tag.at("NoAI") is .Some(n) { f.no_ai = (n.whole() ?? 0) != 0 }
     if (tag.at("Brain") ?? .Group([])).at("memories") is .Some(mems) {
         if (mems.at("minecraft:job_site") ?? .Group([])).at("value") is .Some(val) {
@@ -722,6 +980,7 @@ pub fn restore(mut g: game.Game, mut b: beasts.Beast, tag: nbt.Tag) {
     let name = g.herd.kinds[b.kind].name
     if !has_data(name) { return }
     let f = restore_folk(tag, biome_at(g, b.at))
+    if tag.at("Offers") is .Some(off) { f.offers = trades.restored(g.items, off) }
     g.folk.insert(b.id, move f)
 }
 

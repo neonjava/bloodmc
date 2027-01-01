@@ -508,8 +508,10 @@ pub fn hurt(mut g: game.Game, i: u64, harm: f32, kind: str, by: Option<fight.Str
         b.event(mut g, EVENT_DIES)
         drop(mut g, b)
         if b.size > 1 { split(mut g, b) }
+        villagers.on_die(mut g, b.id, b.at, by)
     } else if fresh {
         b.cry(mut g, "hurt")
+        villagers.on_hurt(mut g, b.id, by)
         if g.herd.kinds[b.kind].ender && g.dice.below(10) != 0 { let _ = b.leap(mut g, .None) }
     }
     g.beasts[i] = move b

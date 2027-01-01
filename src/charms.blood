@@ -138,6 +138,46 @@ fn draw(all: Rules, item: u16, book: bool, worth: u32, cost: u32, mut r: rng.Rng
     out
 }
 
+/// Enchants traded equipment using the allowed enchantment IDs from `#minecraft:on_traded_equipment`.
+pub fn draw_traded(all: Rules, item: u16, allowed: [u32], worth: u32, cost: u32, mut r: rng.Rng) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    if worth == 0 { return out }
+    let base = cost + 1 + r.below(worth / 4 + 1) + r.below(worth / 4 + 1)
+    let bend = (r.part() + r.part() - 1.0) * 0.15
+    let power = (base.to_f32() * (1.0 + bend) + 0.5).floor().to_u32()
+    if power < 1 { power = 1 }
+    let left: Vec<(u32, u32)> = []
+    for id in allowed {
+        if id.to_u64() >= all.list.len() { continue }
+        let rule = all.list[id.to_u64()]
+        if !rule.fits.contains(item.to_u32()) && !rule.all.contains(item.to_u32()) { continue }
+        let level = rule.most
+        while level > 0 {
+            if power >= rule.low.0 + rule.low.1 * (level - 1) && power <= rule.high.0 + rule.high.1 * (level - 1) {
+                left.push((id, level))
+                break
+            }
+            level -= 1
+        }
+    }
+    if left.is_empty() { return out }
+    let got = pick(all, left, mut r)
+    out.push(got)
+    while r.below(50) <= power {
+        let still: Vec<(u32, u32)> = []
+        for one in left {
+            if one.0 == got.0 || all.list[one.0.to_u64()].apart.contains(got.0) || all.list[got.0.to_u64()].apart.contains(one.0) { continue }
+            still.push(one)
+        }
+        left = move still
+        if left.is_empty() { break }
+        got = pick(all, left, mut r)
+        out.push(got)
+        power = power / 2
+    }
+    out
+}
+
 priv fn is_book(g: game.Game, s: items.Stack) -> bool { g.items.kind(s).name == "minecraft:book" }
 
 pub fn offers(g: game.Game, at: wire.Block, s: items.Stack, seed: i64) -> Offers {

@@ -1,0 +1,69 @@
+namespace trades
+
+test "Hero of the Village and reputation pricing match vanilla" {
+    // Official measurement: base 9 with HotV I -> -2; base 22 with HotV I -> -6
+    assert special_price_diff(9, 0.05, 0, 1) == -2
+    assert special_price_diff(22, 0.2, 0, 1) == -6
+    // Base 1 with HotV I -> at least -1 discount (effective cost clamped to 1)
+    assert special_price_diff(1, 0.05, 0, 1) == -1
+    // Positive reputation (+100 curing gossip) with 0.2 multiplier -> -20
+    assert special_price_diff(25, 0.2, 100, 0) == -20
+    // Negative reputation (-25 hitting villager) with 0.2 multiplier -> +5
+    assert special_price_diff(10, 0.2, -25, 0) == 5
+
+    let o = Offer {
+        buy_a: items.Stack { item: 1, count: 10, damage: 0, magic: 0, work: 0 },
+        buy_b: items.NOTHING,
+        sell: items.Stack { item: 2, count: 1, damage: 0, magic: 0, work: 0 },
+        uses: 0,
+        max_uses: 12,
+        xp: 1,
+        multiplier: 0.2,
+        demand: 12,
+        reward_exp: true,
+    }
+    // Demand inflation: 10 + floor(10 * 12 * 0.2) = 34
+    assert effective_cost(o, 0, 0) == 34
+    // Clamped to 1..64
+    assert effective_cost(o, 500, 5) == 1
+    assert effective_cost(o, -500, 0) == 64
+}
+
+test "restock updates demand and resets uses" {
+    let list: Vec<Offer> = [
+        Offer {
+            buy_a: items.Stack { item: 1, count: 10, damage: 0, magic: 0, work: 0 },
+            buy_b: items.NOTHING,
+            sell: items.Stack { item: 2, count: 1, damage: 0, magic: 0, work: 0 },
+            uses: 12,
+            max_uses: 12,
+            xp: 1,
+            multiplier: 0.05,
+            demand: 0,
+            reward_exp: true,
+        },
+    ]
+    assert restock_offers(mut list)
+    assert list[0].uses == 0
+    assert list[0].demand == 12
+    // Unused offer doesn't trigger restock
+    assert !restock_offers(mut list)
+    // Partial use (2 of 12) lowers demand: 12 + 4 - 12 = 4
+    list[0].uses = 2
+    assert restock_offers(mut list)
+    assert list[0].demand == 4
+}
+
+test "level thresholds and dye blending" {
+    assert level_for_xp(0) == 1
+    assert level_for_xp(9) == 1
+    assert level_for_xp(10) == 2
+    assert level_for_xp(70) == 3
+    assert level_for_xp(150) == 4
+    assert level_for_xp(250) == 5
+    // Single dye preserves exact RGB with flag bit
+    assert blend_dyes([0xB02E26]) == (0x0100_0000 | 0xB02E26)
+    // Multiple dyes produce valid non-zero dyed color
+    let mixed = blend_dyes([0xB02E26, 0x3C44AA])
+    assert (mixed & 0x0100_0000) != 0
+}
