@@ -2,10 +2,10 @@
 ///
 /// Why: each kind of tree has a trunk and a crown shape, both named in the data files, and the
 /// order of the random draws decides where every leaf is.
-/// Done: straight, fancy, forking, giant, jungle, dark oak and cherry trunks; the crowns that go
-/// with them; fallen trees; bee nests, vines, cocoa, leaf litter, podzol, pale moss and creaking hearts.
-/// TODO: mangroves with their roots, bending azaleas, poplars, shelf mushrooms and what hangs from
-/// leaves.
+/// Done: straight, fancy, forking, giant, jungle, dark oak, cherry and poplar trunks; the crowns that go
+/// with them; fallen trees; bee nests, vines, cocoa, leaf litter, podzol, pale moss, creaking hearts
+/// and shelf mushrooms.
+/// TODO: mangroves with their roots, bending azaleas and what hangs from leaves.
 /// Sources: minecraft.wiki `Tree`; the official data files; RustMC, which was compared with the
 /// official server.
 namespace tree
@@ -18,6 +18,8 @@ enum Trunk {
     Jungle
     DarkOak
     Cherry { branches: growth.Number, length: growth.Number, low: i32, high: i32, end: growth.Number }
+    /// Short branches to some sides, `above` rows below the top.
+    Poplar { branches: growth.Number, above: i32 }
 }
 
 enum Crown {
@@ -32,6 +34,7 @@ enum Crown {
     Jungle
     Spread { tries: i32 }
     Cherry { bottom: f32, corner: f32, hang: f32, longer: f32 }
+    Poplar { hole: f32 }
 }
 
 enum Extra {
@@ -49,6 +52,8 @@ enum Extra {
     Moss { trunk: f32, leaves: f32, state: u16 }
     /// A heart between logs on all six sides.
     Heart { chance: f32, state: u16 }
+    /// Mushrooms at the side of the lowest logs.
+    Shelf { chance: f32, state: u16 }
     Nothing
 }
 
@@ -137,6 +142,7 @@ priv fn extras(v: std.json.Value, key: str, t: blocks.Table) -> Vec<Extra> {
             "minecraft:cocoa" => .Cocoa { chance: chance(one, "probability"), state: t.id("minecraft:cocoa") ?? 0 },
             "minecraft:alter_ground" => .Podzol { state: t.id("minecraft:podzol") ?? 0 },
             "minecraft:creaking_heart" => .Heart { chance: chance(one, "probability"), state: t.with(t.with(t.id("minecraft:creaking_heart") ?? 0, "creaking_heart_state", "dormant"), "natural", "true") },
+            "minecraft:shelf_mushroom" => .Shelf { chance: chance(one, "probability"), state: t.id("minecraft:shelf_mushroom") ?? 0 },
             "minecraft:attached_to_logs" => .OnLogs { chance: chance(one, "probability"), states: growth.states(growth.view_or(one, "block_provider"), t) },
             "minecraft:place_on_ground" => .Litter {
                 tries: growth.whole(one, "tries", 128),
@@ -174,6 +180,7 @@ pub fn parse(v: std.json.Value, t: blocks.Table) -> Tree fails { registry.Proble
             hang: chance(top, "hanging_leaves_chance"),
             longer: chance(top, "hanging_leaves_extension_chance"),
         },
+        "minecraft:poplar_foliage_placer" => .Poplar { hole: chance(top, "side_hole_chance") },
         _ => .Blob,
     }
     let key = match crown {
@@ -196,6 +203,7 @@ pub fn parse(v: std.json.Value, t: blocks.Table) -> Tree fails { registry.Proble
             high: growth.whole(start, "max_inclusive", -3),
             end: growth.number(growth.view_or(trunk, "branch_end_offset_from_top")),
         },
+        "minecraft:poplar_trunk_placer" => .Poplar { branches: growth.number(growth.view_or(trunk, "branch_amount")), above: growth.whole(trunk, "trunk_height_above_branches", 4) },
         _ => .Straight,
     }
     let clipped = growth.view_or(size, "min_clipped_height")
@@ -353,6 +361,27 @@ priv fn Tree.wood(k: Tree, mut s: growth.Site, mut m: Made, t: blocks.Table, hei
         .Straight => {
             k.soil(mut s, mut m, t, at)
             for up in 0..height { let _ = k.put_log(mut s, mut m, t, over(at, 0, up, 0), "y", mut r) }
+            [Bough { at: over(at, 0, height, 0), radius: 0, wide: false }]
+        },
+        .Poplar { branches, above } => {
+            k.soil(mut s, mut m, t, at)
+            for up in 0..height {
+                let _ = k.put_log(mut s, mut m, t, over(at, 0, up, 0), "y", mut r)
+                // The sides are shuffled at every row, though only one row has branches. Fits 26 of 26 trees.
+                let sides: Vec<u32> = [face.DOWN, face.UP, face.NORTH, face.SOUTH, face.WEST, face.EAST]
+                let end = sides.len()
+                while end > 1 {
+                    sides.swap(end - 1, r.below(end.to_u32()).to_u64())
+                    end -= 1
+                }
+                if up != height - 1 - above { continue }
+                let left = growth.draw(branches, mut r)
+                for side in sides {
+                    if left <= 0 || side == face.UP || side == face.DOWN { continue }
+                    let _ = k.put_log(mut s, mut m, t, face.step(over(at, 0, up, 0), side), if side == face.EAST || side == face.WEST { "x" } else { "z" }, mut r)
+                    left -= 1
+                }
+            }
             [Bough { at: over(at, 0, height, 0), radius: 0, wide: false }]
         },
         .Fancy => k.fancy(mut s, mut m, t, height, at, mut r),
@@ -648,6 +677,7 @@ priv fn Tree.green(k: Tree, mut s: growth.Site, mut m: Made, t: blocks.Table, bo
                 up -= 1
             }
         },
+        .Poplar { hole } => k.twisted(mut s, mut m, t, bough, tall, radius, hole, mut r),
         .Fancy => {
             while up >= offset - tall {
                 let inner = up != offset && up != offset - tall
@@ -744,6 +774,37 @@ priv fn Tree.green(k: Tree, mut s: growth.Site, mut m: Made, t: blocks.Table, bo
             k.fringe(s, mut m, t, mid, range, -1, bottom, corner, hang, longer, mut r)
             k.fringe(s, mut m, t, mid, range - 1, -2, bottom, corner, hang, longer, mut r)
         },
+    }
+}
+
+/// The crown of a poplar: rows like a diamond, turned a little to one side, with holes at the edge.
+/// Measured on 26 official trees, where each place of the edge fits.
+priv fn Tree.twisted(k: Tree, mut s: growth.Site, mut m: Made, t: blocks.Table, bough: Bough, tall: i32, radius: i32, hole: f32, mut r: rng.Rng) {
+    let widest = radius - 1
+    let rows: Vec<i32> = [2, widest - 1]
+    for _ in 4..tall { rows.push(widest) }
+    while rows.len().to_i32() <= tall { rows.push(rows[rows.len() - 1] - 1) }
+    let low = bough.at.y - 5
+    if radius >= 6 {
+        let arms = wire.Block { x: bough.at.x, y: low + tall - 3, z: bough.at.z }
+        for side in face.SIDES { let _ = k.put_log(mut s, mut m, t, face.step(arms, side), if side == face.EAST || side == face.WEST { "x" } else { "z" }, mut r) }
+    }
+    let left = r.coin()
+    let i = tall
+    while i >= 0 {
+        let range = rows[i.to_u64()]
+        for dx in -range..range + 1 {
+            for dz in -range..range + 1 {
+                let gone = r.part() < hole
+                // Two opposite corners are fuller than the others, most of all in the two highest rows.
+                let full = dx != 0 && dz != 0 && ((dx < 0) == (dz < 0)) == left
+                let most = if !full { range } else if i >= tall - 1 { range + 2 } else { range + 1 }
+                let far = dx.abs() + dz.abs()
+                if far > most || far == most && gone { continue }
+                let _ = k.put_leaf(s, mut m, t, wire.Block { x: bough.at.x + dx, y: low + i, z: bough.at.z + dz }, mut r)
+            }
+        }
+        i -= 1
     }
 }
 
@@ -922,6 +983,19 @@ pub fn hang(mut s: growth.Site, m: Made, t: blocks.Table, extra: Extra, mut r: r
                     s.put(log, state)
                     break
                 }
+            }
+        },
+        .Shelf { chance, state } => {
+            // Sides and ages fit some official trunks but not all: what follows a mushroom is not known.
+            if r.part() >= chance { return .None }
+            for log in m.logs {
+                if log.y > first.y + 4 { break }
+                if !t.is(s.look(log), "logs") { continue }
+                let side = r.below(4).to_u64()
+                let at = over(log, SIDE_X[side], 0, SIDE_Z[side])
+                if r.part() >= 0.25 || !airy(s, t, at) { continue }
+                let age = r.below(2)
+                s.put(at, t.with(t.with(state, "facing", SIDE_NAMES[side]), "age", "$age"))
             }
         },
         .Nothing => (),
