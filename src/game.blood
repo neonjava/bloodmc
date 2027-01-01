@@ -69,6 +69,7 @@ pub struct Player {
     /// Whether others have to be told of a move.
     moved: bool
     pub sneaks: bool
+    pub input: u8
     /// The items they carry, by the slots of their own window, and which of the bar is held.
     pub slots: Vec<items.Stack>
     pub held: u64
@@ -148,6 +149,7 @@ pub struct Game {
     pub rules: rules.Rules
     pub throws: Vec<throws.Thrown>
     pub boats: Vec<boats.Boat>
+    pub carts: Vec<carts.Cart>
     pub riders: Vec<riding.Rider>
     /// Blocks in the air, and what flows and falls soon.
     pub fallers: Vec<sand.Faller>
@@ -304,6 +306,7 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         rules: rules.new(),
         throws: [],
         boats: [],
+        carts: [],
         riders: [],
         fallers: [],
         charges: [],
@@ -435,6 +438,7 @@ pub fn Game.join(mut g: Game, fd: i32, move file: Option<nbt.Tag>) {
         answered: true,
         moved: false,
         sneaks: false,
+        input: 0,
         slots: Vec.filled<items.Stack>(SLOTS, items.NOTHING),
         held: 0,
         window_state: 0,
@@ -583,8 +587,10 @@ pub fn Game.packet(mut g: Game, fd: i32, packet: framing.Packet) fails { wire.Ma
         ids.PLAY_IN_SET_CARRIED_ITEM => hands.hold(mut g, fd, mut r)?,
         ids.PLAY_IN_SET_CREATIVE_MODE_SLOT => hands.creative_slot(mut g, fd, mut r)?,
         ids.PLAY_IN_PLAYER_INPUT => {
-            let sneaks = wire.byte(mut r)? & SNEAK != 0
+            let bits = wire.byte(mut r)?
+            let sneaks = bits & SNEAK != 0
             let .Some(i) = g.players.index_of_opt(fd) else { return }
+            g.players.with_value_mut(i) { mut p => p.input = bits }
             if sneaks && riding.of(g, fd) is .Some(_) {
                 riding.off(mut g, fd)
                 return
@@ -993,6 +999,7 @@ pub fn Game.step(mut g: Game) {
     things.tick(mut g)
     beasts.tick(mut g)
     boats.tick(mut g)
+    carts.tick(mut g)
     riding.tick(mut g)
     shots.tick(mut g)
     throws.tick(mut g)

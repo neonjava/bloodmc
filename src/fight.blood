@@ -94,7 +94,7 @@ pub fn attack(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.M
         let far = magic.level(held, "knockback").to_f64() + (if rams { 1.0 } else { 0.0 })
         if landed && far > 0.0 { beasts.push(mut g, struck, ahead(p, me.at), RAM * far) }
         if landed && magic.level(held, "fire_aspect") > 0 { beasts.kindle(mut g, struck, magic.level(held, "fire_aspect") * 80) }
-    } else if boats.strike(mut g, struck, harm, p.mode == join.CREATIVE, eye) {
+    } else if boats.strike(mut g, struck, harm, p.mode == join.CREATIVE, eye) || carts.strike(mut g, struck, harm, p.mode == join.CREATIVE, eye) {
         return
     } else {
         let foe = Option<i32>.None

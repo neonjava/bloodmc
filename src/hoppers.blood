@@ -130,7 +130,7 @@ priv fn hand_on(mut g: game.Game, at: wire.Block, state: u16, mut own: Vec<items
     }
     let to = face.step(at, side)
     let name = name_at(g, to)
-    if size(name) == 0 { return false }
+    if size(name) == 0 { return carts.put_into(mut g, to, mut own) }
     let (from, end) = fills(name, side == face.DOWN)
     for place in parts(g, to, name) {
         cages.fill(mut g, place, size(name))
@@ -186,6 +186,8 @@ priv fn take(mut g: game.Game, at: wire.Block, mut own: Vec<items.Stack>) -> boo
         }
         return false
     }
+    // A container minecart directly above the hopper gives items to it.
+    if carts.take_above(mut g, at, mut own) { return true }
     // A full block above keeps items away.
     if g.table.has(g.world.block(above) ?? blocks.AIR, blocks.OPAQUE) { return false }
     let x = at.x.to_f64()

@@ -1,0 +1,29 @@
+/// Tests for minecart rail exits and constants.
+namespace carts
+
+test "rail exits match shapes" {
+    let (a, b) = rail_exits("east_west")
+    assert a.0 == -1.0 && b.0 == 1.0 && a.1 == 0.0 && b.1 == 0.0
+    let (c, d) = rail_exits("ascending_east")
+    assert c.0 == -1.0 && c.1 == 0.0 && d.0 == 1.0 && d.1 == 1.0
+    let (e, f) = rail_exits("south_west")
+    assert e.2 == 1.0 && f.0 == -1.0
+}
+
+test "all five minecart names listed" {
+    let all = names()
+    assert all.len() == 5
+    assert all[0] == "minecart"
+    assert all[1] == "chest_minecart"
+    assert all[2] == "hopper_minecart"
+    assert all[3] == "furnace_minecart"
+    assert all[4] == "tnt_minecart"
+}
+
+test "a cart stands as high as the rail under it" {
+    let cell = wire.Block { x: 3, y: 5, z: 2 }
+    let (low_end, high_end) = rail_exits("ascending_east")
+    assert height_on(body.Place { x: 3.0, y: 5.0, z: 2.5 }, cell, low_end, high_end) == 5.0625
+    assert height_on(body.Place { x: 3.5, y: 5.0, z: 2.5 }, cell, low_end, high_end) == 5.5625
+    assert height_on(body.Place { x: 4.0, y: 5.0, z: 2.5 }, cell, low_end, high_end) == 6.0625
+}

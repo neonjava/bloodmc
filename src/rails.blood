@@ -1,0 +1,269 @@
+/// Rails: shapes, curves, slopes, powered/activator/detector rail redstone.
+///
+/// Why: rails join their neighbours when placed, climb one block up, turn at T-junctions
+/// when redstone power reaches them, and carry or emit redstone power.
+/// Done: flat, curved and ascending shapes for all four rail kinds; joining neighbours on
+/// placement; T-junction switching by redstone; powered and activator rail 8-block lines;
+/// detector rail cart sensing, 20-tick hold, redstone output and comparator fullness signal.
+/// TODO: rail placement onto waterlogged blocks via dispenser.
+/// Sources: minecraft.wiki `Rail`, `Powered Rail`, `Detector Rail`, `Activator Rail`;
+/// measurements on the official 26.3 server.
+namespace rails
+
+/// Maximum blocks power travels along a line of powered or activator rails (9 rails total).
+pub const MAX_POWER_REACH: u32 = 8
+/// Ticks a detector rail stays powered after a cart is sensed.
+pub const DETECTOR_HOLD: u64 = 20
+
+/// Whether a block state is any kind of rail.
+pub fn is_rail(t: blocks.Table, state: u16) -> bool { t.is(state, "rails") }
+
+/// Whether there is already a rail of this kind. Another shape of it does not join others anew.
+pub fn same_kind(g: game.Game, at: wire.Block, state: u16) -> bool { g.table.block_name(g.world.block(at) ?? blocks.AIR) == g.table.block_name(state) }
+
+/// Whether this rail can curve (only normal rails can).
+pub fn can_curve(t: blocks.Table, state: u16) -> bool { support.short(t, state) == "rail" }
+
+/// The two blocks that a rail shape connects to.
+pub fn ends(at: wire.Block, shape: str) -> (wire.Block, wire.Block) {
+    let n = face.step(at, face.NORTH)
+    let s = face.step(at, face.SOUTH)
+    let w = face.step(at, face.WEST)
+    let e = face.step(at, face.EAST)
+    match shape {
+        "north_south" => (n, s),
+        "east_west" => (w, e),
+        "ascending_east" => (w, face.step(e, face.UP)),
+        "ascending_west" => (face.step(w, face.UP), e),
+        "ascending_north" => (face.step(n, face.UP), s),
+        "ascending_south" => (n, face.step(s, face.UP)),
+        "south_east" => (s, e),
+        "south_west" => (s, w),
+        "north_west" => (n, w),
+        "north_east" => (n, e),
+        _ => (n, s),
+    }
+}
+
+priv fn rail_at(t: blocks.Table, w: world.World, at: wire.Block) -> bool {
+    if !chunk.in_height(at.y) { return false }
+    is_rail(t, w.block(at) ?? blocks.AIR)
+}
+
+/// Finds a rail beside `at` on `side`, at the same height, one above, or one below.
+priv fn neighbour(t: blocks.Table, w: world.World, at: wire.Block, side: u32) -> Option<wire.Block> {
+    let flat = face.step(at, side)
+    if rail_at(t, w, flat) { return .Some(flat) }
+    let up = face.step(flat, face.UP)
+    if rail_at(t, w, up) { return .Some(up) }
+    let down = face.step(flat, face.DOWN)
+    if rail_at(t, w, down) { return .Some(down) }
+    .None
+}
+
+/// Whether the rail at `a` currently points towards `b` horizontally.
+priv fn points_to(t: blocks.Table, w: world.World, a: wire.Block, b: wire.Block) -> bool {
+    let state = w.block(a) ?? return false
+    if !is_rail(t, state) { return false }
+    let (e1, e2) = ends(a, t.value(state, "shape"))
+    e1.x == b.x && e1.z == b.z || e2.x == b.x && e2.z == b.z
+}
+
+/// How many of the rail's two ends actually meet another rail that points back.
+priv fn connections(t: blocks.Table, w: world.World, at: wire.Block) -> u32 {
+    let state = w.block(at) ?? return 0
+    if !is_rail(t, state) { return 0 }
+    let (e1, e2) = ends(at, t.value(state, "shape"))
+    let n = 0u32
+    for end in [e1, e2] {
+        let matched = false
+        for dy in [-1i32, 0, 1] {
+            let p = wire.Block { x: end.x, y: at.y + dy, z: end.z }
+            if points_to(t, w, p, at) { matched = true }
+        }
+        if matched { n += 1 }
+    }
+    n
+}
+
+/// Whether the neighbour rail at `nb` can connect to `at`.
+priv fn can_join(t: blocks.Table, w: world.World, nb: wire.Block, at: wire.Block) -> bool {
+    let state = w.block(nb) ?? return false
+    if !is_rail(t, state) { return false }
+    if points_to(t, w, nb, at) { return true }
+    let used = connections(t, w, nb)
+    used < 2
+}
+
+/// Chooses a rail shape from its four connectable sides, whether it can curve, and redstone power.
+pub fn choose_shape(n: bool, s: bool, w: bool, e: bool, curvable: bool, powered: bool, fallback: str) -> str {
+    let ns = n || s
+    let ew = e || w
+    if curvable {
+        if n && s && e && w { return "south_east" }
+        if ns && ew {
+            if !powered {
+                if s && e { return "south_east" }
+                if s && w { return "south_west" }
+                if n && e { return "north_east" }
+                return "north_west"
+            }
+            if n && w { return "north_west" }
+            if n && e { return "north_east" }
+            if s && w { return "south_west" }
+            return "south_east"
+        }
+        if ns { return "north_south" }
+        if ew { return "east_west" }
+        return fallback.clone()
+    }
+    if ns && !ew { return "north_south" }
+    if ew && !ns { return "east_west" }
+    if ns && ew {
+        return if fallback == "east_west" || fallback == "ascending_east" || fallback == "ascending_west" { "east_west" } else { "north_south" }
+    }
+    fallback.clone()
+}
+
+/// Turns a flat straight shape into a slope when a rail sits one block higher at either end.
+priv fn with_slope(t: blocks.Table, w: world.World, at: wire.Block, shape: str) -> str {
+    if shape == "north_south" {
+        if rail_at(t, w, face.step(face.step(at, face.NORTH), face.UP)) { return "ascending_north" }
+        if rail_at(t, w, face.step(face.step(at, face.SOUTH), face.UP)) { return "ascending_south" }
+    }
+    if shape == "east_west" {
+        if rail_at(t, w, face.step(face.step(at, face.EAST), face.UP)) { return "ascending_east" }
+        if rail_at(t, w, face.step(face.step(at, face.WEST), face.UP)) { return "ascending_west" }
+    }
+    shape.clone()
+}
+
+/// Computes the shape for a rail at `at` given its current neighbours.
+priv fn shape_for(t: blocks.Table, w: world.World, at: wire.Block, state: u16, powered: bool) -> str {
+    let n = match neighbour(t, w, at, face.NORTH) { .Some(nb) => can_join(t, w, nb, at), .None => false }
+    let s = match neighbour(t, w, at, face.SOUTH) { .Some(nb) => can_join(t, w, nb, at), .None => false }
+    let west = match neighbour(t, w, at, face.WEST) { .Some(nb) => can_join(t, w, nb, at), .None => false }
+    let e = match neighbour(t, w, at, face.EAST) { .Some(nb) => can_join(t, w, nb, at), .None => false }
+    let cur = t.value(state, "shape").clone()
+    let base = choose_shape(n, s, west, e, can_curve(t, state), powered, cur)
+    with_slope(t, w, at, base)
+}
+
+/// Updates a neighbour rail `nb` so it connects to `at` when `at` was just placed.
+priv fn connect_neighbour(mut g: game.Game, nb: wire.Block, at: wire.Block) {
+    let state = g.world.block(nb) ?? return
+    if !is_rail(g.table, state) { return }
+    let n = match neighbour(g.table, g.world, nb, face.NORTH) { .Some(p) => p == at || points_to(g.table, g.world, p, nb) && points_to(g.table, g.world, nb, p), .None => false }
+    let s = match neighbour(g.table, g.world, nb, face.SOUTH) { .Some(p) => p == at || points_to(g.table, g.world, p, nb) && points_to(g.table, g.world, nb, p), .None => false }
+    let w = match neighbour(g.table, g.world, nb, face.WEST) { .Some(p) => p == at || points_to(g.table, g.world, p, nb) && points_to(g.table, g.world, nb, p), .None => false }
+    let e = match neighbour(g.table, g.world, nb, face.EAST) { .Some(p) => p == at || points_to(g.table, g.world, p, nb) && points_to(g.table, g.world, nb, p), .None => false }
+    let cur = g.table.value(state, "shape").clone()
+    // One that cannot curve turns to what lies east or west of it.
+    let base = if !can_curve(g.table, state) && (w || e) { "east_west" } else { choose_shape(n, s, w, e, can_curve(g.table, state), spark.powered(g, nb), cur) }
+    let next_shape = with_slope(g.table, g.world, nb, base)
+    let next = g.table.with(state, "shape", next_shape)
+    if next != state { let _ = g.change(nb, next) }
+}
+
+/// Shapes a newly placed rail and turns its connected neighbours to meet it.
+pub fn placed(mut g: game.Game, at: wire.Block) {
+    let state = g.world.block(at) ?? return
+    if !is_rail(g.table, state) { return }
+    let next_shape = shape_for(g.table, g.world, at, state, spark.powered(g, at))
+    let next = g.table.with(state, "shape", next_shape)
+    if next != state { let _ = g.change(at, next) }
+    for side in [face.NORTH, face.SOUTH, face.WEST, face.EAST] {
+        if neighbour(g.table, g.world, at, side) is .Some(nb) {
+            if points_to(g.table, g.world, at, nb) && can_join(g.table, g.world, nb, at) { connect_neighbour(mut g, nb, at) }
+        }
+    }
+}
+
+/// Whether a rail shape runs along the north-south axis.
+pub fn is_ns(shape: str) -> bool {
+    shape == "north_south" || shape == "ascending_north" || shape == "ascending_south"
+}
+
+/// Steps one rail along a powered or activator rail line in direction `forward` (true = +axis, false = -axis).
+priv fn next_in_line(t: blocks.Table, w: world.World, at: wire.Block, name: str, shape: str, forward: bool) -> Option<(wire.Block, str)> {
+    let ns = is_ns(shape)
+    let step = if ns {
+        if forward { face.step(at, face.SOUTH) } else { face.step(at, face.NORTH) }
+    } else {
+        if forward { face.step(at, face.EAST) } else { face.step(at, face.WEST) }
+    }
+    let rising = ns && (forward && shape == "ascending_south" || !forward && shape == "ascending_north")
+        || !ns && (forward && shape == "ascending_east" || !forward && shape == "ascending_west")
+    let target = if rising { face.step(step, face.UP) } else { step }
+    if chunk.in_height(target.y) {
+        let st = w.block(target) ?? blocks.AIR
+        if support.short(t, st) == name {
+            let sh = t.value(st, "shape").clone()
+            if is_ns(sh) == ns { return .Some((target, sh)) }
+        }
+    }
+    // Check one block down (descending onto an ascending rail) when stepping off a flat end.
+    if !rising {
+        let down = face.step(step, face.DOWN)
+        if chunk.in_height(down.y) {
+            let st = w.block(down) ?? blocks.AIR
+            if support.short(t, st) == name {
+                let sh = t.value(st, "shape").clone()
+                if is_ns(sh) == ns && points_to(t, w, down, at) { return .Some((down, sh)) }
+            }
+        }
+    }
+    .None
+}
+
+/// Whether a powered or activator rail at `at` receives power directly or along its line (up to 8 blocks).
+pub fn line_powered(g: game.Game, at: wire.Block, name: str, state: u16) -> bool {
+    if spark.powered(g, at) { return true }
+    let start_shape = g.table.value(state, "shape").clone()
+    for forward in [true, false] {
+        let cur = at
+        let sh = start_shape.clone()
+        for _ in 0..MAX_POWER_REACH {
+            let .Some(next) = next_in_line(g.table, g.world, cur, name, sh, forward) else { break }
+            if spark.powered(g, next.0) { return true }
+            cur = next.0
+            sh = next.1
+        }
+    }
+    false
+}
+
+/// Comparator signal for a detector rail from any container cart on it.
+pub fn detector_signal(g: game.Game, at: wire.Block) -> u8 { carts.detector_signal(g, at) }
+
+/// Updates a detector rail when its timer fires or a cart touches it.
+pub fn check_detector(mut g: game.Game, at: wire.Block) {
+    let state = g.world.block(at) ?? return
+    if support.short(g.table, state) != "detector_rail" { return }
+    let active = carts.on_detector(g, at)
+    let next = g.table.with(state, "powered", if active { "true" } else { "false" })
+    if next != state { let _ = g.change(at, next) }
+    if active { spark.delay(mut g, at, DETECTOR_HOLD) }
+    spark.count(mut g, at)
+}
+
+/// Reacts to a redstone change on a rail.
+pub fn react(mut g: game.Game, at: wire.Block, name: str, state: u16) {
+    if name == "powered_rail" || name == "activator_rail" {
+        let on = line_powered(g, at, name, state)
+        let next = g.table.with(state, "powered", if on { "true" } else { "false" })
+        if next != state { let _ = g.change(at, next) }
+        return
+    }
+    if name != "rail" { return }
+    let n = match neighbour(g.table, g.world, at, face.NORTH) { .Some(nb) => can_join(g.table, g.world, nb, at), .None => false }
+    let s = match neighbour(g.table, g.world, at, face.SOUTH) { .Some(nb) => can_join(g.table, g.world, nb, at), .None => false }
+    let w = match neighbour(g.table, g.world, at, face.WEST) { .Some(nb) => can_join(g.table, g.world, nb, at), .None => false }
+    let e = match neighbour(g.table, g.world, at, face.EAST) { .Some(nb) => can_join(g.table, g.world, nb, at), .None => false }
+    let count = (if n { 1u32 } else { 0 }) + (if s { 1u32 } else { 0 }) + (if w { 1u32 } else { 0 }) + (if e { 1u32 } else { 0 })
+    if count != 3 { return }
+    let cur = g.table.value(state, "shape").clone()
+    let next_shape = with_slope(g.table, g.world, at, choose_shape(n, s, w, e, true, spark.powered(g, at), cur))
+    let next = g.table.with(state, "shape", next_shape)
+    if next != state { let _ = g.change(at, next) }
+}

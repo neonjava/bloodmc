@@ -224,6 +224,24 @@ priv fn hit(g: game.Game, at: body.Place, power: f32, feet: body.Place, half: f6
     .Some((((force * force + force) / 2.0 * HARM * reach + 1.0).to_f32(), body.Place { x: dx / far * force, y: up / far * force, z: dz / far * force }))
 }
 
+/// The most of one item that an explosion leaves in one heap.
+const HEAP: u8 = 16
+
+/// Puts what a block leaves to the same items of other blocks, so that few heaps lie around.
+priv fn gather(g: game.Game, mut all: Vec<(wire.Block, items.Stack)>, at: wire.Block, s: items.Stack) {
+    let most = if g.items.kind(s).stack < HEAP { g.items.kind(s).stack } else { HEAP }
+    let left = s.count
+    for i in 0..all.len() {
+        let has = all[i].1
+        if left == 0 { return }
+        if !has.fits(s) || has.count >= most { continue }
+        let more = if most - has.count < left { most - has.count } else { left }
+        all[i].1.count = has.count + more
+        left -= more
+    }
+    if left > 0 { all.push((at, items.Stack { item: s.item, count: left, damage: s.damage, magic: s.magic, work: s.work })) }
+}
+
 /// What an explosion leaves of blocks: it breaks none, or some or all of them leave drops.
 pub enum Loot { Nothing, Some, All }
 
@@ -248,7 +266,13 @@ pub fn go(mut g: game.Game, at: body.Place, power: f32, who: fight.Striker, left
         if beasts.number(g, b.id) is .Some(i) { let _ = beasts.hurt(mut g, i, h.0, "explosion", .None) }
         beasts.shove(mut g, b.id, h.1)
     }
+    for b in g.boats.clone() { if hit(g, at, power, b.at, boats.HALF, boats.TALL, 0.5) is .Some(h) { let _ = boats.strike(mut g, b.id, h.0, false, b.at) } }
+    for c in g.carts.clone() {
+        if c.id == who.entity { continue }
+        if hit(g, at, power, c.at, carts.HALF, carts.TALL, 0.5) is .Some(h) { carts.blown(mut g, c.id, h.0) }
+    }
     let changed: Vec<wire.Block> = []
+    let fallen: Vec<(wire.Block, items.Stack)> = []
     for k in blocks_hit.items_view() {
         let one = wire.unpack(k)
         let state = g.world.block(one) ?? continue
@@ -259,11 +283,12 @@ pub fn go(mut g: game.Game, at: body.Place, power: f32, who: fight.Striker, left
         }
         // One in `power` leaves its drops.
         let drops = g.loot.block(g.table.block_name(state), g.table.name(state), items.NOTHING, mut g.dice)
-        if whole || g.dice.part() * power < 1.0 { for d in drops { things.pop(mut g, one, items.Stack { item: d.0, count: d.1.to_u8(), damage: 0, magic: 0, work: 0 }) } }
+        if whole || g.dice.part() * power < 1.0 { for d in drops { gather(g, mut fallen, one, items.Stack { item: d.0, count: d.1.to_u8(), damage: 0, magic: 0, work: 0 }) } }
         windows.spill(mut g, one)
         let left = g.left_behind(state)
         if g.change(one, left) { changed.push(one) }
     }
+    for f in fallen { things.pop(mut g, f.0, f.1) }
     g.settle(changed)
     for fd in g.players.keys() {
         let .Some(p) = g.players.get_view(fd) else { continue }

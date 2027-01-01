@@ -65,6 +65,8 @@ pub struct Book {
     pub thrown: Vec<u32>
     /// Names and numbers of all boats.
     pub boats: Vec<(str, u32)>
+    /// Names and numbers of all minecarts.
+    pub carts: Vec<(str, u32)>
     /// The names of the coats of cats.
     cats: Vec<str>
     pub burst: u32
@@ -202,9 +204,10 @@ priv fn chances(list: std.json.Value) -> Vec<Chance> {
 }
 
 pub fn load(data: str, r: registry.Registries) -> Book needs { std.sys.Fs } fails { registry.Problem } {
-    let b = Book { cats: r.names("minecraft:cat_variant"), kinds: [], wild: [], arrow: r.number("minecraft:entity_type", "minecraft:arrow") ?? 0, faller: r.number("minecraft:entity_type", "minecraft:falling_block") ?? 0, charge: r.number("minecraft:entity_type", "minecraft:tnt") ?? 0, orb: r.number("minecraft:entity_type", "minecraft:experience_orb") ?? 0, thrown: [], boats: [], climes: [], bolt: r.number("minecraft:entity_type", "minecraft:lightning_bolt") ?? 0, burst: r.number("minecraft:particle_type", "minecraft:explosion_emitter") ?? 0, poof: r.number("minecraft:particle_type", "minecraft:poof") ?? 0, smoke: r.number("minecraft:particle_type", "minecraft:smoke") ?? 0 }
+    let b = Book { cats: r.names("minecraft:cat_variant"), kinds: [], wild: [], arrow: r.number("minecraft:entity_type", "minecraft:arrow") ?? 0, faller: r.number("minecraft:entity_type", "minecraft:falling_block") ?? 0, charge: r.number("minecraft:entity_type", "minecraft:tnt") ?? 0, orb: r.number("minecraft:entity_type", "minecraft:experience_orb") ?? 0, thrown: [], boats: [], carts: [], climes: [], bolt: r.number("minecraft:entity_type", "minecraft:lightning_bolt") ?? 0, burst: r.number("minecraft:particle_type", "minecraft:explosion_emitter") ?? 0, poof: r.number("minecraft:particle_type", "minecraft:poof") ?? 0, smoke: r.number("minecraft:particle_type", "minecraft:smoke") ?? 0 }
     for name in ["snowball", "egg", "ender_pearl", "splash_potion", "experience_bottle"] { b.thrown.push(r.number("minecraft:entity_type", "minecraft:$name") ?? 0) }
     for name in boats.names() { if r.number("minecraft:entity_type", "minecraft:$name") is .Some(n) { b.boats.push((name.clone(), n)) } }
+    for name in carts.names() { if r.number("minecraft:entity_type", "minecraft:$name") is .Some(n) { b.carts.push((name.clone(), n)) } }
     for row in 0..roster.ALL.len { b.kinds.push(kind_of(row, r)) }
     for name in r.names("minecraft:worldgen/biome") {
         let file = "$data/generated/data/minecraft/worldgen/biome/${name.strip_prefix("minecraft:") ?? name}.json"
@@ -1297,8 +1300,10 @@ pub fn tick(mut g: game.Game) {
                     if g.items.id("minecraft:egg") is .Some(item) { things.scatter(mut g, b.at, items.Stack { item, count: 1, damage: 0, magic: 0, work: 0 }) }
                 }
             }
-            b.think(mut g)
-            b.move_on(mut g)
+            if !carts.is_riding(g, b.id) {
+                b.think(mut g)
+                b.move_on(mut g)
+            }
             b.suffer(mut g)
             b.news(mut g)
             if leaves && b.leaves(mut g) {
@@ -1481,7 +1486,7 @@ pub fn interact(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire
     let hand = wire.varint(mut r)?
     if hand > 1 { fail wire.Malformed {} }
     let .Some(p) = g.players.lookup(fd) else { return }
-    if boats.touch(mut g, fd, id) { return }
+    if boats.touch(mut g, fd, id) || carts.touch(mut g, fd, id) { return }
     let .Some(i) = number(g, id) else { return }
     let b = g.beasts[i].clone()
     if b.dying > 0 || p.mode == join.SPECTATOR || away(place_of(p), b.at) > 6.0 { return }
@@ -1579,7 +1584,7 @@ priv fn whole(tag: nbt.Tag, name: str) -> i64 { (tag.at(name) ?? .Int(0)).whole(
 
 priv fn restore(mut g: game.Game, tag: nbt.Tag) {
     let name = (tag.at("id") ?? .Text("")).text()
-    if boats.restore(mut g, tag) || things.restore(mut g, tag) || orbs.restore(mut g, tag) { return }
+    if boats.restore(mut g, tag) || carts.restore(mut g, tag) || things.restore(mut g, tag) || orbs.restore(mut g, tag) { return }
     let .Some(kind) = known(g, name.strip_prefix("minecraft:") ?? "") else { return }
     let at = (tag.at("Pos") ?? .List([])).list()
     if at.len() != 3 { return }
@@ -1649,6 +1654,21 @@ pub fn keep(mut g: game.Game, needed: Option<std.Set<u64>>) {
         }
     }
     g.boats = move afloat
+    let rolling: Vec<carts.Cart> = []
+    for c in g.carts {
+        let k = world.key(low(c.at.x) >> 4, low(c.at.z) >> 4)
+        let stays = match needed {
+            .Some(set) => set.contains(k),
+            .None => true,
+        }
+        if stays { rolling.push(c.clone()) }
+        if by.index_of_opt(k) is .Some(i) {
+            by.with_value_mut(i) { mut v => v.push(c.saved(g)) }
+        } else {
+            by.insert(k, [c.saved(g)])
+        }
+    }
+    g.carts = move rolling
     for i in g.lying { store(mut by, i.place(), i.saved(g)) }
     for o in g.orbs { store(mut by, o.place(), o.saved()) }
     if needed is .Some(set) {

@@ -37,6 +37,7 @@ pub fn driver(g: game.Game, mount: u32) -> Option<i32> {
 pub fn count(g: game.Game, mount: u32) -> u64 {
     let n = 0u64
     for r in g.riders { if r.mount == mount { n += 1 } }
+    if carts.mob_in(g, mount) is .Some(_) { n += 1 }
     n
 }
 
@@ -46,7 +47,15 @@ pub fn seats(g: game.Game, mount: u32) -> std.bytes.Bytes {
     wire.put_varint(mut b, mount)
     wire.put_varint(mut b, count(g, mount).to_u32())
     for r in g.riders { if r.mount == mount { wire.put_varint(mut b, match g.players.get_view(r.fd) { .Some(p) => p.entity, .None => 0 }) } }
+    if carts.mob_in(g, mount) is .Some(mid) { wire.put_varint(mut b, mid) }
     b
+}
+
+/// Dismounts every player currently riding `mount`.
+pub fn eject(mut g: game.Game, mount: u32) {
+    let fds: Vec<i32> = []
+    for r in g.riders { if r.mount == mount { fds.push(r.fd) } }
+    for fd in fds { off(mut g, fd) }
 }
 
 /// Sits a player on something.
@@ -107,6 +116,7 @@ priv struct Where {
 
 priv fn where(g: game.Game, mount: u32) -> Option<Where> {
     for b in g.boats { if b.id == mount { return .Some(Where { at: b.at, yaw: b.yaw, half: boats.HALF, tall: boats.TALL, seat: b.seat(g) }) } }
+    for c in g.carts { if c.id == mount { return .Some(Where { at: c.at, yaw: c.yaw, half: carts.HALF, tall: carts.TALL, seat: 0.35 }) } }
     let .Some(i) = beasts.number(g, mount) else { return .None }
     let b = g.beasts[i]
     if b.is_dying() { return .None }

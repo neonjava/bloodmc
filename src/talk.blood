@@ -334,6 +334,7 @@ priv fn run(mut g: game.Game, fd: i32, text: str, words: [str]) fails { Wrong } 
                     count += g.lying.len()
                     things.clear(mut g)
                 }
+                count += carts.kill_by_type(mut g, name).to_u64()
                 if count == 0 && !name.is_empty() { fail wrong("argument.entity.notfound.entity", "") }
                 if count > 0 { tell.push(("commands.kill.success.multiple", ["$count"])) }
                 if !name.is_empty() { players = [] }
@@ -450,21 +451,24 @@ priv fn run(mut g: game.Game, fd: i32, text: str, words: [str]) fails { Wrong } 
             need(words, 2)?
             let name = words[1].strip_prefix("minecraft:") ?? words[1]
             let bolt = name == "lightning_bolt"
+            let cart = carts.kind_of(g, name)
             let kind = beasts.known(g, name) ?? g.herd.kinds.len()
-            if kind == g.herd.kinds.len() && !bolt { fail wrong("commands.summon.failed", "") }
+            if kind == g.herd.kinds.len() && !bolt && cart is .None { fail wrong("commands.summon.failed", "") }
             let at = body.Place { x: p.x, y: p.y, z: p.z }
             if words.len() > 4 {
                 at = body.Place { x: along(words[2], p.x, true)?, y: along(words[3], p.y, false)?, z: along(words[4], p.z, true)? }
                 if !chunk.in_height(at.y.floor().to_i32()) || at.x.abs() > 3.0e7 || at.z.abs() > 3.0e7 { fail wrong("commands.summon.invalidPosition", "") }
             }
-            if bolt { weather.strike(mut g, at) } else { let _ = beasts.add(mut g, kind, at, false) }
+            if bolt { weather.strike(mut g, at) } else if cart is .Some(ck) { let _ = carts.add(mut g, ck, at) } else { let _ = beasts.add(mut g, kind, at, false) }
             tell.push(("commands.summon.success", ["entity.minecraft.$name"]))
         },
         "setblock" => {
             need(words, 5)?
             let at = place_of(p, words, 1)?
             let state = state_of(g, words[4])?
+            let other = rails.is_rail(g.table, state) && !rails.same_kind(g, at, state)
             if !g.change(at, state) { fail wrong("commands.setblock.failed", "") }
+            if other { rails.placed(mut g, at) }
             g.settle([at])
             tell.push(("commands.setblock.success", ["${at.x}", "${at.y}", "${at.z}"]))
         },
@@ -483,7 +487,9 @@ priv fn run(mut g: game.Game, fd: i32, text: str, words: [str]) fails { Wrong } 
                 for z in z0..z1 + 1 {
                     for x in x0..x1 + 1 {
                         let at = wire.Block { x, y, z }
+                        let other = rails.is_rail(g.table, state) && !rails.same_kind(g, at, state)
                         if g.change(at, state) { done.push(at) }
+                        if other { rails.placed(mut g, at) }
                     }
                 }
             }

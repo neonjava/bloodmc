@@ -31,10 +31,13 @@ fn is_button(name: str) -> bool { name.ends_with("_button") }
 /// Whether anything here has to do with power.
 fn is_part(name: str) -> bool {
     match name {
-        "redstone_wire" | "redstone_torch" | "redstone_wall_torch" | "repeater" | "comparator" | "redstone_lamp" | "tnt" | "hopper" | "dropper" | "dispenser" | "piston" | "sticky_piston" | "piston_head" | "note_block" => true,
+        "redstone_wire" | "redstone_torch" | "redstone_wall_torch" | "repeater" | "comparator" | "redstone_lamp" | "tnt" | "hopper" | "dropper" | "dispenser" | "piston" | "sticky_piston" | "piston_head" | "note_block" | "rail" | "powered_rail" | "activator_rail" | "detector_rail" => true,
         _ => name.ends_with("copper_bulb") || name.ends_with("_door") || name.ends_with("_trapdoor") || name.ends_with("_fence_gate"),
     }
 }
+
+/// Whether any redstone power reaches `at`.
+pub fn powered(g: game.Game, at: wire.Block) -> bool { comes(g, at, true) > 0 }
 
 /// The side on which a lever, a button or a torch is held.
 priv fn held(g: game.Game, state: u16) -> u32 {
@@ -62,6 +65,10 @@ priv fn gives(g: game.Game, at: wire.Block, side: u32, strong: bool, wires: bool
     if is_plate(name) {
         let level = std.num.parse_u32(g.table.value(state, "power")) ?? (if g.table.value(state, "powered") == "true" { 15u32 } else { 0u32 })
         return if !strong || side == face.DOWN { level.to_u8() } else { 0 }
+    }
+    if name == "detector_rail" {
+        if g.table.value(state, "powered") != "true" { return 0 }
+        return if !strong || side == face.DOWN { FULL } else { 0 }
     }
     if name == "redstone_torch" || name == "redstone_wall_torch" {
         if g.table.value(state, "lit") != "true" { return 0 }
@@ -133,7 +140,7 @@ priv fn joins(g: game.Game, at: wire.Block, side: u32) -> bool {
     if name == "repeater" { return face.axis(held(g, state)) == face.axis(side) }
     if name == "observer" { return g.table.value(state, "facing") == face.name(side) }
     match name {
-        "redstone_wire" | "redstone_torch" | "redstone_wall_torch" | "redstone_block" | "lever" | "comparator" | "daylight_detector" | "tripwire_hook" | "target" | "lectern" | "trapped_chest" => true,
+        "redstone_wire" | "redstone_torch" | "redstone_wall_torch" | "redstone_block" | "lever" | "comparator" | "daylight_detector" | "tripwire_hook" | "target" | "lectern" | "trapped_chest" | "detector_rail" => true,
         _ => is_button(name) || is_plate(name),
     }
 }
@@ -171,6 +178,7 @@ priv fn fullness(g: game.Game, at: wire.Block) -> Option<u8> {
     if name == "composter" { return .Some((std.num.parse_u32(g.table.value(state, "level")) ?? 0).to_u8()) }
     if name.ends_with("copper_bulb") { return .Some(if g.table.value(state, "lit") == "true" { FULL } else { 0u8 }) }
     if name == "cake" { return .Some((14 - 2 * (std.num.parse_u32(g.table.value(state, "bites")) ?? 0)).to_u8()) }
+    if name == "detector_rail" { return .Some(rails.detector_signal(g, at)) }
     let size = hoppers.size(name)
     if size == 0 { return .None }
     let part = 0.0f64
@@ -223,6 +231,14 @@ pub struct Change {
 
 /// Remembers that a block changed.
 pub fn stir(mut g: game.Game, at: wire.Block, old: u16, new: u16) { g.sparks.push(Change { at, old, new }) }
+
+/// Whether a kind of block gives power at all. Only these make a junction of rails look again.
+priv fn is_source(name: str) -> bool {
+    match name {
+        "redstone_wire" | "redstone_torch" | "redstone_wall_torch" | "repeater" | "comparator" | "observer" | "redstone_block" | "lever" | "target" | "daylight_detector" | "detector_rail" | "tripwire_hook" | "trapped_chest" | "lectern" => true,
+        _ => is_button(name) || is_plate(name),
+    }
+}
 
 /// The places whose neighbours are told of a change. Most blocks tell only their own; parts
 /// that give power through a block also tell those of that block. What is powered but was not
@@ -305,6 +321,9 @@ pub fn creak(name: str, opens: bool) -> str {
     "minecraft:block.$whole.${if opens { "open" } else { "close" }}"
 }
 
+/// Looks at a block again after some ticks.
+pub fn delay(mut g: game.Game, at: wire.Block, ticks: u64) { later(mut g, at, ticks) }
+
 /// A repeater or a torch as it should be.
 priv fn should(g: game.Game, at: wire.Block, name: str, state: u16) -> bool {
     if name == "repeater" { return from_side(g, at, face.opposite(held(g, state)), true) > 0 }
@@ -368,6 +387,7 @@ priv fn react(mut g: game.Game, at: wire.Block) {
             let _ = g.change(at, g.table.with(state, "powered", if on { "true" } else { "false" }))
             if on { notes.play(mut g, at) }
         },
+        "rail" | "powered_rail" | "activator_rail" | "detector_rail" => rails.react(mut g, at, name, state),
         _ => if name.ends_with("copper_bulb") { bulb(mut g, at, state) } else { swing(mut g, at, name, state) },
     }
 }
@@ -509,6 +529,7 @@ priv fn act(mut g: game.Game, at: wire.Block) {
             let _ = g.change(at, g.table.with(state, "powered", if was { "false" } else { "true" }))
             if !was { later(mut g, at, 2) }
         },
+        "detector_rail" => rails.check_detector(mut g, at),
         _ => {
             if is_button(name) && g.table.value(state, "powered") == "true" {
                 let _ = g.change(at, g.table.with(state, "powered", "false"))
@@ -597,7 +618,9 @@ priv fn uses(mut g: game.Game, to: wire.Block, side: u32, s: items.Stack) -> Opt
             let worn = s.damage + magic.worn_by(s, 1, false, mut g.dice)
             return .Some(if worn >= g.items.kind(s).max_damage { items.NOTHING } else { items.Stack { item: s.item, count: 1, damage: worn, magic: s.magic, work: s.work } })
         },
-        _ => (),
+        _ => {
+            if carts.dispense(mut g, to, name) is .Some(rest) { return .Some(rest) }
+        },
     }
     let what = throws.of(g, s) ?? return .None
     if what == throws.What.Pearl { return .None }
@@ -672,11 +695,12 @@ pub fn settle(mut g: game.Game) {
         let seen: std.Set<u64> = std.Set.new()
         for c in list {
             for side in face.ALL { watch(mut g, face.step(c.at, side), face.opposite(side)) }
-            if is_alert(name_at(g, c.at).0) && seen.insert(wire.pack(c.at)) { react(mut g, c.at) }
+            if is_alert(name_at(g, c.at).0) && name_at(g, c.at).0 != "rail" && seen.insert(wire.pack(c.at)) { react(mut g, c.at) }
+            let turns = is_source(support.short(g.table, c.old)) || is_source(support.short(g.table, c.new))
             for middle in tellers(g, c) {
                 for side in face.ALL {
                     let next = face.step(middle, side)
-                    if next == c.at && !is_alert(name_at(g, next).0) { continue }
+                    if next == c.at && !is_alert(name_at(g, next).0) || !turns && name_at(g, next).0 == "rail" { continue }
                     if seen.insert(wire.pack(next)) { react(mut g, next) }
                 }
             }
