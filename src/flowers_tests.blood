@@ -1,0 +1,9 @@
+namespace flowers
+
+test "a noise value falls into equal parts and never outside" {
+    assert part(-5.0, 8) == 0
+    assert part(-1.0, 8) == 0
+    assert part(0.0, 8) == 4
+    assert part(1.0, 8) == 7
+    assert part(5.0, 11) == 10
+}

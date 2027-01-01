@@ -73,6 +73,8 @@ priv enum Kind {
     Ore { size: u32, hidden: f32, targets: Vec<Ore> }
     ScatteredOre { size: u32, hidden: f32, targets: Vec<Ore> }
     Plant { states: Vec<(u16, u32)> }
+    /// A plant whose kind depends on the place.
+    Flower { chooser: flowers.Chooser }
     Disk { state: u16, radius: Number, half: i32, onto: Vec<u16> }
     Tree { of: tree.Tree }
     Fallen { of: tree.Fallen }
@@ -468,7 +470,11 @@ priv fn Growth.feature(mut g: Growth, v: std.json.Value, name: str, t: blocks.Ta
             let hid = density.real(v, "discard_chance_on_air_exposure")?.to_f32()
             if kind == "minecraft:scattered_ore" { .ScatteredOre { size: sz, hidden: hid, targets: move targets } } else { .Ore { size: sz, hidden: hid, targets: move targets } }
         },
-        "minecraft:simple_block" => .Plant(states(density.part(v, "to_place")?, t)),
+        "minecraft:simple_block" => {
+            let from = density.part(v, "to_place")?
+            if from.as_str() is .Some(plain) { if state_of(from, t) is .None { from = density.json(g.dir, "block_state_provider", plain)? } }
+            if flowers.read(from, t) is .Some(chooser) { .Flower(move chooser) } else { .Plant(states(from, t)) }
+        },
         "minecraft:block_column" => {
             let pieces: Vec<hidden.Piece> = []
             let layers = density.part(v, "layers")?
@@ -650,6 +656,18 @@ pub fn Site.covered(s: Site, t: blocks.Table, at: wire.Block) -> bool {
         if (t.has(there, blocks.SOLID) || t.has(there, blocks.LIQUID)) && !t.is(there, "leaves") { return true }
     }
     false
+}
+
+/// Puts a plant where it can stand, in both halves if it has two.
+priv fn Site.plant(mut s: Site, t: blocks.Table, at: wire.Block, state: u16) {
+    if !s.inside(at.x, at.z) || state == blocks.AIR || !s.stands(t, at.x, at.y, at.z, state) { return }
+    let free = if t.has(state, blocks.HAS_WATER) { blocks.HAS_WATER } else { blocks.IS_AIR }
+    if t.has(s.c.get(at.x, at.y, at.z), blocks.SOLID) || !t.has(s.c.get(at.x, at.y, at.z), free) { return }
+    if t.value(state, "half") == "lower" {
+        if t.has(s.c.get(at.x, at.y + 1, at.z), blocks.SOLID) || !t.has(s.c.get(at.x, at.y + 1, at.z), free) { return }
+        s.c.set(at.x, at.y + 1, at.z, t.with(state, "half", "upper"))
+    }
+    s.c.set(at.x, at.y, at.z, state)
 }
 
 /// The first free row above all that stands in a column, plants too.
@@ -835,17 +853,8 @@ priv fn Growth.run(g: Growth, mut s: Site, t: blocks.Table, id: u32, root: u32, 
     match g.placed[i].kind {
         .Ore { size, hidden, targets } => vein(mut s, t, at, size, hidden, targets, mut r),
         .ScatteredOre { size, hidden, targets } => scattered_vein(mut s, t, at, size, hidden, targets, mut r),
-        .Plant(list) => {
-            let state = pick(list, mut r)
-            if !s.inside(at.x, at.z) || state == blocks.AIR || !s.stands(t, at.x, at.y, at.z, state) { return }
-            let free = if t.has(state, blocks.HAS_WATER) { blocks.HAS_WATER } else { blocks.IS_AIR }
-            if t.has(s.c.get(at.x, at.y, at.z), blocks.SOLID) || !t.has(s.c.get(at.x, at.y, at.z), free) { return }
-            if t.value(state, "half") == "lower" {
-                if t.has(s.c.get(at.x, at.y + 1, at.z), blocks.SOLID) || !t.has(s.c.get(at.x, at.y + 1, at.z), free) { return }
-                s.c.set(at.x, at.y + 1, at.z, t.with(state, "half", "upper"))
-            }
-            s.c.set(at.x, at.y, at.z, state)
-        },
+        .Plant(list) => { s.plant(t, at, pick(list, mut r)) },
+        .Flower(chooser) => { s.plant(t, at, chooser.pick(at, mut r)) },
         .Disk { state, radius, half, onto } => {
             let far = draw(radius, mut r)
             for dz in -far..far + 1 {
