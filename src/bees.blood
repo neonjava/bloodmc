@@ -1,0 +1,170 @@
+/// Bees: flowers, nectar, the way home, and what happens to those who hit one.
+///
+/// Why: a bee has a day of its own, and its hive has to know when it comes and goes.
+/// Done: flying about, flowers and nectar, going home at night, in rain and with nectar, plants that
+/// grow under bees with nectar, anger of all bees around, the sting, its poison and the death after it.
+/// TODO: bees that lead others to flowers, water that kills them slowly.
+/// Sources: watched on the official 26.3 server; tags `bee_attractive` and `bee_growables`;
+/// minecraft.wiki `Bee`.
+namespace bees
+
+pub const NAME: str = "bee"
+/// Bits of its looks.
+const ROLLS: u32 = 2
+const STUNG: u32 = 4
+const NECTAR: u32 = 8
+const IDLES: f64 = 0.14
+const CHASES: f64 = 0.16
+const LOOKS_FOR: i32 = 5
+const HOVERS: f64 = 0.6
+const DRINKS_FOR: u32 = 400
+const HOME: f64 = 22.0
+const FEEDS: u32 = 10
+const HELPERS: f64 = 10.0
+const LIVES_ON: u32 = 1_200
+const HARM: f32 = 2.0
+
+pub fn has_nectar(b: beasts.Beast) -> bool { b.coat & NECTAR != 0 }
+
+pub fn with_nectar(mut b: beasts.Beast, has: bool) { b.coat = if has { b.coat | NECTAR } else { b.coat & STUNG } }
+
+pub fn has_stung(b: beasts.Beast) -> bool { b.coat & STUNG != 0 }
+
+/// The two things the client knows: its bits, and until when it is angry.
+pub fn looks(b: beasts.Beast, g: game.Game, mut out: std.bytes.Bytes) {
+    out.push_bytes([18u8, 0u8, (b.coat & 255).to_u8(), 19u8, 2u8])
+    let until = if b.prey is .Some(_) { (g.tick.to_i64() - b.age.to_i64() + b.stared.to_i64()).cast_unsigned() } else { std.u64.MAX }
+    wire.put_varlong(mut out, until)
+}
+
+/// Makes it angry at a player for 20 to 39 seconds.
+pub fn anger(mut b: beasts.Beast, mut g: game.Game, fd: i32) {
+    if has_stung(b) { return }
+    b.prey = .Some(fd)
+    b.stared = b.age + 400 + g.dice.below(381)
+}
+
+/// All bees around get angry too.
+pub fn call(mut g: game.Game, at: body.Place, fd: i32) {
+    for i in 0..g.beasts.len() {
+        if g.herd.kinds[g.beasts[i].kind].name != NAME || g.beasts[i].dying > 0 || beasts.away(g.beasts[i].at, at) > HELPERS { continue }
+        let b = g.beasts[i].clone()
+        anger(mut b, mut g, fd)
+        g.beasts[i] = move b
+    }
+}
+
+/// Flies at who it is angry at, and stings. False if there is nobody.
+priv fn chase(mut b: beasts.Beast, mut g: game.Game) -> bool {
+    let .Some(fd) = b.prey else { return false }
+    let .Some(p) = g.players.get_view(fd) else {
+        b.prey = .None
+        return false
+    }
+    let to = body.Place { x: p.x, y: p.y + 0.3, z: p.z }
+    if !p.alive() || !health.hurts(p.mode) || b.age > b.stared || beasts.away(b.at, to) > 48.0 {
+        b.prey = .None
+        b.coat = b.coat & (STUNG | NECTAR)
+        return false
+    }
+    b.haste = CHASES
+    hover.head_for(mut b, to)
+    let far = beasts.away(b.at, to)
+    b.coat = if far < 2.0 { b.coat | ROLLS } else { b.coat & (STUNG | NECTAR) }
+    if b.bites > 0 { b.bites -= 1 }
+    if far > 1.2 || b.bites > 0 { return true }
+    b.bites = 20
+    if health.struck(mut g, fd, HARM, "sting", "death.attack.sting", .Some(fight.Striker { entity: b.id, name: "entity.minecraft.bee", at: b.at })) {
+        effects.bite(mut g, fd, NAME)
+        b.cry(mut g, "sting")
+        b.coat = b.coat & NECTAR | STUNG
+        b.prey = .None
+        b.turns = 0
+        b.later.1 = b.age
+    }
+    true
+}
+
+/// The nearest flower that it can see.
+priv fn flower(b: beasts.Beast, g: game.Game) -> Option<body.Place> {
+    let best = 99.0f64
+    let out = Option<body.Place>.None
+    for dy in -LOOKS_FOR..LOOKS_FOR + 1 {
+        for dx in -LOOKS_FOR..LOOKS_FOR + 1 {
+            for dz in -LOOKS_FOR..LOOKS_FOR + 1 {
+                let at = wire.Block { x: b.at.x.floor().to_i32() + dx, y: b.at.y.floor().to_i32() + dy, z: b.at.z.floor().to_i32() + dz }
+                let state = g.world.block(at) ?? continue
+                if state == blocks.AIR || !g.table.is(state, "bee_attractive") || g.table.value(state, "half") == "lower" { continue }
+                let to = body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + HOVERS, z: at.z.to_f64() + 0.5 }
+                let far = beasts.away(b.at, to)
+                if far < best {
+                    best = far
+                    out = .Some(to)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Plants under a bee with nectar grow.
+priv fn feed(mut b: beasts.Beast, mut g: game.Game) {
+    if b.watches >= FEEDS || g.dice.below(30) != 0 { return }
+    for down in 1i32..3 {
+        let at = wire.Block { x: b.at.x.floor().to_i32(), y: b.at.y.floor().to_i32() - down, z: b.at.z.floor().to_i32() }
+        let state = g.world.block(at) ?? return
+        if !g.table.is(state, "bee_growables") { continue }
+        if support.short(g.table, state).starts_with("cave_vines") || growing.ripen(mut g, at, state, 1) {
+            b.watches += 1
+            return
+        }
+    }
+}
+
+/// True if it went into its hive.
+pub fn think(mut b: beasts.Beast, mut g: game.Game) -> bool {
+    if has_stung(b) && b.age % 5 == 0 {
+        let left = if b.age >= b.later.1 + LIVES_ON { 1u32 } else { LIVES_ON - (b.age - b.later.1) }
+        if g.dice.below(left) == 0 { b.wounds(mut g, b.health, "generic") }
+    }
+    if b.dying > 0 || chase(mut b, mut g) { return false }
+    b.haste = IDLES
+    let late = !beasts.is_day(g) || weather.is_raining(g)
+    if has_nectar(b) { feed(mut b, mut g) }
+    if b.spell == 1 {
+        // It drinks, and hangs above the flower.
+        b.clock += 1
+        if late || b.clock > 600 {
+            b.spell = 0
+        } else if b.clock > DRINKS_FOR {
+            b.spell = 0
+            with_nectar(mut b, true)
+            b.watches = 0
+            b.later.0 = b.age + 200
+        } else if b.turns == 0 {
+            if flower(b, g) is .Some(at) { if beasts.away(at, b.at) > 1.0 { hover.head_for(mut b, at) } } else { b.spell = 0 }
+            if b.clock % 20 == 0 && b.clock > 40 && g.dice.below(4) == 0 { b.cry(mut g, "pollinate") }
+        }
+        return false
+    }
+    if (late || has_nectar(b)) && b.grown >= 0 && b.age % 20 == 0 && !has_stung(b) {
+        if hives.near(g, b.at, HOME) is .Some(at) {
+            let door = body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.3, z: at.z.to_f64() + 0.5 }
+            if beasts.away(b.at, door) < 1.8 {
+                hives.enter(mut g, at, b)
+                b.leaves_for_good(mut g)
+                return true
+            }
+            hover.head_for(mut b, door)
+        }
+    }
+    if !late && !has_nectar(b) && b.age >= b.later.0 && b.age % 20 == 0 && b.love == 0 {
+        if flower(b, g) is .Some(at) {
+            b.spell = 1
+            b.clock = 0
+            hover.head_for(mut b, at)
+        } else { b.later.0 = b.age + 200 }
+    }
+    if b.turns == 0 && g.dice.below(10) == 0 { hover.wander(mut b, mut g, 8.0) }
+    false
+}

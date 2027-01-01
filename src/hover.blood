@@ -1,0 +1,62 @@
+/// How bees and allays fly: straight at a place, over what is in the way, and about near the ground.
+///
+/// Why: both go through the air without weight, which neither walking nor the flight of bats fits.
+/// Done: flying to a place, looking for a free one around.
+/// TODO: ways around corners.
+/// Sources: a bee and an allay watched on the official 26.3 server.
+namespace hover
+
+/// How much of the wanted speed comes with each tick.
+const TURNS: f64 = 0.2
+const NEAR: f64 = 0.4
+const CLIMBS: f64 = 0.2
+/// Ticks after which it gives up a place.
+const PATIENCE: u32 = 200
+
+/// Sends it somewhere.
+pub fn head_for(mut b: beasts.Beast, to: body.Place) {
+    b.way = to
+    b.turns = 1
+    b.stuck = 0
+}
+
+/// A free place around, at most 3 blocks above some ground, that it can fly to in a line.
+pub fn wander(mut b: beasts.Beast, mut g: game.Game, wide: f64) {
+    for _ in 0..8 {
+        let to = body.Place { x: b.at.x + (g.dice.real() * 2.0 - 1.0) * wide, y: b.at.y + (g.dice.real() * 2.0 - 1.0) * 4.0, z: b.at.z + (g.dice.real() * 2.0 - 1.0) * wide }
+        let low = false
+        for down in 1i32..5 {
+            let under = wire.Block { x: to.x.floor().to_i32(), y: to.y.floor().to_i32() - down, z: to.z.floor().to_i32() }
+            if g.table.has(g.world.block(under) ?? blocks.AIR, blocks.SOLID) { low = true }
+        }
+        if low && beasts.sees(g, b.at, to) && body.free(g.table, g.world, to, b.half(g), b.tall(g)) {
+            head_for(mut b, to)
+            return
+        }
+    }
+}
+
+/// One tick of its flight, as fast as `pace` blocks in a tick.
+pub fn fly(mut b: beasts.Beast, mut g: game.Game, pace: f64) {
+    if b.dying > 0 { b.turns = 0 }
+    let want = body.Place { x: 0.0, y: if b.dying > 0 { -0.3 } else { 0.0 }, z: 0.0 }
+    if b.turns > 0 {
+        let gap = body.Place { x: b.way.x - b.at.x, y: b.way.y - b.at.y, z: b.way.z - b.at.z }
+        let far = beasts.away(b.way, b.at)
+        b.stuck += 1
+        if far < NEAR || b.stuck > PATIENCE { b.turns = 0 } else {
+            let some = (if far < 1.0 { far } else { 1.0 }) * pace / far
+            want = body.Place { x: gap.x * some, y: gap.y * some, z: gap.z * some }
+        }
+    }
+    b.v = body.Place { x: b.v.x + (want.x - b.v.x) * TURNS, y: b.v.y + (want.y - b.v.y) * TURNS, z: b.v.z + (want.z - b.v.z) * TURNS }
+    let m = body.go(g.table, g.world, b.at, b.half(g), b.tall(g), b.v)
+    if m.hit_wall && b.turns > 0 { b.v.y = CLIMBS }
+    b.at = m.at
+    b.landed = m.landed
+    b.peak = b.at.y
+    if b.v.x.abs() + b.v.z.abs() > 0.01 {
+        b.yaw = (std.f64.atan2(-b.v.x, b.v.z) * 180.0 / std.f64.PI).to_f32()
+        b.head = b.yaw
+    }
+}

@@ -41,7 +41,7 @@ pub fn height(t: blocks.Table, state: u16) -> f64 {
     match name {
         "snow" => ((std.num.parse_i64(t.value(state, "layers")) ?? 1) - 1).to_f64() / 8.0,
         "farmland" | "dirt_path" => 0.9375,
-        "chest" | "trapped_chest" | "ender_chest" | "soul_sand" | "mud" => 0.875,
+        "chest" | "trapped_chest" | "copper_chest" | "exposed_copper_chest" | "weathered_copper_chest" | "oxidized_copper_chest" | "waxed_copper_chest" | "waxed_exposed_copper_chest" | "waxed_weathered_copper_chest" | "waxed_oxidized_copper_chest" | "ender_chest" | "soul_sand" | "mud" => 0.875,
         "enchanting_table" => 0.75,
         _ => 1.0,
     }

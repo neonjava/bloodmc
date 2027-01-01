@@ -324,6 +324,7 @@ pub fn bite(mut g: game.Game, fd: i32, name: str) {
         "cave_spider" => ("poison", 0u8, if g.hard == hard.HARD { 300u32 } else if g.hard == hard.NORMAL { 140 } else { return }),
         "husk" => ("hunger", 0, 140),
         "bogged" => ("poison", 0, 100),
+        "bee" => ("poison", 0, if g.hard == hard.HARD { 360u32 } else if g.hard == hard.NORMAL { 200 } else { return }),
         "stray" => ("slowness", 0, 600),
         "pufferfish" => ("poison", 0, 120),
         "wither_skeleton" => ("wither", 0, 200),

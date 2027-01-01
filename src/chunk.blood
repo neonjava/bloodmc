@@ -90,6 +90,25 @@ pub fn Chunk.get(c: Chunk, x: i32, y: i32, z: i32) -> u16 {
     c.sections[i].cells[cell(x, y, z)]
 }
 
+/// Where it has this block: x, height and z, with x and z counted in the chunk.
+pub fn Chunk.find(c: Chunk, state: u16) -> Vec<(i32, i32, i32)> {
+    let out: Vec<(i32, i32, i32)> = []
+    for i in 0..c.sections.len() {
+        for n in 0..c.sections[i].cells.len() {
+            if c.sections[i].cells[n] != state { continue }
+            out.push(((n & 15).to_i32(), c.min_y + (i * 16 + (n >> 8)).to_i32(), (n >> 4 & 15).to_i32()))
+        }
+    }
+    out
+}
+
+test "a chunk finds its blocks" {
+    let c = Chunk.empty(3, -2)
+    c.set(5, 70, 9, 77)
+    assert(c.find(77) == [(5, 70, 9)])
+    assert(c.find(78).is_empty())
+}
+
 /// Changes a block; does nothing above and below the world.
 pub fn Chunk.set(mut c: Chunk, x: i32, y: i32, z: i32, state: u16) {
     if !c.in_height(y) { return }

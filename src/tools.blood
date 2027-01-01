@@ -37,6 +37,18 @@ pub fn use_on(mut g: game.Game, fd: i32, p: game.Player, hand: u32, at: wire.Blo
         return true
     }
     let state = g.world.block(at) ?? return false
+    if hives.touch(mut g, fd, slot, name, at, state) { return true }
+    if name.ends_with("_axe") && support.short(g.table, state) == "copper_golem_statue" && coppers.wake(mut g, at) {
+        if hand == 0 { hands.wear(mut g, fd, stack, 1) }
+        return true
+    }
+    if name == "honeycomb" {
+        let .Some(next) = coppers.waxed(g.table, state) else { return false }
+        g.noise("minecraft:item.honeycomb.wax_on", middle, game.BLOCKS, 1.0, 1.0, -1)
+        growing.put(mut g, at, next)
+        hands.use_up(mut g, fd, slot, items.NOTHING)
+        return true
+    }
     if name == "bone_meal" {
         if !feed(mut g, at, state) { return false }
         sparkle(mut g, at)
@@ -85,6 +97,7 @@ priv fn worked(g: game.Game, tool: str, at: wire.Block, state: u16, side: u32) -
         return .Some((t.id("minecraft:dirt_path") ?? return .None, "minecraft:item.shovel.flatten"))
     }
     if tool.ends_with("_axe") {
+        if coppers.scraped(t, state) is .Some(next) { return .Some(next) }
         let bare = t.id("minecraft:stripped_$name") ?? return .None
         return .Some((t.with(bare, "axis", t.value(state, "axis")), "minecraft:item.axe.strip"))
     }

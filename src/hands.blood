@@ -125,6 +125,7 @@ priv fn finish(mut g: game.Game, fd: i32, at: wire.Block) {
         let points = orbs.of_block(mut g, support.short(g.table, state))
         orbs.spill(mut g, body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 }, points)
     }
+    hives.on_break(mut g, fd, at)
     if drops { g.harvest(at, fd, tool) } else { g.shatter(at, fd) }
     hearable(mut g, fd, at)
     let changed: Vec<wire.Block> = [at]

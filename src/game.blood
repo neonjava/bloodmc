@@ -197,6 +197,8 @@ pub struct Game {
     /// The places of furnaces that have something to do.
     pub ovens: std.Set<u64>
     pub cages: Map<u64, cages.Cage>
+    /// Where hives are.
+    pub hives: std.Set<u64>
     /// When each hopper works next.
     pub hoppers: Map<u64, u64>
     /// Blocks that changed, for redstone, and when a part of it acts.
@@ -381,6 +383,7 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         ops: move ops,
         ovens: std.Set.new(),
         cages: Map.new(),
+        hives: std.Set.new(),
         hoppers: Map.new(),
         sparks: [],
         burns: [],
@@ -434,6 +437,7 @@ priv fn Game.swap_slot(mut g: Game, slot: u64) {
     std.mem.swap(mut g.waits, mut s.waits)
     std.mem.swap(mut g.ovens, mut s.ovens)
     std.mem.swap(mut g.cages, mut s.cages)
+    std.mem.swap(mut g.hives, mut s.hives)
     std.mem.swap(mut g.hoppers, mut s.hoppers)
     std.mem.swap(mut g.sparks, mut s.sparks)
     std.mem.swap(mut g.burns, mut s.burns)
@@ -992,9 +996,11 @@ pub fn Game.change(mut g: Game, at: wire.Block, state: u16) -> bool {
     flow.wake(mut g, at)
     spark.stir(mut g, at, old, state)
     if support.short(g.table, state) == "hopper" { hoppers.know(mut g, at) }
+    if hives.is_one(support.short(g.table, state)) { hives.know(mut g, at) }
     portals.on_block_changed(mut g, at, old, state)
     end_portal.on_block_changed(mut g, at, old, state)
     golems.check_built(mut g, at, state)
+    coppers.check_built(mut g, at, state)
     withers.check_built(mut g, at, state)
     true
 }
@@ -1291,6 +1297,7 @@ priv fn Game.step_dim(mut g: Game) {
     }
     hard.soothe(mut g)
     cages.tick(mut g)
+    hives.tick(mut g)
     for fd in g.players.keys() { effects.feel_tool(mut g, fd) }
     spark.feel(mut g)
     hoppers.tick(mut g)

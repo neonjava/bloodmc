@@ -15,7 +15,7 @@ const IDLE: u64 = 4
 /// How many slots a container has; 0 if the block is none.
 pub fn size(name: str) -> u64 {
     match name {
-        "chest" | "trapped_chest" | "barrel" => 27,
+        "chest" | "trapped_chest" | "barrel" | "copper_chest" | "exposed_copper_chest" | "weathered_copper_chest" | "oxidized_copper_chest" | "waxed_copper_chest" | "waxed_exposed_copper_chest" | "waxed_weathered_copper_chest" | "waxed_oxidized_copper_chest" => 27,
         "dispenser" | "dropper" => 9,
         "hopper" => SIZE,
         "furnace" | "smoker" | "blast_furnace" => 3,
@@ -74,7 +74,7 @@ priv fn name_at(g: game.Game, at: wire.Block) -> str { support.short(g.table, g.
 /// A container and, if it is a large chest, its other half.
 pub fn parts(g: game.Game, at: wire.Block, name: str) -> Vec<wire.Block> {
     let out: Vec<wire.Block> = [at]
-    if name == "chest" || name == "trapped_chest" { if windows.other_half(g, at, g.world.block(at) ?? blocks.AIR) is .Some(half) { out.push(half) } }
+    if name == "chest" || name == "trapped_chest" || name.ends_with("copper_chest") { if windows.other_half(g, at, g.world.block(at) ?? blocks.AIR) is .Some(half) { out.push(half) } }
     out
 }
 

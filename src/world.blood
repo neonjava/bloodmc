@@ -106,7 +106,7 @@ pub fn World.take(mut w: World, move done: workers.Done, t: blocks.Table) {
             let z = one.z
             let k = key(x, z)
             for tag in one.tags {
-                if (tag.at("id") ?? .Text("")).text() == "minecraft:mob_spawner" || (tag.at("id") ?? .Text("")).text() == "minecraft:hopper" { w.cages.push(wire.Block { x: ((tag.at("x") ?? .Int(0)).whole() ?? 0).to_i32(), y: ((tag.at("y") ?? .Int(0)).whole() ?? 0).to_i32(), z: ((tag.at("z") ?? .Int(0)).whole() ?? 0).to_i32() }) }
+                if (tag.at("id") ?? .Text("")).text() == "minecraft:mob_spawner" || (tag.at("id") ?? .Text("")).text() == "minecraft:hopper" || (tag.at("id") ?? .Text("")).text() == "minecraft:beehive" { w.cages.push(wire.Block { x: ((tag.at("x") ?? .Int(0)).whole() ?? 0).to_i32(), y: ((tag.at("y") ?? .Int(0)).whole() ?? 0).to_i32(), z: ((tag.at("z") ?? .Int(0)).whole() ?? 0).to_i32() }) }
                 if ((tag.at("lit_time_remaining") ?? .Int(0)).whole() ?? 0) + ((tag.at("BrewTime") ?? .Int(0)).whole() ?? 0) == 0 { continue }
                 w.burning.push(wire.Block { x: ((tag.at("x") ?? .Int(0)).whole() ?? 0).to_i32(), y: ((tag.at("y") ?? .Int(0)).whole() ?? 0).to_i32(), z: ((tag.at("z") ?? .Int(0)).whole() ?? 0).to_i32() })
             }
@@ -324,6 +324,14 @@ priv fn is_at(tag: nbt.Tag, at: wire.Block) -> bool {
 pub fn World.born(mut w: World) -> Vec<(i32, i32, bool)> {
     let out = w.new.clone()
     w.new.clear()
+    out
+}
+
+/// Where a chunk has a block, in any position of it.
+pub fn World.look_for(w: World, x: i32, z: i32, state: u16) -> Vec<wire.Block> {
+    let out: Vec<wire.Block> = []
+    let .Some(c) = w.chunks.get_view(key(x, z)) else { return out }
+    for at in c.one.find(state) { out.push(wire.Block { x: x * 16 + at.0, y: at.1, z: z * 16 + at.2 }) }
     out
 }
 

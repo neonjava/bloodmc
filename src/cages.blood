@@ -121,6 +121,10 @@ pub fn tick(mut g: game.Game) {
             hoppers.know(mut g, at)
             continue
         }
+        if hives.is_one(support.short(g.table, g.world.block(at) ?? blocks.AIR)) {
+            hives.know(mut g, at)
+            continue
+        }
         let .Some(tag) = g.world.tag(at) else { continue }
         g.cages.insert(wire.pack(at), Cage { kind: sends(tag), wait: 20 })
     }

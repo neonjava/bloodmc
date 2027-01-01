@@ -1,0 +1,340 @@
+/// Copper golems and what else copper does: golems that sort chests, rust, wax and statues.
+///
+/// Why: a golem walks between chests by rules of its own, and copper blocks change with an axe and honeycombs.
+/// Done: building one, carrying up to 16 items from copper chests to others, remembering ten chests,
+/// rusting, waxing, scraping, statues and waking them.
+/// TODO: the spin of its head, poppies, lightning that cleans copper.
+/// Sources: watched on the official 26.3 server; minecraft.wiki `Copper Golem` and `Copper Golem Statue`.
+namespace coppers
+
+pub const NAME: str = "copper_golem"
+const STAGES: [str; 4] = ["", "exposed_", "weathered_", "oxidized_"]
+const WAXED: u32 = 4
+const TAKES: u32 = 1
+const FINDS_NONE: u32 = 2
+const PUTS: u32 = 3
+const PUTS_NONE: u32 = 4
+/// How long it looks into a chest, and when it is heard.
+const LOOKS: u32 = 60
+const HEARD: u32 = 52
+const STARTS: u32 = 50
+const RESTS: u32 = 140
+const MOST: u8 = 16
+const KNOWS: u64 = 10
+const WIDE: i32 = 32
+const HIGH: i32 = 8
+const REACH: f64 = 1.9
+const RUSTS: u32 = 504_000
+const RUSTS_MORE: u32 = 48_000
+
+pub fn stage(b: beasts.Beast) -> u32 { b.coat & 3 }
+
+/// What its looks say: how rusty it is, and what it does.
+pub fn looks(b: beasts.Beast, mut out: std.bytes.Bytes) { out.push_bytes([16u8, 36u8, stage(b).to_u8(), 17u8, 37u8, b.spell.to_u8()]) }
+
+/// The rest of its name in sounds.
+pub fn voice(b: beasts.Beast) -> str {
+    match stage(b) {
+        2 => "copper_golem_weathered",
+        3 => "copper_golem_oxidized",
+        _ => "copper_golem",
+    }
+}
+
+fn is_source(name: str) -> bool { name.ends_with("copper_chest") }
+
+fn is_goal(name: str) -> bool { name == "chest" || name == "trapped_chest" }
+
+/// The sound of a chest without its last part.
+pub fn lid_of(name: str) -> str {
+    if !is_source(name) { return "chest" }
+    if name.contains("oxidized") { "copper_chest_oxidized" } else if name.contains("weathered") { "copper_chest_weathered" } else { "copper_chest" }
+}
+
+priv fn target(b: beasts.Beast) -> wire.Block { wire.Block { x: b.ran_to.x.to_i32(), y: b.ran_to.y.to_i32(), z: b.ran_to.z.to_i32() } }
+
+priv fn knows(b: beasts.Beast, at: wire.Block) -> bool {
+    let packed = wire.pack(at)
+    for one in b.grudges { if one == ((packed >> 32).to_u32(), (packed & 0xFFFF_FFFF).to_u32()) { return true } }
+    false
+}
+
+/// The nearest chest that it did not look into yet.
+priv fn find(b: beasts.Beast, g: game.Game) -> Option<wire.Block> {
+    let empty = b.gear[0].is_empty()
+    let here = wire.Block { x: b.at.x.floor().to_i32(), y: b.at.y.floor().to_i32(), z: b.at.z.floor().to_i32() }
+    let best = 1.0e9f64
+    let out = Option<wire.Block>.None
+    for y in here.y - HIGH..here.y + HIGH + 1 {
+        for x in here.x - WIDE..here.x + WIDE + 1 {
+            for z in here.z - WIDE..here.z + WIDE + 1 {
+                let at = wire.Block { x, y, z }
+                let state = g.world.block(at) ?? continue
+                if state == blocks.AIR || g.table.entity(state) is .None { continue }
+                let name = support.short(g.table, state)
+                if !(if empty { is_source(name) } else { is_goal(name) }) || knows(b, at) { continue }
+                let far = beasts.away(b.at, body.Place { x: x.to_f64() + 0.5, y: y.to_f64(), z: z.to_f64() + 0.5 })
+                if far < best {
+                    best = far
+                    out = .Some(at)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Takes up to 16 of the first thing in a chest. False if there is none.
+priv fn take(mut b: beasts.Beast, mut g: game.Game, at: wire.Block) -> bool {
+    let has = windows.stored(g, at, 27)
+    for i in 0..has.len() {
+        let s = has[i]
+        if s.is_empty() { continue }
+        let some = if s.count > MOST { MOST } else { s.count }
+        b.gear[0] = s.with_count(some)
+        has[i] = if s.count > some { s.with_count(s.count - some) } else { items.NOTHING }
+        windows.keep(mut g, at, has)
+        windows.refresh(mut g, at)
+        return true
+    }
+    false
+}
+
+/// Whether a chest takes this thing: an empty one, or one that has some of it.
+fn suits(has: [items.Stack], s: items.Stack) -> bool {
+    let empty = true
+    for one in has {
+        if one.is_empty() { continue }
+        empty = false
+        if one.item == s.item && one.damage == s.damage { return true }
+    }
+    empty
+}
+
+/// Puts what it holds into a chest. False if that does not take it.
+priv fn put(mut b: beasts.Beast, mut g: game.Game, at: wire.Block) -> bool {
+    let has = windows.stored(g, at, 27)
+    let s = b.gear[0]
+    if !suits(has, s) { return false }
+    let left = s.count
+    let most = g.items.kind(s).stack
+    for i in 0..has.len() {
+        if left == 0 { break }
+        let had = if has[i].is_empty() { 0u8 } else { has[i].count }
+        if had > 0 && (has[i].item != s.item || has[i].damage != s.damage || has[i].magic != s.magic) || had >= most { continue }
+        let some = if left > most - had { most - had } else { left }
+        has[i] = s.with_count(had + some)
+        left -= some
+    }
+    if left == s.count { return false }
+    b.gear[0] = if left == 0 { items.NOTHING } else { s.with_count(left) }
+    windows.keep(mut g, at, has)
+    windows.refresh(mut g, at)
+    true
+}
+
+priv fn lid(mut g: game.Game, at: wire.Block, opened: bool) {
+    let state = g.world.block(at) ?? return
+    let out = std.bytes.Bytes.new()
+    out.push_u64_be(wire.pack(at))
+    out.push_byte(1)
+    out.push_byte(if opened { 1u8 } else { 0u8 })
+    wire.put_varint(mut out, g.table.block(state).to_u32())
+    g.tell_near(at.x >> 4, at.z >> 4, ids.PLAY_OUT_BLOCK_EVENT, out, -1)
+    g.sound("minecraft:block.${lid_of(support.short(g.table, state))}.${if opened { "open" } else { "close" }}", at, 0.5, 0.9 + g.dice.part() * 0.1)
+}
+
+/// Looks into a chest, and decides at once what comes of it.
+priv fn open(mut b: beasts.Beast, mut g: game.Game, at: wire.Block) {
+    cages.fill(mut g, at, 27)
+    let has = windows.stored(g, at, 27)
+    let some = false
+    for one in has { if !one.is_empty() { some = true } }
+    b.spell = if b.gear[0].is_empty() { if some { TAKES } else { FINDS_NONE } } else if suits(has, b.gear[0]) { PUTS } else { PUTS_NONE }
+    b.clock = LOOKS
+    b.path.clear()
+    lid(mut g, at, true)
+}
+
+priv fn shut(mut b: beasts.Beast, mut g: game.Game) {
+    let at = target(b)
+    lid(mut g, at, false)
+    let done = match b.spell {
+        TAKES => take(mut b, mut g, at),
+        PUTS => put(mut b, mut g, at),
+        _ => false,
+    }
+    b.spell = 0
+    b.later.0 = 0
+    if done {
+        b.grudges.clear()
+        b.tell(mut g, ids.PLAY_OUT_SET_EQUIPMENT, gear.held(b.id, b.gear))
+    } else { remember(mut b, at) }
+}
+
+priv fn remember(mut b: beasts.Beast, at: wire.Block) {
+    let packed = wire.pack(at)
+    b.grudges.push(((packed >> 32).to_u32(), (packed & 0xFFFF_FFFF).to_u32()))
+    b.later.0 = 0
+}
+
+/// Rust comes after about seven hours, and a rusty one becomes a statue. True if it did.
+priv fn rust(mut b: beasts.Beast, mut g: game.Game) -> bool {
+    if b.coat & WAXED != 0 { return false }
+    if b.later.1 == 0 { b.later.1 = b.age + RUSTS + g.dice.below(RUSTS_MORE) }
+    if stage(b) < 3 {
+        if b.age >= b.later.1 {
+            b.coat += 1
+            b.later.1 = 0
+        }
+        return false
+    }
+    if g.dice.part() >= 0.0058 { return false }
+    let at = wire.Block { x: b.at.x.floor().to_i32(), y: b.at.y.floor().to_i32(), z: b.at.z.floor().to_i32() }
+    if g.world.block(at) != .Some(blocks.AIR) { return false }
+    let .Some(state) = g.table.id("minecraft:oxidized_copper_golem_statue") else { return false }
+    let pose = match g.dice.below(4) { 0 => "standing", 1 => "sitting", 2 => "running", _ => "star" }
+    let side = match ((b.yaw.to_f64() / 90.0).round().to_i64() & 3) { 0 => "south", 1 => "west", 2 => "north", _ => "east" }
+    let _ = g.change(at, g.table.with(g.table.with(state, "copper_golem_pose", pose), "facing", side))
+    g.noise("minecraft:entity.copper_golem_become_statue", b.at, game.BLOCKS, 1.0, 1.0, -1)
+    if !b.gear[0].is_empty() { things.scatter(mut g, b.at, b.gear[0]) }
+    b.leaves_for_good(mut g)
+    true
+}
+
+/// True if it has something to do, or is gone.
+pub fn think(mut b: beasts.Beast, mut g: game.Game) -> bool {
+    if rust(mut b, mut g) { return true }
+    if b.spell != 0 {
+        b.clock -= 1
+        if b.clock == HEARD { b.cry(mut g, match b.spell { TAKES => "no_item_get", FINDS_NONE => "no_item_no_get", PUTS => "item_drop", _ => "item_no_drop" }) }
+        let at = target(b)
+        b.head = (std.f64.atan2(b.at.x - at.x.to_f64() - 0.5, at.z.to_f64() + 0.5 - b.at.z) * 180.0 / std.f64.PI).to_f32()
+        b.yaw = b.head
+        if b.clock == 0 { shut(mut b, mut g) }
+        return true
+    }
+    if b.age < STARTS || b.flees > b.age { return false }
+    if b.clock > 0 {
+        b.clock -= 1
+        return false
+    }
+    if b.later.0 == 1 {
+        let at = target(b)
+        let there = body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64(), z: at.z.to_f64() + 0.5 }
+        let name = support.short(g.table, g.world.block(at) ?? blocks.AIR)
+        if !is_source(name) && !is_goal(name) { b.later.0 = 0 } else if beasts.away(b.at, there) < REACH {
+            open(mut b, mut g, at)
+        } else if b.path.is_empty() { remember(mut b, at) }
+        return true
+    }
+    if b.grudges.len() < KNOWS {
+        if find(b, g) is .Some(at) {
+            b.ran_to = body.Place { x: at.x.to_f64(), y: at.y.to_f64(), z: at.z.to_f64() }
+            for side in [face.NORTH, face.SOUTH, face.WEST, face.EAST] {
+                b.walk_to(g, face.step(at, side), 1.0)
+                if !b.path.is_empty() || beasts.away(b.at, b.ran_to) < REACH { break }
+            }
+            b.later.0 = 1
+            return true
+        }
+    }
+    b.grudges.clear()
+    b.clock = RESTS
+    false
+}
+
+/// A player uses an axe or a honeycomb on it. True if that did something.
+pub fn touch(mut g: game.Game, fd: i32, p: game.Player, mut b: beasts.Beast, slot: u64) -> bool {
+    if b.kind_name(g) != NAME { return false }
+    let s = p.slots[slot]
+    if s.is_empty() {
+        if b.gear[0].is_empty() { return false }
+        things.scatter(mut g, b.at, b.gear[0])
+        b.gear[0] = items.NOTHING
+        b.tell(mut g, ids.PLAY_OUT_SET_EQUIPMENT, gear.held(b.id, b.gear))
+        return true
+    }
+    let used = g.items.kind(s).name.clone()
+    if used == "minecraft:honeycomb" && b.coat & WAXED == 0 {
+        b.coat = b.coat | WAXED
+        g.noise("minecraft:item.honeycomb.wax_on", b.at, game.BLOCKS, 1.0, 1.0, -1)
+        hands.use_up(mut g, fd, slot, items.NOTHING)
+        return true
+    }
+    if !used.ends_with("_axe") || b.coat == 0 { return false }
+    let waxed = b.coat & WAXED != 0
+    if waxed { b.coat -= WAXED } else { b.coat -= 1 }
+    b.later.1 = 0
+    g.noise(if waxed { "minecraft:item.axe.wax_off" } else { "minecraft:item.axe.scrape" }, b.at, game.BLOCKS, 1.0, 1.0, -1)
+    if slot != game.SLOTS - 1 { hands.wear(mut g, fd, s, 1) }
+    true
+}
+
+/// A pumpkin on a copper block makes a golem, and the block becomes its chest.
+pub fn check_built(mut g: game.Game, at: wire.Block, state: u16) {
+    let name = support.short(g.table, state)
+    if name != "carved_pumpkin" && name != "jack_o_lantern" { return }
+    let below = face.step(at, face.DOWN)
+    let base = support.short(g.table, g.world.block(below) ?? blocks.AIR)
+    let bare = (base.strip_prefix("waxed_") ?? base).clone()
+    let old = Option<u32>.None
+    for i in 0..STAGES.len() { if bare == (if i == 0 { "copper_block" } else { "${STAGES[i]}copper" }) { old = .Some(i.to_u32()) } }
+    let .Some(stage) = old else { return }
+    let waxed = base.starts_with("waxed_")
+    let .Some(chest) = g.table.id("minecraft:${if waxed { "waxed_" } else { "" }}${STAGES[stage.to_u64()]}copper_chest") else { return }
+    let .Some(kind) = beasts.known(g, NAME) else { return }
+    let _ = g.change(at, blocks.AIR)
+    let _ = g.change(below, g.table.with(chest, "facing", g.table.value(state, "facing")))
+    let id = beasts.add(mut g, kind, body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64(), z: at.z.to_f64() + 0.5 }, false)
+    if beasts.number(g, id) is .Some(i) { g.beasts[i].coat = stage }
+}
+
+/// Wakes a statue. False if there is no golem.
+pub fn wake(mut g: game.Game, at: wire.Block) -> bool {
+    let .Some(kind) = beasts.known(g, NAME) else { return false }
+    let _ = g.change(at, blocks.AIR)
+    let _ = beasts.add(mut g, kind, body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64(), z: at.z.to_f64() + 0.5 }, false)
+    true
+}
+
+/// The same block with another name, in the same position.
+priv fn alike(t: blocks.Table, state: u16, name: str) -> Option<u16> {
+    let out = t.id("minecraft:$name") ?? return .None
+    let full = t.name(state)
+    if !full.contains("[") { return .Some(out) }
+    for pair in (full.split("[")[1].strip_suffix("]") ?? "").split(",") {
+        let half = pair.split("=")
+        if half.len() == 2 { out = t.with(out, half[0], half[1]) }
+    }
+    .Some(out)
+}
+
+/// What an axe makes of a copper block, and how that sounds.
+pub fn scraped(t: blocks.Table, state: u16) -> Option<(u16, str)> {
+    let name = support.short(t, state)
+    let bare = name.strip_prefix("waxed_") ?? ""
+    if bare != "" { return .Some((alike(t, state, bare) ?? return .None, "minecraft:item.axe.wax_off")) }
+    for i in 1..STAGES.len() {
+        if !name.starts_with(STAGES[i]) { continue }
+        let rest = name.strip_prefix(STAGES[i]) ?? return .None
+        let younger = "${STAGES[i - 1]}$rest"
+        // Only the full block has another name when it is new.
+        if younger == "copper" { younger = "copper_block" }
+        return .Some((alike(t, state, younger) ?? return .None, "minecraft:item.axe.scrape"))
+    }
+    .None
+}
+
+/// A copper block with wax on it.
+pub fn waxed(t: blocks.Table, state: u16) -> Option<u16> { alike(t, state, "waxed_${support.short(t, state)}") }
+
+test "what goes into which chest" {
+    let stone = items.Stack { item: 1, count: 5, damage: 0, magic: 0, work: 0 }
+    let dirt = items.Stack { item: 9, count: 5, damage: 0, magic: 0, work: 0 }
+    assert(suits([items.NOTHING, items.NOTHING], stone))
+    assert(suits([dirt, stone], stone))
+    assert(!suits([dirt, items.NOTHING], stone))
+    assert(lid_of("waxed_oxidized_copper_chest") == "copper_chest_oxidized")
+    assert(lid_of("trapped_chest") == "chest")
+}

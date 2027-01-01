@@ -100,6 +100,15 @@ pub fn shown(id: u32, has: [items.Stack], all: bool) -> std.bytes.Bytes {
     out
 }
 
+/// The packet that shows only what is in its hand.
+pub fn held(id: u32, has: [items.Stack]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    wire.put_varint(mut out, id)
+    out.push_byte(0)
+    has[0].put(mut out)
+    out
+}
+
 /// The armor and its toughness.
 pub fn armor(kinds: items.Items, has: [items.Stack]) -> (f32, f32) {
     let armor = 0.0f32

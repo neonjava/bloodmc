@@ -446,7 +446,9 @@ pub fn Items.saved(t: Items, s: Stack) -> Vec<nbt.Field> {
 
 /// The stack of an entry; nothing if 26.3 has no such item.
 pub fn Items.restored(t: Items, tag: nbt.Tag) -> Stack {
-    let .Some(item) = t.id((tag.at("id") ?? .Text("")).text()) else { return NOTHING }
+    // Commands may leave out the first part of a name.
+    let name = (tag.at("id") ?? .Text("")).text()
+    let .Some(item) = t.id(if name.contains(":") { name } else { "minecraft:$name" }) else { return NOTHING }
     let count = (tag.at("count") ?? .Int(1)).whole() ?? 0
     if count < 1 || count > 99 { return NOTHING }
     let brew = ((tag.at("components") ?? .Group([])).at("minecraft:potion_contents") ?? .Group([])).at("potion") ?? .Text("")

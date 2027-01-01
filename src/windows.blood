@@ -418,7 +418,7 @@ pub fn keep(mut g: game.Game, at: wire.Block, slots: [items.Stack]) {
 }
 
 /// The tag of a block, made anew if it has none.
-priv fn blank(g: game.Game, at: wire.Block) -> nbt.Tag {
+pub fn blank(g: game.Game, at: wire.Block) -> nbt.Tag {
     if g.world.tag(at) is .Some(old) { return old }
     let name = g.table.block_name(g.world.block(at) ?? blocks.AIR)
     .Group([nbt.field("id", .Text(move name)), nbt.field("x", .Int(at.x)), nbt.field("y", .Int(at.y)), nbt.field("z", .Int(at.z)), nbt.field("keepPacked", .Byte(0))])
@@ -779,7 +779,7 @@ priv fn lid(mut g: game.Game, at: wire.Block, other: Option<wire.Block>, opened:
         }
     }
     if opened && count == 1 || !opened && count == 0 {
-        let kind = if g.table.block_name(state) == "minecraft:barrel" { "barrel" } else { "chest" }
+        let kind = if g.table.block_name(state) == "minecraft:barrel" { "barrel" } else { coppers.lid_of(support.short(g.table, state)) }
         g.sound("minecraft:block.$kind.${if opened { "open" } else { "close" }}", at, 0.5, 0.9 + g.dice.part() * 0.1)
     }
 }
@@ -844,7 +844,7 @@ pub fn open(mut g: game.Game, fd: i32, at: wire.Block, state: u16) -> bool {
         "dispenser" => (.Box { at, other: .None }, 6, "container.dispenser"),
         "dropper" => (.Box { at, other: .None }, 6, "container.dropper"),
         "barrel" => (.Box { at, other: .None }, 2, "container.barrel"),
-        "chest" | "trapped_chest" => {
+        "chest" | "trapped_chest" | "copper_chest" | "exposed_copper_chest" | "weathered_copper_chest" | "oxidized_copper_chest" | "waxed_copper_chest" | "waxed_exposed_copper_chest" | "waxed_weathered_copper_chest" | "waxed_oxidized_copper_chest" => {
             let half = other_half(g, at, state)
             // A full block above keeps the lid shut.
             let shut = covered(g, at)
@@ -1106,7 +1106,7 @@ pub fn tick(mut g: game.Game) {
 priv fn has_window(name: str) -> bool {
     match name {
         "crafting_table" | "furnace" | "blast_furnace" | "smoker" | "barrel" | "chest" | "trapped_chest" | "brewing_stand" | "hopper" | "dispenser" | "dropper" | "enchanting_table" | "anvil" | "chipped_anvil" | "damaged_anvil" => true,
-        _ => false,
+        _ => name.ends_with("copper_chest"),
     }
 }
 

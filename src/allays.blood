@@ -1,0 +1,118 @@
+/// Allays, which bring a player more of the thing that they were given.
+///
+/// Why: they hold one thing to know it by, and carry others like it in a bag of their own.
+/// Done: giving and taking back, looking for like items, bringing them one by one, staying near who gave it,
+/// healing, no harm from that player.
+/// TODO: note blocks, dancing at jukeboxes and the copies made with amethyst.
+/// Sources: watched on the official 26.3 server; minecraft.wiki `Allay`.
+namespace allays
+
+pub const NAME: str = "allay"
+const IDLES: f64 = 0.14
+const HURRIES: f64 = 0.37
+const SEES: f64 = 32.0
+const TAKES: f64 = 1.2
+/// How near it comes before it throws, and how near it stays.
+const GIVES: f64 = 4.0
+const STAYS: f64 = 9.0
+const FOLLOWS: f64 = 64.0
+/// It takes nothing for a while after it gave something.
+const RESTS: u32 = 60
+const HEALS: u32 = 10
+
+/// The player that it likes, if they are near enough.
+priv fn friend(b: beasts.Beast, g: game.Game) -> Option<i32> {
+    for fd in g.players.keys() {
+        let .Some(p) = g.players.get_view(fd) else { continue }
+        if p.uuid == b.owner && p.alive() && p.mode != join.SPECTATOR && beasts.away(b.at, body.Place { x: p.x, y: p.y, z: p.z }) < FOLLOWS { return .Some(fd) }
+    }
+    .None
+}
+
+/// Flies to an item like its own and takes what fits. True while there is one.
+priv fn fetch(mut b: beasts.Beast, mut g: game.Game) -> bool {
+    if b.gear[0].is_empty() || b.age < b.later.1 { return false }
+    let like = b.gear[0]
+    let most = g.items.kind(like).stack
+    if b.bag.count >= most && !b.bag.is_empty() { return false }
+    let best = SEES
+    let which = Option<u64>.None
+    for i in 0..g.lying.len() {
+        let one = g.lying[i]
+        if one.stack.is_empty() || one.stack.item != like.item || one.stack.damage != like.damage { continue }
+        let far = beasts.away(one.place(), b.at)
+        if far < best {
+            best = far
+            which = .Some(i)
+        }
+    }
+    let .Some(i) = which else { return false }
+    let one = g.lying[i].clone()
+    hover.head_for(mut b, body.Place { x: one.place().x, y: one.place().y + 0.3, z: one.place().z })
+    if best > TAKES || one.delay > 0 { return true }
+    let had = if b.bag.is_empty() { 0u8 } else { b.bag.count }
+    let takes = if one.stack.count > most - had { most - had } else { one.stack.count }
+    let out = std.bytes.Bytes.new()
+    wire.put_varint(mut out, one.id)
+    wire.put_varint(mut out, b.id)
+    wire.put_varint(mut out, takes.to_u32())
+    b.tell(mut g, ids.PLAY_OUT_TAKE_ITEM_ENTITY, out)
+    b.bag = one.stack.with_count(had + takes)
+    things.shrink(mut g, i, if takes == one.stack.count { items.NOTHING } else { one.stack.with_count(one.stack.count - takes) })
+    b.turns = 0
+    true
+}
+
+/// Brings what it has. True while it does.
+priv fn bring(mut b: beasts.Beast, mut g: game.Game) -> bool {
+    if b.bag.is_empty() { return false }
+    let .Some(fd) = friend(b, g) else { return false }
+    let .Some(p) = g.players.get_view(fd) else { return false }
+    let to = body.Place { x: p.x, y: p.y + 1.0, z: p.z }
+    let far = beasts.away(b.at, to)
+    hover.head_for(mut b, to)
+    if far > GIVES { return true }
+    things.toss(mut g, b.bag.with_count(1), body.Place { x: b.at.x, y: b.at.y + 0.3, z: b.at.z }, body.Place { x: (to.x - b.at.x) * 0.13, y: (to.y - b.at.y) * 0.1 + 0.1, z: (to.z - b.at.z) * 0.13 })
+    b.bag = if b.bag.count == 1 { items.NOTHING } else { b.bag.with_count(b.bag.count - 1) }
+    b.later.1 = b.age + RESTS
+    true
+}
+
+pub fn think(mut b: beasts.Beast, mut g: game.Game) {
+    if b.age % HEALS == 0 && b.health < 20.0 { b.health += 1.0 }
+    b.haste = HURRIES
+    if fetch(mut b, mut g) || bring(mut b, mut g) { return }
+    if friend(b, g) is .Some(fd) {
+        if g.players.get_view(fd) is .Some(p) {
+            let to = body.Place { x: p.x, y: p.y + 1.5, z: p.z }
+            if beasts.away(b.at, to) > STAYS {
+                hover.head_for(mut b, to)
+                return
+            }
+        }
+    }
+    b.haste = IDLES
+    if b.turns == 0 && g.dice.below(10) == 0 { hover.wander(mut b, mut g, 8.0) }
+}
+
+/// A player gives it something, or takes it back. True if that did something.
+pub fn touch(mut g: game.Game, fd: i32, p: game.Player, mut b: beasts.Beast, slot: u64) -> bool {
+    if b.kind_name(g) != NAME { return false }
+    let s = p.slots[slot]
+    if s.is_empty() && !b.gear[0].is_empty() && slot != game.SLOTS - 1 {
+        let back = b.gear[0]
+        b.gear[0] = items.NOTHING
+        b.owner = []
+        if !b.bag.is_empty() { things.scatter(mut g, b.at, b.bag) }
+        b.bag = items.NOTHING
+        g.noise("minecraft:entity.allay.item_taken", b.at, 6, 2.0, 1.0, fd)
+        let _ = g.give(fd, back)
+    } else if !s.is_empty() && b.gear[0].is_empty() {
+        b.gear[0] = s.with_count(1)
+        b.owner = p.uuid.clone()
+        g.noise("minecraft:entity.allay.item_given", b.at, 6, 2.0, 1.0, fd)
+        hands.use_up(mut g, fd, slot, items.NOTHING)
+    } else { return false }
+    b.tell(mut g, ids.PLAY_OUT_SET_EQUIPMENT, gear.held(b.id, b.gear))
+    true
+}
