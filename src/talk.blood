@@ -457,7 +457,12 @@ priv fn run(mut g: game.Game, fd: i32, text: str, words: [str]) fails { Wrong } 
                 at = body.Place { x: along(words[2], p.x, true)?, y: along(words[3], p.y, false)?, z: along(words[4], p.z, true)? }
                 if !chunk.in_height(at.y.floor().to_i32()) || at.x.abs() > 3.0e7 || at.z.abs() > 3.0e7 { fail wrong("commands.summon.invalidPosition", "") }
             }
-            if bolt { weather.strike(mut g, at) } else { let _ = beasts.add(mut g, kind, at, false) }
+            if bolt {
+                weather.strike(mut g, at)
+            } else {
+                let id = beasts.add(mut g, kind, at, false)
+                if words.len() > 5 { villagers.apply_summon(mut g, id, after(words, 5)) }
+            }
             tell.push(("commands.summon.success", ["entity.minecraft.$name"]))
         },
         "setblock" => {

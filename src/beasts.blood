@@ -71,6 +71,8 @@ pub struct Book {
     pub bolt: u32
     /// How warm each biome is, and whether it rains there.
     pub climes: Vec<(f64, bool)>
+    /// Names of all biomes in registry order.
+    pub biomes: Vec<str>
     pub poof: u32
     pub smoke: u32
 }
@@ -177,7 +179,7 @@ priv fn kind_of(row: u64, r: registry.Registries) -> Kind {
     let hunts = more.contains("dark")
     let gait = if more.contains("swim") { roster.Gait.Swims } else if more.contains("both") { roster.Gait.Both } else if more.contains("fly") { roster.Gait.Flies } else if more.contains("hop") { roster.Gait.Hops } else { roster.Gait.Walks }
     // Creepers and slimes make no sound of their own.
-    let quiet = if more.contains("burst") || more.contains("hop") { 1_000_000_000u32 } else if hunts { 80 } else { 120 }
+    let quiet = if more.contains("burst") || more.contains("hop") { 1_000_000_000u32 } else if hunts || name == "villager" { 80 } else { 120 }
     let k = Kind { name: name.clone(), number: r.number("minecraft:entity_type", "minecraft:$name") ?? 0, half, tall, health, speed, hunts, harm, shuns_day: more.contains("day"), climbs: more.contains("climb"), glides: more.contains("glide"), lays: more.contains("lay"), brews: more.contains("brew"), breeds: more.contains("young"), shoots: more.contains("bow"), bursts: more.contains("burst"), angers: more.contains("anger"), ender: more.contains("ender"), gait, group: if hunts { roster.MONSTER } else { roster.group_of(name) }, food: [], quiet }
     if !k.hunts { for id in r.tag("minecraft:item", "minecraft:${name}_food") catch { _ => [] } { k.food.push(id.to_u16()) } }
     k
@@ -202,7 +204,7 @@ priv fn chances(list: std.json.Value) -> Vec<Chance> {
 }
 
 pub fn load(data: str, r: registry.Registries) -> Book needs { std.sys.Fs } fails { registry.Problem } {
-    let b = Book { cats: r.names("minecraft:cat_variant"), kinds: [], wild: [], arrow: r.number("minecraft:entity_type", "minecraft:arrow") ?? 0, faller: r.number("minecraft:entity_type", "minecraft:falling_block") ?? 0, charge: r.number("minecraft:entity_type", "minecraft:tnt") ?? 0, orb: r.number("minecraft:entity_type", "minecraft:experience_orb") ?? 0, thrown: [], boats: [], climes: [], bolt: r.number("minecraft:entity_type", "minecraft:lightning_bolt") ?? 0, burst: r.number("minecraft:particle_type", "minecraft:explosion_emitter") ?? 0, poof: r.number("minecraft:particle_type", "minecraft:poof") ?? 0, smoke: r.number("minecraft:particle_type", "minecraft:smoke") ?? 0 }
+    let b = Book { cats: r.names("minecraft:cat_variant"), biomes: r.names("minecraft:worldgen/biome"), kinds: [], wild: [], arrow: r.number("minecraft:entity_type", "minecraft:arrow") ?? 0, faller: r.number("minecraft:entity_type", "minecraft:falling_block") ?? 0, charge: r.number("minecraft:entity_type", "minecraft:tnt") ?? 0, orb: r.number("minecraft:entity_type", "minecraft:experience_orb") ?? 0, thrown: [], boats: [], climes: [], bolt: r.number("minecraft:entity_type", "minecraft:lightning_bolt") ?? 0, burst: r.number("minecraft:particle_type", "minecraft:explosion_emitter") ?? 0, poof: r.number("minecraft:particle_type", "minecraft:poof") ?? 0, smoke: r.number("minecraft:particle_type", "minecraft:smoke") ?? 0 }
     for name in ["snowball", "egg", "ender_pearl", "splash_potion", "experience_bottle"] { b.thrown.push(r.number("minecraft:entity_type", "minecraft:$name") ?? 0) }
     for name in boats.names() { if r.number("minecraft:entity_type", "minecraft:$name") is .Some(n) { b.boats.push((name.clone(), n)) } }
     for row in 0..roster.ALL.len { b.kinds.push(kind_of(row, r)) }
@@ -346,6 +348,7 @@ pub fn add(mut g: game.Game, kind: u64, at: body.Place, calf: bool) -> u32 {
     }
     if hops { b.resize((1u32 << g.dice.below(3)).to_u8()) }
     g.beasts.push(move b)
+    villagers.on_add(mut g, id, g.herd.kinds[kind].name, at)
     id
 }
 
@@ -373,7 +376,7 @@ priv fn Beast.appearance(b: Beast, g: game.Game) -> std.bytes.Bytes {
 }
 
 /// What of its looks can change, in one number.
-priv fn Beast.state(b: Beast) -> u32 {
+priv fn Beast.state(b: Beast, g: game.Game) -> u32 {
     let n = (b.health * 4.0).to_u32() << 8 | b.color.to_u32()
     if b.fire > 0 { n = n | 16 }
     if b.grown < 0 { n = n | 32 }
@@ -385,7 +388,7 @@ priv fn Beast.state(b: Beast) -> u32 {
     if b.sits { n = n | 1 << 20 }
     if b.saddle { n = n | 1 << 27 }
     if !b.owner.is_empty() { n = n | 1 << 21 | b.collar.to_u32() << 22 }
-    n
+    n ^ villagers.state(g, b.id).wrapping_mul(2_654_435_761)
 }
 
 priv fn Beast.looks(b: Beast, g: game.Game) -> std.bytes.Bytes {
@@ -426,6 +429,7 @@ priv fn Beast.looks(b: Beast, g: game.Game) -> std.bytes.Bytes {
     // A bat that does not hang.
     if k.name == "bat" { out.push_bytes([16u8, 0u8, 0u8]) }
     if k.name == SHEEP { out.push_bytes([18u8, 0u8, b.color | (if b.shorn { 16u8 } else { 0u8 })]) }
+    villagers.looks(g, b, mut out)
     out.push_byte(255)
     out
 }
@@ -639,7 +643,7 @@ priv fn Beast.harness(b: Beast, g: game.Game) -> std.bytes.Bytes {
 
 /// Tells how it moved and looks.
 priv fn Beast.news(mut b: Beast, mut g: game.Game) {
-    let now = b.state()
+    let now = b.state(g)
     if now != b.told_looks {
         b.told_looks = now
         b.tell(mut g, ids.PLAY_OUT_SET_ENTITY_DATA, b.looks(g))
@@ -744,6 +748,7 @@ pub fn is_open(g: game.Game, at: wire.Block) -> bool {
 priv fn Beast.think(mut b: Beast, mut g: game.Game) {
     if g.herd.kinds[b.kind].name == "phantom" { return }
     if riding.carry(mut b, mut g) { return }
+    if villagers.think(mut b, mut g) { return }
     if riding.driver(g, b.id) is .Some(_) {
         if b.path.is_empty() && !b.sits && b.owner.is_empty() { b.roam(mut g, 5, 1.2) }
         return
@@ -1270,6 +1275,7 @@ pub fn tick(mut g: game.Game) {
             if b.dying > DIES_FOR {
                 if !b.swells { b.event(mut g, EVENT_SMOKE) }
                 b.tell(mut g, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(b.id))
+                villagers.forget(mut g, b.id)
                 b.id = 0
             }
         } else if g.world.block(wire.Block { x: low(b.at.x), y: 0, z: low(b.at.z) }) is .Some(_) {
@@ -1303,6 +1309,7 @@ pub fn tick(mut g: game.Game) {
             b.news(mut g)
             if leaves && b.leaves(mut g) {
                 b.tell(mut g, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(b.id))
+                villagers.forget(mut g, b.id)
                 b.id = 0
             }
         }
@@ -1487,7 +1494,7 @@ pub fn interact(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire
     if b.dying > 0 || p.mode == join.SPECTATOR || away(place_of(p), b.at) > 6.0 { return }
     let slot = if hand == 0 { game.BAR + p.held } else { game.SLOTS - 1 }
     let s = p.slots[slot]
-    if riding.touch(mut g, fd, p, mut b, slot) || pets.touch(mut g, fd, p, mut b, slot) {
+    if riding.touch(mut g, fd, p, mut b, slot) || pets.touch(mut g, fd, p, mut b, slot) || villagers.interact(mut g, fd, p, mut b, slot) {
         fight.swing(mut g, fd)
         if number(g, id) is .Some(n) { g.beasts[n] = move b }
         return
@@ -1572,6 +1579,7 @@ priv fn Beast.saved(b: Beast, g: game.Game) -> nbt.Tag {
     }
     if k.gait == .Hops { out.push(nbt.field("Size", .Int(b.size.to_i32() - 1))) }
     if k.lays { out.push(nbt.field("EggLayTime", .Int(b.egg.to_i32()))) }
+    villagers.saved(g, b, mut out)
     .Group(move out)
 }
 
@@ -1588,7 +1596,9 @@ priv fn restore(mut g: game.Game, tag: nbt.Tag) {
     let .Some(i) = number(g, id) else { return }
     let b = g.beasts[i].clone()
     if g.herd.kinds[kind].gait == .Hops { b.resize((whole(tag, "Size") + 1 & 127).to_u8()) }
-    b.health = (tag.at("Health") ?? .Float(1.0)).real_or(1.0).to_f32()
+    let hp = (tag.at("Health") ?? .Float(g.herd.kinds[kind].health)).real_or(g.herd.kinds[kind].health.to_f64())
+    let most = g.herd.kinds[kind].health.to_f64()
+    b.health = if hp.is_finite() && hp > 0.0 { (if hp > most { most } else { hp }).to_f32() } else { g.herd.kinds[kind].health }
     let age = whole(tag, "Age")
     b.grown = if whole(tag, "IsBaby") != 0 { std.i32.MIN + 1 } else if age < 0 && age > -100_000 { age.to_i32() } else { 0 }
     b.rests = if age > 0 && age < 100_000 { age.to_u32() } else { 0 }
@@ -1612,6 +1622,7 @@ priv fn restore(mut g: game.Game, tag: nbt.Tag) {
     for i in 0..g.herd.cats.len() { if g.herd.kinds[kind].name == "cat" && g.herd.cats[i] == look { b.coat = i.to_u32() } }
     let turned = (tag.at("Rotation") ?? .List([])).list()
     if turned.len() == 2 { b.yaw = turned[0].real_or(0.0).to_f32() }
+    villagers.restore(mut g, mut b, tag)
     g.beasts[i] = move b
 }
 
@@ -1625,7 +1636,7 @@ pub fn keep(mut g: game.Game, needed: Option<std.Set<u64>>) {
             .Some(set) => set.contains(k),
             .None => true,
         }
-        if stays { left.push(b.clone()) }
+        if stays { left.push(b.clone()) } else { villagers.forget(mut g, b.id) }
         if b.dying > 0 || !stays && g.herd.kinds[b.kind].group != roster.CALM { continue }
         if by.index_of_opt(k) is .Some(i) {
             by.with_value_mut(i) { mut v => v.push(b.saved(g)) }

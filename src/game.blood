@@ -139,6 +139,8 @@ pub struct Game {
     /// The kinds of creatures, and those that live.
     pub herd: beasts.Book
     pub beasts: Vec<beasts.Beast>
+    /// Extra state for villagers and zombie villagers, keyed by entity ID.
+    pub folk: Map<u32, villagers.Folk>
     /// In how many seconds phantoms may come.
     pub phantoms: u32
     pub arrows: Vec<shots.Arrow>
@@ -297,6 +299,7 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         book: move book,
         herd: move herd,
         beasts: [],
+        folk: Map.new(),
         arrows: [],
         sky: weather.new(weather.still()),
         phantoms: 0,

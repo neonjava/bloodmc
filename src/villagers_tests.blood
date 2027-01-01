@@ -1,0 +1,55 @@
+namespace villagers
+
+test "biome names map to the seven villager looks" {
+    assert biome_type("minecraft:desert") == DESERT
+    assert biome_type("badlands") == DESERT
+    assert biome_type("minecraft:bamboo_jungle") == JUNGLE
+    assert biome_type("minecraft:plains") == PLAINS
+    assert biome_type("minecraft:forest") == PLAINS
+    assert biome_type("minecraft:savanna_plateau") == SAVANNA
+    assert biome_type("minecraft:snowy_taiga") == SNOW
+    assert biome_type("minecraft:grove") == SNOW
+    assert biome_type("minecraft:mangrove_swamp") == SWAMP
+    assert biome_type("minecraft:taiga") == TAIGA
+    assert biome_type("minecraft:windswept_hills") == TAIGA
+}
+
+test "damaged villager NBT is clamped safely" {
+    let bad = nbt.Tag.Group([
+        nbt.field("VillagerData", .Group([
+            nbt.field("type", .Text("minecraft:not_a_biome")),
+            nbt.field("profession", .Text("minecraft:wizard")),
+            nbt.field("level", .Int(-999)),
+        ])),
+        nbt.field("Xp", .Int(-42)),
+    ])
+    let f = restore_folk(bad, SWAMP)
+    assert f.biome == SWAMP
+    assert f.job == NONE
+    assert f.level == 1
+    assert f.xp == 0
+
+    let huge = nbt.Tag.Group([
+        nbt.field("VillagerData", .Group([
+            nbt.field("type", .Text("minecraft:snow")),
+            nbt.field("profession", .Text("minecraft:librarian")),
+            nbt.field("level", .Int(999)),
+        ])),
+        nbt.field("Xp", .Int(2_000_000_000)),
+    ])
+    let g = restore_folk(huge, PLAINS)
+    assert g.biome == SNOW
+    assert g.job == LIBRARIAN
+    assert g.level == 5
+    assert g.xp == 1_000_000
+}
+
+test "snbt_value parses summon fields" {
+    let s = "{Age:-24000,VillagerData:{type:\"minecraft:desert\",profession:\"minecraft:librarian\",level:3},NoAI:1b}"
+    assert snbt_value(s, "Age") == .Some("-24000")
+    assert snbt_value(s, "type") == .Some("minecraft:desert")
+    assert snbt_value(s, "profession") == .Some("minecraft:librarian")
+    assert snbt_value(s, "level") == .Some("3")
+    assert snbt_value(s, "NoAI") == .Some("1b")
+    assert snbt_value(s, "Missing") == .None
+}

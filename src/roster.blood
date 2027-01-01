@@ -34,7 +34,7 @@ pub const GROUPS: [(str, u64); 7] = [("creature", 10), ("monster", 70), ("ambien
 /// Name, half its width, height, health, speed, how hard it hits, and what else there is to it:
 /// `day` burns in the sun, `climb` goes up walls, `glide` falls slowly, `young` has young, `bow`,
 /// `brew` throws potions, `burst` blows up, `anger` fights back only, `dark` hunts, `ender` is an enderman.
-pub const ALL: [(str, f64, f64, f32, f64, f32, str); 47] = [
+pub const ALL: [(str, f64, f64, f32, f64, f32, str); 48] = [
     ("pig", 0.45, 0.9, 10.0, 0.25, 0.0, "young"),
     ("cow", 0.45, 1.4, 10.0, 0.2, 0.0, "young"),
     ("sheep", 0.45, 1.3, 8.0, 0.23, 0.0, "young"),
@@ -82,6 +82,7 @@ pub const ALL: [(str, f64, f64, f32, f64, f32, str); 47] = [
     ("phantom", 0.45, 0.5, 20.0, 0.7, 2.0, "dark fly day"),
     ("enderman", 0.3, 2.9, 40.0, 0.3, 7.0, "anger ender"),
     ("silverfish", 0.2, 0.3, 8.0, 0.25, 1.0, "dark"),
+    ("villager", 0.3, 1.95, 20.0, 0.5, 0.0, "young"),
 ]
 
 /// What another name in the files stands for: `sulfur_cube` and the like are not made yet.

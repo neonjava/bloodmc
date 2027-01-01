@@ -1,0 +1,559 @@
+/// Villagers: biome looks, professions, doors, fleeing, saving and schedules.
+///
+/// Why: villagers are the living heart of villages, with distinct biome outfits, professions,
+/// trading, door handling and zombie avoidance.
+/// Done: Piece 1 — seven biome looks, baby/adult, profession/level metadata, sounds, health,
+/// normal walking and wooden doors, fleeing from zombies, `/summon` NBT, spawn egg, 26.3 NBT
+/// saving and safe loading.
+/// TODO: professions and workstations (Piece 2), trading (Piece 3), daily schedule, beds, bells,
+/// farming, breeding and gossip (Piece 4), zombie conversion/curing and lightning (Piece 5).
+/// Sources: minecraft.wiki `Villager`, `Java Edition protocol/Entity metadata`; official 26.3
+/// registries and live server measurements.
+namespace villagers
+
+/// Villager biome looks in protocol order (`minecraft:villager_type`).
+pub const DESERT: u32 = 0
+pub const JUNGLE: u32 = 1
+pub const PLAINS: u32 = 2
+pub const SAVANNA: u32 = 3
+pub const SNOW: u32 = 4
+pub const SWAMP: u32 = 5
+pub const TAIGA: u32 = 6
+
+pub const TYPES: [str; 7] = ["desert", "jungle", "plains", "savanna", "snow", "swamp", "taiga"]
+
+/// Villager professions in protocol order (`minecraft:villager_profession`).
+pub const NONE: u32 = 0
+pub const ARMORER: u32 = 1
+pub const BUTCHER: u32 = 2
+pub const CARTOGRAPHER: u32 = 3
+pub const CLERIC: u32 = 4
+pub const FARMER: u32 = 5
+pub const FISHERMAN: u32 = 6
+pub const FLETCHER: u32 = 7
+pub const LEATHERWORKER: u32 = 8
+pub const LIBRARIAN: u32 = 9
+pub const MASON: u32 = 10
+pub const NITWIT: u32 = 11
+pub const SHEPHERD: u32 = 12
+pub const TOOLSMITH: u32 = 13
+pub const WEAPONSMITH: u32 = 14
+
+pub const JOBS: [str; 15] = [
+    "none", "armorer", "butcher", "cartographer", "cleric", "farmer", "fisherman",
+    "fletcher", "leatherworker", "librarian", "mason", "nitwit", "shepherd", "toolsmith", "weaponsmith",
+]
+
+/// Walking speed modifiers relative to the 0.5 base movement speed attribute.
+/// Normal walk is 0.5 * 0.5 = 0.25 (0.138 blocks/tick); fleeing is 0.5 * 0.75 = 0.375 (0.310 blocks/tick).
+pub const WALK_HASTE: f64 = 0.5
+pub const FLEE_HASTE: f64 = 0.75
+
+/// Range within which a villager flees from zombies.
+const FLEE_RANGE: f64 = 8.0
+/// Ticks of unhappy head-shaking when right-clicked without trades.
+const HEAD_SHAKE_TICKS: u32 = 40
+/// Ticks before an opened wooden door is closed behind the villager.
+const DOOR_CLOSE_TICKS: u64 = 40
+const MAX_OPEN_DOORS: u64 = 8
+
+/// Metadata serializer ID for VillagerData (3 VarInts: type, profession, level) in 26.3.
+const META_VILLAGER_DATA: u8 = 18
+
+/// Extra state held for each villager or zombie villager, keyed by entity ID in `game.Game.folk`.
+pub struct Folk {
+    /// Biome variant 0..6 (`TYPES`).
+    pub biome: u32
+    /// Profession 0..14 (`JOBS`).
+    pub job: u32
+    /// Trading level 1..5.
+    pub level: u32
+    /// Trading experience points.
+    pub xp: u32
+    /// Ticks remaining for unhappy head shake.
+    pub head_shake: u32
+    /// When true, the mob does not run AI (for `/summon ... {NoAI:1b}`).
+    pub no_ai: bool
+    /// Lower halves of wooden doors opened by this villager, with the tick they were opened.
+    pub open_doors: Vec<(wire.Block, u64)>
+}
+
+pub fn default_folk(biome: u32) -> Folk {
+    Folk {
+        biome: if biome < 7 { biome } else { PLAINS },
+        job: NONE,
+        level: 1,
+        xp: 0,
+        head_shake: 0,
+        no_ai: false,
+        open_doors: [],
+    }
+}
+
+pub fn is_villager(name: str) -> bool { name == "villager" }
+
+pub fn has_data(name: str) -> bool { name == "villager" || name == "zombie_villager" }
+
+pub fn is_threat(name: str) -> bool {
+    match name {
+        "zombie" | "zombie_villager" | "husk" | "drowned" => true,
+        _ => false,
+    }
+}
+
+/// Maps a biome resource name (with or without `minecraft:`) to one of the 7 villager types.
+pub fn biome_type(name: str) -> u32 {
+    let short = name.strip_prefix("minecraft:") ?? name
+    match short {
+        "desert" | "badlands" | "eroded_badlands" | "wooded_badlands" => DESERT,
+        "jungle" | "bamboo_jungle" | "sparse_jungle" => JUNGLE,
+        "savanna" | "savanna_plateau" | "windswept_savanna" => SAVANNA,
+        "snowy_plains" | "ice_spikes" | "snowy_taiga" | "snowy_beach" | "frozen_ocean" | "deep_frozen_ocean" | "frozen_river" | "snowy_slopes" | "frozen_peaks" | "jagged_peaks" | "grove" => SNOW,
+        "swamp" | "mangrove_swamp" => SWAMP,
+        "taiga" | "old_growth_pine_taiga" | "old_growth_spruce_taiga" | "windswept_hills" | "windswept_gravelly_hills" | "windswept_forest" | "stony_peaks" | "stony_shore" => TAIGA,
+        _ => PLAINS,
+    }
+}
+
+pub fn type_id(name: str) -> Option<u32> {
+    let short = name.strip_prefix("minecraft:") ?? name
+    for i in 0..TYPES.len { if TYPES[i] == short { return .Some(i.to_u32()) } }
+    .None
+}
+
+pub fn job_id(name: str) -> Option<u32> {
+    let short = name.strip_prefix("minecraft:") ?? name
+    for i in 0..JOBS.len { if JOBS[i] == short { return .Some(i.to_u32()) } }
+    .None
+}
+
+pub fn biome_at(g: game.Game, at: body.Place) -> u32 {
+    let b = wire.Block { x: at.x.floor().to_i32(), y: at.y.floor().to_i32(), z: at.z.floor().to_i32() }
+    let idx = g.world.biome(b).to_u64()
+    if idx < g.herd.biomes.len() { biome_type(g.herd.biomes[idx]) } else { PLAINS }
+}
+
+/// Initializes villager state when a villager or zombie villager is added.
+pub fn on_add(mut g: game.Game, id: u32, name: str, at: body.Place) {
+    if !has_data(name) { return }
+    let f = default_folk(biome_at(g, at))
+    g.folk.insert(id, move f)
+}
+
+/// Removes villager state when an entity leaves the world.
+pub fn forget(mut g: game.Game, id: u32) {
+    let _ = g.folk.remove(id)
+}
+
+/// Encodes villager state into the metadata change hash.
+pub fn state(g: game.Game, id: u32) -> u32 {
+    let .Some(f) = g.folk.get_view(id) else { return 0 }
+    let h = f.biome | (f.job << 4) | (f.level << 9)
+    if f.head_shake > 0 { h = h | (1u32 << 14) }
+    h
+}
+
+/// Appends villager or zombie_villager metadata entries to `out` (before the 0xFF terminator).
+pub fn looks(g: game.Game, b: beasts.Beast, mut out: std.bytes.Bytes) {
+    let name = g.herd.kinds[b.kind].name
+    if !has_data(name) { return }
+    let f = g.folk.lookup(b.id) ?? default_folk(PLAINS)
+    if name == "villager" {
+        if f.head_shake > 0 {
+            out.push_bytes([17u8, 1u8])
+            wire.put_varint(mut out, f.head_shake)
+        }
+        // Index 19: VillagerData (type 18 = 3 VarInts); Index 20: VillagerDataFinalized (bool)
+        out.push_bytes([19u8, META_VILLAGER_DATA])
+        wire.put_varint(mut out, f.biome)
+        wire.put_varint(mut out, f.job)
+        wire.put_varint(mut out, f.level)
+        out.push_bytes([20u8, 8u8, 1u8])
+    } else if name == "zombie_villager" {
+        // Index 19: is_converting (bool); Index 20: VillagerData; Index 21: VillagerDataFinalized
+        out.push_bytes([19u8, 8u8, 0u8])
+        out.push_bytes([20u8, META_VILLAGER_DATA])
+        wire.put_varint(mut out, f.biome)
+        wire.put_varint(mut out, f.job)
+        wire.put_varint(mut out, f.level)
+        out.push_bytes([21u8, 8u8, 1u8])
+    }
+}
+
+priv fn cry(g: game.Game, b: beasts.Beast) -> f32 {
+    (if b.grown < 0 { 1.5f32 } else { 1.0f32 })
+}
+
+pub fn sound(mut g: game.Game, b: beasts.Beast, what: str) {
+    let pitch = (g.dice.part() - g.dice.part()) * 0.2 + cry(g, b)
+    g.noise("minecraft:entity.villager.$what", b.at, 6, 1.0, pitch, -1)
+}
+
+/// Handles player right-click on a villager. True if handled.
+pub fn interact(mut g: game.Game, fd: i32, p: game.Player, mut b: beasts.Beast, slot: u64) -> bool {
+    let name = g.herd.kinds[b.kind].name
+    if !is_villager(name) { return false }
+    let s = p.slots[slot]
+    // Spawn egg on a villager spawns a baby villager (handled by beasts.interact).
+    if !s.is_empty() && g.items.kind(s).name == "minecraft:villager_spawn_egg" { return false }
+    // Only react on main hand when no trade window opens.
+    if slot >= game.SLOTS - 1 { return true }
+    let f = g.folk.lookup(b.id) ?? default_folk(biome_at(g, b.at))
+    // In Piece 1, villagers have no trades yet; unemployed/nitwit/baby shake their head and say no.
+    f.head_shake = HEAD_SHAKE_TICKS
+    g.folk.insert(b.id, move f)
+    sound(mut g, b, "no")
+    let eyes = body.Place { x: b.at.x, y: b.at.y + b.tall(g) * 0.85, z: b.at.z }
+    b.face(body.Place { x: p.x, y: p.y + 1.62, z: p.z }, eyes)
+    true
+}
+
+/// Opens a closed wooden door at `at` (and its partner half) and records it to close later.
+priv fn open_door(mut g: game.Game, mut f: Folk, at: wire.Block) -> bool {
+    let .Some(state) = g.world.block(at) else { return false }
+    if !g.table.is(state, "wooden_doors") || g.table.value(state, "open") == "true" { return false }
+    let lower = if g.table.value(state, "half") == "upper" { face.step(at, face.DOWN) } else { at }
+    let upper = face.step(lower, face.UP)
+    if g.world.block(lower) is .Some(st) { g.change(lower, g.table.with(st, "open", "true")) }
+    if g.world.block(upper) is .Some(st) { if g.table.is(st, "wooden_doors") { g.change(upper, g.table.with(st, "open", "true")) } }
+    let mid = body.Place { x: lower.x.to_f64() + 0.5, y: lower.y.to_f64() + 0.5, z: lower.z.to_f64() + 0.5 }
+    g.noise(spark.creak(support.short(g.table, state), true), mid, 4, 1.0, 0.9 + g.dice.part() * 0.1, -1)
+    let already = false
+    for pair in f.open_doors { if pair.0 == lower { already = true } }
+    if !already && f.open_doors.len() < MAX_OPEN_DOORS { f.open_doors.push((lower, g.tick)) }
+    true
+}
+
+/// Closes doors the villager has walked past.
+priv fn close_doors(mut g: game.Game, b: beasts.Beast, mut f: Folk) {
+    if f.open_doors.is_empty() { return }
+    let kept: Vec<(wire.Block, u64)> = []
+    for pair in f.open_doors.clone() {
+        let door = pair.0
+        let dx = b.at.x - (door.x.to_f64() + 0.5)
+        let dz = b.at.z - (door.z.to_f64() + 0.5)
+        let dy = (b.at.y - door.y.to_f64()).abs()
+        let dist2 = dx * dx + dz * dz
+        let aged = g.tick >= pair.1 + DOOR_CLOSE_TICKS
+        if dist2 > 4.0 || dy > 2.0 || aged && dist2 > 1.2 {
+            // Only close if nobody is standing right in the doorway.
+            let blocked = false
+            for other in g.beasts {
+                if other.dying > 0 { continue }
+                if (other.at.x - (door.x.to_f64() + 0.5)).abs() < 0.8 && (other.at.z - (door.z.to_f64() + 0.5)).abs() < 0.8 && (other.at.y - door.y.to_f64()).abs() < 1.5 { blocked = true }
+            }
+            if !blocked {
+                if g.world.block(door) is .Some(st) {
+                    if g.table.is(st, "wooden_doors") && g.table.value(st, "open") == "true" {
+                        g.change(door, g.table.with(st, "open", "false"))
+                        let upper = face.step(door, face.UP)
+                        if g.world.block(upper) is .Some(ust) { if g.table.is(ust, "wooden_doors") { g.change(upper, g.table.with(ust, "open", "false")) } }
+                        let mid = body.Place { x: door.x.to_f64() + 0.5, y: door.y.to_f64() + 0.5, z: door.z.to_f64() + 0.5 }
+                        g.noise(spark.creak(support.short(g.table, st), false), mid, 4, 1.0, 0.9 + g.dice.part() * 0.1, -1)
+                    }
+                }
+            } else if !aged {
+                kept.push(pair)
+            }
+        } else {
+            kept.push(pair)
+        }
+    }
+    f.open_doors = move kept
+}
+
+/// Checks if the villager's path crosses a closed wooden door and opens it.
+priv fn check_doors(mut g: game.Game, b: beasts.Beast, mut f: Folk) {
+    let here = wire.Block { x: b.at.x.floor().to_i32(), y: (b.at.y + 0.2).floor().to_i32(), z: b.at.z.floor().to_i32() }
+    let _ = open_door(mut g, mut f, here)
+    if !b.path.is_empty() {
+        let next = b.path[0]
+        let dx = next.x.to_f64() + 0.5 - b.at.x
+        let dz = next.z.to_f64() + 0.5 - b.at.z
+        if dx * dx + dz * dz < 2.25 { let _ = open_door(mut g, mut f, next) }
+        if b.path.len() > 1 {
+            let after = b.path[1]
+            let dx2 = after.x.to_f64() + 0.5 - b.at.x
+            let dz2 = after.z.to_f64() + 0.5 - b.at.z
+            if dx2 * dx2 + dz2 * dz2 < 2.25 { let _ = open_door(mut g, mut f, after) }
+        }
+    }
+    close_doors(mut g, b, mut f)
+}
+
+/// Finds a path for a villager (allowing wooden doors).
+pub fn walk_to(mut b: beasts.Beast, g: game.Game, to: wire.Block, haste: f64) {
+    let here = wire.Block { x: b.at.x.floor().to_i32(), y: (b.at.y + 0.2).floor().to_i32(), z: b.at.z.floor().to_i32() }
+    let tall = b.tall(g).ceil().to_i32()
+    b.path = paths.find_with(g, here, to, tall, true)
+    b.haste = haste
+    b.stuck = 0
+}
+
+/// Chooses a nearby walkable spot away from `from` (or random if none).
+priv fn flee_from(mut b: beasts.Beast, mut g: game.Game, from: body.Place) {
+    let dx = b.at.x - from.x
+    let dz = b.at.z - from.z
+    let dist = (dx * dx + dz * dz).sqrt()
+    let ux = if dist > 0.01 { dx / dist } else { 1.0 }
+    let uz = if dist > 0.01 { dz / dist } else { 0.0 }
+    let here = wire.Block { x: b.at.x.floor().to_i32(), y: (b.at.y + 0.2).floor().to_i32(), z: b.at.z.floor().to_i32() }
+    let tall = b.tall(g).ceil().to_i32()
+    for tries in 0..10u32 {
+        let spread = if tries == 0 { 0.0 } else { (g.dice.real() - 0.5) * 6.0 }
+        let reach = 10.0 + g.dice.real() * 6.0
+        let tx = (b.at.x + ux * reach - uz * spread).floor().to_i32()
+        let tz = (b.at.z + uz * reach + ux * spread).floor().to_i32()
+        let ty = here.y + (if tries == 0 { 0i32 } else { g.dice.below(5).to_i32() - 2 })
+        for down in 0i32..4 {
+            let y = ty - down
+            if paths.stands_with(g, tx, y, tz, tall, true) {
+                walk_to(mut b, g, wire.Block { x: tx, y, z: tz }, FLEE_HASTE)
+                if !b.path.is_empty() { return }
+            }
+        }
+    }
+}
+
+/// Finds the nearest zombie threat within `FLEE_RANGE`.
+priv fn nearest_threat(g: game.Game, b: beasts.Beast) -> Option<body.Place> {
+    let best = FLEE_RANGE
+    let found = Option<body.Place>.None
+    for other in g.beasts {
+        if other.id == b.id || other.dying > 0 { continue }
+        if !is_threat(g.herd.kinds[other.kind].name) { continue }
+        let far = beasts.away(b.at, other.at)
+        if far < best {
+            best = far
+            found = .Some(other.at)
+        }
+    }
+    found
+}
+
+/// Wanders calmly at normal villager speed.
+priv fn roam(mut b: beasts.Beast, mut g: game.Game, wide: u32, haste: f64) {
+    let here = wire.Block { x: b.at.x.floor().to_i32(), y: (b.at.y + 0.2).floor().to_i32(), z: b.at.z.floor().to_i32() }
+    let tall = b.tall(g).ceil().to_i32()
+    for _ in 0..10 {
+        let x = here.x + g.dice.below(wide * 2 + 1).to_i32() - wide.to_i32()
+        let z = here.z + g.dice.below(wide * 2 + 1).to_i32() - wide.to_i32()
+        let y = here.y + g.dice.below(9).to_i32() - 4
+        for down in 0i32..5 {
+            let state = g.world.block(wire.Block { x, y: y - down, z }) ?? blocks.AIR
+            if g.table.has(state, blocks.HAS_WATER) || !paths.stands_with(g, x, y - down, z, tall, true) { continue }
+            walk_to(mut b, g, wire.Block { x, y: y - down, z }, haste)
+            return
+        }
+    }
+}
+
+/// Drops waypoints already reached so `beasts.move_on` does not coast for a tick on every block.
+priv fn trim_path(mut b: beasts.Beast) {
+    while !b.path.is_empty() {
+        let next = b.path[0]
+        let dx = next.x.to_f64() + 0.5 - b.at.x
+        let dz = next.z.to_f64() + 0.5 - b.at.z
+        if (dx * dx + dz * dz).sqrt() < 0.4 && (next.y.to_f64() - b.at.y).abs() < 1.1 {
+            let rest: Vec<wire.Block> = []
+            for i in 1..b.path.len() { rest.push(b.path[i]) }
+            b.path = move rest
+            b.stuck = 0
+        } else {
+            break
+        }
+    }
+}
+
+/// One AI tick for a villager. Returns true if handled (so generic beast AI is skipped).
+pub fn think(mut b: beasts.Beast, mut g: game.Game) -> bool {
+    let name = g.herd.kinds[b.kind].name
+    if !is_villager(name) {
+        // Also let zombies see and chase villagers if not chasing a player or another mob.
+        if is_threat(name) && b.prey is .None && b.foe is .None && (b.age + b.id) % 10 == 0 {
+            let best = 35.0f64
+            let target = Option<u32>.None
+            let eyes = body.Place { x: b.at.x, y: b.at.y + b.tall(g) * 0.85, z: b.at.z }
+            for other in g.beasts {
+                if other.dying > 0 || !is_villager(g.herd.kinds[other.kind].name) { continue }
+                let far = beasts.away(b.at, other.at)
+                if far < best && beasts.sees(g, eyes, body.Place { x: other.at.x, y: other.at.y + other.tall(g) * 0.85, z: other.at.z }) {
+                    best = far
+                    target = .Some(other.id)
+                }
+            }
+            if target is .Some(vid) { b.foe = .Some(vid) }
+        }
+        return false
+    }
+    let f = g.folk.lookup(b.id) ?? default_folk(biome_at(g, b.at))
+    if f.head_shake > 0 { f.head_shake -= 1 }
+    if f.no_ai {
+        b.path.clear()
+        g.folk.insert(b.id, move f)
+        return true
+    }
+    trim_path(mut b)
+    // Check and handle wooden doors along path.
+    check_doors(mut g, b, mut f)
+    // 1. Flee from zombies or after being hurt.
+    if nearest_threat(g, b) is .Some(threat) {
+        if b.path.is_empty() || b.haste < FLEE_HASTE || (b.age + b.id) % 10 == 0 { flee_from(mut b, mut g, threat) }
+        trim_path(mut b)
+        // Immediately check door on newly planned flee path.
+        check_doors(mut g, b, mut f)
+        g.folk.insert(b.id, move f)
+        return true
+    }
+    if b.flees > b.age {
+        if b.path.is_empty() { roam(mut b, mut g, 6, FLEE_HASTE) }
+        g.folk.insert(b.id, move f)
+        return true
+    }
+    // 2. Calm wandering & looking at nearby players.
+    if b.path.is_empty() && g.dice.below(120) == 0 { roam(mut b, mut g, 10, WALK_HASTE) }
+    let eyes = body.Place { x: b.at.x, y: b.at.y + b.tall(g) * 0.85, z: b.at.z }
+    if b.looks_at is .Some(fd) {
+        let there = match g.players.get_view(fd) {
+            .Some(p) => Option.Some(body.Place { x: p.x, y: p.y + 1.62, z: p.z }),
+            .None => Option<body.Place>.None,
+        }
+        if there is .Some(eye) && g.dice.below(60) != 0 && beasts.away(eye, b.at) < 8.0 { b.face(eye, eyes) } else { b.looks_at = .None }
+    } else if g.dice.below(50) == 0 {
+        b.looks_at = beasts.nearest(g, b.at, 6.0) { _ => true }
+        if b.looks_at is .None && b.path.is_empty() { b.head = b.yaw + (g.dice.part() - 0.5) * 100.0 }
+    }
+    g.folk.insert(b.id, move f)
+    true
+}
+
+/// Appends 26.3 villager NBT fields when saving.
+pub fn saved(g: game.Game, b: beasts.Beast, mut out: Vec<nbt.Field>) {
+    let name = g.herd.kinds[b.kind].name
+    if !has_data(name) { return }
+    let f = g.folk.lookup(b.id) ?? default_folk(PLAINS)
+    let biome_name = TYPES[if f.biome < 7 { f.biome.to_u64() } else { PLAINS.to_u64() }]
+    let job_name = JOBS[if f.job < 15 { f.job.to_u64() } else { NONE.to_u64() }]
+    let level = if f.level < 1 { 1i32 } else if f.level > 5 { 5i32 } else { f.level.to_i32() }
+    out.push(nbt.field("VillagerData", .Group([
+        nbt.field("type", .Text("minecraft:$biome_name")),
+        nbt.field("profession", .Text("minecraft:$job_name")),
+        nbt.field("level", .Int(level)),
+    ])))
+    out.push(nbt.field("VillagerDataFinalized", .Byte(1)))
+    if f.no_ai { out.push(nbt.field("NoAI", .Byte(1))) }
+    if name == "villager" {
+        out.push(nbt.field("Xp", .Int(f.xp.to_i32())))
+    }
+}
+
+/// Safely clamps and restores villager NBT fields from a save file.
+pub fn restore_folk(tag: nbt.Tag, fallback_biome: u32) -> Folk {
+    let f = default_folk(fallback_biome)
+    if tag.at("VillagerData") is .Some(vd) {
+        if vd.at("type") is .Some(t) { if type_id(t.text()) is .Some(id) { f.biome = id } }
+        if vd.at("profession") is .Some(p) { if job_id(p.text()) is .Some(id) { f.job = id } }
+        if vd.at("level") is .Some(l) {
+            let lv = l.whole() ?? 1
+            f.level = if lv < 1 { 1 } else if lv > 5 { 5 } else { lv.to_u32() }
+        }
+    }
+    if tag.at("Xp") is .Some(x) {
+        let xp = x.whole() ?? 0
+        f.xp = if xp < 0 { 0 } else if xp > 1_000_000 { 1_000_000 } else { xp.to_u32() }
+    }
+    if tag.at("NoAI") is .Some(n) { f.no_ai = (n.whole() ?? 0) != 0 }
+    f
+}
+
+/// Restores villager data into `g.folk` when loading an entity from a chunk file.
+pub fn restore(mut g: game.Game, mut b: beasts.Beast, tag: nbt.Tag) {
+    let name = g.herd.kinds[b.kind].name
+    if !has_data(name) { return }
+    let f = restore_folk(tag, biome_at(g, b.at))
+    g.folk.insert(b.id, move f)
+}
+
+/// Parses a plain text value for `key:` inside a flat or nested SNBT compound string.
+pub fn snbt_value(text: str, key: str) -> Option<str> {
+    let needle = "$key:"
+    let pos = text.find(needle) catch { _ => return .None }
+    let start = pos + needle.len()
+    while start < text.len() && text.byte(start) == ' ' { start += 1 }
+    if start >= text.len() { return .None }
+    if text.byte(start) == '"' || text.byte(start) == '\'' {
+        let quote = text.byte(start)
+        let i = start + 1
+        while i < text.len() && text.byte(i) != quote { i += 1 }
+        return .Some(text[start + 1..i].clone())
+    }
+    let i = start
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == ',' || c == '}' || c == ']' || c == ' ' { break }
+        i += 1
+    }
+    .Some(text[start..i].clone())
+}
+
+priv fn strip_num_suffix(s: str) -> str {
+    let out = s.clone()
+    for suf in ["b", "B", "s", "S", "l", "L", "f", "F", "d", "D"] {
+        if out.ends_with(suf) { out = (out.strip_suffix(suf) ?? out).clone() }
+    }
+    out
+}
+
+priv fn parse_int(s: str) -> Option<i64> {
+    let v = std.num.parse_i64(strip_num_suffix(s)) catch { _ => return .None }
+    .Some(v)
+}
+
+priv fn parse_real(s: str) -> Option<f64> {
+    let v = std.num.parse_f64(strip_num_suffix(s)) catch { _ => return .None }
+    .Some(v)
+}
+
+/// Applies optional SNBT passed to `/summon` (e.g. `{Age:-24000,VillagerData:{type:"minecraft:desert",profession:"minecraft:librarian",level:3},NoAI:1b}`).
+pub fn apply_summon(mut g: game.Game, id: u32, raw: str) {
+    if raw.is_empty() || raw.len() > 2048 { return }
+    let .Some(idx) = beasts.number(g, id) else { return }
+    let b = g.beasts[idx].clone()
+    let name = g.herd.kinds[b.kind].name
+    if snbt_value(raw, "Age") is .Some(v) {
+        if parse_int(v) is .Some(age) {
+            if age < 0 { b.grown = if age < -24_000 { -24_000 } else { age.to_i32() } } else { b.grown = 0 }
+        }
+    }
+    if snbt_value(raw, "IsBaby") is .Some(v) {
+        if parse_int(v) is .Some(flag) {
+            if flag != 0 { b.grown = std.i32.MIN + 1 }
+        }
+    }
+    if snbt_value(raw, "Health") is .Some(v) {
+        if parse_real(v) is .Some(hp) {
+            let most = g.herd.kinds[b.kind].health.to_f64()
+            if hp.is_finite() && hp > 0.0 { b.health = (if hp > most { most } else { hp }).to_f32() }
+        }
+    }
+    if has_data(name) {
+        let f = g.folk.lookup(id) ?? default_folk(biome_at(g, b.at))
+        if snbt_value(raw, "type") is .Some(v) { if type_id(v) is .Some(tid) { f.biome = tid } }
+        if snbt_value(raw, "profession") is .Some(v) { if job_id(v) is .Some(jid) { f.job = jid } }
+        if snbt_value(raw, "level") is .Some(v) {
+            if parse_int(v) is .Some(lv) {
+                f.level = if lv < 1 { 1 } else if lv > 5 { 5 } else { lv.to_u32() }
+            }
+        }
+        if snbt_value(raw, "Xp") is .Some(v) {
+            if parse_int(v) is .Some(xp) {
+                f.xp = if xp < 0 { 0 } else if xp > 1_000_000 { 1_000_000 } else { xp.to_u32() }
+            }
+        }
+        if snbt_value(raw, "NoAI") is .Some(v) {
+            if parse_int(v) is .Some(flag) { f.no_ai = flag != 0 }
+        }
+        g.folk.insert(id, move f)
+    }
+    g.beasts[idx] = move b
+}
