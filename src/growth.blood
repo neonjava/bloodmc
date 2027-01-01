@@ -652,6 +652,13 @@ pub fn Site.covered(s: Site, t: blocks.Table, at: wire.Block) -> bool {
     false
 }
 
+/// The first free row above all that stands in a column, plants too.
+priv fn Site.crown(s: Site, t: blocks.Table, x: i32, z: i32) -> i32 {
+    let y = s.top(t, x, z, false)
+    while s.in_height(y) && !t.has(s.look(wire.Block { x, y, z }), blocks.IS_AIR) { y += 1 }
+    y
+}
+
 /// The first free row above the ground, or above the water.
 fn Site.top(s: Site, t: blocks.Table, x: i32, z: i32, floor: bool) -> i32 {
     let y = s.c.max_y() - 1
@@ -756,7 +763,8 @@ priv fn Growth.run(g: Growth, mut s: Site, t: blocks.Table, id: u32, root: u32, 
             },
             .Shallow(most) => {
                 if !s.inside(at.x, at.z) { return }
-                if s.top(t, at.x, at.z, false) - s.top(t, at.x, at.z, true) > most { return }
+                // It counts from the highest block of any kind, so a flower on the ground stops a tree too.
+                if s.crown(t, at.x, at.z) - s.top(t, at.x, at.z, true) > most { return }
             },
             .Offset { x, y, z } => {
                 let dx = draw(x, mut r)
