@@ -85,6 +85,7 @@ priv enum Kind {
     Weighted { parts: Vec<(u32, u32)> }
     All { parts: Vec<u32> }
     Hidden { of: hidden.Kind }
+    Huge { mushroom: huge.Mushroom }
     /// Snow and ice for the whole chunk.
     Freeze
     Nothing
@@ -476,6 +477,10 @@ priv fn Growth.feature(mut g: Growth, v: std.json.Value, name: str, t: blocks.Ta
             if kind == "minecraft:scattered_ore" { .ScatteredOre { size: sz, hidden: hid, targets: move targets } } else { .Ore { size: sz, hidden: hid, targets: move targets } }
         },
         "minecraft:freeze_top_layer" => .Freeze,
+        "minecraft:huge_red_mushroom" | "minecraft:huge_brown_mushroom" => match huge.read(v, t, kind == "minecraft:huge_red_mushroom") {
+            .Some(mushroom) => .Huge(move mushroom),
+            .None => .Nothing,
+        },
         "minecraft:simple_block" => {
             let from = density.part(v, "to_place")?
             if from.as_str() is .Some(plain) { if state_of(from, t) is .None { from = density.json(g.dir, "block_state_provider", plain)? } }
@@ -528,7 +533,7 @@ priv fn Growth.feature(mut g: Growth, v: std.json.Value, name: str, t: blocks.Ta
             }
             .Weighted(move parts)
         },
-        "minecraft:random_boolean_selector" => .OneOf([g.place(density.part(v, "feature_true")?, "$name a", t)?, g.place(density.part(v, "feature_false")?, "$name b", t)?]),
+        "minecraft:random_boolean_selector" => .OneOf([g.place(density.part(v, "feature_false")?, "$name b", t)?, g.place(density.part(v, "feature_true")?, "$name a", t)?]),
         "minecraft:sequence" | "minecraft:overlay" => {
             let parts: Vec<u32> = []
             let list = density.part(v, "features")?
@@ -694,6 +699,20 @@ fn Site.top(s: Site, t: blocks.Table, x: i32, z: i32, floor: bool) -> i32 {
     y
 }
 
+/// Whether the sun shines with a light of 13 or more: open sky at most two steps away.
+priv fn Site.bright(s: Site, t: blocks.Table, x: i32, y: i32, z: i32) -> bool {
+    for dx in -2i32..3 {
+        for dz in -2i32..3 {
+            let left = 2 - dx.abs() - dz.abs()
+            if left < 0 || !s.inside(x + dx, z + dz) { continue }
+            let row = s.c.max_y() - 1
+            while row > y + left && t.opacity(s.c.get(x + dx, row, z + dz)) == 0 { row -= 1 }
+            if row == y + left && t.opacity(s.c.get(x + dx, row, z + dz)) == 0 { return true }
+        }
+    }
+    false
+}
+
 /// Whether a plant can stand here.
 fn Site.stands(s: Site, t: blocks.Table, x: i32, y: i32, z: i32, state: u16) -> bool {
     let below = s.c.get(x, y - 1, z)
@@ -708,6 +727,9 @@ fn Site.stands(s: Site, t: blocks.Table, x: i32, y: i32, z: i32, state: u16) -> 
             if s.inside(next.x, next.z) && t.has(s.c.get(next.x, next.y, next.z), blocks.HAS_WATER) { return true }
         }
         return false
+    }
+    if name == "brown_mushroom" || name == "red_mushroom" {
+        return t.is(below, "overrides_mushroom_light_requirement") || t.has(below, blocks.OPAQUE) && !s.bright(t, x, y, z)
     }
     let ground = support.ground_of(t, state, name)
     if ground.is_empty() { t.has(below, blocks.SOLID) && !t.is(below, "leaves") } else { t.is(below, ground) }
@@ -897,6 +919,7 @@ priv fn Growth.run(g: Growth, mut s: Site, t: blocks.Table, id: u32, root: u32, 
             for one in parts { if !s.failed { g.run(mut s, t, one, root, 0, at, mut r, step) } }
             s.failed = false
         },
+        .Huge(mushroom) => { s.failed = !mushroom.put(mut s, t, at, mut r) },
         .Freeze => {
             for z in at.z..at.z + 16 {
                 for x in at.x..at.x + 16 { g.frost.column(mut s.c, t, x, s.top(t, x, z, false), z) }

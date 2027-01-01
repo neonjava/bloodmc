@@ -1,0 +1,88 @@
+/// Huge mushrooms.
+///
+/// Why: they stand on mushroom islands and in dark forests, and grow from small ones with bone meal.
+/// Done: both kinds, their height, the sides of the cap that show its skin.
+/// Sources: minecraft.wiki `Huge mushroom`; measured in an official world of mushroom fields, where the
+/// kind and the height of 53 of 53 were foretold.
+namespace huge
+
+pub struct Mushroom {
+    cap: u16
+    stem: u16
+    onto: hidden.Ask
+    /// A dome like the red one, or flat like the brown one.
+    dome: bool
+    wide: i32
+}
+
+/// A flat cap needs its whole width free from this height on.
+const FREE_FROM: i32 = 4
+
+/// A stem is twice as high once in so many.
+const DOUBLE: u32 = 12
+
+pub fn read(v: std.json.Value, t: blocks.Table, dome: bool) -> Option<Mushroom> {
+    let cap = growth.state_of(growth.view_or(v, "cap_provider"), t)?
+    let stem = growth.state_of(growth.view_or(v, "stem_provider"), t)?
+    for side in ["north", "south", "east", "west", "up"] { stem = t.with(stem, side, if side == "up" { "false" } else { "true" }) }
+    stem = t.with(stem, "down", "false")
+    .Some(Mushroom { cap, stem, onto: hidden.ask(growth.view_or(v, "can_place_on"), t), dome, wide: growth.whole(v, "foliage_radius", 2) })
+}
+
+priv fn free(s: growth.Site, t: blocks.Table, at: wire.Block) -> bool {
+    let state = s.look(at)
+    t.has(state, blocks.IS_AIR) || t.is(state, "leaves")
+}
+
+/// A piece of the cap: where its skin is.
+priv fn skin(t: blocks.Table, cap: u16, up: bool, west: bool, east: bool, north: bool, south: bool) -> u16 {
+    let state = t.with(cap, "down", "false")
+    for (name, on) in [("up", up), ("west", west), ("east", east), ("north", north), ("south", south)] { state = t.with(state, name, if on { "true" } else { "false" }) }
+    state
+}
+
+priv fn lay(mut s: growth.Site, t: blocks.Table, at: wire.Block, state: u16) {
+    if t.has(s.look(at), blocks.IS_AIR) || t.is(s.look(at), "replaceable_by_mushrooms") { s.put(at, state) }
+}
+
+/// Lets a mushroom grow. Tells whether it had room.
+pub fn Mushroom.put(m: Mushroom, mut s: growth.Site, t: blocks.Table, at: wire.Block, mut r: rng.Rng) -> bool {
+    let high = r.below(3).to_i32() + 4
+    if r.below(DOUBLE) == 0 { high = high * 2 }
+    if !m.onto.holds(s, t, wire.Block { x: at.x, y: at.y - 1, z: at.z }) || !s.in_height(at.y + high + 1) { return false }
+    for up in 0..high + 1 {
+        let far = if m.dome || up < FREE_FROM { 0 } else { m.wide }
+        for dx in -far..far + 1 {
+            for dz in -far..far + 1 { if !free(s, t, wire.Block { x: at.x + dx, y: at.y + up, z: at.z + dz }) { return false } }
+        }
+    }
+    let w = m.wide
+    if m.dome {
+        for up in high - 3..high + 1 {
+            let far = if up < high { w } else { w - 1 }
+            for dx in -far..far + 1 {
+                for dz in -far..far + 1 {
+                    // Below the top only the walls, without the corners.
+                    if up < high && (dx.abs() == far) == (dz.abs() == far) { continue }
+                    lay(mut s, t, wire.Block { x: at.x + dx, y: at.y + up, z: at.z + dz }, skin(t, m.cap, up >= high - 1, dx < 0, dx > 0, dz < 0, dz > 0))
+                }
+            }
+        }
+    } else {
+        for dx in -w..w + 1 {
+            for dz in -w..w + 1 {
+                let side = dx.abs() == w
+                let front = dz.abs() == w
+                if side && front { continue }
+                // Next to a missing corner the skin goes around it.
+                let west = dx == -w || front && dx == 1 - w
+                let east = dx == w || front && dx == w - 1
+                let north = dz == -w || side && dz == 1 - w
+                let south = dz == w || side && dz == w - 1
+                lay(mut s, t, wire.Block { x: at.x + dx, y: at.y + high, z: at.z + dz }, skin(t, m.cap, true, west, east, north, south))
+            }
+        }
+    }
+    for up in 0..high { lay(mut s, t, wire.Block { x: at.x, y: at.y + up, z: at.z }, m.stem) }
+    true
+}
