@@ -1,0 +1,302 @@
+/// The wither.
+///
+/// Why: three heads that aim on their own, a birth that ends in an explosion, and a bar on the screen.
+/// Done: building it, 220 ticks of growing, the explosion, flying, skulls of all heads, breaking blocks
+/// after it was hurt, its armor against arrows and lower flight below half of its health, healing, the
+/// bar, the star.
+/// TODO: blue skulls at random places while there is nobody, creatures as prey of the side heads that
+/// it cannot see, skulls that heal it when they kill.
+/// Sources: watched on the official 26.3 server; the tags `wither_immune` and
+/// `wither_summon_base_blocks`; minecraft.wiki `Wither`.
+namespace withers
+
+pub const NAME: str = "wither"
+const GROWS: u32 = 220
+const BORN_WITH: f32 = 100.0
+const BORN_ABOVE: f64 = 0.55
+const BLAST: f32 = 7.0
+const EYES: f64 = 2.975
+const EVENT_BORN: u32 = 1023
+const EVENT_BREAKS: u32 = 1022
+const SEES: f64 = 40.0
+/// Ticks between two skulls of the middle head, and of the others at least and by chance more.
+const MIDDLE: u32 = 40
+const SIDES: u32 = 40
+const SIDES_MORE: u32 = 20
+const FIRST: u32 = 10
+const FIRST_MORE: u32 = 10
+const HOVERS: f64 = 5.0
+const PULL: f64 = 0.3
+const KEEPS: f64 = 0.4
+const DRAG: f64 = 0.91
+/// It comes no nearer than this to the side.
+const NEAR: f64 = 3.0
+const BREAKS_AFTER: u32 = 20
+const BLUE_IN: u32 = 1_000
+const BAR_COLOR: u8 = 5
+const BAR_DARKENS: u8 = 1
+/// Shares a name of the bar with no creature.
+const BAR_ID: u64 = 0x5741_5243_4241_5221
+
+priv fn is_base(g: game.Game, at: wire.Block) -> bool { g.table.is(g.world.block(at) ?? blocks.AIR, "wither_summon_base_blocks") }
+
+priv fn is_skull(g: game.Game, at: wire.Block) -> bool {
+    let name = support.short(g.table, g.world.block(at) ?? blocks.AIR)
+    name == "wither_skeleton_skull" || name == "wither_skeleton_wall_skull"
+}
+
+priv fn beside(at: wire.Block, way: (i32, i32, i32), by: i32) -> wire.Block { wire.Block { x: at.x + way.0 * by, y: at.y + way.1 * by, z: at.z + way.2 * by } }
+
+/// Whether a skull completes the shape: three in a row, three blocks of soul sand below, one below those.
+pub fn check_built(mut g: game.Game, at: wire.Block, state: u16) {
+    if !support.short(g.table, state).starts_with("wither_skeleton_") || g.hard == hard.PEACEFUL { return }
+    let ways: [(i32, i32, i32); 6] = [(0, -1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, 1, 0)]
+    for down in ways {
+        for arm in ways {
+            if down.0 * arm.0 + down.1 * arm.1 + down.2 * arm.2 != 0 { continue }
+            for shift in -1i32..2 {
+                let head = beside(at, arm, shift)
+                let chest = beside(head, down, 1)
+                let foot = beside(head, down, 2)
+                if !is_base(g, chest) || !is_base(g, foot) { continue }
+                let all = true
+                for side in [-1i32, 1] {
+                    if !is_skull(g, beside(head, arm, side)) || !is_base(g, beside(chest, arm, side)) || g.world.block(beside(foot, arm, side)) != .Some(blocks.AIR) { all = false }
+                }
+                if !all || !is_skull(g, head) { continue }
+                for side in -1i32..2 {
+                    for row in [head, chest, foot] { g.shatter(beside(row, arm, side), -1) }
+                }
+                let .Some(kind) = beasts.known(g, NAME) else { return }
+                let id = beasts.add(mut g, kind, body.Place { x: foot.x.to_f64() + 0.5, y: foot.y.to_f64() + BORN_ABOVE, z: foot.z.to_f64() + 0.5 }, false)
+                if beasts.number(g, id) is .Some(i) {
+                    g.beasts[i].spell = GROWS
+                    g.beasts[i].health = BORN_WITH
+                    g.beasts[i].yaw = 0.0
+                    g.beasts[i].head = 0.0
+                }
+                return
+            }
+        }
+    }
+}
+
+priv fn bar_id(b: beasts.Beast, mut out: std.bytes.Bytes) {
+    out.push_u64_be(b.uuid.0 ^ BAR_ID)
+    out.push_u64_be(b.uuid.1)
+}
+
+/// How full the bar is.
+fn full(b: beasts.Beast, most: f32) -> f32 { if b.spell > 0 { 1.0 - b.spell.to_f32() / GROWS.to_f32() } else { b.health / most } }
+
+/// Shows the bar to somebody who comes near.
+pub fn greet(mut g: game.Game, fd: i32, b: beasts.Beast) {
+    let out = std.bytes.Bytes.new()
+    bar_id(b, mut out)
+    wire.put_varint(mut out, 0)
+    wire.put_translated(mut out, "entity.minecraft.wither")
+    wire.put_f32(mut out, full(b, g.herd.kinds[b.kind].health))
+    out.push_bytes([BAR_COLOR, 0u8, BAR_DARKENS])
+    g.send(fd, ids.PLAY_OUT_BOSS_EVENT, out)
+}
+
+pub fn part(mut g: game.Game, fd: i32, b: beasts.Beast) {
+    let out = std.bytes.Bytes.new()
+    bar_id(b, mut out)
+    wire.put_varint(mut out, 1)
+    g.send(fd, ids.PLAY_OUT_BOSS_EVENT, out)
+}
+
+/// Tells how full the bar is now, if that is new.
+pub fn news(mut b: beasts.Beast, mut g: game.Game) {
+    let now = full(b, g.herd.kinds[b.kind].health)
+    let mark = (now * 10_000.0).to_u32()
+    if mark == b.fuse { return }
+    b.fuse = mark
+    let out = std.bytes.Bytes.new()
+    bar_id(b, mut out)
+    wire.put_varint(mut out, 2)
+    wire.put_f32(mut out, now)
+    b.tell(mut g, ids.PLAY_OUT_BOSS_EVENT, out)
+}
+
+/// Below half of its health it wears its armor.
+priv fn is_armored(b: beasts.Beast, g: game.Game) -> bool { b.health <= g.herd.kinds[b.kind].health / 2.0 }
+
+/// Whether something does nothing to it.
+pub fn shrugs(g: game.Game, b: beasts.Beast, kind: str) -> bool { b.spell > 0 && kind != "out_of_world" && kind != "generic_kill" || kind == "drown" || kind == "wither" || kind == "arrow" && is_armored(b, g) }
+
+pub fn on_hurt(mut b: beasts.Beast) { if b.stared == 0 { b.stared = BREAKS_AFTER } }
+
+/// The feet and the height of the eyes of somebody, by their number.
+priv fn find(g: game.Game, id: u32) -> Option<(body.Place, f64)> {
+    for p in g.players.values_view() { if p.entity == id && p.alive() && health.hurts(p.mode) { return .Some((body.Place { x: p.x, y: p.y, z: p.z }, 1.62)) } }
+    let i = beasts.number(g, id)?
+    if g.beasts[i].is_dying() { return .None }
+    .Some((g.beasts[i].at, g.beasts[i].tall(g) * 0.85))
+}
+
+/// Whom it goes for: the nearest player, else the nearest living creature.
+priv fn choose(b: beasts.Beast, g: game.Game, within: f64) -> u32 {
+    let eyes = body.Place { x: b.at.x, y: b.at.y + EYES, z: b.at.z }
+    let near = beasts.nearest(g, b.at, within) { p => health.hurts(p.mode) && beasts.sees(g, eyes, body.Place { x: p.x, y: p.y + 1.62, z: p.z }) }
+    if near is .Some(fd) { if g.players.get_view(fd) is .Some(p) { return p.entity } }
+    let best = within
+    let out = 0u32
+    for o in g.beasts {
+        let far = beasts.away(o.at, b.at)
+        if o.id == b.id || o.is_dying() || far >= best || roster.is_undead(o.kind_name(g)) { continue }
+        if !beasts.sees(g, eyes, body.Place { x: o.at.x, y: o.at.y + o.tall(g) * 0.85, z: o.at.z }) { continue }
+        best = far
+        out = o.id
+    }
+    out
+}
+
+/// Whom the heads look at, for its looks.
+pub fn aims(b: beasts.Beast) -> [u32; 3] { [b.foe ?? 0, if b.grudges.is_empty() { 0 } else { b.grudges[0].0 }, if b.grudges.is_empty() { 0 } else { b.grudges[1].0 }] }
+
+priv fn muzzle(b: beasts.Beast, head: u64) -> body.Place {
+    if head == 0 { return body.Place { x: b.at.x, y: b.at.y + 3.0, z: b.at.z } }
+    let turned = b.yaw.to_f64() * std.f64.PI / 180.0
+    let side = if head == 1 { 1.3 } else { -1.3 }
+    body.Place { x: b.at.x + turned.cos() * side, y: b.at.y + 2.2, z: b.at.z + turned.sin() * side }
+}
+
+priv fn shoot(b: beasts.Beast, mut g: game.Game, head: u64, at: (body.Place, f64)) {
+    let from = muzzle(b, head)
+    let blue = head == 0 && g.dice.below(BLUE_IN) == 0
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(1_024)
+    out.push_u64_be(wire.pack(wire.Block { x: b.at.x.floor().to_i32(), y: b.at.y.floor().to_i32(), z: b.at.z.floor().to_i32() }))
+    out.push_u32_be(0)
+    out.push_byte(0)
+    b.tell(mut g, ids.PLAY_OUT_LEVEL_EVENT, out)
+    embers.launch(mut g, fight.Striker { entity: b.id, name: "entity.minecraft.wither", at: b.at }, .Skull(blue), from, body.Place { x: at.0.x - from.x, y: at.0.y + at.1 * 0.5 - from.y, z: at.0.z - from.z })
+}
+
+/// What it does in one tick besides flying.
+pub fn think(mut b: beasts.Beast, mut g: game.Game) {
+    let most = g.herd.kinds[b.kind].health
+    if b.spell > 0 {
+        b.spell -= 1
+        if b.age % 10 == 0 { b.health = if b.health + 10.0 > most { most } else { b.health + 10.0 } }
+        if b.spell == 0 {
+            blast.go(mut g, body.Place { x: b.at.x, y: b.at.y + EYES, z: b.at.z }, BLAST, fight.Striker { entity: b.id, name: "entity.minecraft.wither", at: b.at }, if g.rules.on("mob_griefing") { .Some } else { .Nothing })
+            let out = std.bytes.Bytes.new()
+            out.push_u32_be(EVENT_BORN)
+            out.push_u64_be(wire.pack(wire.Block { x: b.at.x.floor().to_i32(), y: b.at.y.floor().to_i32(), z: b.at.z.floor().to_i32() }))
+            out.push_u32_be(0)
+            out.push_byte(1)
+            g.tell_all(ids.PLAY_OUT_LEVEL_EVENT, out, -1)
+        }
+        return
+    }
+    if b.grudges.is_empty() { for _ in 0..2 { b.grudges.push((0, b.age + FIRST + g.dice.below(FIRST_MORE))) } }
+    if b.age % 20 == 0 && b.health < most { b.health = if b.health + 1.0 > most { most } else { b.health + 1.0 } }
+    // The middle head.
+    let who = b.foe ?? 0
+    if b.prey is .Some(fd) { if g.players.get_view(fd) is .Some(p) { who = p.entity } }
+    b.prey = .None
+    let at = if who == 0 { Option<(body.Place, f64)>.None } else { find(g, who) }
+    if at is .Some(spot) { if beasts.away(spot.0, b.at) > SEES { at = .None } }
+    if at is .None && b.age % 2 == 0 {
+        who = choose(b, g, SEES)
+        at = if who == 0 { .None } else { find(g, who) }
+        b.clock = MIDDLE
+    }
+    b.foe = if at is .Some(_) { .Some(who) } else { .None }
+    if at is .Some(spot) {
+        let eye = body.Place { x: spot.0.x, y: spot.0.y + spot.1, z: spot.0.z }
+        b.face(eye, body.Place { x: b.at.x, y: b.at.y + EYES, z: b.at.z })
+        if b.clock > 0 { b.clock -= 1 }
+        if b.clock == 0 && beasts.sees(g, body.Place { x: b.at.x, y: b.at.y + EYES, z: b.at.z }, eye) {
+            b.clock = MIDDLE
+            shoot(b, mut g, 0, spot)
+        }
+    }
+    for head in 0..2u64 {
+        let (one, next) = b.grudges[head]
+        if one == 0 {
+            one = choose(b, g, SEES / 2.0)
+            b.grudges[head] = (one, next)
+        }
+        if b.age < next { continue }
+        let there = if one == 0 { Option<(body.Place, f64)>.None } else { find(g, one) }
+        if there is .Some(spot) {
+            shoot(b, mut g, head + 1, spot)
+            b.grudges[head] = (one, b.age + SIDES + g.dice.below(SIDES_MORE))
+        } else { b.grudges[head] = (0, b.age + FIRST + g.dice.below(FIRST_MORE)) }
+    }
+    if b.stared > 0 {
+        b.stared -= 1
+        if b.stared == 0 && g.rules.on("mob_griefing") { smash(b, mut g) }
+    }
+}
+
+/// Breaks what is right around it.
+priv fn smash(b: beasts.Beast, mut g: game.Game) {
+    let broke = false
+    let mid = wire.Block { x: b.at.x.floor().to_i32(), y: b.at.y.floor().to_i32(), z: b.at.z.floor().to_i32() }
+    for x in -1i32..2 {
+        for y in 0i32..4 {
+            for z in -1i32..2 {
+                let at = wire.Block { x: mid.x + x, y: mid.y + y, z: mid.z + z }
+                let state = g.world.block(at) ?? continue
+                if g.table.has(state, blocks.IS_AIR | blocks.LIQUID) || g.table.is(state, "wither_immune") { continue }
+                g.harvest(at, -1, items.NOTHING)
+                broke = true
+            }
+        }
+    }
+    if !broke { return }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(EVENT_BREAKS)
+    out.push_u64_be(wire.pack(mid))
+    out.push_u32_be(0)
+    out.push_byte(0)
+    b.tell(mut g, ids.PLAY_OUT_LEVEL_EVENT, out)
+}
+
+/// The speed with which it moves in this tick, from the one before.
+fn steer(v: body.Place, at: body.Place, goal: Option<body.Place>, above: f64) -> body.Place {
+    let out = body.Place { x: v.x, y: v.y * 0.6, z: v.z }
+    let .Some(to) = goal else { return out }
+    if at.y < to.y + above {
+        if out.y < 0.0 { out.y = 0.0 }
+        out.y = out.y * KEEPS + PULL
+    }
+    let x = to.x - at.x
+    let z = to.z - at.z
+    let far = (x * x + z * z).sqrt()
+    if far > NEAR {
+        out.x = out.x * KEEPS + x / far * PULL
+        out.z = out.z * KEEPS + z / far * PULL
+    }
+    out
+}
+
+/// One tick of flight.
+pub fn fly(mut b: beasts.Beast, mut g: game.Game) {
+    let goal = Option<body.Place>.None
+    if b.foe is .Some(id) { if find(g, id) is .Some(spot) { if b.dying == 0 && b.spell == 0 { goal = .Some(spot.0) } } }
+    b.v = steer(b.v, b.at, goal, if is_armored(b, g) { 0.0 } else { HOVERS })
+    let m = body.go(g.table, g.world, b.at, b.half(g), b.tall(g), b.v)
+    b.at = m.at
+    b.landed = m.landed
+    b.peak = b.at.y
+    if m.landed || m.hit_head { b.v.y = 0.0 }
+    b.v = body.Place { x: b.v.x * DRAG, y: (b.v.y - 0.08) * 0.98, z: b.v.z * DRAG }
+}
+
+test "it flies as fast as officially measured" {
+    let at = body.Place { x: 40.0, y: 0.0, z: 0.0 }
+    let v = body.Place { x: 0.0, y: 0.0, z: 0.0 }
+    for _ in 0..12 {
+        v = steer(v, at, .Some(body.Place { x: 0.0, y: 60.0, z: 0.0 }), 5.0)
+        at = body.Place { x: at.x + v.x, y: at.y + v.y, z: at.z }
+        v = body.Place { x: v.x * DRAG, y: (v.y - 0.08) * 0.98, z: v.z * DRAG }
+    }
+    assert((v.x / DRAG + 0.4716).abs() < 0.001)
+    assert((v.y / 0.98 + 0.08 - 0.3677).abs() < 0.001)
+}

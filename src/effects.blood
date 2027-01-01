@@ -328,6 +328,7 @@ pub fn bite(mut g: game.Game, fd: i32, name: str) {
         "pufferfish" => ("poison", 0, 120),
         "wither_skeleton" => ("wither", 0, 200),
         "shulker" => ("levitation", 0, 200),
+        "wither" => ("wither", 1, if g.hard == hard.HARD { 800u32 } else if g.hard == hard.NORMAL { 200 } else { return }),
         "elder_guardian" => ("mining_fatigue", 2, 6_000),
         _ => return,
     }

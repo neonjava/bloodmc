@@ -1,0 +1,101 @@
+/// Creakings, which move only while nobody looks.
+///
+/// Why: whether they walk is up to the eyes of the players.
+/// Done: waking when somebody near looks, freezing under a look, chasing and striking without one.
+/// TODO: the heart that they belong to, which makes them unhurt and sends them out at night.
+/// Sources: watched on the official 26.3 server; minecraft.wiki `Creaking`.
+namespace creakings
+
+pub const NAME: str = "creaking"
+const SLEEPS: u32 = 0
+const WALKS: u32 = 1
+const FROZEN: u32 = 2
+const WAKES: f64 = 12.0
+const KNOWS: f64 = 32.0
+const STROLLS: f64 = 0.3
+const PAUSE: u32 = 40
+/// It stops when it touches who it chases.
+const TOUCHES: f64 = 0.8
+const EVENT_STRIKE: u8 = 4
+/// The cosine of 60 degrees, which is how far to the side a look still counts.
+const COUNTS: f64 = 0.5
+
+/// Whether somebody who looks this way sees what is there. Up and down do not matter.
+fn views(yaw: f32, from: body.Place, to: body.Place) -> bool {
+    let x = to.x - from.x
+    let z = to.z - from.z
+    let far = (x * x + z * z).sqrt()
+    if far < 0.001 { return true }
+    let turned = yaw.to_f64() * std.f64.PI / 180.0
+    (-turned.sin() * x + turned.cos() * z) / far > COUNTS
+}
+
+priv fn watched(b: beasts.Beast, g: game.Game, within: f64, eyes: body.Place) -> Option<i32> {
+    beasts.nearest(g, b.at, within) { p => health.hurts(p.mode) && views(p.yaw, body.Place { x: p.x, y: p.y, z: p.z }, b.at) && beasts.sees(g, eyes, body.Place { x: p.x, y: p.y + 1.62, z: p.z }) }
+}
+
+/// Whether it may move, and whether it is awake.
+pub fn looks(b: beasts.Beast) -> (bool, bool) { (b.spell != FROZEN, b.spell != SLEEPS) }
+
+/// True if this was all it does in this tick.
+pub fn think(mut b: beasts.Beast, mut g: game.Game, eyes: body.Place) -> bool {
+    if b.bites > 0 { b.bites -= 1 }
+    if b.spell == SLEEPS {
+        let by = watched(b, g, WAKES, eyes)
+        if by is .None {
+            if b.path.is_empty() && g.dice.below(120) == 0 { b.roam(mut g, 10, STROLLS) }
+            return true
+        }
+        b.prey = by
+        b.spell = FROZEN
+        b.path.clear()
+        b.cry(mut g, "activate")
+        b.cry(mut g, "freeze")
+        return true
+    }
+    let stays = match b.prey {
+        .Some(fd) => match g.players.get_view(fd) {
+            .Some(p) => p.alive() && health.hurts(p.mode) && beasts.away(b.at, body.Place { x: p.x, y: p.y, z: p.z }) < KNOWS,
+            .None => false,
+        },
+        .None => false,
+    }
+    if !stays { b.prey = beasts.nearest(g, b.at, KNOWS) { p => health.hurts(p.mode) } }
+    let .Some(fd) = b.prey else {
+        b.spell = SLEEPS
+        b.path.clear()
+        b.cry(mut g, "deactivate")
+        return true
+    }
+    if watched(b, g, KNOWS, eyes) is .Some(_) {
+        if b.spell != FROZEN { b.cry(mut g, "freeze") }
+        b.spell = FROZEN
+        b.path.clear()
+        return true
+    }
+    if b.spell == FROZEN { b.cry(mut g, "unfreeze") }
+    b.spell = WALKS
+    let .Some(p) = g.players.get_view(fd) else { return true }
+    let to = body.Place { x: p.x, y: p.y, z: p.z }
+    b.face(body.Place { x: p.x, y: p.y + 1.62, z: p.z }, eyes)
+    if beasts.away(to, b.at) < TOUCHES { b.path.clear() } else if b.path.is_empty() || beasts.away(to, b.ran_to) >= 1.0 {
+        b.ran_to = to
+        b.walk_to(g, wire.Block { x: to.x.floor().to_i32(), y: (to.y + 0.2).floor().to_i32(), z: to.z.floor().to_i32() }, 1.0)
+    }
+    if b.bites == 0 && b.reaches(g, to) {
+        b.bites = PAUSE
+        b.event(mut g, EVENT_STRIKE)
+        b.cry(mut g, "attack")
+        let _ = health.struck(mut g, fd, g.herd.kinds[b.kind].harm, "mob_attack", "death.attack.mob", .Some(fight.Striker { entity: b.id, name: "entity.minecraft.creaking", at: b.at }))
+    }
+    true
+}
+
+test "a look counts up to sixty degrees to the side" {
+    let here = body.Place { x: 0.0, y: 0.0, z: 0.0 }
+    let there = body.Place { x: 5.0, y: 0.0, z: 0.0 }
+    assert(views(-90.0, here, there))
+    assert(views(-35.0, here, there))
+    assert(!views(-25.0, here, there))
+    assert(!views(90.0, here, there))
+}

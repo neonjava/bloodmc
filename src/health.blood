@@ -353,6 +353,7 @@ pub fn struck(mut g: game.Game, fd: i32, full: f32, kind: str, words: str, by: O
     let fresh = p.health.safe == 0
     let counts = if fresh { harm } else { harm - p.health.last }
     if counts <= 0.0 { return false }
+    if fresh { wardens.sound(mut g, body.Place { x: p.x, y: p.y, z: p.z }, p.entity) }
     let dealt = counts
     let p_ground = p.ground
     let yaw = p.yaw

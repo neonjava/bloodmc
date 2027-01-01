@@ -172,6 +172,8 @@ pub struct Game {
     /// Fireballs.
     pub embers: Vec<embers.Ember>
     pub fangs: Vec<evokers.Fang>
+    /// What wardens can hear.
+    pub echoes: Vec<wardens.Echo>
     pub boats: Vec<boats.Boat>
     pub carts: Vec<carts.Cart>
     pub riders: Vec<riding.Rider>
@@ -362,6 +364,7 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         throws: [],
         embers: [],
         fangs: [],
+        echoes: [],
         boats: [],
         carts: [],
         riders: [],
@@ -903,11 +906,13 @@ priv fn Game.walk(mut g: Game, fd: i32, id: u32, mut r: std.bytes.Reader) fails 
     p.yaw = yaw
     p.pitch = if pitch > 90.0 { 90.0 } else if pitch < -90.0 { -90.0 } else { pitch }
     p.ground = flags & 1 != 0
+    let by = p.entity
     let crossed = chunk_of(x) != p.cx || chunk_of(z) != p.cz
     g.players.insert(fd, move p)
     if steps {
         let under = g.world.block(wire.Block { x: x.floor().to_i32(), y: (y - 0.2).floor().to_i32(), z: z.floor().to_i32() }) ?? blocks.AIR
         treads.under_foot(mut g, under, body.Place { x, y, z }, PLAYERS, fd)
+        wardens.sound(mut g, body.Place { x, y, z }, by)
     }
     health.fell(mut g, fd, from)
     if crossed { g.recentre(fd) }
@@ -990,6 +995,7 @@ pub fn Game.change(mut g: Game, at: wire.Block, state: u16) -> bool {
     portals.on_block_changed(mut g, at, old, state)
     end_portal.on_block_changed(mut g, at, old, state)
     golems.check_built(mut g, at, state)
+    withers.check_built(mut g, at, state)
     true
 }
 
@@ -1277,6 +1283,7 @@ priv fn Game.step_dim(mut g: Game) {
     throws.tick(mut g)
     embers.tick(mut g)
     evokers.tick(mut g)
+    wardens.tick(mut g)
     tnt.tick(mut g)
     if g.dim == dims.OVERWORLD {
         phantom.tick(mut g)

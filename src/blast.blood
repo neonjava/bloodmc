@@ -144,7 +144,9 @@ const STEP_LOSS: f32 = 0.225
 const HARM: f64 = 7.0
 
 /// The blocks that an explosion reaches (broken blocks, and all reached cells for fire).
-priv fn reached(mut g: game.Game, at: body.Place, power: f32, sets_fire: bool) -> (std.Set<u64>, std.Set<u64>) {
+priv fn reached(mut g: game.Game, at: body.Place, power: f32, sets_fire: bool) -> (std.Set<u64>, std.Set<u64>, u32) {
+    // Air counts too in what clients are told.
+    let all: std.Set<u64> = std.Set.new()
     let out: std.Set<u64> = std.Set.new()
     let burn: std.Set<u64> = std.Set.new()
     let known: Map<u64, f32> = Map.new()
@@ -170,6 +172,7 @@ priv fn reached(mut g: game.Game, at: body.Place, power: f32, sets_fire: bool) -
                     }
                     if holds >= 0.0 { force -= (holds + 0.3) * 0.3 }
                     if force > 0.0 {
+                        let _ = all.insert(k)
                         if holds >= 0.0 { let _ = out.insert(k) }
                         if sets_fire { let _ = burn.insert(k) }
                     }
@@ -179,7 +182,7 @@ priv fn reached(mut g: game.Game, at: body.Place, power: f32, sets_fire: bool) -
             }
         }
     }
-    (out, burn)
+    (out, burn, all.len().to_u32())
 }
 
 /// How much of a body the middle of an explosion sees, from 0 to 1.
@@ -249,6 +252,9 @@ priv fn gather(g: game.Game, mut all: Vec<(wire.Block, items.Stack)>, at: wire.B
 /// What an explosion leaves of blocks: it breaks none, or some or all of them leave drops.
 pub enum Loot { Nothing, Some, All }
 
+/// From this power on a large cloud is shown.
+const BIG: f32 = 2.0
+
 /// Blows up at a place.
 pub fn go(mut g: game.Game, at: body.Place, power: f32, who: fight.Striker, left: Loot) {
     go_fire(mut g, at, power, who, left, false, "explosion", "death.attack.explosion.player")
@@ -256,7 +262,7 @@ pub fn go(mut g: game.Game, at: body.Place, power: f32, who: fight.Striker, left
 
 /// Blows up at a place, optionally setting fire and using a custom damage type (beds, anchors).
 pub fn go_fire(mut g: game.Game, at: body.Place, power: f32, who: fight.Striker, left: Loot, sets_fire: bool, harm_kind: str, death_msg: str) {
-    let (blocks_hit, fire_spots) = if left is .Nothing { (std.Set.new<u64>(), std.Set.new<u64>()) } else { reached(mut g, at, power, sets_fire) }
+    let (blocks_hit, fire_spots, touched) = if left is .Nothing { (std.Set.new<u64>(), std.Set.new<u64>(), 0u32) } else { reached(mut g, at, power, sets_fire) }
     let whole = left is .All
     let pushed: Map<i32, body.Place> = Map.new()
     for fd in g.players.keys() {
@@ -314,14 +320,14 @@ pub fn go_fire(mut g: game.Game, at: body.Place, power: f32, who: fight.Striker,
         let b = std.bytes.Bytes.new()
         for v in [at.x, at.y, at.z] { wire.put_f64(mut b, v) }
         wire.put_f32(mut b, power)
-        b.push_u32_be(blocks_hit.len().to_u32())
+        b.push_u32_be(touched)
         if pushed.lookup(fd) is .Some(v) {
             b.push_byte(1)
             for part in [v.x, v.y, v.z] { wire.put_f64(mut b, part) }
         } else {
             b.push_byte(0)
         }
-        wire.put_varint(mut b, g.herd.burst)
+        wire.put_varint(mut b, if power < BIG { g.herd.pop } else { g.herd.burst })
         wire.put_varint(mut b, (g.sounds.lookup("minecraft:entity.generic.explode") ?? 0) + 1)
         // Clouds and smoke from the broken blocks.
         wire.put_varint(mut b, 2)

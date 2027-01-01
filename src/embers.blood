@@ -4,7 +4,8 @@
 /// Done: small and large fireballs, fire and explosions where they land, hitting large ones back,
 /// how blazes charge, shoot, rise and strike, how ghasts drift, notice, open their mouth and shoot.
 /// Wind charges fly evenly; bullets turn along the axes after who they seek.
-/// TODO: wither skulls, dragon fireballs, wind charges and fire charges that players throw.
+/// Skulls of withers fly as fireballs do, and bring decay.
+/// TODO: that blue skulls break hard blocks, dragon fireballs, wind charges and fire charges that players throw.
 /// Sources: watched on the official 26.3 server: 195 shots of 22 blazes and 52 of six ghasts;
 /// minecraft.wiki `Blaze`, `Ghast` and `Fireball`.
 namespace embers
@@ -17,6 +18,8 @@ pub enum Sort {
     Wind
     /// Seeks a player.
     Bullet(i32)
+    /// Of a wither; the blue ones are slower and break more.
+    Skull(bool)
 }
 
 pub struct Ember {
@@ -44,6 +47,8 @@ const BULLET: f64 = 0.15
 const BULLET_HARM: f32 = 4.0
 const IN_AIR: f64 = 0.95
 const IN_WATER: f64 = 0.8
+const BLUE: f64 = 0.73
+const SKULL_HARM: f32 = 8.0
 const LASTS: u32 = 600
 /// How far a gust reaches, and how hard it pushes.
 const GUST: f64 = 3.0
@@ -129,6 +134,12 @@ priv fn Ember.show(mut e: Ember, mut g: game.Game) {
             out.push_bytes([0u8, 0u8, 0u8])
             wire.put_varint(mut out, e.who.entity)
             g.send(fd, ids.PLAY_OUT_ADD_ENTITY, out)
+            if e.sort == .Skull(true) {
+                let blue = std.bytes.Bytes.new()
+                wire.put_varint(mut blue, e.id)
+                blue.push_bytes([8u8, 8u8, 1u8, 255u8])
+                g.send(fd, ids.PLAY_OUT_SET_ENTITY_DATA, blue)
+            }
         } else if !sees && e.seen.remove(fd) {
             g.send(fd, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(e.id))
         }
@@ -187,6 +198,7 @@ priv fn Ember.number(e: Ember, g: game.Game) -> u32 {
         .Large => g.herd.fireballs[1],
         .Wind => g.herd.fireballs[2],
         .Bullet(_) => g.herd.fireballs[3],
+        .Skull(_) => g.herd.fireballs[4],
     }
 }
 
@@ -222,6 +234,7 @@ priv fn Ember.fly(mut e: Ember, mut g: game.Game) -> bool {
     match e.sort {
         .Wind => (),
         .Bullet(fd) => e.seek(mut g, fd),
+        .Skull(true) => { e.v = faster(e.v, e.way, BLUE) },
         _ => { e.v = faster(e.v, e.way, if g.table.has(state, blocks.HAS_WATER) { IN_WATER } else { IN_AIR }) },
     }
     let to = body.Place { x: e.at.x + e.v.x, y: e.at.y + e.v.y, z: e.at.z + e.v.z }
@@ -247,11 +260,13 @@ priv fn Ember.fly(mut e: Ember, mut g: game.Game) -> bool {
     e.at = body.Place { x: e.at.x + e.v.x * part, y: e.at.y + e.v.y * part, z: e.at.z + e.v.z * part }
     let large = e.sort == .Large
     let small = e.sort == .Small
+    let skull = e.sort is .Skull(_)
     let (harm, kind, death) = match e.sort {
         .Small => (SMALL_HARM, "fireball", "death.attack.fireball"),
         .Large => (LARGE_HARM, "fireball", "death.attack.fireball"),
         .Wind => (WIND_HARM, "wind_charge", "death.attack.mob"),
         .Bullet(_) => (BULLET_HARM, "mob_projectile", "death.attack.mob"),
+        .Skull(_) => (SKULL_HARM, "wither_skull", "death.attack.witherSkull"),
     }
     let breaks = g.rules.on("mob_griefing") || e.back
     if hits && player is .Some(fd) {
@@ -262,6 +277,7 @@ priv fn Ember.fly(mut e: Ember, mut g: game.Game) -> bool {
         if open && health.struck(mut g, fd, harm, kind, death, .Some(e.who.clone())) {
             if small { health.heat(mut g, fd, BURNS.to_i32()) }
             if e.sort is .Bullet(_) { effects.bite(mut g, fd, "shulker") }
+            if skull { effects.bite(mut g, fd, "wither") }
         }
     } else if hits && beast is .Some(id) {
         if beasts.number(g, id) is .Some(i) {
@@ -275,6 +291,7 @@ priv fn Ember.fly(mut e: Ember, mut g: game.Game) -> bool {
     }
     if e.sort is .Bullet(_) { g.noise("minecraft:entity.shulker_bullet.hit", e.at, game.HOSTILE, 1.0, 1.0, -1) }
     if e.sort == .Wind { gust(mut g, e.at) }
+    if skull { blast.go_fire(mut g, e.at, POWER, e.who, if breaks { .Some } else { .Nothing }, false, "explosion", "death.attack.explosion.player") }
     if large { blast.go_fire(mut g, e.at, POWER, e.who, if breaks { .Some } else { .Nothing }, breaks, "fireball", "death.attack.fireball") }
     false
 }

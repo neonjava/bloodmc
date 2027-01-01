@@ -1,0 +1,322 @@
+/// The warden, which sees nobody and hears everybody.
+///
+/// Why: it is led by what it hears and smells, not by sight.
+/// Done: hearing steps, blows and blocks, its anger at each of those, sniffing, roaring, strikes, the
+/// boom at somebody it cannot reach, darkness around it, rising out of and digging into the ground.
+/// TODO: vibrations of other kinds (the sculk sensor will share `Echo`), wool that muffles them,
+/// being angry at creatures.
+/// Sources: watched on the official 26.3 server; minecraft.wiki `Warden`.
+namespace wardens
+
+pub const NAME: str = "warden"
+
+/// Something that was heard: where, whose it was, when and in which world.
+@derive(Copy)
+pub struct Echo {
+    at: body.Place
+    who: u32
+    tick: u64
+    dim: u8
+}
+
+/// Its poses, by their numbers.
+const STANDS: u32 = 0
+const ROARS: u32 = 11
+const SNIFFS: u32 = 12
+const RISES: u32 = 13
+const DIGS: u32 = 14
+const ROARS_FOR: u32 = 84
+const SNIFFS_FOR: u32 = 86
+const RISES_FOR: u32 = 134
+const DIGS_FOR: u32 = 100
+const SNIFFS_EVERY: u32 = 102
+const QUIET: u32 = 1_200
+const HEARS: f64 = 16.0
+const DEAF_FOR: u32 = 40
+const SMELLS: f64 = 24.0
+const SMELLS_SIDE: f64 = 6.0
+const SMELLS_UP: f64 = 20.0
+const HEARD: u32 = 35
+const HIT: u32 = 100
+const MOST: u32 = 150
+const STIRRED: u32 = 40
+const ANGRY: u32 = 80
+const LOOKS: f64 = 0.7
+const RUNS: f64 = 1.2
+const PAUSE: u32 = 19
+/// The boom: how long after it has chosen somebody, after a strike, its two parts, its reach and harm.
+const BOOMS_AFTER: u32 = 200
+const BOOM_RESTS: u32 = 40
+const CHARGES: u32 = 35
+const BOOM_SIDE: f64 = 15.0
+const BOOM_UP: f64 = 20.0
+const BOOM_HARM: f32 = 10.0
+const DARKENS_EVERY: u32 = 120
+const DARKENS: f64 = 20.0
+const DARK_FOR: u32 = 260
+const EVENT_STRIKE: u8 = 4
+const EVENT_HEARS: u8 = 61
+const EVENT_BOOM: u8 = 62
+
+/// Something can be heard.
+pub fn sound(mut g: game.Game, at: body.Place, who: u32) { g.echoes.push(Echo { at, who, tick: g.tick, dim: g.dim }) }
+
+/// Forgets what was heard by all.
+pub fn tick(mut g: game.Game) {
+    if g.echoes.is_empty() { return }
+    let kept: Vec<Echo> = []
+    for e in g.echoes { if e.tick + 20 > g.tick { kept.push(e) } }
+    g.echoes = move kept
+}
+
+fn anger(b: beasts.Beast) -> u32 {
+    let most = 0u32
+    for one in b.grudges { if one.1 > most { most = one.1 } }
+    most
+}
+
+/// How it sounds and looks: calm, stirred or angry.
+pub fn mood(b: beasts.Beast) -> str {
+    let now = anger(b)
+    if now >= ANGRY { "angry" } else if now >= STIRRED { "agitated" } else { "ambient" }
+}
+
+fn angrier(now: u32, by: u32) -> u32 { if now + by > MOST { MOST } else { now + by } }
+
+/// Its anger at somebody grows.
+pub fn grow(mut b: beasts.Beast, who: u32, by: u32) {
+    for i in 0..b.grudges.len() {
+        if b.grudges[i].0 != who { continue }
+        b.grudges[i].1 = angrier(b.grudges[i].1, by)
+        return
+    }
+    b.grudges.push((who, by))
+}
+
+/// Somebody hit it: it goes for them at once.
+pub fn on_hurt(mut b: beasts.Beast, g: game.Game, who: u32) {
+    grow(mut b, who, HIT)
+    b.dry = 0
+    if b.prey is .Some(fd) { if g.players.get_view(fd) is .Some(p) { if p.entity == who && b.later.0 == 0 { b.later.0 = b.age + BOOMS_AFTER } } }
+}
+
+priv fn hear(mut b: beasts.Beast, mut g: game.Game) {
+    if b.turns > 0 {
+        b.turns -= 1
+        return
+    }
+    for e in g.echoes {
+        let far = beasts.away(e.at, b.at)
+        if e.dim != g.dim || e.who == b.id || far > HEARS || e.tick + far.floor().to_u64() + 2 != g.tick { continue }
+        b.turns = DEAF_FOR
+        b.dry = 0
+        b.event(mut g, EVENT_HEARS)
+        b.cry(mut g, "tendril_clicks")
+        let is_player = false
+        for p in g.players.values_view() { if p.entity == e.who && p.alive() && health.hurts(p.mode) { is_player = true } }
+        if is_player { grow(mut b, e.who, HEARD) }
+        b.cry(mut g, if anger(b) >= STIRRED { "listening_angry" } else { "listening" })
+        if b.prey is .None {
+            b.ran_to = e.at
+            b.walk_to(g, wire.Block { x: e.at.x.floor().to_i32(), y: (e.at.y + 0.2).floor().to_i32(), z: e.at.z.floor().to_i32() }, LOOKS)
+        }
+        return
+    }
+}
+
+/// Lets one rise out of the ground.
+pub fn rise(mut g: game.Game, at: body.Place) {
+    let .Some(kind) = beasts.known(g, NAME) else { return }
+    let id = beasts.add(mut g, kind, at, false)
+    let .Some(i) = beasts.number(g, id) else { return }
+    g.beasts[i].spell = RISES
+    g.beasts[i].clock = RISES_FOR
+    g.beasts[i].cry(mut g, "emerge")
+}
+
+priv fn darken(b: beasts.Beast, mut g: game.Game) {
+    if (b.age + b.id) % DARKENS_EVERY != 0 { return }
+    let .Some(kind) = effects.number("darkness") else { return }
+    for fd in g.players.keys() {
+        let .Some(p) = g.players.get_view(fd) else { continue }
+        if health.hurts(p.mode) && beasts.away(body.Place { x: p.x, y: p.y, z: p.z }, b.at) <= DARKENS { let _ = effects.give(mut g, fd, effects.Effect { kind, strength: 0, left: DARK_FOR }) }
+    }
+}
+
+/// What it does in one tick.
+pub fn think(mut b: beasts.Beast, mut g: game.Game, eyes: body.Place) {
+    if b.bites > 0 { b.bites -= 1 }
+    darken(b, mut g)
+    if b.clock > 0 { b.clock -= 1 }
+    if b.spell == RISES || b.spell == DIGS {
+        b.path.clear()
+        if b.clock > 0 { return }
+        if b.spell == DIGS {
+            b.leaves_for_good(mut g)
+            return
+        }
+        b.spell = STANDS
+    }
+    hear(mut b, mut g)
+    if b.age % 20 == 0 {
+        let kept: Vec<(u32, u32)> = []
+        for one in b.grudges { if one.1 > 1 { kept.push((one.0, one.1 - 1)) } }
+        b.grudges = move kept
+        // The client is told once a second.
+        b.stared = anger(b)
+    }
+    b.dry += 1
+    if b.spell == SNIFFS && b.clock == 0 { sniffed(mut b, mut g) }
+    if b.spell == ROARS {
+        b.path.clear()
+        if b.clock > 0 { return }
+        b.spell = STANDS
+        b.prey = worst(b, g)
+        b.later.0 = b.age + BOOMS_AFTER
+    }
+    if b.prey is .Some(fd) {
+        let keeps = match g.players.get_view(fd) {
+            .Some(p) => p.alive() && health.hurts(p.mode) && anger(b) >= ANGRY,
+            .None => false,
+        }
+        if !keeps {
+            b.prey = .None
+            b.grudges.clear()
+            b.path.clear()
+            b.later = (0, b.age + 3)
+            b.aims = 0
+            return
+        }
+        attack(mut b, mut g, fd, eyes)
+        return
+    }
+    if anger(b) >= ANGRY {
+        if worst(b, g) is .None { b.grudges.clear() } else if b.spell == STANDS {
+            b.spell = ROARS
+            b.clock = ROARS_FOR
+            b.path.clear()
+            b.cry(mut g, "roar")
+        }
+        return
+    }
+    if b.dry >= QUIET && b.spell == STANDS {
+        b.spell = DIGS
+        b.clock = DIGS_FOR
+        b.path.clear()
+        b.cry(mut g, "dig")
+        return
+    }
+    if b.later.1 == 0 { b.later.1 = b.age + 4 + g.dice.below(13) }
+    let smells = beasts.nearest(g, b.at, SMELLS) { p => health.hurts(p.mode) }
+    if b.spell == STANDS && b.age >= b.later.1 && smells is .Some(_) {
+        b.spell = SNIFFS
+        b.clock = SNIFFS_FOR
+        b.path.clear()
+        b.cry(mut g, "sniff")
+        return
+    }
+    if b.spell == STANDS && b.path.is_empty() && g.dice.below(120) == 0 { b.roam(mut g, 10, 0.5) }
+}
+
+/// It knows now who is near, or at least where to go.
+priv fn sniffed(mut b: beasts.Beast, mut g: game.Game) {
+    b.spell = STANDS
+    b.later.1 = b.age + SNIFFS_EVERY
+    if b.prey is .Some(_) { return }
+    let near = beasts.nearest(g, b.at, SMELLS) { p => health.hurts(p.mode) }
+    let .Some(fd) = near else { return }
+    let .Some(p) = g.players.get_view(fd) else { return }
+    b.dry = 0
+    if (p.x - b.at.x).abs() <= SMELLS_SIDE && (p.z - b.at.z).abs() <= SMELLS_SIDE && (p.y - b.at.y).abs() <= SMELLS_UP {
+        grow(mut b, p.entity, HEARD)
+        b.cry(mut g, if anger(b) >= STIRRED { "listening_angry" } else { "listening" })
+        return
+    }
+    b.ran_to = body.Place { x: p.x, y: p.y, z: p.z }
+    b.walk_to(g, wire.Block { x: p.x.floor().to_i32(), y: (p.y + 0.2).floor().to_i32(), z: p.z.floor().to_i32() }, LOOKS)
+}
+
+/// The player it is most angry at.
+priv fn worst(b: beasts.Beast, g: game.Game) -> Option<i32> {
+    let best = 0u32
+    let out = Option<i32>.None
+    for fd in g.players.keys() {
+        let .Some(p) = g.players.get_view(fd) else { continue }
+        if !p.alive() || !health.hurts(p.mode) { continue }
+        for one in b.grudges {
+            if one.0 == p.entity && one.1 > best {
+                best = one.1
+                out = .Some(fd)
+            }
+        }
+    }
+    out
+}
+
+priv fn attack(mut b: beasts.Beast, mut g: game.Game, fd: i32, eyes: body.Place) {
+    let .Some(p) = g.players.get_view(fd) else { return }
+    let to = body.Place { x: p.x, y: p.y, z: p.z }
+    let side = ((to.x - b.at.x) * (to.x - b.at.x) + (to.z - b.at.z) * (to.z - b.at.z)).sqrt()
+    let me = fight.Striker { entity: b.id, name: "entity.minecraft.warden", at: b.at }
+    b.face(body.Place { x: p.x, y: p.y + 1.62, z: p.z }, eyes)
+    b.dry = 0
+    if b.later.0 == 0 { b.later.0 = b.age + BOOMS_AFTER }
+    if b.aims > 0 {
+        // The boom charges.
+        b.path.clear()
+        b.aims -= 1
+        if b.aims > 0 { return }
+        b.later.0 = b.age + BOOM_RESTS
+        if side > BOOM_SIDE || (to.y - b.at.y).abs() > BOOM_UP { return }
+        boom(b, mut g, fd, eyes, me)
+        return
+    }
+    if b.reaches(g, to) {
+        b.path.clear()
+        if b.bites > 0 { return }
+        b.bites = PAUSE
+        if b.later.0 < b.age + BOOM_RESTS { b.later.0 = b.age + BOOM_RESTS }
+        b.event(mut g, EVENT_STRIKE)
+        b.cry(mut g, "attack_impact")
+        let _ = health.struck(mut g, fd, g.herd.kinds[b.kind].harm, "mob_attack", "death.attack.mob", .Some(me))
+        return
+    }
+    if b.age >= b.later.0 && side < BOOM_SIDE && (to.y - b.at.y).abs() < BOOM_UP {
+        b.aims = CHARGES
+        b.path.clear()
+        b.event(mut g, EVENT_BOOM)
+        b.cry(mut g, "sonic_charge")
+        return
+    }
+    if b.path.is_empty() && b.age % 10 == 0 || beasts.away(to, b.ran_to) >= 1.0 {
+        b.ran_to = to
+        b.walk_to(g, wire.Block { x: to.x.floor().to_i32(), y: (to.y + 0.2).floor().to_i32(), z: to.z.floor().to_i32() }, RUNS)
+    }
+}
+
+/// A wave that no wall stops. It is drawn block by block, and a little further than who it hits.
+priv fn boom(b: beasts.Beast, mut g: game.Game, fd: i32, eyes: body.Place, me: fight.Striker) {
+    let .Some(p) = g.players.get_view(fd) else { return }
+    let from = body.Place { x: eyes.x, y: b.at.y + 1.6, z: eyes.z }
+    let gap = body.Place { x: p.x - from.x, y: p.y + 1.62 - from.y, z: p.z - from.z }
+    let far = (gap.x * gap.x + gap.y * gap.y + gap.z * gap.z).sqrt() + 0.001
+    for i in 1..(far.floor().to_u32() + 7) {
+        let along = i.to_f64() / far
+        let out = std.bytes.Bytes.new()
+        wire.put_varint(mut out, g.herd.boom)
+        out.push_bytes([0u8, 0u8])
+        for part in [from.x + gap.x * along, from.y + gap.y * along, from.z + gap.z * along] { wire.put_f64(mut out, part) }
+        // Neither spread nor speed, and one of it.
+        for _ in 0..6 { wire.put_f32(mut out, 0.0) }
+        out.push_bytes([1u8, 0u8])
+        b.tell(mut g, ids.PLAY_OUT_LEVEL_PARTICLES, out)
+    }
+    b.cry(mut g, "sonic_boom")
+    let _ = health.struck(mut g, fd, BOOM_HARM, "sonic_boom", "death.attack.sonic_boom", .Some(me.clone()))
+}
+
+test "anger adds up and has an end" {
+    assert(angrier(0, HEARD) == 35)
+    assert(angrier(59, HEARD) >= ANGRY)
+    assert(angrier(99, HIT) == MOST)
+}
