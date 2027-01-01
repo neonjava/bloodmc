@@ -589,7 +589,7 @@ priv fn Growth.feature(mut g: Growth, v: std.json.Value, name: str, t: blocks.Ta
         "minecraft:monster_room" => .Hidden(.Room(cages.stones(t)?)),
         "minecraft:underwater_magma" => .Hidden(.Magma(t.need("minecraft:magma_block")?)),
         "minecraft:multiface_growth" => .Hidden(.Faces(hidden.film_of(v, t)?)),
-        "minecraft:sculk_patch" => .Hidden(.Sculk(hidden.Creep { sculk: t.need("minecraft:sculk")?, vein: t.need("minecraft:sculk_vein")?, charges: whole(v, "charge_count", 1).to_u32(), amount: whole(v, "amount_per_charge", 1).to_u32(), steps: whole(v, "spread_attempts", 1).to_u32() })),
+        "minecraft:sculk_patch" => .Hidden(.Sculk(hidden.Creep { sculk: t.need("minecraft:sculk")?, vein: t.need("minecraft:sculk_vein")?, charges: whole(v, "charge_count", 1).to_u32(), amount: whole(v, "amount_per_charge", 1).to_u32(), steps: whole(v, "spread_attempts", 1).to_u32(), sensor: t.need("minecraft:sculk_sensor")?, shrieker: t.need("minecraft:sculk_shrieker")? })),
         "minecraft:speleothem" | "minecraft:speleothem_cluster" | "minecraft:large_dripstone" => {
             let .Some(of) = hidden.stone(v, t) else { return .Nothing }
             if kind == "minecraft:speleothem" { return .Hidden(.Spike(move of)) }

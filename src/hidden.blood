@@ -90,6 +90,8 @@ pub struct Creep {
     charges: u32
     amount: u32
     steps: u32
+    sensor: u16
+    shrieker: u16
 }
 
 pub fn film_of(v: std.json.Value, t: blocks.Table) -> Film fails { registry.Problem } {
@@ -851,6 +853,9 @@ priv fn film(mut s: growth.Site, t: blocks.Table, of: Film, at: wire.Block, mut 
     }
 }
 
+/// The places around a block that share a side or an edge with it, counted by z, y and x.
+const NEAR: [u32; 18] = [1, 3, 4, 5, 7, 9, 10, 11, 12, 14, 15, 16, 17, 19, 21, 22, 23, 25]
+
 /// Lets charges wander over the walls around a place. Each turns the stone behind a vein into sculk,
 /// puts veins around it and goes on to a vein or sculk beside it.
 priv fn creep(mut s: growth.Site, t: blocks.Table, of: Creep, from: wire.Block, mut r: rng.Rng) {
@@ -861,7 +866,7 @@ priv fn creep(mut s: growth.Site, t: blocks.Table, of: Creep, from: wire.Block, 
             let (at, left) = charges[i]
             if left == 0 { continue }
             let there = s.look(at)
-            if t.block(there) != of.sculk {
+            if there != of.sculk {
                 let turned = false
                 for side in mixed(face.ALL.to_vec(), mut r) {
                     let behind = face.step(at, side)
@@ -869,27 +874,60 @@ priv fn creep(mut s: growth.Site, t: blocks.Table, of: Creep, from: wire.Block, 
                     s.put(behind, of.sculk)
                     for other in face.ALL {
                         let next = face.step(behind, other)
-                        for face_of in face.ALL { vein_on(mut s, t, of, next, face_of) }
+                        if !open(t, s.look(next)) && t.block(s.look(next)) != t.block(of.vein) { continue }
+                        let back = face.opposite(other)
+                        for way in face.ALL {
+                            if way == other || way == back { continue }
+                            // Beside it in the same place, on the next block, or around its corner.
+                            vein_on(mut s, t, of, next, way)
+                            vein_on(mut s, t, of, face.step(next, way), back)
+                            vein_on(mut s, t, of, face.step(behind, way), face.opposite(way))
+                        }
                     }
-                    bare_vein(mut s, t, of, at)
+                    for other in face.ALL { bare_vein(mut s, t, of, face.step(behind, other)) }
+                    bud(mut s, t, of, behind, mut r)
                     charges[i].1 = left - 1
                     turned = true
                     break
                 }
                 if turned { continue }
             }
-            // On to one of the 18 places that share a side or an edge.
-            for _ in 0..8 {
-                let next = wire.Block { x: at.x + r.below(3).to_i32() - 1, y: at.y + r.below(3).to_i32() - 1, z: at.z + r.below(3).to_i32() - 1 }
-                let far = (next.x - at.x).abs() + (next.y - at.y).abs() + (next.z - at.z).abs()
-                if far == 0 || far == 3 { continue }
-                let block = t.block(s.look(next))
-                if block != of.sculk && block != t.block(of.vein) { continue }
-                charges[i].0 = next
-                break
+            // On to one of the 18 places that share a side or an edge, rather one with stone left.
+            let goal = Option<wire.Block>.None
+            for k in mixed(NEAR.to_vec(), mut r) {
+                let next = wire.Block { x: at.x + (k % 3).to_i32() - 1, y: at.y + (k / 3 % 3).to_i32() - 1, z: at.z + (k / 9).to_i32() - 1 }
+                let found = s.look(next)
+                if found != of.sculk && t.block(found) != t.block(of.vein) { continue }
+                goal = .Some(next)
+                if found == of.sculk { continue }
+                let rest = false
+                for side in face.ALL { if t.is(s.look(face.step(next, side)), "sculk_replaceable_world_gen") { rest = true } }
+                if rest && r.below(10) < 6 { break }
+            }
+            if goal is .Some(next) { charges[i].0 = next }
+        }
+    }
+}
+
+/// Of 1000 blocks of new sculk, how many try to bear a sensor or a shrieker. Most have no room above;
+/// 9 of 1000 have one in the official world.
+const BUDS: u32 = 25
+
+/// Puts a sensor or now and then a shrieker on new sculk, if none is near.
+priv fn bud(mut s: growth.Site, t: blocks.Table, of: Creep, on: wire.Block, mut r: rng.Rng) {
+    if r.below(1_000) >= BUDS { return }
+    let at = at_up(on, 1)
+    if !open(t, s.look(at)) && t.block(s.look(at)) != t.block(of.vein) { return }
+    for dx in -4i32..5 {
+        for dz in -4i32..5 {
+            for dy in 0i32..3 {
+                let there = t.block(s.look(wire.Block { x: at.x + dx, y: at.y + dy, z: at.z + dz }))
+                if there == t.block(of.sensor) || there == t.block(of.shrieker) { return }
             }
         }
     }
+    let wet = if t.has(s.look(at), blocks.HAS_WATER) { "true" } else { "false" }
+    s.put(at, t.with(if r.below(11) == 0 { t.with(of.shrieker, "can_summon", "true") } else { of.sensor }, "waterlogged", wet))
 }
 
 /// A vein on stone that can still become sculk.
@@ -911,7 +949,7 @@ priv fn bare_vein(mut s: growth.Site, t: blocks.Table, of: Creep, at: wire.Block
         let place = at
         let there = s.look(place)
         if t.block(there) != t.block(of.vein) { return }
-        if t.value(there, face.name(side)) == "true" && t.block(s.look(face.step(place, side))) == of.sculk { s.put(place, t.with(there, face.name(side), "false")) }
+        if t.value(there, face.name(side)) == "true" && s.look(face.step(place, side)) == of.sculk { s.put(place, t.with(there, face.name(side), "false")) }
     }
     let there = s.look(at)
     if t.block(there) != t.block(of.vein) { return }
