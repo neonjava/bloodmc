@@ -3,7 +3,7 @@
 /// Why: most monsters fight alike and differ in numbers only; here those are in one place.
 /// Done: armor, firmness, sight, pauses, haste, the chance in how hard hoglins and golems hit, throws,
 /// what they hold, what does not burn.
-/// TODO: piglins that trade and hunt, hoglins that fear warped fungus, the ravager's roar.
+/// TODO: piglins that hunt hoglins, hoglins that fear warped fungus, the ravager's roar.
 /// Sources: minecraft.wiki pages of each; `/attribute` and blows on the official 26.3 server.
 namespace foes
 

@@ -1,0 +1,61 @@
+/// Striders, which walk on lava.
+///
+/// Why: they are the way across the lava seas, and nothing else stands on lava.
+/// Done: standing half a block deep in lava, strolling over it, shivering and slowing down elsewhere.
+/// TODO: looking for lava, riders and young on their backs, the boost of the stick.
+/// Sources: watched on the official 26.3 server: 0.0675 blocks a tick on lava, 0.0294 on stone.
+namespace striders
+
+pub const NAME: str = "strider"
+const DEEP: f64 = 0.5
+/// The share of its speed that is left in the cold.
+pub const COLD: f64 = 0.66
+const LIFTS: f64 = 0.1
+const STROLLS: u32 = 10
+
+priv fn is_lava(g: game.Game, x: f64, y: f64, z: f64) -> bool { g.table.has(g.world.block(wire.Block { x: x.floor().to_i32(), y: y.floor().to_i32(), z: z.floor().to_i32() }) ?? blocks.AIR, blocks.HAS_LAVA) }
+
+/// The height on which it stands in the lava at its feet or right below.
+priv fn floor(g: game.Game, at: body.Place) -> Option<f64> {
+    for down in 0..2 {
+        let y = at.y + 0.01 - down.to_f64() * 0.52
+        if is_lava(g, at.x, y, at.z) { return if is_lava(g, at.x, y + 1.0, at.z) { .Some(y.floor() + 1.0 + DEEP) } else { .Some(y.floor() + DEEP) } }
+    }
+    .None
+}
+
+/// Lets it stand on lava: changes how fast it falls. True if it stands.
+pub fn stand(mut b: beasts.Beast, g: game.Game) -> bool {
+    let .Some(high) = floor(g, b.at) else { return false }
+    if b.at.y < high - 0.01 {
+        // It rises until it stands.
+        b.v.y = if high - b.at.y < LIFTS { high - b.at.y } else { LIFTS }
+        return true
+    }
+    if b.v.y > 0.0 || b.at.y + b.v.y > high { return false }
+    b.v.y = high - b.at.y
+    true
+}
+
+/// Whether it is cold, which it shows by shivering.
+pub fn is_cold(g: game.Game, b: beasts.Beast) -> bool { floor(g, b.at) is .None }
+
+/// Walks straight over the lava to some place around. False if it stands on the ground.
+pub fn stroll(mut b: beasts.Beast, mut g: game.Game) -> bool {
+    if is_cold(g, b) { return false }
+    let x = b.at.x.floor().to_i32()
+    let y = b.at.y.floor().to_i32()
+    let z = b.at.z.floor().to_i32()
+    let dx = g.dice.below(STROLLS * 2 + 1).to_i32() - STROLLS.to_i32()
+    let dz = g.dice.below(STROLLS * 2 + 1).to_i32() - STROLLS.to_i32()
+    let steps = if dx.abs() > dz.abs() { dx.abs() } else { dz.abs() }
+    b.path.clear()
+    b.haste = 1.0
+    b.stuck = 0
+    for i in 1..steps + 1 {
+        let at = wire.Block { x: x + dx * i / steps, y, z: z + dz * i / steps }
+        if !is_lava(g, at.x.to_f64(), y.to_f64(), at.z.to_f64()) || !paths.passes(g, at.x, y + 1, at.z) { break }
+        b.path.push(at)
+    }
+    true
+}

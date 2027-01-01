@@ -203,17 +203,21 @@ pub fn drive(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.Ma
 pub fn steered(g: game.Game, b: beasts.Beast) -> bool {
     let .Some(fd) = driver(g, b.id) else { return false }
     if !b.is_saddled() { return false }
-    if g.herd.kinds[b.kind].name != "pig" { return true }
+    let lure = match g.herd.kinds[b.kind].name {
+        "pig" => "minecraft:carrot_on_a_stick",
+        "strider" => "minecraft:warped_fungus_on_a_stick",
+        _ => return true,
+    }
     let .Some(p) = g.players.get_view(fd) else { return false }
     let off_hand = p.slots[game.SLOTS - 1]
-    !p.hand().is_empty() && g.items.kind(p.hand()).name == "minecraft:carrot_on_a_stick" || !off_hand.is_empty() && g.items.kind(off_hand).name == "minecraft:carrot_on_a_stick"
+    !p.hand().is_empty() && g.items.kind(p.hand()).name == lure || !off_hand.is_empty() && g.items.kind(off_hand).name == lure
 }
 
 /// Kinds that carry players, and whether they must be tamed for it.
 priv fn carries(name: str) -> (bool, bool) {
     match name {
         "horse" | "donkey" | "mule" | "llama" | "trader_llama" | "skeleton_horse" | "zombie_horse" => (true, true),
-        "camel" | "pig" => (true, false),
+        "camel" | "pig" | "strider" => (true, false),
         _ => (false, false),
     }
 }
@@ -229,7 +233,7 @@ pub fn touch(mut g: game.Game, fd: i32, p: game.Player, mut b: beasts.Beast, slo
     let used = if s.is_empty() { "" } else { g.items.kind(s).name.clone() }
     if used == "minecraft:saddle" && !b.is_saddled() && name != "llama" && (!wild || b.is_owned()) {
         b.saddled()
-        let sound = if name == "pig" { "pig" } else if name == "camel" { "camel" } else { "horse" }
+        let sound = if name == "pig" || name == "strider" { name } else if name == "camel" { "camel" } else { "horse" }
         g.noise("minecraft:entity.$sound.saddle", b.at, 6, 0.5, 1.0, -1)
         hands.use_up(mut g, fd, slot, items.NOTHING)
         return true
@@ -241,7 +245,7 @@ pub fn touch(mut g: game.Game, fd: i32, p: game.Player, mut b: beasts.Beast, slo
         return true
     }
     if g.herd.kinds[b.kind].food.contains(s.item) && !s.is_empty() || used.ends_with("_spawn_egg") { return false }
-    if p.sneaks || name == "pig" && !b.is_saddled() { return false }
+    if p.sneaks || (name == "pig" || name == "strider") && !b.is_saddled() { return false }
     if count(g, b.id) >= (if name == "camel" { 2u64 } else { 1 }) { return false }
     // Its own legs rest while somebody sits on it.
     enter(mut g, fd, b.id)

@@ -2,7 +2,7 @@
 ///
 /// Why: most creatures differ in numbers only, so each is one line here.
 /// Done: the animals and monsters of the Overworld, but those named below.
-/// TODO: witches, phantoms, villagers, golems, bees, foxes that steal, riding, the Nether's.
+/// TODO: bees, guardians, pillagers and the others that the README names.
 /// Sources: minecraft.wiki, the page of each creature; RustMC's measurements of the official server.
 namespace roster
 
@@ -34,7 +34,7 @@ pub const GROUPS: [(str, u64); 7] = [("creature", 10), ("monster", 70), ("ambien
 /// Name, half its width, height, health, speed, how hard it hits, and what else there is to it:
 /// `day` burns in the sun, `climb` goes up walls, `glide` falls slowly, `young` has young, `bow`,
 /// `brew` throws potions, `burst` blows up, `anger` fights back only, `dark` hunts, `ender` is an enderman.
-pub const ALL: [(str, f64, f64, f32, f64, f32, str); 68] = [
+pub const ALL: [(str, f64, f64, f32, f64, f32, str); 69] = [
     ("pig", 0.45, 0.9, 10.0, 0.25, 0.0, "young"),
     ("cow", 0.45, 1.4, 10.0, 0.2, 0.0, "young"),
     ("sheep", 0.45, 1.3, 8.0, 0.23, 0.0, "young"),
@@ -93,6 +93,7 @@ pub const ALL: [(str, f64, f64, f32, f64, f32, str); 68] = [
     ("blaze", 0.3, 1.8, 20.0, 0.23, 6.0, "dark glide"),
     ("ghast", 2.0, 4.0, 10.0, 0.7, 0.0, "dark fly"),
     ("piglin", 0.3, 1.95, 16.0, 0.35, 5.0, "dark young"),
+    ("strider", 0.45, 1.7, 20.0, 0.175, 0.0, "young"),
     ("magma_cube", 0.26, 0.52, 1.0, 0.3, 0.0, "dark hop"),
     ("giant", 1.8, 12.0, 100.0, 0.5, 0.0, "monster"),
     ("mule", 0.6982, 1.6, 22.0, 0.175, 0.0, ""),
@@ -132,6 +133,14 @@ pub fn way(mut r: rng.Rng, flat: bool) -> body.Place {
 /// Whether the place that something swims to is still water.
 pub fn stays_wet(g: game.Game, at: body.Place, to: body.Place, half: f64) -> bool { wet(g, at.x + to.x * (half + 0.6), at.y + to.y * 0.8 + 0.3, at.z + to.z * (half + 0.6)) }
 
+/// Animals with ground of their own.
+priv fn grounded(name: str) -> bool {
+    match name {
+        "armadillo" | "camel" | "fox" | "frog" | "goat" | "mooshroom" | "parrot" | "rabbit" | "wolf" => true,
+        _ => false,
+    }
+}
+
 /// Whether a creature may appear at a place, besides light and room.
 pub fn suits(g: game.Game, name: str, group: u32, at: wire.Block, mut r: rng.Rng) -> bool {
     let state = g.world.block(at) ?? return false
@@ -150,7 +159,12 @@ pub fn suits(g: game.Game, name: str, group: u32, at: wire.Block, mut r: rng.Rng
             let own = rng.old(g.info.seed.wrapping_add((at.x >> 4).to_i64().wrapping_mul(4_987_142)).wrapping_add((at.z >> 4).to_i64().wrapping_mul(389_711)))
             own.below(10) == 0
         },
-        _ => group == MONSTER && !in_water,
+        "strider" => g.table.has(state, blocks.HAS_LAVA) && above == blocks.AIR,
+        _ => {
+            if group != CALM { return group == MONSTER && !in_water }
+            let own = if name == "wolf" { "wolves_spawnable_on" } else if name == "fox" { "foxes_spawnable_on" } else if name == "armadillo" { "armadillo_spawnable_on" } else { "${name}s_spawnable_on" }
+            !in_water && (g.table.is(below, own) || !grounded(name) && g.table.is(below, "animals_spawnable_on"))
+        },
     }
 }
 

@@ -469,6 +469,7 @@ priv fn Beast.looks(b: Beast, g: game.Game) -> std.bytes.Bytes {
             let loads = if bolts.loads(b) { 1u8 } else { 0u8 }
             out.push_bytes([8u8, 0u8, loads, 18u8, 8u8, loads])
         },
+        "strider" => out.push_bytes([19u8, 8u8, if b.aims > 0 { 1u8 } else { 0u8 }]),
         "rabbit" | "axolotl" => out.push_bytes([18u8, 1u8, b.coat.to_u8()]),
         _ => (),
     }
@@ -795,6 +796,7 @@ fn Beast.walk_to(mut b: Beast, g: game.Game, to: wire.Block, haste: f64) {
 
 /// Walks to some place around, if there is one to stand on.
 priv fn Beast.roam(mut b: Beast, mut g: game.Game, wide: u32, haste: f64) {
+    if g.herd.kinds[b.kind].name == striders.NAME && striders.stroll(mut b, mut g) { return }
     let here = block(b)
     let tall = b.tall(g).ceil().to_i32()
     for _ in 0..10 {
@@ -838,6 +840,7 @@ priv fn Beast.think(mut b: Beast, mut g: game.Game) {
         return
     }
     let k = g.herd.kinds[b.kind]
+    if k.name == "piglin" && barter.think(mut b, mut g) { return }
     pets.seek(mut b, mut g)
     if b.foe is .Some(_) && pets.fight_on(mut b, mut g) { return }
     let serves = pets.serve(mut b, mut g)
@@ -1286,7 +1289,10 @@ priv fn Beast.move_on(mut b: Beast, mut g: game.Game) {
         let push = flow.current(g, b.at)
         b.v = body.Place { x: b.v.x + push.x, y: b.v.y + push.y, z: b.v.z + push.z }
     }
-    let lava = g.table.has(here, blocks.HAS_LAVA)
+    let strides = k.name == striders.NAME
+    let lava = g.table.has(here, blocks.HAS_LAVA) && !strides
+    // It shivers away from lava.
+    if strides { b.aims = if striders.is_cold(g, b) { 1 } else { 0 } }
     let x = 0.0f64
     let z = 0.0f64
     let jumps = false
@@ -1302,7 +1308,7 @@ priv fn Beast.move_on(mut b: Beast, mut g: game.Game) {
             b.path = move rest
             b.stuck = 0
         } else {
-            let speed = k.speed * b.haste * (if b.grown < 0 && k.hunts { 1.5 } else { 1.0 })
+            let speed = k.speed * b.haste * (if strides && b.aims > 0 { striders.COLD } else { 1.0 }) * (if b.grown < 0 && k.hunts { 1.5 } else { 1.0 })
             let pace = speed * speed / GRIP
             x = dx / far * pace
             z = dz / far * pace
@@ -1351,7 +1357,9 @@ priv fn Beast.move_on(mut b: Beast, mut g: game.Game) {
         b.v.z += z * pull
         if jumps && b.landed { b.v.y = JUMP }
     }
+    let floats = strides && striders.stand(mut b, g)
     let m = body.go(g.table, g.world, b.at, half, tall, b.v)
+    if floats { m.landed = true }
     if m.hit_wall {
         if k.climbs && (x != 0.0 || z != 0.0) {
             b.v.y = 0.2
@@ -1660,6 +1668,8 @@ pub fn light_at(g: game.Game, at: wire.Block) -> (u8, u8) {
 priv fn appear(mut g: game.Game) {
     if !g.rules.on("spawn_mobs") { return }
     if g.rules.on("spawn_monsters") { appear_of(mut g, roster.MONSTER) }
+    // Animals come back slowly.
+    if g.tick % 400 == 0 { appear_of(mut g, roster.CALM) }
     // The others are few; one group each tick is enough.
     appear_of(mut g, roster.AMBIENT + (g.tick % 5).to_u32())
 }
@@ -1693,7 +1703,7 @@ priv fn appear_of(mut g: game.Game, group: u32) {
             let place = wire.Block { x: bx, y, z: bz }
             let name = g.herd.kinds[c.kind].name.clone()
             let swims = g.herd.kinds[c.kind].gait == .Swims || name == "drowned"
-            if close is .Some(_) || !swims && !paths.stands(g, bx, y, bz, 2) { continue }
+            if close is .Some(_) || !swims && name != striders.NAME && !paths.stands(g, bx, y, bz, 2) { continue }
             if !roster.suits(g, name, group, place, mut g.dice) || !dim_spawns.allows_spot(g, name, place) { continue }
             if !dim_spawns.allows_cost(g, g.world.biome(place), c.kind, at) { continue }
             let half = g.herd.kinds[c.kind].half
@@ -1703,6 +1713,7 @@ priv fn appear_of(mut g: game.Game, group: u32) {
             let (lamp, sky) = light_at(g, wire.Block { x: bx, y, z: bz })
             let dimmed = if is_day(g) { sky } else if sky > 11 { sky - 11 } else { 0 }
             if !dim_spawns.allows_light(g, name, group, lamp, sky, dimmed, mut g.dice) { continue }
+            if group == roster.CALM && name != striders.NAME && lamp <= 8 && sky <= 8 { continue }
             if name == "glow_squid" && (lamp > 0 || sky > 0) { continue }
             if name == "bat" && lamp.to_u32() + dimmed.to_u32() > g.dice.below(4) { continue }
             let calf = group == roster.MONSTER && g.herd.kinds[c.kind].breeds && g.dice.below(20) == 0
@@ -1726,7 +1737,7 @@ pub fn interact(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire
     if b.dying > 0 || p.mode == join.SPECTATOR || away(place_of(p), b.at) > 6.0 { return }
     let slot = if hand == 0 { game.BAR + p.held } else { game.SLOTS - 1 }
     let s = p.slots[slot]
-    if riding.touch(mut g, fd, p, mut b, slot) || pets.touch(mut g, fd, p, mut b, slot) || villagers.interact(mut g, fd, p, mut b, slot) || golems.interact(mut g, fd, p, mut b, slot) || traders.interact(mut g, fd, p, mut b, slot) {
+    if barter.touch(mut g, fd, mut b, slot) || riding.touch(mut g, fd, p, mut b, slot) || pets.touch(mut g, fd, p, mut b, slot) || villagers.interact(mut g, fd, p, mut b, slot) || golems.interact(mut g, fd, p, mut b, slot) || traders.interact(mut g, fd, p, mut b, slot) {
         fight.swing(mut g, fd)
         if number(g, id) is .Some(n) { g.beasts[n] = move b }
         return

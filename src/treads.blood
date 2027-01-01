@@ -206,6 +206,10 @@ priv fn feet(name: str) -> str {
 pub fn step(mut g: game.Game, name: str, young: bool, under: u16, at: body.Place, slider: u32) {
     if is_quiet(name) || under == blocks.AIR { return }
     let own = feet(name)
+    if name == "strider" && support.short(g.table, under) == "lava" {
+        g.noise("minecraft:entity.strider.step_lava", at, slider, 1.0, 1.0, -1)
+        return
+    }
     if young && g.sounds.contains("minecraft:entity.baby_$own.step") { own = "baby_$own" }
     let called = "minecraft:entity.$own.step"
     if g.sounds.contains(called) {

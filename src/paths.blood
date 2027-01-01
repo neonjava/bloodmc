@@ -36,6 +36,9 @@ priv fn wet(g: game.Game, x: i32, y: i32, z: i32) -> bool { g.table.has(g.world.
 /// Whether something can stand with its feet in this block.
 pub fn stands(g: game.Game, x: i32, y: i32, z: i32, tall: i32) -> bool { stands_with(g, x, y, z, tall, false) }
 
+/// Whether a body can be in this block.
+pub fn passes(g: game.Game, x: i32, y: i32, z: i32) -> bool { open(g, x, y, z, false) }
+
 /// Whether something can stand here, optionally treating wooden doors as passable.
 pub fn stands_with(g: game.Game, x: i32, y: i32, z: i32, tall: i32, doors: bool) -> bool {
     for up in 0i32..tall { if !open(g, x, y + up, z, doors) { return false } }

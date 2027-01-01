@@ -1,0 +1,106 @@
+/// Piglins that trade for gold.
+///
+/// Why: gold is what one brings to the Nether, and some things come from piglins only.
+/// Done: taking an ingot from a hand or the ground, looking at it for six seconds, what they give back
+/// and where they throw it.
+/// TODO: other gold that they keep, the young that take it without giving, anger about chests and gold ore.
+/// Sources: watched on the official 26.3 server; the file `gameplay/piglin_bartering.json`.
+namespace barter
+
+const LOOKS: u32 = 120
+const SEES: f64 = 16.0
+const TAKES: f64 = 1.3
+const HAND: f64 = 1.49
+const THROWS: f64 = 0.3
+const OFF: u64 = 1
+/// How much of each potion is among the bottles: of fire resistance, and of both.
+const FIERY: u32 = 8
+const BOTTLES: u32 = 18
+
+priv fn is_gold(g: game.Game, s: items.Stack) -> bool { !s.is_empty() && g.items.kind(s).name == "minecraft:gold_ingot" }
+
+/// Whether it looks at an ingot now.
+pub fn looks(b: beasts.Beast) -> bool { b.stared > 0 }
+
+priv fn begin(mut b: beasts.Beast, mut g: game.Game, gold: u16) {
+    b.gear[OFF] = items.Stack { item: gold, count: 1, damage: 0, magic: 0, work: 0 }
+    b.stared = LOOKS
+    b.path.clear()
+    g.noise("minecraft:entity.piglin.admiring_item", b.at, game.HOSTILE, 1.0, 1.0, -1)
+    b.tell(mut g, ids.PLAY_OUT_SET_EQUIPMENT, gear.shown(b.id, b.gear, true))
+}
+
+/// A player offers something. True if it is taken.
+pub fn touch(mut g: game.Game, fd: i32, mut b: beasts.Beast, slot: u64) -> bool {
+    if g.herd.kinds[b.kind].name != "piglin" || b.grown < 0 || b.stared > 0 || b.prey is .Some(_) { return false }
+    let .Some(p) = g.players.get_view(fd) else { return false }
+    let s = p.slots[slot]
+    if !is_gold(g, s) { return false }
+    begin(mut b, mut g, s.item)
+    hands.use_up(mut g, fd, slot, items.NOTHING)
+    true
+}
+
+/// One tick of a piglin at peace. True if it does nothing else.
+pub fn think(mut b: beasts.Beast, mut g: game.Game) -> bool {
+    if b.stared > 0 {
+        b.stared -= 1
+        if b.prey is .Some(_) { b.stared = 0 }
+        if b.stared > 0 { return true }
+        b.gear[OFF] = items.NOTHING
+        b.tell(mut g, ids.PLAY_OUT_SET_EQUIPMENT, gear.shown(b.id, b.gear, true))
+        if b.prey is .None { give(b, mut g) }
+        return b.prey is .None
+    }
+    if b.grown < 0 || b.prey is .Some(_) { return false }
+    let best = SEES
+    let which = Option<u64>.None
+    for i in 0..g.lying.len() {
+        let one = g.lying[i]
+        if !is_gold(g, one.stack) || (one.at.y - b.at.y).abs() > 3.0 { continue }
+        let far = beasts.away(one.at, b.at)
+        if far < best {
+            best = far
+            which = .Some(i)
+        }
+    }
+    let .Some(i) = which else { return false }
+    let one = g.lying[i].clone()
+    if best > TAKES {
+        if b.path.is_empty() || b.age % 20 == 0 { b.walk_to(g, wire.Block { x: one.at.x.floor().to_i32(), y: (one.at.y + 0.2).floor().to_i32(), z: one.at.z.floor().to_i32() }, 1.0) }
+        return !b.path.is_empty()
+    }
+    if one.delay > 0 { return true }
+    let out = std.bytes.Bytes.new()
+    wire.put_varint(mut out, one.id)
+    wire.put_varint(mut out, b.id)
+    wire.put_varint(mut out, 1)
+    b.tell(mut g, ids.PLAY_OUT_TAKE_ITEM_ENTITY, out)
+    let left = if one.stack.count < 2 { items.NOTHING } else { items.Stack { item: one.stack.item, count: one.stack.count - 1, damage: 0, magic: 0, work: 0 } }
+    begin(mut b, mut g, one.stack.item)
+    things.shrink(mut g, i, left)
+    true
+}
+
+/// Throws what the file says to the nearest player.
+priv fn give(b: beasts.Beast, mut g: game.Game) {
+    b.tell(mut g, ids.PLAY_OUT_SWING_ANIMATION, fight.swinging(b.id))
+    let from = body.Place { x: b.at.x, y: b.at.y + HAND, z: b.at.z }
+    let turned = b.yaw.to_f64() * std.f64.PI / 180.0
+    let to = body.Place { x: b.at.x - turned.sin(), y: b.at.y, z: b.at.z + turned.cos() }
+    let near = beasts.nearest(g, b.at, SEES) { p => p.mode != join.SPECTATOR }
+    if near is .Some(fd) { if g.players.get_view(fd) is .Some(p) { to = body.Place { x: p.x, y: p.y, z: p.z } } }
+    let way = body.Place { x: to.x - from.x, y: to.y - from.y, z: to.z - from.z }
+    let far = (way.x * way.x + way.y * way.y + way.z * way.z).sqrt()
+    if far < 0.01 { far = 1.0 }
+    for one in g.loot.chest(loot.BARTER, mut g.dice) {
+        let name = g.items.kinds[one.0.to_u64()].name.clone()
+        let s = items.Stack { item: one.0, count: one.1.to_u8(), damage: 0, magic: 0, work: 0 }
+        if name == "minecraft:splash_potion" || name == "minecraft:potion" && g.dice.below(BOTTLES) < FIERY { s.damage = effects.potion_named("fire_resistance") ?? 0 } else if name == "minecraft:potion" { s.damage = effects.potion_named("water") ?? 0 }
+        if name == "minecraft:iron_boots" || name == "minecraft:book" {
+            if magic.number("soul_speed") is .Some(kind) { s.magic = magic.with(0, kind, 1 + g.dice.below(3)) }
+            if name == "minecraft:book" { if g.items.id("minecraft:enchanted_book") is .Some(item) { s.item = item } }
+        }
+        things.toss(mut g, s, from, body.Place { x: way.x / far * THROWS, y: way.y / far * THROWS, z: way.z / far * THROWS })
+    }
+}

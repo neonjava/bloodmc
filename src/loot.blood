@@ -234,6 +234,9 @@ pub fn parse(v: std.json.Value, r: registry.Registries) -> Table {
     t
 }
 
+/// What piglins give for gold, kept with the chests.
+pub const BARTER: str = "piglin_bartering"
+
 /// Reads the tables of all blocks.
 pub fn load(data: str, r: registry.Registries) -> Loot needs { std.sys.Fs } fails { registry.Problem } {
     let l = Loot { of_block: Map.new(), of_beast: Map.new(), of_chest: Map.new() }
@@ -257,6 +260,8 @@ pub fn load(data: str, r: registry.Registries) -> Loot needs { std.sys.Fs } fail
         let file = std.json.Value.parse_bytes(registry.read("$dir/$short.json")?) catch { _ => fail registry.Problem { what: "the loot of $short is not JSON" } }
         l.of_chest.insert(short.clone(), parse(file, r))
     }
+    let gives = std.json.Value.parse_bytes(registry.read("$data/generated/data/minecraft/loot_table/gameplay/$BARTER.json")?) catch { _ => fail registry.Problem { what: "the trades of piglins are not JSON" } }
+    l.of_chest.insert(BARTER.clone(), parse(gives, r))
     l
 }
 
