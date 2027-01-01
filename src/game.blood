@@ -80,6 +80,7 @@ pub struct Player {
     /// crafting table.
     pub open: windows.Open
     pub window: u32
+    pub selected_trade: u32
     pub cursor: items.Stack
     pub bench: Vec<items.Stack>
     pub drag: windows.Drag
@@ -139,9 +140,17 @@ pub struct Game {
     pub items: items.Items
     pub loot: loot.Loot
     pub book: recipes.Book
+    pub trade_book: trades.Book
     /// The kinds of creatures, and those that live.
     pub herd: beasts.Book
     pub beasts: Vec<beasts.Beast>
+    /// Extra state for villagers and zombie villagers, keyed by entity ID.
+    pub folk: Map<u32, villagers.Folk>
+    /// Extra state for iron golems and snow golems, keyed by entity ID.
+    pub golems: Map<u32, golems.State>
+    /// Extra state for wandering traders and trader llamas, plus the natural spawn clock.
+    pub traders: Map<u32, traders.Info>
+    pub trader_clock: traders.Clock
     /// In how many seconds phantoms may come.
     pub phantoms: u32
     pub arrows: Vec<shots.Arrow>
@@ -301,8 +310,13 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         table: table.clone(),
         loot: move drops,
         book: move book,
+        trade_book: trades.empty_book(),
         herd: move herd,
         beasts: [],
+        folk: Map.new(),
+        golems: Map.new(),
+        traders: Map.new(),
+        trader_clock: traders.new_clock(),
         arrows: [],
         sky: weather.new(weather.still()),
         phantoms: 0,
@@ -450,6 +464,7 @@ pub fn Game.join(mut g: Game, fd: i32, move file: Option<nbt.Tag>) {
         window_state: 0,
         open: .Own,
         window: 0,
+        selected_trade: 0,
         cursor: items.NOTHING,
         bench: Vec.filled<items.Stack>(10, items.NOTHING),
         drag: windows.no_drag(),
@@ -572,6 +587,7 @@ pub fn Game.packet(mut g: Game, fd: i32, packet: framing.Packet) fails { wire.Ma
         ids.PLAY_IN_CONTAINER_BUTTON_CLICK => charms.press(mut g, fd, mut r)?,
         ids.PLAY_IN_CONTAINER_CLICK => windows.click(mut g, fd, mut r)?,
         ids.PLAY_IN_CONTAINER_CLOSE => windows.closed(mut g, fd, mut r)?,
+        ids.PLAY_IN_SELECT_TRADE => trades.select(mut g, fd, mut r)?,
         ids.PLAY_IN_SIGN_UPDATE => signs.written(mut g, fd, mut r)?,
         ids.PLAY_IN_CHAT => talk.chat(mut g, fd, mut r)?,
         ids.PLAY_IN_CHAT_COMMAND | ids.PLAY_IN_CHAT_COMMAND_SIGNED => talk.command(mut g, fd, mut r)?,
@@ -760,6 +776,7 @@ pub fn Game.change(mut g: Game, at: wire.Block, state: u16) -> bool {
     flow.wake(mut g, at)
     spark.stir(mut g, at, old, state)
     if support.short(g.table, state) == "hopper" { hoppers.know(mut g, at) }
+    golems.check_built(mut g, at, state)
     true
 }
 
@@ -867,7 +884,7 @@ pub fn Game.give(mut g: Game, fd: i32, stack: items.Stack) -> u8 {
         left -= some
     }
     for c in changed {
-        g.players.with_value_mut(i) { mut q => q.slots[c.0] = items.Stack { item: stack.item, count: c.1, damage: stack.damage, magic: stack.magic, work: stack.work } }
+        g.players.with_value_mut(i) { mut q => q.slots[c.0] = stack.with_count(c.1) }
         g.show_slot(fd, c.0)
     }
     left
@@ -1030,6 +1047,7 @@ pub fn Game.step(mut g: Game) {
     throws.tick(mut g)
     tnt.tick(mut g)
     phantom.tick(mut g)
+    traders.tick(mut g)
     hard.soothe(mut g)
     cages.tick(mut g)
     for fd in g.players.keys() { effects.feel_tool(mut g, fd) }

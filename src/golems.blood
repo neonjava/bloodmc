@@ -1,0 +1,446 @@
+/// Iron golems and snow golems: building patterns, village summoning, combat, cracks, mending,
+/// poppies, snow trails, melting and shearing.
+///
+/// Why: iron golems protect villagers and can be built by players; snow golems defend with
+/// snowballs and leave snow trails.
+/// Done: T-shape iron golem & 2-block snow golem construction (hand, `/setblock` and `/fill`),
+/// villager iron golem summoning, 100 HP / fall immunity / knockback resistance, crack stages and
+/// damage sound, iron ingot mending (+25 HP), upward-throwing melee attack, poppy offering,
+/// snow golem shearing / snowball shooting / snow trails / warm-biome & water melting, NBT saving.
+/// TODO: hostile targeting of slimes/raiders beyond Overworld roster.
+/// Sources: minecraft.wiki `Iron Golem`, `Snow Golem`; official 26.3 loot tables and live server
+/// measurements.
+namespace golems
+
+pub const EVENT_ATTACK: u8 = 4
+pub const EVENT_POPPY: u8 = 11
+const IRON_HEALTH: f32 = 100.0
+const MEND_AMOUNT: f32 = 25.0
+const SEEK_RANGE: f64 = 16.0
+
+/// Extra per-entity state for iron and snow golems, keyed by entity ID in `game.Game.golems`.
+@derive(Copy, Eq)
+pub struct State {
+    /// Iron golem: built by a player (will not attack players).
+    pub player_created: bool
+    /// Snow golem: still wears its carved pumpkin.
+    pub has_pumpkin: bool
+    /// Iron golem: ticks remaining holding out a poppy.
+    pub offer_flower: u32
+    /// Cooldown ticks between attacks / snowball throws.
+    pub attack_cd: u32
+}
+
+pub fn default_state() -> State {
+    State { player_created: false, has_pumpkin: true, offer_flower: 0, attack_cd: 0 }
+}
+
+pub fn is_iron(name: str) -> bool { name == "iron_golem" }
+
+pub fn is_snow(name: str) -> bool { name == "snow_golem" }
+
+pub fn is_golem(name: str) -> bool { name == "iron_golem" || name == "snow_golem" }
+
+/// Crackiness stage of an iron golem from its health: 0=none (>=75), 1=low (>=50), 2=med (>=25), 3=high (<25).
+pub fn crack_stage(hp: f32) -> u32 {
+    if hp >= 75.0 { 0 } else if hp >= 50.0 { 1 } else if hp >= 25.0 { 2 } else { 3 }
+}
+
+/// Initializes golem state when spawned.
+pub fn on_add(mut g: game.Game, id: u32, name: str) {
+    if !is_golem(name) { return }
+    g.golems.insert(id, default_state())
+}
+
+pub fn forget(mut g: game.Game, id: u32) {
+    let _ = g.golems.remove(id)
+}
+
+pub fn state(g: game.Game, id: u32) -> u32 {
+    let .Some(s) = g.golems.get_view(id) else { return 0 }
+    let h = 0u32
+    if s.player_created { h = h | 1 }
+    if s.has_pumpkin { h = h | 2 }
+    h
+}
+
+/// Appends iron/snow golem metadata entries before 0xFF.
+pub fn looks(g: game.Game, b: beasts.Beast, mut out: std.bytes.Bytes) {
+    let name = g.herd.kinds[b.kind].name
+    if !is_golem(name) { return }
+    let s = g.golems.lookup(b.id) ?? default_state()
+    if name == "iron_golem" {
+        out.push_bytes([16u8, 0u8, if s.player_created { 1u8 } else { 0u8 }])
+    } else if name == "snow_golem" {
+        out.push_bytes([16u8, 0u8, if s.has_pumpkin { 16u8 } else { 0u8 }])
+    }
+}
+
+priv fn is_block(g: game.Game, at: wire.Block, short: str) -> bool {
+    match g.world.block(at) {
+        .Some(st) => support.short(g.table, st) == short,
+        .None => false,
+    }
+}
+
+priv fn is_empty(g: game.Game, at: wire.Block) -> bool {
+    match g.world.block(at) {
+        .Some(st) => g.table.has(st, blocks.IS_AIR),
+        .None => false,
+    }
+}
+
+priv fn offset(at: wire.Block, dx: i32, dy: i32, dz: i32) -> wire.Block {
+    wire.Block { x: at.x + dx, y: at.y + dy, z: at.z + dz }
+}
+
+/// Checks if placing a carved_pumpkin or jack_o_lantern at `at` completes a snow or iron golem.
+/// Called from `game.Game.change` so hand placement, `/setblock` and `/fill` all work identically.
+pub fn check_built(mut g: game.Game, at: wire.Block, state: u16) {
+    let name = support.short(g.table, state)
+    if name != "carved_pumpkin" && name != "jack_o_lantern" { return }
+    // 1. Check Snow Golem: 2 snow_blocks in any of the 6 cardinal directions from `at`.
+    let dirs: [(i32, i32, i32); 6] = [(0, -1, 0), (0, 1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)]
+    for d in dirs {
+        let b1 = offset(at, d.0, d.1, d.2)
+        let b2 = offset(at, d.0 * 2, d.1 * 2, d.2 * 2)
+        if is_block(g, b1, "snow_block") && is_block(g, b2, "snow_block") {
+            let _ = g.change(at, blocks.AIR)
+            let _ = g.change(b1, blocks.AIR)
+            let _ = g.change(b2, blocks.AIR)
+            if beasts.known(g, "snow_golem") is .Some(kind) {
+                let spawn = if d.1 == -1 { b2 } else { at }
+                let _ = beasts.add(mut g, kind, body.Place { x: spawn.x.to_f64() + 0.5, y: spawn.y.to_f64() + 0.05, z: spawn.z.to_f64() + 0.5 }, false)
+            }
+            return
+        }
+    }
+    // 2. Check Iron Golem: T-shape of 4 iron_blocks along any stem direction + perpendicular arm axis.
+    for d in dirs {
+        let chest = offset(at, d.0, d.1, d.2)
+        let foot = offset(at, d.0 * 2, d.1 * 2, d.2 * 2)
+        if !is_block(g, chest, "iron_block") || !is_block(g, foot, "iron_block") { continue }
+        // Two perpendicular arm axes for this stem direction.
+        let arms: [(i32, i32, i32); 2] = if d.1 != 0 {
+            [(1, 0, 0), (0, 0, 1)]
+        } else if d.0 != 0 {
+            [(0, 1, 0), (0, 0, 1)]
+        } else {
+            [(0, 1, 0), (1, 0, 0)]
+        }
+        for arm in arms {
+            let left = offset(chest, arm.0, arm.1, arm.2)
+            let right = offset(chest, -arm.0, -arm.1, -arm.2)
+            if !is_block(g, left, "iron_block") || !is_block(g, right, "iron_block") { continue }
+            // The 4 corner cells beside head and foot must be air (vanilla pattern rule).
+            let c1 = offset(at, arm.0, arm.1, arm.2)
+            let c2 = offset(at, -arm.0, -arm.1, -arm.2)
+            let c3 = offset(foot, arm.0, arm.1, arm.2)
+            let c4 = offset(foot, -arm.0, -arm.1, -arm.2)
+            if !is_empty(g, c1) || !is_empty(g, c2) || !is_empty(g, c3) || !is_empty(g, c4) { continue }
+            for blk in [at, chest, foot, left, right] { let _ = g.change(blk, blocks.AIR) }
+            if beasts.known(g, "iron_golem") is .Some(kind) {
+                let spawn = if d.1 == -1 { foot } else { at }
+                let id = beasts.add(mut g, kind, body.Place { x: spawn.x.to_f64() + 0.5, y: spawn.y.to_f64() + 0.05, z: spawn.z.to_f64() + 0.5 }, false)
+                if g.golems.lookup(id) is .Some(st) {
+                    let next = st
+                    next.player_created = true
+                    g.golems.insert(id, next)
+                }
+            }
+            return
+        }
+    }
+}
+
+/// Called when a villager tries to summon an iron golem (during panic or gossip).
+pub fn try_villager_summon(mut g: game.Game, at: body.Place, panicking: bool) -> bool {
+    let .Some(kind) = beasts.known(g, "iron_golem") else { return false }
+    // No existing iron golem within 16 blocks.
+    for other in g.beasts {
+        if other.dying > 0 { continue }
+        if is_iron(g.herd.kinds[other.kind].name) && beasts.away(at, other.at) <= 16.0 { return false }
+    }
+    // Count qualifying villagers within 10 blocks: 3 when panicking, 5 when gossiping.
+    let need = if panicking { 3u32 } else { 5u32 }
+    let count = 0u32
+    for other in g.beasts {
+        if other.dying > 0 || !villagers.is_villager(g.herd.kinds[other.kind].name) { continue }
+        if beasts.away(at, other.at) > 10.0 { continue }
+        if g.folk.get_view(other.id) is .Some(of) {
+            if of.last_slept > 0 && g.tick <= of.last_slept + 24_000 { count += 1 }
+        }
+    }
+    if count < need { return false }
+    let cx = at.x.floor().to_i32()
+    let cy = at.y.floor().to_i32()
+    let cz = at.z.floor().to_i32()
+    for _ in 0..10u32 {
+        let x = cx + g.dice.below(17).to_i32() - 8
+        let z = cz + g.dice.below(17).to_i32() - 8
+        for dy in -6i32..7 {
+            let y = cy + dy
+            if !paths.stands(g, x, y, z, 3) { continue }
+            let pos = body.Place { x: x.to_f64() + 0.5, y: y.to_f64(), z: z.to_f64() + 0.5 }
+            if !body.free(g.table, g.world, pos, 0.7, 2.7) { continue }
+            let _ = beasts.add(mut g, kind, pos, false)
+            return true
+        }
+    }
+    false
+}
+
+/// Handles player right-click on a golem (iron ingot mending or snow golem shearing).
+pub fn interact(mut g: game.Game, fd: i32, p: game.Player, mut b: beasts.Beast, slot: u64) -> bool {
+    let name = g.herd.kinds[b.kind].name
+    if !is_golem(name) { return false }
+    let s = p.slots[slot]
+    if s.is_empty() { return false }
+    let used = g.items.kind(s).name
+    if name == "iron_golem" && used == "minecraft:iron_ingot" && b.health < IRON_HEALTH {
+        let before = b.health
+        b.health = if b.health + MEND_AMOUNT > IRON_HEALTH { IRON_HEALTH } else { b.health + MEND_AMOUNT }
+        if b.health > before {
+            let pitch = 1.0f32 + (g.dice.part() - g.dice.part()) * 0.2
+            g.noise("minecraft:entity.iron_golem.repair", b.at, 6, 1.0, pitch, -1)
+            hands.use_up(mut g, fd, slot, items.NOTHING)
+            return true
+        }
+    }
+    if name == "snow_golem" && used == "minecraft:shears" {
+        let st = g.golems.lookup(b.id) ?? default_state()
+        if !st.has_pumpkin { return false }
+        st.has_pumpkin = false
+        g.golems.insert(b.id, st)
+        g.noise("minecraft:entity.snow_golem.shear", b.at, 6, 1.0, 1.0, -1)
+        if g.items.id("minecraft:carved_pumpkin") is .Some(pid) {
+            things.scatter(mut g, body.Place { x: b.at.x, y: b.at.y + 1.5, z: b.at.z }, items.Stack { item: pid, count: 1, damage: 0, magic: 0, work: 0 })
+        }
+        if slot == game.BAR + p.held { hands.wear(mut g, fd, s, 1) }
+        return true
+    }
+    false
+}
+
+/// Plays the crack sound if an iron golem's health just crossed a crackiness threshold downwards.
+pub fn on_hurt(mut g: game.Game, b: beasts.Beast, old_hp: f32) {
+    if !is_iron(g.herd.kinds[b.kind].name) { return }
+    if crack_stage(b.health) > crack_stage(old_hp) {
+        g.noise("minecraft:entity.iron_golem.damage", b.at, 6, 1.0, 1.0, -1)
+    }
+}
+
+/// Finds the nearest hostile monster (excluding creepers for iron golems) within `SEEK_RANGE`.
+priv fn nearest_monster(g: game.Game, b: beasts.Beast, skip_creeper: bool) -> Option<u32> {
+    let best = SEEK_RANGE
+    let pick = Option<u32>.None
+    for other in g.beasts {
+        if other.id == b.id || other.dying > 0 { continue }
+        let ok = g.herd.kinds[other.kind]
+        if ok.group != roster.MONSTER { continue }
+        if skip_creeper && ok.bursts { continue }
+        let far = beasts.away(b.at, other.at)
+        if far < best {
+            best = far
+            pick = .Some(other.id)
+        }
+    }
+    pick
+}
+
+/// Checks if a non-player-created iron golem should anger at a player with terrible village reputation (<=-100).
+priv fn hated_player(g: game.Game, b: beasts.Beast) -> Option<i32> {
+    let best = SEEK_RANGE
+    let pick = Option<i32>.None
+    for fd in g.players.keys() {
+        let .Some(p) = g.players.get_view(fd) else { continue }
+        if !p.alive() || !health.hurts(p.mode) { continue }
+        let far = beasts.away(b.at, body.Place { x: p.x, y: p.y, z: p.z })
+        if far >= best { continue }
+        let bad = false
+        for vid in g.folk.keys() {
+            if g.folk.get_view(vid) is .Some(vf) {
+                if villagers.reputation(vf, p.uuid) <= -100 {
+                    bad = true
+                    break
+                }
+            }
+        }
+        if bad {
+            best = far
+            pick = .Some(fd)
+        }
+    }
+    pick
+}
+
+/// One AI tick for an iron golem or snow golem. Returns true if handled.
+pub fn think(mut b: beasts.Beast, mut g: game.Game) -> bool {
+    let name = g.herd.kinds[b.kind].name
+    if !is_golem(name) { return false }
+    let st = g.golems.lookup(b.id) ?? default_state()
+    if st.attack_cd > 0 { st.attack_cd -= 1 }
+    if name == "iron_golem" {
+        if st.offer_flower > 0 { st.offer_flower -= 1 }
+        // Player-created iron golems never attack players.
+        if st.player_created { b.prey = .None }
+        // Find monster foe or hated player.
+        if b.foe is .None && (b.age + b.id) % 5 == 0 {
+            b.foe = nearest_monster(g, b, true)
+        }
+        if !st.player_created && b.foe is .None && b.prey is .None && (b.age + b.id) % 20 == 0 {
+            b.prey = hated_player(g, b)
+        }
+        // Attack monster foe with upward throw!
+        if b.foe is .Some(fid) {
+            if beasts.number(g, fid) is .Some(fi) {
+                let target = g.beasts[fi].clone()
+                let far = beasts.away(b.at, target.at)
+                if target.dying > 0 || far > 24.0 {
+                    b.foe = .None
+                } else {
+                    let eyes = body.Place { x: b.at.x, y: b.at.y + 2.3, z: b.at.z }
+                    b.face(body.Place { x: target.at.x, y: target.at.y + target.tall(g) * 0.8, z: target.at.z }, eyes)
+                    if b.path.is_empty() || (b.age + b.id) % 8 == 0 {
+                        b.walk_to(g, wire.Block { x: target.at.x.floor().to_i32(), y: (target.at.y + 0.2).floor().to_i32(), z: target.at.z.floor().to_i32() }, 1.0)
+                    }
+                    let reach = b.half(g) + target.half(g) + 0.9
+                    if st.attack_cd == 0 && (b.at.x - target.at.x).abs() < reach && (b.at.z - target.at.z).abs() < reach && (b.at.y - target.at.y).abs() < 2.2 {
+                        st.attack_cd = 10
+                        b.event(mut g, EVENT_ATTACK)
+                        g.noise("minecraft:entity.iron_golem.attack", b.at, 6, 1.0, 1.0, -1)
+                        let dmg = 7.5f32 + g.dice.below(15).to_f32()
+                        let me = fight.Striker { entity: b.id, name: "entity.minecraft.iron_golem", at: b.at }
+                        if beasts.hurt(mut g, fi, dmg, "mob_attack", .Some(me)) {
+                            // Classic iron golem upward toss: +0.4 upward velocity on top of knockback.
+                            if beasts.number(g, fid) is .Some(nfi) {
+                                g.beasts[nfi].v.y += 0.4
+                                g.beasts[nfi].shoved = true
+                            }
+                        }
+                    }
+                    g.golems.insert(b.id, st)
+                    return true
+                }
+            } else {
+                b.foe = .None
+            }
+        }
+        // Attack hated/attacking player if non-player-created.
+        if !st.player_created && b.prey is .Some(pfd) {
+            if g.players.get_view(pfd) is .Some(p) {
+                let to = body.Place { x: p.x, y: p.y, z: p.z }
+                let far = beasts.away(b.at, to)
+                if !p.alive() || !health.hurts(p.mode) || far > 24.0 {
+                    b.prey = .None
+                } else {
+                    let eyes = body.Place { x: b.at.x, y: b.at.y + 2.3, z: b.at.z }
+                    b.face(body.Place { x: p.x, y: p.y + 1.62, z: p.z }, eyes)
+                    if b.path.is_empty() || (b.age + b.id) % 8 == 0 {
+                        b.walk_to(g, wire.Block { x: p.x.floor().to_i32(), y: (p.y + 0.2).floor().to_i32(), z: p.z.floor().to_i32() }, 1.0)
+                    }
+                    if st.attack_cd == 0 && far < 2.2 {
+                        st.attack_cd = 10
+                        b.event(mut g, EVENT_ATTACK)
+                        g.noise("minecraft:entity.iron_golem.attack", b.at, 6, 1.0, 1.0, -1)
+                        let dmg = 7.5f32 + g.dice.below(15).to_f32()
+                        let me = fight.Striker { entity: b.id, name: "entity.minecraft.iron_golem", at: b.at }
+                        let _ = health.struck(mut g, pfd, dmg, "mob_attack", "death.attack.mob", .Some(me))
+                    }
+                    g.golems.insert(b.id, st)
+                    return true
+                }
+            } else {
+                b.prey = .None
+            }
+        }
+        // Offer a poppy to a nearby baby villager during daytime.
+        if st.offer_flower == 0 && beasts.is_day(g) && g.dice.below(400) == 0 {
+            for other in g.beasts {
+                if other.dying > 0 || other.grown >= 0 || !villagers.is_villager(g.herd.kinds[other.kind].name) { continue }
+                if beasts.away(b.at, other.at) <= 6.0 {
+                    st.offer_flower = 400
+                    b.event(mut g, EVENT_POPPY)
+                    let eyes = body.Place { x: b.at.x, y: b.at.y + 2.3, z: b.at.z }
+                    b.face(body.Place { x: other.at.x, y: other.at.y + 0.8, z: other.at.z }, eyes)
+                    b.path.clear()
+                    break
+                }
+            }
+        }
+        g.golems.insert(b.id, st)
+        return false
+    }
+    // Snow golem behavior: snow trail, melting in warm biomes / water / rain, snowball attacks!
+    let here = wire.Block { x: b.at.x.floor().to_i32(), y: b.at.y.floor().to_i32(), z: b.at.z.floor().to_i32() }
+    let biome_idx = g.world.biome(here).to_u64()
+    let temp = if biome_idx < g.herd.climes.len() { g.herd.climes[biome_idx].0 } else { 0.8 }
+    // Melt in warm biomes (> 1.0) or water or rain.
+    if (b.age + b.id) % 20 == 0 {
+        let in_water = g.table.has(g.world.block(here) ?? blocks.AIR, blocks.HAS_WATER)
+        if temp > 1.0 {
+            if beasts.number(g, b.id) is .Some(bi) { let _ = beasts.hurt(mut g, bi, 1.0, "on_fire", .None) }
+        } else if in_water || weather.wets(g, here) {
+            if beasts.number(g, b.id) is .Some(bi) { let _ = beasts.hurt(mut g, bi, 1.0, "drown", .None) }
+        }
+    }
+    // Leave snow layer trail if mob_griefing is on and temperature < 0.8.
+    if g.rules.on("mob_griefing") && temp < 0.8 && b.landed && (b.age + b.id) % 4 == 0 {
+        let cur = g.world.block(here) ?? blocks.AIR
+        let under = g.world.block(face.step(here, face.DOWN)) ?? blocks.AIR
+        if cur == blocks.AIR && g.table.has(under, blocks.SOLID) && body.height(g.table, under) == 1.0 && !g.table.is(under, "cannot_support_snow_layer") {
+            if g.table.id("minecraft:snow") is .Some(snow_st) { let _ = g.change(here, snow_st) }
+        }
+    }
+    // Target nearest monster and throw snowballs!
+    if b.foe is .None && (b.age + b.id) % 10 == 0 { b.foe = nearest_monster(g, b, false) }
+    if b.foe is .Some(fid) {
+        if beasts.number(g, fid) is .Some(fi) {
+            let target = g.beasts[fi].clone()
+            let far = beasts.away(b.at, target.at)
+            if target.dying > 0 || far > 16.0 {
+                b.foe = .None
+            } else {
+                let eyes = body.Place { x: b.at.x, y: b.at.y + 1.7, z: b.at.z }
+                b.face(body.Place { x: target.at.x, y: target.at.y + target.tall(g) * 0.7, z: target.at.z }, eyes)
+                if st.attack_cd == 0 && far <= 10.0 && beasts.sees(g, eyes, body.Place { x: target.at.x, y: target.at.y + target.tall(g) * 0.7, z: target.at.z }) {
+                    st.attack_cd = 20
+                    if g.items.id("minecraft:snowball") is .Some(sb_item) {
+                        let dx = target.at.x - b.at.x
+                        let dz = target.at.z - b.at.z
+                        let flat = (dx * dx + dz * dz).sqrt()
+                        let dy = target.at.y + target.tall(g) * 0.5 - eyes.y + flat * 0.2
+                        let me = fight.Striker { entity: b.id, name: "entity.minecraft.snow_golem", at: b.at }
+                        throws.launch(mut g, me, .None, .Snowball, items.Stack { item: sb_item, count: 1, damage: 0, magic: 0, work: 0 }, eyes, body.Place { x: dx, y: dy, z: dz }, 1.6, 12.0)
+                        g.noise("minecraft:entity.snow_golem.shoot", b.at, 6, 1.0, 0.4 / (g.dice.part() * 0.4 + 0.8), -1)
+                    }
+                }
+                g.golems.insert(b.id, st)
+                return true
+            }
+        } else {
+            b.foe = .None
+        }
+    }
+    g.golems.insert(b.id, st)
+    false
+}
+
+/// Appends iron/snow golem NBT fields when saving.
+pub fn saved(g: game.Game, b: beasts.Beast, mut out: Vec<nbt.Field>) {
+    let name = g.herd.kinds[b.kind].name
+    if !is_golem(name) { return }
+    let s = g.golems.lookup(b.id) ?? default_state()
+    if name == "iron_golem" { out.push(nbt.field("PlayerCreated", .Byte(if s.player_created { 1 } else { 0 }))) }
+    if name == "snow_golem" { out.push(nbt.field("Pumpkin", .Byte(if s.has_pumpkin { 1 } else { 0 }))) }
+}
+
+/// Safely restores iron/snow golem NBT fields.
+pub fn restore(mut g: game.Game, b: beasts.Beast, tag: nbt.Tag) {
+    let name = g.herd.kinds[b.kind].name
+    if !is_golem(name) { return }
+    let s = default_state()
+    if name == "iron_golem" { s.player_created = ((tag.at("PlayerCreated") ?? .Byte(0)).whole() ?? 0) != 0 }
+    if name == "snow_golem" { s.has_pumpkin = ((tag.at("Pumpkin") ?? .Byte(1)).whole() ?? 1) != 0 }
+    g.golems.insert(b.id, s)
+}

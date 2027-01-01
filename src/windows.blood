@@ -21,6 +21,8 @@ pub enum Open {
     Magic { at: wire.Block }
     Anvil { at: wire.Block }
     Cart { id: u32, size: u64 }
+    /// A villager or wandering trader.
+    Merchant { entity: u32 }
 }
 
 /// The items that are moved through several slots with a held button.
@@ -57,9 +59,7 @@ const REACH: f64 = 8.0
 const MOST_CHANGED: u32 = 128
 const MOST_PARTS: u32 = 256
 
-priv fn some(s: items.Stack, count: u8) -> items.Stack {
-    if count == 0 { items.NOTHING } else { items.Stack { item: s.item, count, damage: s.damage, magic: s.magic, work: s.work } }
-}
+priv fn some(s: items.Stack, count: u8) -> items.Stack { s.with_count(count) }
 
 priv fn Pane.most(p: Pane, t: items.Items, slot: u64, s: items.Stack) -> u8 {
     if p.open is .Magic { .. } && slot == 0 { return 1 }
@@ -70,7 +70,7 @@ priv fn Pane.most(p: Pane, t: items.Items, slot: u64, s: items.Stack) -> u8 {
 priv fn Pane.is_output(p: Pane, slot: u64) -> bool {
     match p.open {
         .Own | .Bench { .. } => slot == 0,
-        .Oven { .. } | .Anvil { .. } => slot == 2,
+        .Oven { .. } | .Anvil { .. } | .Merchant { .. } => slot == 2,
         .Box { .. } | .Stand { .. } | .Magic { .. } | .Cart { .. } => false,
     }
 }
@@ -151,7 +151,7 @@ priv fn Pane.route(p: Pane, g: game.Game, slot: u64, s: items.Stack) -> (u64, u6
             if g.items.kind(s).burn > 0 { return (1, 2, false) }
             next
         },
-        .Anvil { .. } => if slot == 2 { (start, end, true) } else if slot < start { (start, end, false) } else { (0, 2, false) },
+        .Anvil { .. } | .Merchant { .. } => if slot == 2 { (start, end, true) } else if slot < start { (start, end, false) } else { (0, 2, false) },
         .Magic { .. } => {
             if slot < start { return (start, end, true) }
             if g.items.kind(s).name == "minecraft:lapis_lazuli" { return (1, 2, false) }
@@ -436,6 +436,7 @@ priv fn pane(g: game.Game, p: game.Player) -> Pane {
         .Bench { .. } => { out.slots = p.bench.clone() },
         .Magic { .. } => { out.slots = p.bench[1..3].to_vec() },
         .Anvil { .. } => { out.slots = [p.bench[1], p.bench[2], anvil.make(g, p.bench[1], p.bench[2], p.mode == join.CREATIVE).made] },
+        .Merchant { entity } => { out.slots = [p.bench[1], p.bench[2], trades.preview(g, p, entity, p.bench[1], p.bench[2]).0] },
         .Oven { at } => { out.slots = stored(g, at, OVEN) },
         .Stand { at } => { out.slots = stored(g, at, brewing.SLOTS) },
         .Box { at, other } => {
@@ -459,7 +460,7 @@ priv fn put_back(mut g: game.Game, fd: i32, p: Pane) {
         } else {
             for k in 0..CARRIED { q.slots[9 + k] = p.slots[p.front + k] }
         }
-        if p.open is .Magic { .. } || p.open is .Anvil { .. } { for k in 0..2u64 { q.bench[k + 1] = p.slots[k] } }
+        if p.open is .Magic { .. } || p.open is .Anvil { .. } || p.open is .Merchant { .. } { for k in 0..2u64 { q.bench[k + 1] = p.slots[k] } }
         if p.open is .Bench { .. } { q.bench = p.slots[0..BENCH].to_vec() }
     }
     match p.open {
@@ -489,6 +490,7 @@ priv fn put_back(mut g: game.Game, fd: i32, p: Pane) {
             show(mut g, fd)
             anvil.tell(mut g, fd)
         },
+        .Merchant { .. } => show(mut g, fd),
         _ => (),
     }
 }
@@ -504,7 +506,7 @@ pub fn refresh(mut g: game.Game, at: wire.Block) {
     for fd in g.players.keys() {
         let looks = match g.players.get_view(fd) {
             .Some(p) => match p.open {
-                .Own | .Bench { .. } | .Magic { .. } | .Anvil { .. } | .Cart { .. } => false,
+                .Own | .Bench { .. } | .Magic { .. } | .Anvil { .. } | .Cart { .. } | .Merchant { .. } => false,
                 .Oven { at: there } => there == at,
                 .Stand { at: there } => there == at,
                 .Box { at: there, other } => there == at || other == .Some(at),
@@ -597,6 +599,63 @@ pub fn click(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.Ma
     }
     let w = pane(g, p)
     let before = w.slots.clone()
+    if p.open is .Merchant { entity } && at == 2 {
+        let acted = false
+        let limit = if mode == 1 { 64u32 } else { 1u32 }
+        for _ in 0..limit {
+            let cur_p = g.players.lookup(fd) ?? break
+            let (made, ca, cb, offer_opt) = trades.preview(g, cur_p, entity, w.slots[0], w.slots[1])
+            let .Some(offer_idx) = offer_opt else { break }
+            if made.is_empty() { break }
+            let most = g.items.kind(made).stack
+            let took = false
+            match mode {
+                0 => {
+                    if w.cursor.is_empty() || w.cursor.fits(made) && w.cursor.count.to_u32() + made.count.to_u32() <= most.to_u32() {
+                        w.cursor = some(made, w.cursor.count + made.count)
+                        took = true
+                    }
+                },
+                1 => {
+                    let save_slots = w.slots.clone()
+                    let left = w.fill(g.items, made, w.front, w.front + CARRIED, true)
+                    if left.is_empty() {
+                        took = true
+                    } else {
+                        w.slots = save_slots
+                    }
+                },
+                2 => {
+                    if button < 9 {
+                        let to = w.front + CARRIED - 9 + button.to_u64()
+                        if w.slots[to].is_empty() {
+                            w.slots[to] = made
+                            took = true
+                        }
+                    }
+                },
+                4 => {
+                    if w.cursor.is_empty() {
+                        w.thrown.push(made)
+                        took = true
+                    }
+                },
+                _ => (),
+            }
+            if !took { break }
+            if ca > 0 { w.slots[0] = some(w.slots[0], w.slots[0].count - ca) }
+            if cb > 0 { w.slots[1] = some(w.slots[1], w.slots[1].count - cb) }
+            trades.complete(mut g, fd, entity, offer_idx)
+            acted = true
+        }
+        if acted {
+            put_back(mut g, fd, w)
+            for s in w.thrown { things.throw(mut g, fd, s) }
+        } else {
+            show(mut g, fd)
+        }
+        return
+    }
     let work = anvil.make(g, p.bench[1], p.bench[2], p.mode == join.CREATIVE)
     if p.open is .Anvil { .. } && at == 2 && p.mode != join.CREATIVE && p.xp.level < work.cost {
         show(mut g, fd)
@@ -673,8 +732,20 @@ pub fn leave(mut g: game.Game, fd: i32) {
         if left > 0 { things.throw(mut g, fd, some(s, left)) }
     }
     if any || open != .Own { show(mut g, fd) }
+    if open is .Merchant { entity } { villagers.on_close_trade(mut g, fd, entity) }
     if open is .Box { at, other } {
         lid(mut g, at, other, false)
+    }
+}
+
+/// Closes any open merchant window connected to `entity`, safely returning payment items.
+pub fn close_merchant(mut g: game.Game, entity: u32) {
+    for fd in g.players.keys() {
+        let matches = match g.players.get_view(fd) {
+            .Some(p) => p.open == (Open.Merchant { entity }),
+            .None => false,
+        }
+        if matches { shut(mut g, fd) }
     }
 }
 
@@ -1001,8 +1072,22 @@ pub fn tick(mut g: game.Game) {
             if !ok { shut(mut g, fd) }
             continue
         }
+        if p.open is .Merchant { entity } {
+            let ok = match beasts.number(g, entity) {
+                .Some(bi) => {
+                    let b = g.beasts[bi]
+                    let dx = p.x - b.at.x
+                    let dy = p.y - b.at.y
+                    let dz = p.z - b.at.z
+                    !b.is_dying() && dx * dx + dy * dy + dz * dz <= REACH * REACH
+                },
+                .None => false,
+            }
+            if !ok { shut(mut g, fd) }
+            continue
+        }
         let place = match p.open {
-            .Own | .Cart { .. } => continue,
+            .Own | .Cart { .. } | .Merchant { .. } => continue,
             .Bench { at } => at,
             .Box { at, .. } => at,
             .Oven { at } => at,

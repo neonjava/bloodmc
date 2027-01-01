@@ -20,9 +20,10 @@ priv struct Node {
 }
 
 /// Whether a creature's body fits into a block.
-priv fn open(g: game.Game, x: i32, y: i32, z: i32) -> bool {
+priv fn open(g: game.Game, x: i32, y: i32, z: i32, doors: bool) -> bool {
     let state = g.world.block(wire.Block { x, y, z }) ?? return !chunk.in_height(y)
     if state == blocks.AIR { return true }
+    if doors && g.table.is(state, "wooden_doors") { return true }
     if body.height(g.table, state) > 0.0 || g.table.has(state, blocks.HAS_LAVA) { return false }
     match support.short(g.table, state) {
         "fire" | "soul_fire" | "sweet_berry_bush" | "wither_rose" | "cobweb" | "powder_snow" => false,
@@ -33,8 +34,11 @@ priv fn open(g: game.Game, x: i32, y: i32, z: i32) -> bool {
 priv fn wet(g: game.Game, x: i32, y: i32, z: i32) -> bool { g.table.has(g.world.block(wire.Block { x, y, z }) ?? blocks.AIR, blocks.HAS_WATER) }
 
 /// Whether something can stand with its feet in this block.
-pub fn stands(g: game.Game, x: i32, y: i32, z: i32, tall: i32) -> bool {
-    for up in 0i32..tall { if !open(g, x, y + up, z) { return false } }
+pub fn stands(g: game.Game, x: i32, y: i32, z: i32, tall: i32) -> bool { stands_with(g, x, y, z, tall, false) }
+
+/// Whether something can stand here, optionally treating wooden doors as passable.
+pub fn stands_with(g: game.Game, x: i32, y: i32, z: i32, tall: i32, doors: bool) -> bool {
+    for up in 0i32..tall { if !open(g, x, y + up, z, doors) { return false } }
     if wet(g, x, y, z) { return !wet(g, x, y + 1, z) }
     let state = g.world.block(wire.Block { x, y: y - 1, z }) ?? return false
     let high = body.height(g.table, state)
@@ -54,7 +58,10 @@ priv fn guess(a: wire.Block, b: wire.Block) -> i32 {
 }
 
 /// The places to walk through from one place to another, or as near to it as it goes.
-pub fn find(g: game.Game, from: wire.Block, to: wire.Block, tall: i32) -> Vec<wire.Block> {
+pub fn find(g: game.Game, from: wire.Block, to: wire.Block, tall: i32) -> Vec<wire.Block> { find_with(g, from, to, tall, false) }
+
+/// Pathfinding that optionally walks through wooden doors.
+pub fn find_with(g: game.Game, from: wire.Block, to: wire.Block, tall: i32, doors: bool) -> Vec<wire.Block> {
     let nodes: Vec<Node> = [Node { at: from, from: 0, cost: 0, guess: guess(from, to), done: false }]
     let known: Map<u64, u64> = Map.new()
     known.insert(wire.pack(from), 0)
@@ -76,19 +83,19 @@ pub fn find(g: game.Game, from: wire.Block, to: wire.Block, tall: i32) -> Vec<wi
             let dz = [0i32, 0i32, 1i32, -1i32, 1i32, -1i32, 1i32, -1i32][way]
             let slant = way > 3
             // Around a corner only where both sides are free.
-            if slant && !(stands(g, here.x + dx, here.y, here.z, tall) && stands(g, here.x, here.y, here.z + dz, tall)) { continue }
+            if slant && !(stands_with(g, here.x + dx, here.y, here.z, tall, doors) && stands_with(g, here.x, here.y, here.z + dz, tall, doors)) { continue }
             let x = here.x + dx
             let z = here.z + dz
             let y = here.y
-            let found = stands(g, x, y, z, tall)
+            let found = stands_with(g, x, y, z, tall, doors)
             if !found && !slant {
-                if stands(g, x, y + 1, z, tall) && open(g, here.x, here.y + tall, here.z) {
+                if stands_with(g, x, y + 1, z, tall, doors) && open(g, here.x, here.y + tall, here.z, doors) {
                     y += 1
                     found = true
                 } else {
                     for down in 1i32..DEEPEST + 1 {
-                        if found || !open(g, x, here.y - down + 1, z) { break }
-                        if stands(g, x, here.y - down, z, tall) {
+                        if found || !open(g, x, here.y - down + 1, z, doors) { break }
+                        if stands_with(g, x, here.y - down, z, tall, doors) {
                             y = here.y - down
                             found = true
                         }

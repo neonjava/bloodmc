@@ -99,6 +99,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Poll
         let herd = beasts.load(o.data, registries)?
         let drops = loot.load(o.data, registries)?
         let charm_rules = charms.load(o.data, registries)?
+        let trade_book = trades.load(o.data, registries)
         saves.prepare(o.world)?
         let level = saves.level(o.world, o.seed)?
         let ground = land.Land.new(o.data, level.seed, o.flat, table, registries)?
@@ -114,6 +115,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Poll
         s.set_clock(level.age, level.time, level.sky)
         s.g.hard = level.hard
         s.g.rules = rules.read(.Group(level.rules.clone()))
+        s.g.trade_book = move trade_book
         std.sys.Stdio.eprintln("Done (listening on port ${o.port})")
         provide { std.tasks.PoolTasks } {
             // One core stays free for the game itself.

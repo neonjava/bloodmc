@@ -194,6 +194,74 @@ pub fn World.block(w: World, at: wire.Block) -> Option<u16> {
     .Some(c.one.get(at.x, at.y, at.z))
 }
 
+/// Finds all blocks within `radius` (horizontally) and `y_radius` (vertically) of `at` that
+/// satisfy `want`, skipping single-block sections that do not match. Caps output at `limit`.
+pub fn World.scan_blocks(w: World, at: wire.Block, radius: i32, y_radius: i32, limit: u64, want: u16 -> bool) -> Vec<wire.Block> {
+    let out: Vec<wire.Block> = []
+    let min_x = at.x - radius
+    let max_x = at.x + radius
+    let min_z = at.z - radius
+    let max_z = at.z + radius
+    let min_y = if at.y - y_radius < chunk.MIN_Y { chunk.MIN_Y } else { at.y - y_radius }
+    let max_y = if at.y + y_radius >= chunk.MAX_Y { chunk.MAX_Y - 1 } else { at.y + y_radius }
+    let r2 = radius * radius
+    for cz in (min_z >> 4)..(max_z >> 4) + 1 {
+        for cx in (min_x >> 4)..(max_x >> 4) + 1 {
+            let .Some(c) = w.chunks.get_view(key(cx, cz)) else { continue }
+            let s0 = ((min_y - chunk.MIN_Y) >> 4).to_u64()
+            let s1 = ((max_y - chunk.MIN_Y) >> 4).to_u64()
+            for si in s0..s1 + 1 {
+                if si >= c.one.sections.len() { break }
+                let sec = c.one.sections[si]
+                let base_y = chunk.MIN_Y + si.to_i32() * 16
+                if sec.cells.is_empty() {
+                    if !want(sec.all) { continue }
+                    let ly0 = if min_y > base_y { min_y - base_y } else { 0 }
+                    let ly1 = if max_y < base_y + 15 { max_y - base_y } else { 15 }
+                    for ly in ly0..ly1 + 1 {
+                        for lz in 0i32..16 {
+                            let wz = cz * 16 + lz
+                            if wz < min_z || wz > max_z { continue }
+                            for lx in 0i32..16 {
+                                let wx = cx * 16 + lx
+                                if wx < min_x || wx > max_x { continue }
+                                let dx = wx - at.x
+                                let dz = wz - at.z
+                                if dx * dx + dz * dz <= r2 {
+                                    out.push(wire.Block { x: wx, y: base_y + ly, z: wz })
+                                    if out.len() >= limit { return out }
+                                }
+                            }
+                        }
+                    }
+                    continue
+                }
+                let ly0 = if min_y > base_y { min_y - base_y } else { 0 }
+                let ly1 = if max_y < base_y + 15 { max_y - base_y } else { 15 }
+                for ly in ly0..ly1 + 1 {
+                    for lz in 0i32..16 {
+                        let wz = cz * 16 + lz
+                        if wz < min_z || wz > max_z { continue }
+                        let dz = wz - at.z
+                        for lx in 0i32..16 {
+                            let wx = cx * 16 + lx
+                            if wx < min_x || wx > max_x { continue }
+                            let dx = wx - at.x
+                            if dx * dx + dz * dz > r2 { continue }
+                            let st = sec.cells[((ly << 8) | (lz << 4) | lx).cast_unsigned().to_u64()]
+                            if want(st) {
+                                out.push(wire.Block { x: wx, y: base_y + ly, z: wz })
+                                if out.len() >= limit { return out }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Changes a block. False where that is not possible.
 pub fn World.set(mut w: World, at: wire.Block, state: u16, t: blocks.Table) -> bool {
     if !chunk.in_height(at.y) { return false }

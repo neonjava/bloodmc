@@ -307,7 +307,7 @@ pub fn use_on(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.M
     for c in [cx, cy, cz] { near = near && c >= -CLICK_ROOM && c <= 1.0 + CLICK_ROOM }
     if near && reaches(p, at) && p.mode != join.SPECTATOR {
         let state = g.world.block(at) ?? blocks.AIR
-        let used = !(p.sneaks && !p.hand().is_empty()) && hand == 0 && (open(mut g, fd, at, state) || signs.touch(mut g, fd, p, at, state) || spark.touch(mut g, at, state) || tools.by_hand(mut g, fd, p, at, state) || sleep.use_bed(mut g, fd, at) || windows.open(mut g, fd, at, state))
+        let used = !(p.sneaks && !p.hand().is_empty()) && hand == 0 && (open(mut g, fd, at, state) || village_life.ring_bell(mut g, at, state, side) || signs.touch(mut g, fd, p, at, state) || spark.touch(mut g, at, state) || tools.by_hand(mut g, fd, p, at, state) || sleep.use_bed(mut g, fd, at) || windows.open(mut g, fd, at, state))
         if !used { used = tools.use_on(mut g, fd, p, hand, at, side) }
         if !used { used = carts.place(mut g, fd, p, hand, at) }
         if !used { put_down(mut g, fd, p, hand, place.Click { at, side, cx, cy, cz, yaw: p.yaw, pitch: p.pitch, sneaks: p.sneaks }) }

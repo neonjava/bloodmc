@@ -1,0 +1,676 @@
+/// Villager and wandering trader trading: loading official 26.3 trade tables, rolling offers,
+/// pricing, executing trades, restocking, experience and level-ups.
+///
+/// Why: trading is a core part of villagers and wandering traders, driven directly by the
+/// official 26.3 `trade_set` and `villager_trade` JSON files in the data folder.
+/// Done: loading all 13 professions (5 levels each) and wandering trader sets from data files,
+/// single and dual input offers, enchanted books and gear, dyed leather armor, potions and tipped
+/// arrows, biome-filtered offers, demand inflation, reputation and Hero of the Village discounts,
+/// `merchant_offers` and `select_trade` packets, level-up progression, restocking, 26.3 NBT saving.
+/// TODO: exploration map generation (currently gives filled_map without structure locator),
+/// suspicious stew effect components on consumed stew.
+/// Sources: minecraft.wiki `Trading`, `Java Edition protocol/Packets` (`Merchant Offers`,
+/// `Select Trade`); official 26.3 `data/minecraft/trade_set`, `villager_trade` and `tags/villager_trade`;
+/// live measurements on the official 26.3 server.
+namespace trades
+
+/// XP thresholds for villager levels 1..5 (Novice, Apprentice, Journeyman, Expert, Master).
+pub const LEVEL_XP: [u32; 5] = [0, 10, 70, 150, 250]
+pub const MAX_OFFERS: u64 = 64
+const MAX_DYES: u32 = 3
+
+/// Vanilla 16 dye RGB colors in dye order.
+const DYE_RGB: [u32; 16] = [
+    0xF9FFFE, 0xF9801D, 0xC74EBD, 0x3AB3DA, 0xFED83D, 0x80C71F, 0xF38BAA, 0x474F52,
+    0x9D9D97, 0x169C9C, 0x8932B8, 0x3C44AA, 0x835432, 0x5E7C16, 0xB02E26, 0x1D1D21,
+]
+
+/// Modifier parsed from a `villager_trade` JSON file's `given_item_modifier`.
+priv enum Mod {
+    EnchantRandomly { add_cost: bool }
+    EnchantLevels { low: u32, high: u32, add_cost: bool }
+    RandomDyes
+    SetPotion { id: u16 }
+    RandomPotion
+    ExplorerMap
+}
+
+/// One trade template loaded from `data/minecraft/villager_trade/*.json`.
+priv struct Template {
+    wants_item: u16
+    wants_count: u8
+    wants_damage: u16
+    extra_item: u16
+    extra_count: u8
+    gives_item: u16
+    gives_count: u8
+    max_uses: i32
+    xp: i32
+    multiplier: f32
+    double_price: bool
+    /// Empty means all biomes; otherwise protocol villager_type IDs allowed by `merchant_predicate`.
+    biomes: Vec<u32>
+    mods: Vec<Mod>
+}
+
+/// One trade set (e.g. `armorer/level_1` or `wandering_trader/common`).
+priv struct TradeSet {
+    amount: u32
+    trades: Vec<str>
+}
+
+/// All loaded official trade data.
+pub struct Book {
+    templates: Map<str, Template>
+    sets: Map<str, TradeSet>
+    /// Enchantment IDs from `#minecraft:tradeable`, `#minecraft:on_traded_equipment`, `#minecraft:double_trade_price`.
+    pub tradeable_ench: Vec<u32>
+    pub equip_ench: Vec<u32>
+    pub double_ench: std.Set<u32>
+    /// Potion indices from `#minecraft:tradeable`.
+    pub tradeable_potions: Vec<u32>
+    pub emerald: u16
+    pub filled_map: u16
+}
+
+/// One active trade offer on a villager or wandering trader.
+@derive(Copy, Eq)
+pub struct Offer {
+    pub buy_a: items.Stack
+    pub buy_b: items.Stack
+    pub sell: items.Stack
+    pub uses: i32
+    pub max_uses: i32
+    pub xp: i32
+    pub multiplier: f32
+    pub demand: i32
+    pub reward_exp: bool
+}
+
+pub fn empty_book() -> Book {
+    Book {
+        templates: Map.new(),
+        sets: Map.new(),
+        tradeable_ench: [],
+        equip_ench: [],
+        double_ench: std.Set.new(),
+        tradeable_potions: [],
+        emerald: 0,
+        filled_map: 0,
+    }
+}
+
+priv fn part(v: std.json.Value, key: str) -> std.json.Value { v.get(key) catch { _ => .Null } }
+
+priv fn list_of(v: std.json.Value) -> Vec<std.json.Value> {
+    if v.is_null() { return [] }
+    if !v.is_array() { return [v.clone()] }
+    let out: Vec<std.json.Value> = []
+    for i in 0..v.len() { out.push(v.at(i) catch { _ => .Null }) }
+    out
+}
+
+/// Parses one `villager_trade` JSON file.
+priv fn parse_template(v: std.json.Value, r: registry.Registries) -> Option<Template> {
+    let wants = part(v, "wants")
+    let wants_name = part(wants, "id").as_str() ?? return .None
+    let wants_item = (r.number("minecraft:item", wants_name) ?? return .None).to_u16()
+    let wants_count = (part(wants, "count").as_f64() ?? 1.0).to_u8()
+    let wants_damage = 0u16
+    let want_potion = part(part(part(wants, "components"), "minecraft:potion_contents"), "potion").as_str() ?? ""
+    if !want_potion.is_empty() {
+        if effects.potion_named(want_potion) is .Some(d) { wants_damage = d }
+    }
+    let extra_item = 0u16
+    let extra_count = 0u8
+    let extra = part(v, "additional_wants")
+    if part(extra, "id").as_str() is .Some(ename) {
+        if r.number("minecraft:item", ename) is .Some(eid) {
+            extra_item = eid.to_u16()
+            extra_count = (part(extra, "count").as_f64() ?? 1.0).to_u8()
+            if extra_count == 0 { extra_count = 1 }
+        }
+    }
+    let gives = part(v, "gives")
+    let gives_name = part(gives, "id").as_str() ?? return .None
+    let gives_item = (r.number("minecraft:item", gives_name) ?? return .None).to_u16()
+    let gives_count = (part(gives, "count").as_f64() ?? 1.0).to_u8()
+    if gives_count == 0 { gives_count = 1 }
+    let max_uses = (part(v, "max_uses").as_f64() ?? 4.0).to_i32()
+    if max_uses < 1 { max_uses = 4 }
+    let xp = (part(v, "xp").as_f64() ?? 1.0).to_i32()
+    if xp < 0 { xp = 0 }
+    let multiplier = (part(v, "reputation_discount").as_f64() ?? 0.05).to_f32()
+    let double_price = part(v, "double_trade_price_enchantments").as_str() is .Some(_)
+    let biomes: Vec<u32> = []
+    let pred = part(part(part(v, "merchant_predicate"), "predicate"), "minecraft:predicates")
+    let var = part(pred, "minecraft:villager/variant")
+    if var.as_str() is .Some(bname) {
+        if villagers.type_id(bname) is .Some(tid) { biomes.push(tid) }
+    } else if var.is_array() {
+        for one in list_of(var) {
+            if one.as_str() is .Some(bname) {
+                if villagers.type_id(bname) is .Some(tid) { biomes.push(tid) }
+            }
+        }
+    }
+    let mods: Vec<Mod> = []
+    for m in list_of(part(v, "given_item_modifier")) {
+        match part(m, "type").as_str() ?? "" {
+            "minecraft:enchant_randomly" => mods.push(.EnchantRandomly { add_cost: part(m, "include_additional_cost_component").as_bool() ?? false }),
+            "minecraft:enchant_with_levels" => {
+                let lv = part(m, "levels")
+                let low = (lv.as_f64() ?? part(lv, "min").as_f64() ?? 5.0).to_u32()
+                let high = (lv.as_f64() ?? part(lv, "max").as_f64() ?? low.to_f64()).to_u32()
+                mods.push(.EnchantLevels { low, high, add_cost: part(m, "include_additional_cost_component").as_bool() ?? false })
+            },
+            "minecraft:set_random_dyes" => mods.push(.RandomDyes),
+            "minecraft:set_potion" => {
+                if effects.potion_named(part(m, "id").as_str() ?? "") is .Some(d) { mods.push(.SetPotion { id: d }) }
+            },
+            "minecraft:set_random_potion" => mods.push(.RandomPotion),
+            "minecraft:exploration_map" => mods.push(.ExplorerMap),
+            _ => (),
+        }
+    }
+    .Some(Template { wants_item, wants_count, wants_damage, extra_item, extra_count, gives_item, gives_count, max_uses, xp, multiplier, double_price, biomes: move biomes, mods: move mods })
+}
+
+/// Recursively loads all `villager_trade` JSON files under `dir`.
+priv fn load_templates(mut out: Map<str, Template>, root: str, rel: str, r: registry.Registries) needs { std.sys.Fs } {
+    let dir = if rel.is_empty() { root.clone() } else { "$root/$rel" }
+    let entries = std.sys.Fs.list(dir) catch { _ => return }
+    for entry in entries {
+        let next = if rel.is_empty() { entry.name.clone() } else { "$rel/${entry.name}" }
+        if entry.name.ends_with(".json") {
+            let short = (next.strip_suffix(".json") ?? "").clone()
+            let raw = registry.read("$dir/${entry.name}") catch { _ => continue }
+            let val = std.json.Value.parse_bytes(raw) catch { _ => continue }
+            if parse_template(val, r) is .Some(t) { out.insert("minecraft:$short", move t) }
+        } else {
+            load_templates(mut out, root, next, r)
+        }
+    }
+}
+
+/// Resolves a `#minecraft:...` trade tag JSON file into individual trade resource IDs.
+priv fn read_trade_tag(tags_root: str, tag_ref: str, depth: u32) -> Vec<str> needs { std.sys.Fs } {
+    if depth > 8 { return [] }
+    let short = tag_ref.strip_prefix("#minecraft:") ?? tag_ref.strip_prefix("#") ?? return [tag_ref.clone()]
+    let raw = registry.read("$tags_root/$short.json") catch { _ => return [] }
+    let val = std.json.Value.parse_bytes(raw) catch { _ => return [] }
+    let out: Vec<str> = []
+    for one in list_of(part(val, "values")) {
+        let s = one.as_str() ?? part(one, "id").as_str() ?? ""
+        if s.is_empty() { continue }
+        if s.starts_with("#") {
+            for sub in read_trade_tag(tags_root, s, depth + 1) { out.push(sub.clone()) }
+        } else {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+/// Loads all `trade_set` files under `sets_root`.
+priv fn load_sets(mut out: Map<str, TradeSet>, sets_root: str, tags_root: str, rel: str) needs { std.sys.Fs } {
+    let dir = if rel.is_empty() { sets_root.clone() } else { "$sets_root/$rel" }
+    let entries = std.sys.Fs.list(dir) catch { _ => return }
+    for entry in entries {
+        let next = if rel.is_empty() { entry.name.clone() } else { "$rel/${entry.name}" }
+        if entry.name.ends_with(".json") {
+            let key = (next.strip_suffix(".json") ?? "").clone()
+            let raw = registry.read("$dir/${entry.name}") catch { _ => continue }
+            let val = std.json.Value.parse_bytes(raw) catch { _ => continue }
+            let amount = (part(val, "amount").as_f64() ?? 2.0).to_u32()
+            if amount < 1 { amount = 1 }
+            let trades_field = part(val, "trades")
+            let list: Vec<str> = []
+            if trades_field.as_str() is .Some(ref_str) {
+                for id in read_trade_tag(tags_root, ref_str, 0) { list.push(id.clone()) }
+            } else {
+                for one in list_of(trades_field) {
+                    if one.as_str() is .Some(ref_str) {
+                        for id in read_trade_tag(tags_root, ref_str, 0) { list.push(id.clone()) }
+                    }
+                }
+            }
+            out.insert(key, TradeSet { amount, trades: move list })
+        } else {
+            load_sets(mut out, sets_root, tags_root, next)
+        }
+    }
+}
+
+/// Loads all official trade files from `$data/generated/data/minecraft/`.
+/// If the trade folders are absent in an older data folder, returns an empty book gracefully.
+pub fn load(data: str, r: registry.Registries) -> Book needs { std.sys.Fs } {
+    let b = empty_book()
+    b.emerald = (r.number("minecraft:item", "minecraft:emerald") ?? 0).to_u16()
+    b.filled_map = (r.number("minecraft:item", "minecraft:filled_map") ?? 0).to_u16()
+    b.tradeable_ench = r.tag("minecraft:enchantment", "minecraft:tradeable") catch { _ => [] }
+    b.equip_ench = r.tag("minecraft:enchantment", "minecraft:on_traded_equipment") catch { _ => [] }
+    for id in r.tag("minecraft:enchantment", "minecraft:double_trade_price") catch { _ => [] } { let _ = b.double_ench.insert(id) }
+    b.tradeable_potions = r.tag("minecraft:potion", "minecraft:tradeable") catch { _ => [] }
+    let vt_dir = "$data/generated/data/minecraft/villager_trade"
+    let ts_dir = "$data/generated/data/minecraft/trade_set"
+    let tag_dir = "$data/generated/data/minecraft/tags/villager_trade"
+    load_templates(mut b.templates, vt_dir, "", r)
+    load_sets(mut b.sets, ts_dir, tag_dir, "")
+    b
+}
+
+/// Blends leather dye RGB colors using the official Minecraft dye-mixing formula.
+pub fn blend_dyes(dyes: [u32]) -> u32 {
+    if dyes.is_empty() { return 0 }
+    let r_sum = 0u32
+    let g_sum = 0u32
+    let b_sum = 0u32
+    let max_sum = 0u32
+    for rgb in dyes {
+        let r = rgb >> 16 & 255
+        let g = rgb >> 8 & 255
+        let b = rgb & 255
+        let hi = if r > g { if r > b { r } else { b } } else if g > b { g } else { b }
+        max_sum += hi
+        r_sum += r
+        g_sum += g
+        b_sum += b
+    }
+    let n = dyes.len().to_u32()
+    let r_avg = r_sum / n
+    let g_avg = g_sum / n
+    let b_avg = b_sum / n
+    let avg_max = max_sum.to_f64() / n.to_f64()
+    let max_avg = (if r_avg > g_avg { if r_avg > b_avg { r_avg } else { b_avg } } else if g_avg > b_avg { g_avg } else { b_avg }).to_f64()
+    if max_avg <= 0.0 { return 0x0100_0000 }
+    let r_out = (r_avg.to_f64() * avg_max / max_avg).to_u32() & 255
+    let g_out = (g_avg.to_f64() * avg_max / max_avg).to_u32() & 255
+    let b_out = (b_avg.to_f64() * avg_max / max_avg).to_u32() & 255
+    0x0100_0000 | (r_out << 16) | (g_out << 8) | b_out
+}
+
+/// Realizes one `Template` into a concrete `Offer`.
+priv fn realize(book: Book, t: Template, c: charms.Rules, kinds: items.Items, mut r: rng.Rng) -> Option<Offer> {
+    let cost = t.wants_count.to_u32()
+    let buy_a = items.Stack { item: t.wants_item, count: t.wants_count, damage: t.wants_damage, magic: 0, work: 0 }
+    let buy_b = if t.extra_count > 0 { items.Stack { item: t.extra_item, count: t.extra_count, damage: 0, magic: 0, work: 0 } } else { items.NOTHING }
+    let sell = items.Stack { item: t.gives_item, count: t.gives_count, damage: 0, magic: 0, work: 0 }
+    for m in t.mods {
+        match m {
+            .EnchantRandomly { add_cost } => {
+                if book.tradeable_ench.is_empty() { return .None }
+                let ench_id = book.tradeable_ench[r.below(book.tradeable_ench.len().to_u32()).to_u64()]
+                let most = if ench_id.to_u64() < c.list.len() { c.list[ench_id.to_u64()].most } else { 1 }
+                let lv = 1 + r.below(if most < 1 { 1 } else { most })
+                sell.magic = magic.with(sell.magic, ench_id, lv)
+                if add_cost {
+                    let add = 2 + r.below(5 + lv * 10) + 3 * lv
+                    cost += add
+                    if t.double_price && book.double_ench.contains(ench_id) { cost = cost * 2 }
+                }
+            },
+            .EnchantLevels { low, high, add_cost } => {
+                let lv = low + r.below(if high >= low { high - low + 1 } else { 1 })
+                let got = charms.draw_traded(c, sell.item, book.equip_ench, kinds.kind(sell).enchantable.to_u32(), lv, mut r)
+                if got.is_empty() { return .None }
+                for pair in got { sell.magic = magic.with(sell.magic, pair.0, pair.1) }
+                if add_cost { cost += lv }
+            },
+            .RandomDyes => {
+                let n = 1u32
+                for _ in 0..2u32 { if r.part() < 0.75 { n += 1 } }
+                if n > MAX_DYES { n = MAX_DYES }
+                let picked: Vec<u32> = []
+                for _ in 0..n { picked.push(DYE_RGB[r.below(16).to_u64()]) }
+                sell.dye = blend_dyes(picked)
+            },
+            .SetPotion { id } => { sell.damage = id },
+            .RandomPotion => {
+                if !book.tradeable_potions.is_empty() {
+                    let pid = book.tradeable_potions[r.below(book.tradeable_potions.len().to_u32()).to_u64()]
+                    if pid.to_u64() < effects.POTIONS.len { sell.damage = effects.BREW + pid.to_u16() }
+                }
+            },
+            .ExplorerMap => {
+                if book.filled_map != 0 { sell.item = book.filled_map }
+            },
+        }
+    }
+    if cost < 1 { cost = 1 }
+    if cost > 64 { cost = 64 }
+    buy_a.count = cost.to_u8()
+    .Some(Offer { buy_a, buy_b, sell, uses: 0, max_uses: t.max_uses, xp: t.xp, multiplier: t.multiplier, demand: 0, reward_exp: true })
+}
+
+/// Rolls offers from a named trade set (e.g. `"librarian/level_1"` or `"wandering_trader/common"`).
+pub fn roll_set(mut g: game.Game, set_key: str, biome: u32) -> Vec<Offer> {
+    let out: Vec<Offer> = []
+    let .Some(ts) = g.trade_book.sets.lookup_str(set_key) else { return out }
+    let pool: Vec<str> = []
+    for name in ts.trades {
+        let .Some(t) = g.trade_book.templates.get_view_str(name) else { continue }
+        if !t.biomes.is_empty() && !t.biomes.contains(biome) { continue }
+        pool.push(name.clone())
+    }
+    let want = ts.amount
+    while out.len().to_u32() < want && !pool.is_empty() {
+        let idx = g.dice.below(pool.len().to_u32()).to_u64()
+        let picked = pool.remove(idx) catch { _ => break }
+        let .Some(t) = g.trade_book.templates.lookup_str(picked) else { continue }
+        if realize(g.trade_book, t, g.charms, g.items, mut g.dice) is .Some(o) { out.push(o) }
+    }
+    out
+}
+
+/// Rolls offers for a villager profession (`1..14`, not nitwit/none) and level (`1..5`).
+pub fn roll_level(mut g: game.Game, job: u32, level: u32, biome: u32) -> Vec<Offer> {
+    if job == villagers.NONE || job == villagers.NITWIT || job.to_u64() >= villagers.JOBS.len || level < 1 || level > 5 { return [] }
+    roll_set(mut g, "${villagers.JOBS[job.to_u64()]}/level_$level", biome)
+}
+
+/// Rolls all initial offers for a wandering trader: 2 buying + 5 common + 2 uncommon.
+pub fn roll_wandering(mut g: game.Game) -> Vec<Offer> {
+    let out: Vec<Offer> = []
+    for set_name in ["wandering_trader/buying", "wandering_trader/common", "wandering_trader/uncommon"] {
+        for o in roll_set(mut g, set_name, villagers.PLAINS) { out.push(o) }
+    }
+    out
+}
+
+/// Computes `special_price_diff` from player reputation and Hero of the Village level (0 if absent, 1+ if active).
+pub fn special_price_diff(base_count: u8, multiplier: f32, reputation: i32, hotv_level: u32) -> i32 {
+    let diff = 0i32
+    if reputation != 0 {
+        // Negative diff lowers price for positive reputation; positive diff raises price for negative reputation.
+        let rep_adj = (reputation.to_f32() * multiplier).floor().to_i32()
+        diff -= rep_adj
+    }
+    if hotv_level > 0 {
+        let strength = (hotv_level - 1).to_f64()
+        let pct = 0.3 + 0.0625 * strength
+        let cut = (base_count.to_f64() * pct).floor().to_i32()
+        diff -= if cut < 1 { 1 } else { cut }
+    }
+    diff
+}
+
+/// Effective `buy_a` count after demand, reputation, and Hero of the Village, clamped to 1..64.
+pub fn effective_cost(o: Offer, reputation: i32, hotv_level: u32) -> u8 {
+    let base = o.buy_a.count.to_i32()
+    let demand_adj = if o.demand > 0 { (base.to_f32() * o.demand.to_f32() * o.multiplier).floor().to_i32() } else { 0 }
+    let diff = special_price_diff(o.buy_a.count, o.multiplier, reputation, hotv_level)
+    let total = base + demand_adj + diff
+    if total < 1 { 1u8 } else if total > 64 { 64u8 } else { total.to_u8() }
+}
+
+/// Updates demand and resets `uses` for all offers on restock.
+pub fn restock_offers(mut list: Vec<Offer>) -> bool {
+    let any_used = false
+    for o in list { if o.uses > 0 { any_used = true } }
+    if !any_used { return false }
+    for i in 0..list.len() {
+        let o = list[i]
+        let next = o.demand + 2 * o.uses - o.max_uses
+        list[i].demand = if next < 0 { 0 } else { next }
+        list[i].uses = 0
+    }
+    true
+}
+
+/// Returns the villager level (`1..5`) for a given XP amount.
+pub fn level_for_xp(xp: u32) -> u32 {
+    let lv = 1u32
+    for i in 1..LEVEL_XP.len {
+        if xp >= LEVEL_XP[i] { lv = (i + 1).to_u32() }
+    }
+    lv
+}
+
+/// Writes an ItemCost (`item_id`, `count`, component predicates) for `merchant_offers`.
+priv fn put_cost(s: items.Stack, mut out: std.bytes.Bytes) {
+    wire.put_varint(mut out, s.item.to_u32())
+    wire.put_varint(mut out, s.count.to_u32())
+    if effects.potion_of(s) is .Some(n) {
+        wire.put_varint(mut out, 1)
+        wire.put_varint(mut out, 53)
+        out.push_byte(1)
+        wire.put_varint(mut out, n.to_u32())
+        out.push_bytes([0u8, 0u8, 0u8])
+    } else {
+        wire.put_varint(mut out, 0)
+    }
+}
+
+/// Sends `PLAY_OUT_MERCHANT_OFFERS` (53) to `fd` for the open merchant entity.
+pub fn send_offers(mut g: game.Game, fd: i32, entity: u32) {
+    let .Some(p) = g.players.lookup(fd) else { return }
+    let .Some(f) = g.folk.lookup(entity) else { return }
+    let hotv = effects.level(p, "hero_of_the_village")
+    let rep = villagers.reputation(f, p.uuid)
+    let is_regular = match beasts.number(g, entity) {
+        .Some(idx) => g.herd.kinds[g.beasts[idx].kind].name == "villager",
+        .None => false,
+    }
+    let b = std.bytes.Bytes.new()
+    wire.put_varint(mut b, p.window)
+    wire.put_varint(mut b, f.offers.len().to_u32())
+    for o in f.offers {
+        put_cost(o.buy_a, mut b)
+        o.sell.put(mut b)
+        let has_b = !o.buy_b.is_empty()
+        wire.put_bool(mut b, has_b)
+        if has_b { put_cost(o.buy_b, mut b) }
+        wire.put_bool(mut b, o.uses >= o.max_uses)
+        wire.put_i32(mut b, o.uses)
+        wire.put_i32(mut b, o.max_uses)
+        wire.put_i32(mut b, o.xp)
+        wire.put_i32(mut b, special_price_diff(o.buy_a.count, o.multiplier, rep, hotv))
+        wire.put_f32(mut b, o.multiplier)
+        wire.put_i32(mut b, o.demand)
+    }
+    wire.put_varint(mut b, if is_regular { f.level } else { 1 })
+    wire.put_varint(mut b, if is_regular { f.xp } else { 0 })
+    wire.put_bool(mut b, is_regular)
+    wire.put_bool(mut b, is_regular)
+    g.send(fd, ids.PLAY_OUT_MERCHANT_OFFERS, b)
+}
+
+/// Checks whether a stack satisfies a required trade cost stack.
+priv fn matches_cost(have: items.Stack, need: items.Stack, need_count: u8) -> bool {
+    if need.is_empty() { return true }
+    if have.is_empty() || have.item != need.item || have.count < need_count { return false }
+    if effects.potion_of(need) is .Some(n) { return effects.potion_of(have) == .Some(n) }
+    true
+}
+
+/// Computes the merchant output slot (slot 2) given player's selected offer and payment slots 0 & 1.
+/// Returns `(result_stack, cost_in_slot0, cost_in_slot1, offer_index)`.
+pub fn preview(g: game.Game, p: game.Player, entity: u32, slot0: items.Stack, slot1: items.Stack) -> (items.Stack, u8, u8, Option<u64>) {
+    let .Some(f) = g.folk.get_view(entity) else { return (items.NOTHING, 0, 0, .None) }
+    if f.offers.is_empty() { return (items.NOTHING, 0, 0, .None) }
+    let hotv = effects.level(p, "hero_of_the_village")
+    let rep = villagers.reputation(f, p.uuid)
+    // Try selected trade first, then fall back to any matching non-disabled offer.
+    let order: Vec<u64> = []
+    if p.selected_trade.to_u64() < f.offers.len() { order.push(p.selected_trade.to_u64()) }
+    for i in 0..f.offers.len() { if i != p.selected_trade.to_u64() { order.push(i) } }
+    for idx in order {
+        let o = f.offers[idx]
+        if o.uses >= o.max_uses { continue }
+        let ca = effective_cost(o, rep, hotv)
+        let cb = if o.buy_b.is_empty() { 0u8 } else { o.buy_b.count }
+        if matches_cost(slot0, o.buy_a, ca) && matches_cost(slot1, o.buy_b, cb) {
+            return (o.sell, ca, cb, .Some(idx))
+        }
+        if !o.buy_b.is_empty() && matches_cost(slot0, o.buy_b, cb) && matches_cost(slot1, o.buy_a, ca) {
+            return (o.sell, cb, ca, .Some(idx))
+        }
+        if o.buy_b.is_empty() && slot0.is_empty() && matches_cost(slot1, o.buy_a, ca) {
+            return (o.sell, 0, ca, .Some(idx))
+        }
+    }
+    (items.NOTHING, 0, 0, .None)
+}
+
+/// Completes one trade execution: increments uses, awards XP orbs & villager XP, plays sound,
+/// updates gossip and resends merchant_offers.
+pub fn complete(mut g: game.Game, fd: i32, entity: u32, offer_idx: u64) {
+    let .Some(p) = g.players.lookup(fd) else { return }
+    let .Some(f) = g.folk.lookup(entity) else { return }
+    if offer_idx >= f.offers.len() { return }
+    f.offers[offer_idx].uses += 1
+    let xp_gain = f.offers[offer_idx].xp
+    let reward = f.offers[offer_idx].reward_exp
+    let is_regular = false
+    let pos = body.Place { x: p.x, y: p.y, z: p.z }
+    if beasts.number(g, entity) is .Some(bi) {
+        let b = g.beasts[bi]
+        pos = b.at
+        is_regular = g.herd.kinds[b.kind].name == "villager"
+        if is_regular {
+            villagers.sound(mut g, b, "yes")
+        } else {
+            let pitch = (g.dice.part() - g.dice.part()) * 0.2 + 1.0
+            g.noise("minecraft:entity.wandering_trader.yes", b.at, 6, 1.0, pitch, -1)
+        }
+    }
+    if is_regular {
+        if xp_gain > 0 { f.xp += xp_gain.to_u32() }
+        // Trading gives +2 trading reputation (capped at 25).
+        villagers.add_gossip(mut f, p.uuid, villagers.GOSSIP_TRADING, 2, 25)
+    }
+    g.folk.insert(entity, move f)
+    if reward {
+        let pts = 3 + g.dice.below(4)
+        orbs.spill(mut g, pos, pts)
+    }
+    send_offers(mut g, fd, entity)
+}
+
+/// Handles `PLAY_IN_SELECT_TRADE` (52): selects an offer and auto-fills payment slots 0 & 1 from inventory.
+pub fn select(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.Malformed } {
+    let idx = wire.varint(mut r)?
+    wire.finish(r)?
+    let .Some(p) = g.players.lookup(fd) else { return }
+    let .Merchant { entity } = p.open else { return }
+    let .Some(f) = g.folk.lookup(entity) else { return }
+    if idx.to_u64() >= f.offers.len() { return }
+    // Return current payment slots to inventory first (or keep them if full).
+    let .Some(pi) = g.players.index_of_opt(fd) else { return }
+    let old0 = g.players.values_view()[pi].bench[1]
+    let old1 = g.players.values_view()[pi].bench[2]
+    g.players.with_value_mut(pi) { mut q =>
+        q.selected_trade = idx
+        q.bench[1] = items.NOTHING
+        q.bench[2] = items.NOTHING
+    }
+    if !old0.is_empty() {
+        let left = g.give(fd, old0)
+        if left > 0 { g.players.with_value_mut(pi) { mut q => q.bench[1] = old0.with_count(left) } }
+    }
+    if !old1.is_empty() {
+        let left = g.give(fd, old1)
+        if left > 0 { g.players.with_value_mut(pi) { mut q => q.bench[2] = old1.with_count(left) } }
+    }
+    // Auto-fill from player inventory if slots are empty.
+    let o = f.offers[idx.to_u64()]
+    if g.players.values_view()[pi].bench[1].is_empty() { move_from_inv(mut g, fd, 1, o.buy_a) }
+    if !o.buy_b.is_empty() && g.players.values_view()[pi].bench[2].is_empty() { move_from_inv(mut g, fd, 2, o.buy_b) }
+    windows.show(mut g, fd)
+}
+
+/// Moves matching items from player inventory (slots 9..45) into `p.bench[bench_slot]` up to one full stack.
+priv fn move_from_inv(mut g: game.Game, fd: i32, bench_slot: u64, want: items.Stack) {
+    if want.is_empty() { return }
+    let .Some(pi) = g.players.index_of_opt(fd) else { return }
+    let most = g.items.kind(want).stack
+    let gathered = items.NOTHING
+    for slot in 9..45u64 {
+        let s = g.players.values_view()[pi].slots[slot]
+        if s.is_empty() || s.item != want.item { continue }
+        if effects.potion_of(want) is .Some(n) { if effects.potion_of(s) != .Some(n) { continue } }
+        if !gathered.is_empty() && !gathered.fits(s) { continue }
+        let room = most - gathered.count
+        if room == 0 { break }
+        let take = if s.count < room { s.count } else { room }
+        gathered = s.with_count(gathered.count + take)
+        let rem = s.count - take
+        g.players.with_value_mut(pi) { mut q => q.slots[slot] = if rem == 0 { items.NOTHING } else { s.with_count(rem) } }
+    }
+    if !gathered.is_empty() {
+        g.players.with_value_mut(pi) { mut q => q.bench[bench_slot] = gathered }
+    }
+}
+
+/// Opens the merchant GUI for player `fd` with villager/trader `entity`.
+pub fn open_screen(mut g: game.Game, fd: i32, entity: u32, title_key: str) -> bool {
+    let .Some(f) = g.folk.lookup(entity) else { return false }
+    if f.offers.is_empty() { return false }
+    // Only one customer at a time.
+    if f.customer is .Some(other) && other != fd { return false }
+    windows.leave(mut g, fd)
+    let .Some(i) = g.players.index_of_opt(fd) else { return false }
+    g.players.with_value_mut(i) { mut p =>
+        p.window = p.window % 100 + 1
+        p.open = .Merchant { entity }
+        p.selected_trade = 0
+    }
+    f.customer = .Some(fd)
+    g.folk.insert(entity, move f)
+    let window = g.players.values_view()[i].window
+    let b = std.bytes.Bytes.new()
+    wire.put_varint(mut b, window)
+    // Menu ID 19 = minecraft:merchant
+    wire.put_varint(mut b, 19)
+    wire.put_translated(mut b, title_key)
+    g.send(fd, ids.PLAY_OUT_OPEN_SCREEN, b)
+    windows.show(mut g, fd)
+    send_offers(mut g, fd, entity)
+    true
+}
+
+/// Saves offers into official 26.3 `Offers` NBT compound (`{Recipes: [...]}`).
+pub fn saved(kinds: items.Items, offers: [Offer]) -> nbt.Tag {
+    let list: Vec<nbt.Tag> = []
+    for o in offers {
+        let fields: Vec<nbt.Field> = [
+            nbt.field("buy", .Group(kinds.saved(o.buy_a))),
+            nbt.field("sell", .Group(kinds.saved(o.sell))),
+            nbt.field("uses", .Int(o.uses)),
+            nbt.field("maxUses", .Int(o.max_uses)),
+            nbt.field("xp", .Int(o.xp)),
+            nbt.field("priceMultiplier", .Float(o.multiplier)),
+            nbt.field("demand", .Int(o.demand)),
+            nbt.field("rewardExp", .Byte(if o.reward_exp { 1 } else { 0 })),
+        ]
+        if !o.buy_b.is_empty() { fields.push(nbt.field("buyB", .Group(kinds.saved(o.buy_b)))) }
+        list.push(.Group(move fields))
+    }
+    .Group([nbt.field("Recipes", .List(move list))])
+}
+
+/// Safely restores and clamps `Offers` from NBT (protects against damaged save files).
+pub fn restored(kinds: items.Items, tag: nbt.Tag) -> Vec<Offer> {
+    let out: Vec<Offer> = []
+    for entry in (tag.at("Recipes") ?? .List([])).list() {
+        if out.len() >= MAX_OFFERS { break }
+        let buy_a = kinds.restored(entry.at("buy") ?? .Group([]))
+        let sell = kinds.restored(entry.at("sell") ?? .Group([]))
+        if buy_a.is_empty() || sell.is_empty() { continue }
+        let buy_b = if entry.at("buyB") is .Some(b) { kinds.restored(b) } else { items.NOTHING }
+        let max_uses_raw = (entry.at("maxUses") ?? .Int(4)).whole() ?? 4
+        let max_uses = if max_uses_raw < 1 { 1i32 } else if max_uses_raw > 1000 { 1000i32 } else { max_uses_raw.to_i32() }
+        let uses_raw = (entry.at("uses") ?? .Int(0)).whole() ?? 0
+        let uses = if uses_raw < 0 { 0i32 } else if uses_raw > max_uses.to_i64() { max_uses } else { uses_raw.to_i32() }
+        let xp_raw = (entry.at("xp") ?? .Int(1)).whole() ?? 1
+        let xp = if xp_raw < 0 { 0i32 } else if xp_raw > 1000 { 1000i32 } else { xp_raw.to_i32() }
+        let mult_raw = (entry.at("priceMultiplier") ?? .Float(0.05)).real_or(0.05)
+        let multiplier = if mult_raw.is_finite() && mult_raw >= 0.0 && mult_raw <= 10.0 { mult_raw.to_f32() } else { 0.05f32 }
+        let dem_raw = (entry.at("demand") ?? .Int(0)).whole() ?? 0
+        let demand = if dem_raw < 0 { 0i32 } else if dem_raw > 10_000 { 10_000i32 } else { dem_raw.to_i32() }
+        let reward_exp = ((entry.at("rewardExp") ?? .Byte(1)).whole() ?? 1) != 0
+        out.push(Offer { buy_a, buy_b, sell, uses, max_uses, xp, multiplier, demand, reward_exp })
+    }
+    out
+}

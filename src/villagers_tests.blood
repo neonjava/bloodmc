@@ -1,0 +1,152 @@
+namespace villagers
+
+test "biome names map to the seven villager looks" {
+    assert biome_type("minecraft:desert") == DESERT
+    assert biome_type("badlands") == DESERT
+    assert biome_type("minecraft:bamboo_jungle") == JUNGLE
+    assert biome_type("minecraft:plains") == PLAINS
+    assert biome_type("minecraft:forest") == PLAINS
+    assert biome_type("minecraft:savanna_plateau") == SAVANNA
+    assert biome_type("minecraft:snowy_taiga") == SNOW
+    assert biome_type("minecraft:grove") == SNOW
+    assert biome_type("minecraft:mangrove_swamp") == SWAMP
+    assert biome_type("minecraft:taiga") == TAIGA
+    assert biome_type("minecraft:windswept_hills") == TAIGA
+}
+
+test "damaged villager NBT is clamped safely" {
+    let bad = nbt.Tag.Group([
+        nbt.field("VillagerData", .Group([
+            nbt.field("type", .Text("minecraft:not_a_biome")),
+            nbt.field("profession", .Text("minecraft:wizard")),
+            nbt.field("level", .Int(-999)),
+        ])),
+        nbt.field("Xp", .Int(-42)),
+    ])
+    let f = restore_folk(bad, SWAMP)
+    assert f.biome == SWAMP
+    assert f.job == NONE
+    assert f.level == 1
+    assert f.xp == 0
+
+    let huge = nbt.Tag.Group([
+        nbt.field("VillagerData", .Group([
+            nbt.field("type", .Text("minecraft:snow")),
+            nbt.field("profession", .Text("minecraft:librarian")),
+            nbt.field("level", .Int(999)),
+        ])),
+        nbt.field("Xp", .Int(2_000_000_000)),
+    ])
+    let g = restore_folk(huge, PLAINS)
+    assert g.biome == SNOW
+    assert g.job == LIBRARIAN
+    assert g.level == 5
+    assert g.xp == 1_000_000
+}
+
+test "snbt_value parses summon fields" {
+    let s = "{Age:-24000,VillagerData:{type:\"minecraft:desert\",profession:\"minecraft:librarian\",level:3},NoAI:1b}"
+    assert snbt_value(s, "Age") == .Some("-24000")
+    assert snbt_value(s, "type") == .Some("minecraft:desert")
+    assert snbt_value(s, "profession") == .Some("minecraft:librarian")
+    assert snbt_value(s, "level") == .Some("3")
+    assert snbt_value(s, "NoAI") == .Some("1b")
+    assert snbt_value(s, "Missing") == .None
+}
+
+test "all 13 workstations map to their professions" {
+    assert job_of_block("blast_furnace") == .Some(ARMORER)
+    assert job_of_block("smoker") == .Some(BUTCHER)
+    assert job_of_block("cartography_table") == .Some(CARTOGRAPHER)
+    assert job_of_block("brewing_stand") == .Some(CLERIC)
+    assert job_of_block("composter") == .Some(FARMER)
+    assert job_of_block("barrel") == .Some(FISHERMAN)
+    assert job_of_block("fletching_table") == .Some(FLETCHER)
+    assert job_of_block("cauldron") == .Some(LEATHERWORKER)
+    assert job_of_block("water_cauldron") == .Some(LEATHERWORKER)
+    assert job_of_block("lava_cauldron") == .Some(LEATHERWORKER)
+    assert job_of_block("powder_snow_cauldron") == .Some(LEATHERWORKER)
+    assert job_of_block("lectern") == .Some(LIBRARIAN)
+    assert job_of_block("stonecutter") == .Some(MASON)
+    assert job_of_block("loom") == .Some(SHEPHERD)
+    assert job_of_block("smithing_table") == .Some(TOOLSMITH)
+    assert job_of_block("grindstone") == .Some(WEAPONSMITH)
+    assert job_of_block("crafting_table") == .None
+}
+
+test "job_site memory is restored and out-of-bounds positions are rejected" {
+    let good = nbt.Tag.Group([
+        nbt.field("Brain", .Group([
+            nbt.field("memories", .Group([
+                nbt.field("minecraft:job_site", .Group([
+                    nbt.field("value", .Group([
+                        nbt.field("dimension", .Text("minecraft:overworld")),
+                        nbt.field("pos", .Ints([10u32, (-60i32).cast_unsigned(), 20u32])),
+                    ])),
+                ])),
+            ])),
+        ])),
+    ])
+    assert restore_folk(good, PLAINS).job_site == .Some(wire.Block { x: 10, y: -60, z: 20 })
+
+    let bad = nbt.Tag.Group([
+        nbt.field("Brain", .Group([
+            nbt.field("memories", .Group([
+                nbt.field("minecraft:job_site", .Group([
+                    nbt.field("value", .Group([
+                        nbt.field("pos", .Ints([99_999_999u32, 0u32, 0u32])),
+                    ])),
+                ])),
+            ])),
+        ])),
+    ])
+    assert restore_folk(bad, PLAINS).job_site == .None
+}
+
+test "daily schedule phases match vanilla clock" {
+    assert village_life.phase_of(1_000, false, false) == .Wander
+    assert village_life.phase_of(2_000, false, false) == .Work
+    assert village_life.phase_of(8_999, false, false) == .Work
+    assert village_life.phase_of(9_000, false, false) == .Meet
+    assert village_life.phase_of(11_500, false, false) == .Wander
+    assert village_life.phase_of(12_000, false, false) == .Sleep
+    // Nitwits wake late (2000) and sleep late (14000) and never work
+    assert village_life.phase_of(1_500, true, false) == .Sleep
+    assert village_life.phase_of(6_000, true, false) == .Wander
+    assert village_life.phase_of(13_000, true, false) == .Wander
+    assert village_life.phase_of(14_000, true, false) == .Sleep
+    // Babies never work and sleep at 12000
+    assert village_life.phase_of(6_000, false, true) == .Wander
+    assert village_life.phase_of(12_000, false, true) == .Sleep
+}
+
+test "food points and gossip reputation work accurately" {
+    assert village_life.food_value("minecraft:bread") == 4
+    assert village_life.food_value("minecraft:carrot") == 1
+    assert village_life.food_value("minecraft:wheat") == 0
+    assert village_life.wants_item(FARMER, "minecraft:wheat_seeds")
+    assert !village_life.wants_item(LIBRARIAN, "minecraft:wheat_seeds")
+
+    let f = default_folk(PLAINS)
+    let uid = Vec.filled<u8>(16, 7)
+    add_gossip(mut f, uid, GOSSIP_MAJOR_POS, 20, 100)
+    add_gossip(mut f, uid, GOSSIP_MINOR_POS, 25, 200)
+    assert reputation(f, uid) == 125
+    add_gossip(mut f, uid, GOSSIP_MINOR_NEG, 25, 200)
+    assert reputation(f, uid) == 100
+}
+
+test "zombie infection chance follows difficulty" {
+    let r = rng.of_seed(42)
+    let easy_hits = 0u32
+    let normal_hits = 0u32
+    let hard_hits = 0u32
+    for _ in 0..100u32 {
+        if infects(hard.EASY, mut r) { easy_hits += 1 }
+        if infects(hard.NORMAL, mut r) { normal_hits += 1 }
+        if infects(hard.HARD, mut r) { hard_hits += 1 }
+    }
+    assert easy_hits == 0
+    assert hard_hits == 100
+    assert normal_hits > 30 && normal_hits < 70
+}

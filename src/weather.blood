@@ -253,7 +253,10 @@ priv fn burns(mut g: game.Game, at: body.Place) {
     }
     let near: Vec<u32> = []
     for b in g.beasts { if (b.at.x - at.x).abs() < 3.5 && (b.at.z - at.z).abs() < 3.5 && b.at.y > at.y - 5.0 && b.at.y < at.y + 9.0 { near.push(b.id) } }
-    for id in near { if beasts.number(g, id) is .Some(i) { let _ = beasts.hurt(mut g, i, HARM, "lightning_bolt", .None) } }
+    for id in near {
+        if villagers.on_lightning(mut g, id) { continue }
+        if beasts.number(g, id) is .Some(i) { let _ = beasts.hurt(mut g, i, HARM, "lightning_bolt", .None) }
+    }
 }
 
 /// The clocks as they are saved.
