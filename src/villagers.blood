@@ -4,9 +4,11 @@
 /// trading, door handling and zombie avoidance.
 /// Done: Piece 1 — seven biome looks, baby/adult, profession/level metadata, sounds, health,
 /// normal walking and wooden doors, fleeing from zombies, `/summon` NBT, spawn egg, 26.3 NBT
-/// saving and safe loading.
-/// TODO: professions and workstations (Piece 2), trading (Piece 3), daily schedule, beds, bells,
-/// farming, breeding and gossip (Piece 4), zombie conversion/curing and lightning (Piece 5).
+/// saving and safe loading. Piece 2 — all 13 professions and nitwit, workstation claiming and
+/// exclusivity within 48 blocks, losing job when workstation breaks (when XP == 0), working
+/// particles and sounds, job site memory saving.
+/// TODO: trading (Piece 3), daily schedule, beds, bells, farming, breeding and gossip (Piece 4),
+/// zombie conversion/curing and lightning (Piece 5).
 /// Sources: minecraft.wiki `Villager`, `Java Edition protocol/Entity metadata`; official 26.3
 /// registries and live server measurements.
 namespace villagers
@@ -56,6 +58,16 @@ const HEAD_SHAKE_TICKS: u32 = 40
 /// Ticks before an opened wooden door is closed behind the villager.
 const DOOR_CLOSE_TICKS: u64 = 40
 const MAX_OPEN_DOORS: u64 = 8
+/// Horizontal and vertical POI search radius for workstations (vanilla: 48 blocks).
+const POI_RANGE: i32 = 48
+const POI_Y_RANGE: i32 = 16
+/// Ticks between work sessions at a workstation.
+const WORK_COOLDOWN: u64 = 300
+/// Entity event IDs for villager particles.
+pub const EVENT_HEARTS: u8 = 12
+pub const EVENT_ANGRY: u8 = 13
+pub const EVENT_HAPPY: u8 = 14
+pub const EVENT_SPLASH: u8 = 42
 
 /// Metadata serializer ID for VillagerData (3 VarInts: type, profession, level) in 26.3.
 const META_VILLAGER_DATA: u8 = 18
@@ -76,6 +88,14 @@ pub struct Folk {
     pub no_ai: bool
     /// Lower halves of wooden doors opened by this villager, with the tick they were opened.
     pub open_doors: Vec<(wire.Block, u64)>
+    /// Claimed workstation block, if any.
+    pub job_site: Option<wire.Block>
+    /// Unclaimed workstation the villager is walking toward to claim.
+    pub potential_site: Option<wire.Block>
+    /// Tick when this villager last worked at its workstation.
+    pub last_worked: u64
+    /// Tick when this villager last scanned far-away POIs.
+    pub last_poi_scan: u64
 }
 
 pub fn default_folk(biome: u32) -> Folk {
@@ -87,7 +107,37 @@ pub fn default_folk(biome: u32) -> Folk {
         head_shake: 0,
         no_ai: false,
         open_doors: [],
+        job_site: .None,
+        potential_site: .None,
+        last_worked: 0,
+        last_poi_scan: 0,
     }
+}
+
+/// The profession a workstation block grants, or none if it is not a job site block.
+pub fn job_of_block(short: str) -> Option<u32> {
+    match short {
+        "blast_furnace" => .Some(ARMORER),
+        "smoker" => .Some(BUTCHER),
+        "cartography_table" => .Some(CARTOGRAPHER),
+        "brewing_stand" => .Some(CLERIC),
+        "composter" => .Some(FARMER),
+        "barrel" => .Some(FISHERMAN),
+        "fletching_table" => .Some(FLETCHER),
+        "cauldron" | "water_cauldron" | "lava_cauldron" | "powder_snow_cauldron" => .Some(LEATHERWORKER),
+        "lectern" => .Some(LIBRARIAN),
+        "stonecutter" => .Some(MASON),
+        "loom" => .Some(SHEPHERD),
+        "smithing_table" => .Some(TOOLSMITH),
+        "grindstone" => .Some(WEAPONSMITH),
+        _ => .None,
+    }
+}
+
+/// Whether the daytime clock is in work hours (2000..9000).
+pub fn is_work_time(g: game.Game) -> bool {
+    let day = g.time % 24_000
+    day >= 2_000 && day < 9_000
 }
 
 pub fn is_villager(name: str) -> bool { name == "villager" }
@@ -159,11 +209,11 @@ pub fn looks(g: game.Game, b: beasts.Beast, mut out: std.bytes.Bytes) {
     if !has_data(name) { return }
     let f = g.folk.lookup(b.id) ?? default_folk(PLAINS)
     if name == "villager" {
+        // Index 18: unhappy_counter (VarInt); Index 19: VillagerData (type 18); Index 20: VillagerDataFinalized (bool)
         if f.head_shake > 0 {
-            out.push_bytes([17u8, 1u8])
+            out.push_bytes([18u8, 1u8])
             wire.put_varint(mut out, f.head_shake)
         }
-        // Index 19: VillagerData (type 18 = 3 VarInts); Index 20: VillagerDataFinalized (bool)
         out.push_bytes([19u8, META_VILLAGER_DATA])
         wire.put_varint(mut out, f.biome)
         wire.put_varint(mut out, f.job)
@@ -365,6 +415,176 @@ priv fn trim_path(mut b: beasts.Beast) {
     }
 }
 
+/// Whether any other live villager has already claimed or targeted `site`.
+priv fn site_taken(g: game.Game, me: u32, site: wire.Block) -> bool {
+    for other_id in g.folk.keys() {
+        if other_id == me { continue }
+        let .Some(of) = g.folk.get_view(other_id) else { continue }
+        if of.job_site == .Some(site) || of.potential_site == .Some(site) {
+            if beasts.number(g, other_id) is .Some(_) { return true }
+        }
+    }
+    false
+}
+
+/// Finds a walkable block beside `target` so the villager can stand next to a solid workstation.
+priv fn stand_beside(g: game.Game, b: beasts.Beast, target: wire.Block) -> Option<wire.Block> {
+    let tall = b.tall(g).ceil().to_i32()
+    let best = 1.0e9f64
+    let pick = Option<wire.Block>.None
+    for side in face.SIDES {
+        let to = face.step(target, side)
+        for dy in [0i32, -1, 1] {
+            let at = wire.Block { x: to.x, y: to.y + dy, z: to.z }
+            if !paths.stands_with(g, at.x, at.y, at.z, tall, true) { continue }
+            let dx = at.x.to_f64() + 0.5 - b.at.x
+            let dz = at.z.to_f64() + 0.5 - b.at.z
+            let d2 = dx * dx + dz * dz
+            if d2 < best {
+                best = d2
+                pick = .Some(at)
+            }
+        }
+    }
+    pick
+}
+
+/// Finds the nearest unclaimed workstation matching `want_job` (or any workstation if `want_job == NONE`).
+priv fn find_free_site(g: game.Game, b: beasts.Beast, want_job: u32, radius: i32) -> Option<wire.Block> {
+    let here = wire.Block { x: b.at.x.floor().to_i32(), y: b.at.y.floor().to_i32(), z: b.at.z.floor().to_i32() }
+    let y_rad = if radius < POI_Y_RANGE { radius } else { POI_Y_RANGE }
+    let table = g.table
+    let found = g.world.scan_blocks(here, radius, y_rad, 64) { st =>
+        match job_of_block(support.short(table, st)) {
+            .Some(j) => want_job == NONE || j == want_job,
+            .None => false,
+        }
+    }
+    let best = 1.0e9f64
+    let chosen = Option<wire.Block>.None
+    for pos in found {
+        if site_taken(g, b.id, pos) { continue }
+        let dx = pos.x.to_f64() + 0.5 - b.at.x
+        let dy = pos.y.to_f64() - b.at.y
+        let dz = pos.z.to_f64() + 0.5 - b.at.z
+        let d2 = dx * dx + dy * dy + dz * dz
+        if d2 < best {
+            best = d2
+            chosen = .Some(pos)
+        }
+    }
+    chosen
+}
+
+priv fn near_site(b: beasts.Beast, site: wire.Block) -> bool {
+    let dx = (b.at.x - (site.x.to_f64() + 0.5)).abs()
+    let dz = (b.at.z - (site.z.to_f64() + 0.5)).abs()
+    let dy = (b.at.y - site.y.to_f64()).abs()
+    dx <= 2.2 && dz <= 2.2 && dy <= 2.0
+}
+
+/// Validates claimed workstation, acquires free ones, and works at them during work hours.
+/// Returns true if the villager is actively walking to or working at a workstation.
+priv fn step_job(mut b: beasts.Beast, mut g: game.Game, mut f: Folk) -> bool {
+    // Babies and nitwits never claim professions.
+    if b.grown < 0 || f.job == NITWIT {
+        f.job_site = .None
+        f.potential_site = .None
+        return false
+    }
+    // 1. Validate existing job_site every 4 ticks (0.2 s).
+    if (b.age + b.id) % 4 == 0 {
+        if f.job_site is .Some(site) {
+            if g.world.block(site) is .Some(st) {
+                if job_of_block(support.short(g.table, st)) != .Some(f.job) {
+                    f.job_site = .None
+                }
+            }
+        }
+        // Novice villagers with no XP lose their job when their workstation is gone.
+        if f.job != NONE && f.job_site is .None && f.xp == 0 {
+            f.job = NONE
+            f.level = 1
+        }
+        // Validate potential_site still exists and is free.
+        if f.potential_site is .Some(site) {
+            let ok = match g.world.block(site) {
+                .Some(st) => match job_of_block(support.short(g.table, st)) {
+                    .Some(j) => (f.job == NONE || f.job == j) && !site_taken(g, b.id, site),
+                    .None => false,
+                },
+                .None => false,
+            }
+            if !ok { f.potential_site = .None }
+        }
+    }
+    // Only claim or work during work hours (2000..9000).
+    if !is_work_time(g) { return false }
+    // 2. If we have no job_site, find one (near first, then up to 48 blocks).
+    if f.job_site is .None && f.potential_site is .None {
+        if (b.age + b.id) % 10 == 0 {
+            let near = find_free_site(g, b, f.job, 12)
+            if near is .Some(site) {
+                f.potential_site = .Some(site)
+            } else if g.tick >= f.last_poi_scan + 40 {
+                f.last_poi_scan = g.tick
+                f.potential_site = find_free_site(g, b, f.job, POI_RANGE)
+            }
+        }
+    }
+    // 3. Walk to potential_site and claim it when close.
+    if f.potential_site is .Some(site) {
+        if near_site(b, site) {
+            if g.world.block(site) is .Some(st) {
+                if job_of_block(support.short(g.table, st)) is .Some(j) {
+                    if !site_taken(g, b.id, site) && (f.job == NONE || f.job == j) {
+                        let was_none = f.job == NONE
+                        f.job = j
+                        f.job_site = .Some(site)
+                        f.potential_site = .None
+                        // First work sound happens ~1s (20 ticks) after claiming, matching vanilla.
+                        f.last_worked = if g.tick + 20 > WORK_COOLDOWN { g.tick + 20 - WORK_COOLDOWN } else { 0 }
+                        b.path.clear()
+                        let eyes = body.Place { x: b.at.x, y: b.at.y + b.tall(g) * 0.85, z: b.at.z }
+                        b.face(body.Place { x: site.x.to_f64() + 0.5, y: site.y.to_f64() + 0.5, z: site.z.to_f64() + 0.5 }, eyes)
+                        if was_none { b.event(mut g, EVENT_HAPPY) }
+                        return true
+                    }
+                }
+            }
+            f.potential_site = .None
+            return false
+        }
+        if b.path.is_empty() || (b.age + b.id) % 20 == 0 {
+            let goal = stand_beside(g, b, site) ?? site
+            walk_to(mut b, g, goal, WALK_HASTE)
+            if b.path.is_empty() {
+                // Unreachable workstation: drop it so another villager can try or we try another.
+                f.potential_site = .None
+                return false
+            }
+        }
+        return true
+    }
+    // 4. Work at claimed job_site during work hours.
+    if f.job_site is .Some(site) && f.job != NONE {
+        if near_site(b, site) {
+            if g.tick >= f.last_worked + WORK_COOLDOWN {
+                f.last_worked = g.tick
+                let eyes = body.Place { x: b.at.x, y: b.at.y + b.tall(g) * 0.85, z: b.at.z }
+                b.face(body.Place { x: site.x.to_f64() + 0.5, y: site.y.to_f64() + 0.5, z: site.z.to_f64() + 0.5 }, eyes)
+                sound(mut g, b, "work_${JOBS[f.job.to_u64()]}")
+                return true
+            }
+        } else if g.tick >= f.last_worked + WORK_COOLDOWN && (b.path.is_empty() || (b.age + b.id) % 20 == 0) {
+            let goal = stand_beside(g, b, site) ?? site
+            walk_to(mut b, g, goal, WALK_HASTE)
+            return true
+        }
+    }
+    false
+}
+
 /// One AI tick for a villager. Returns true if handled (so generic beast AI is skipped).
 pub fn think(mut b: beasts.Beast, mut g: game.Game) -> bool {
     let name = g.herd.kinds[b.kind].name
@@ -410,7 +630,14 @@ pub fn think(mut b: beasts.Beast, mut g: game.Game) -> bool {
         g.folk.insert(b.id, move f)
         return true
     }
-    // 2. Calm wandering & looking at nearby players.
+    // 2. Workstations & professions.
+    if step_job(mut b, mut g, mut f) {
+        trim_path(mut b)
+        check_doors(mut g, b, mut f)
+        g.folk.insert(b.id, move f)
+        return true
+    }
+    // 3. Calm wandering & looking at nearby players.
     if b.path.is_empty() && g.dice.below(120) == 0 { roam(mut b, mut g, 10, WALK_HASTE) }
     let eyes = body.Place { x: b.at.x, y: b.at.y + b.tall(g) * 0.85, z: b.at.z }
     if b.looks_at is .Some(fd) {
@@ -444,6 +671,16 @@ pub fn saved(g: game.Game, b: beasts.Beast, mut out: Vec<nbt.Field>) {
     if f.no_ai { out.push(nbt.field("NoAI", .Byte(1))) }
     if name == "villager" {
         out.push(nbt.field("Xp", .Int(f.xp.to_i32())))
+        if f.job_site is .Some(site) {
+            let pos: Vec<u32> = [site.x.cast_unsigned(), site.y.cast_unsigned(), site.z.cast_unsigned()]
+            let mem = nbt.field("minecraft:job_site", .Group([
+                nbt.field("value", .Group([
+                    nbt.field("dimension", .Text("minecraft:overworld")),
+                    nbt.field("pos", .Ints(move pos)),
+                ])),
+            ]))
+            out.push(nbt.field("Brain", .Group([nbt.field("memories", .Group([move mem]))])))
+        }
     }
 }
 
@@ -463,6 +700,20 @@ pub fn restore_folk(tag: nbt.Tag, fallback_biome: u32) -> Folk {
         f.xp = if xp < 0 { 0 } else if xp > 1_000_000 { 1_000_000 } else { xp.to_u32() }
     }
     if tag.at("NoAI") is .Some(n) { f.no_ai = (n.whole() ?? 0) != 0 }
+    if (tag.at("Brain") ?? .Group([])).at("memories") is .Some(mems) {
+        if (mems.at("minecraft:job_site") ?? .Group([])).at("value") is .Some(val) {
+            if val.at("pos") is .Some(.Ints(coords)) {
+                if coords.len() == 3 {
+                    let x = coords[0].cast_signed()
+                    let y = coords[1].cast_signed()
+                    let z = coords[2].cast_signed()
+                    if x.abs() < 30_000_000 && z.abs() < 30_000_000 && chunk.in_height(y) {
+                        f.job_site = .Some(wire.Block { x, y, z })
+                    }
+                }
+            }
+        }
+    }
     f
 }
 

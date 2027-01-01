@@ -53,3 +53,52 @@ test "snbt_value parses summon fields" {
     assert snbt_value(s, "NoAI") == .Some("1b")
     assert snbt_value(s, "Missing") == .None
 }
+
+test "all 13 workstations map to their professions" {
+    assert job_of_block("blast_furnace") == .Some(ARMORER)
+    assert job_of_block("smoker") == .Some(BUTCHER)
+    assert job_of_block("cartography_table") == .Some(CARTOGRAPHER)
+    assert job_of_block("brewing_stand") == .Some(CLERIC)
+    assert job_of_block("composter") == .Some(FARMER)
+    assert job_of_block("barrel") == .Some(FISHERMAN)
+    assert job_of_block("fletching_table") == .Some(FLETCHER)
+    assert job_of_block("cauldron") == .Some(LEATHERWORKER)
+    assert job_of_block("water_cauldron") == .Some(LEATHERWORKER)
+    assert job_of_block("lava_cauldron") == .Some(LEATHERWORKER)
+    assert job_of_block("powder_snow_cauldron") == .Some(LEATHERWORKER)
+    assert job_of_block("lectern") == .Some(LIBRARIAN)
+    assert job_of_block("stonecutter") == .Some(MASON)
+    assert job_of_block("loom") == .Some(SHEPHERD)
+    assert job_of_block("smithing_table") == .Some(TOOLSMITH)
+    assert job_of_block("grindstone") == .Some(WEAPONSMITH)
+    assert job_of_block("crafting_table") == .None
+}
+
+test "job_site memory is restored and out-of-bounds positions are rejected" {
+    let good = nbt.Tag.Group([
+        nbt.field("Brain", .Group([
+            nbt.field("memories", .Group([
+                nbt.field("minecraft:job_site", .Group([
+                    nbt.field("value", .Group([
+                        nbt.field("dimension", .Text("minecraft:overworld")),
+                        nbt.field("pos", .Ints([10u32, (-60i32).cast_unsigned(), 20u32])),
+                    ])),
+                ])),
+            ])),
+        ])),
+    ])
+    assert restore_folk(good, PLAINS).job_site == .Some(wire.Block { x: 10, y: -60, z: 20 })
+
+    let bad = nbt.Tag.Group([
+        nbt.field("Brain", .Group([
+            nbt.field("memories", .Group([
+                nbt.field("minecraft:job_site", .Group([
+                    nbt.field("value", .Group([
+                        nbt.field("pos", .Ints([99_999_999u32, 0u32, 0u32])),
+                    ])),
+                ])),
+            ])),
+        ])),
+    ])
+    assert restore_folk(bad, PLAINS).job_site == .None
+}
