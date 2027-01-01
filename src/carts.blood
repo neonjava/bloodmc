@@ -23,6 +23,7 @@ pub struct Cart {
     side: bool
     harm: f32
     pub on_rail: bool
+    pub passenger: Option<u32>
     seen: std.Set<i32>
     told: body.Place
     told_yaw: f32
@@ -68,6 +69,7 @@ pub fn add(mut g: game.Game, kind: u64, at: body.Place) -> u32 {
         side: false,
         harm: 0.0,
         on_rail: false,
+        passenger: .None,
         seen: std.Set.new(),
         told: at,
         told_yaw: 0.0,
@@ -80,6 +82,18 @@ pub fn add(mut g: game.Game, kind: u64, at: body.Place) -> u32 {
 pub fn number(g: game.Game, id: u32) -> Option<u64> {
     for i in 0..g.carts.len() { if g.carts[i].id == id { return .Some(i) } }
     .None
+}
+
+/// The mob entity id riding inside cart `mount`, if any.
+pub fn mob_in(g: game.Game, mount: u32) -> Option<u32> {
+    for c in g.carts { if c.id == mount { return c.passenger } }
+    .None
+}
+
+/// Whether the creature `beast_id` is currently riding any minecart.
+pub fn is_riding(g: game.Game, beast_id: u32) -> bool {
+    for c in g.carts { if c.passenger == .Some(beast_id) { return true } }
+    false
 }
 
 /// Places a minecart when a player uses a cart item on a rail block. False if not a cart item.
@@ -115,6 +129,7 @@ pub fn touch(mut g: game.Game, fd: i32, id: u32) -> bool {
 /// Removes a cart by index and notifies observers.
 pub fn remove_at(mut g: game.Game, idx: u64) {
     let c = g.carts[idx].clone()
+    riding.eject(mut g, c.id)
     c.tell(mut g, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(c.id))
     let kept: Vec<Cart> = []
     for k in 0..g.carts.len() { if k != idx { kept.push(g.carts[k].clone()) } }
@@ -306,13 +321,49 @@ priv fn Cart.along_rail(mut c: Cart, mut g: game.Game, cell: wire.Block, state: 
         c.at.y = cell.y.to_f64() + RAIL_Y
     }
 
+    // Rider steering nudge when a player sits in the cart and presses movement keys.
+    if riding.driver(g, c.id) is .Some(fd) {
+        if g.players.get_view(fd) is .Some(p) {
+            let fwd: f64 = (if p.input & 1 != 0 { 1.0 } else { 0.0 }) - (if p.input & 2 != 0 { 1.0 } else { 0.0 })
+            let strafe: f64 = (if p.input & 4 != 0 { 1.0 } else { 0.0 }) - (if p.input & 8 != 0 { 1.0 } else { 0.0 })
+            if fwd != 0.0 || strafe != 0.0 {
+                let rad = p.yaw.to_f64() * std.f64.PI / 180.0
+                let wx = -rad.sin() * fwd + rad.cos() * strafe
+                let wz = rad.cos() * fwd + rad.sin() * strafe
+                let wl = (wx * wx + wz * wz).sqrt()
+                let h = (c.v.x * c.v.x + c.v.z * c.v.z).sqrt()
+                if wl > 0.01 && h < 0.05 {
+                    c.v.x += wx / wl * 0.0006
+                    c.v.z += wz / wl * 0.0006
+                }
+            }
+        }
+    }
+
     // Natural friction: 0.997 with a rider, 0.96 empty.
-    let has_rider = riding.count(g, c.id) > 0
+    let has_rider = riding.count(g, c.id) > 0 || c.passenger is .Some(_)
     let drag: f64 = if has_rider { 0.997 } else { 0.96 }
     if wet { drag = drag * 0.95 }
     c.v.x *= drag
     c.v.y = 0.0
     c.v.z *= drag
+
+    // Powered activator rail ejects riders from a normal minecart.
+    if name == "activator_rail" && powered && c.kind == 0 {
+        if riding.count(g, c.id) > 0 || c.passenger is .Some(_) {
+            c.shakes = SHAKES
+            c.side = !c.side
+            riding.eject(mut g, c.id)
+            if c.passenger is .Some(_) {
+                c.passenger = .None
+                let b = std.bytes.Bytes.new()
+                wire.put_varint(mut b, c.id)
+                wire.put_varint(mut b, 0)
+                g.tell(ids.PLAY_OUT_SET_PASSENGERS, b, -1)
+            }
+            c.tell(mut g, ids.PLAY_OUT_SET_ENTITY_DATA, c.looks())
+        }
+    }
 
     // Powered rail boost or launch from adjacent solid block.
     if name == "powered_rail" && powered {
@@ -479,6 +530,38 @@ pub fn tick(mut g: game.Game) {
             }
             if c.v.x * c.v.x + c.v.z * c.v.z > 0.000_01 {
                 c.yaw = (c.v.z.atan2(c.v.x) * 180.0 / std.f64.PI).to_f32()
+            }
+            // Empty moving rideable minecart picks up a nearby creature.
+            if c.kind == 0 && riding.count(g, c.id) == 0 && c.passenger is .None && c.v.x * c.v.x + c.v.z * c.v.z > 0.01 {
+                for bi in 0..g.beasts.len() {
+                    let b = g.beasts[bi]
+                    if b.dying > 0 || b.half(g) >= 0.8 || is_riding(g, b.id) { continue }
+                    if (b.at.x - c.at.x).abs() < 0.85 && (b.at.z - c.at.z).abs() < 0.85 && (b.at.y - c.at.y).abs() < 0.8 {
+                        c.passenger = .Some(b.id)
+                        let pkt = std.bytes.Bytes.new()
+                        wire.put_varint(mut pkt, c.id)
+                        wire.put_varint(mut pkt, 1)
+                        wire.put_varint(mut pkt, b.id)
+                        g.tell(ids.PLAY_OUT_SET_PASSENGERS, pkt, -1)
+                        break
+                    }
+                }
+            }
+            // Sync mob passenger position with the cart.
+            if c.passenger is .Some(mid) {
+                if beasts.number(g, mid) is .Some(bi) {
+                    if g.beasts[bi].dying == 0 {
+                        g.beasts[bi].at = body.Place { x: c.at.x, y: c.at.y + 0.35, z: c.at.z }
+                    } else {
+                        c.passenger = .None
+                        let pkt = std.bytes.Bytes.new()
+                        wire.put_varint(mut pkt, c.id)
+                        wire.put_varint(mut pkt, 0)
+                        g.tell(ids.PLAY_OUT_SET_PASSENGERS, pkt, -1)
+                    }
+                } else {
+                    c.passenger = .None
+                }
             }
         }
         let shook = c.shakes > 0
