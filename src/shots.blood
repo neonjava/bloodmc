@@ -28,6 +28,8 @@ pub struct Arrow {
     /// It sets on fire, and pushes further.
     flames: bool
     punch: u32
+    /// It came from a crossbow, which one hears where it hits.
+    bolt: bool
     seen: std.Set<i32>
 }
 
@@ -52,7 +54,7 @@ const FULL_DRAW: f64 = 20.0
 pub fn shoot(mut g: game.Game, who: fight.Striker, from: body.Place, v: body.Place, harm: f64, critical: bool, item: u16, pickup: u8) {
     let id = g.new_entity()
     let turned = angles(v)
-    let a = Arrow { id, uuid: (g.dice.long(), g.dice.long()), at: from, v, yaw: turned.0, pitch: turned.1, harm, critical, stuck: false, age: 0, who: who.clone(), left: false, item, pickup, flames: false, punch: 0, seen: std.Set.new() }
+    let a = Arrow { id, uuid: (g.dice.long(), g.dice.long()), at: from, v, yaw: turned.0, pitch: turned.1, harm, critical, stuck: false, age: 0, who: who.clone(), left: false, item, pickup, flames: false, punch: 0, bolt: false, seen: std.Set.new() }
     g.arrows.push(move a)
 }
 
@@ -239,7 +241,7 @@ priv fn Arrow.fly(mut a: Arrow, mut g: game.Game) -> bool {
             if a.punch > 0 && flat > 0.0 { beasts.push(mut g, id, body.Place { x: a.at.x - a.v.x / flat, y: a.at.y, z: a.at.z - a.v.z / flat }, 0.6 * a.punch.to_f64()) }
         }
         if hurts {
-            g.noise("minecraft:entity.arrow.hit", a.at, game.PLAYERS, 1.0, 1.2 / (g.dice.part() * 0.2 + 0.9), -1)
+            g.noise(if a.bolt { "minecraft:item.crossbow.hit" } else { "minecraft:entity.arrow.hit" }, a.at, game.PLAYERS, 1.0, 1.2 / (g.dice.part() * 0.2 + 0.9), -1)
             return false
         }
         // It bounces off.
@@ -257,7 +259,7 @@ priv fn Arrow.fly(mut a: Arrow, mut g: game.Game) -> bool {
         a.critical = false
         a.age = 0
         a.left = true
-        g.noise("minecraft:entity.arrow.hit", a.at, 6, 1.0, 1.2 / (g.dice.part() * 0.2 + 0.9), -1)
+        g.noise(if a.bolt { "minecraft:item.crossbow.hit" } else { "minecraft:entity.arrow.hit" }, a.at, 6, 1.0, 1.2 / (g.dice.part() * 0.2 + 0.9), -1)
         a.moved(mut g)
         a.tell(mut g, ids.PLAY_OUT_SET_ENTITY_DATA, a.looks())
         return true

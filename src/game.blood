@@ -169,6 +169,8 @@ pub struct Game {
     pub hard: u8
     pub rules: rules.Rules
     pub throws: Vec<throws.Thrown>
+    /// Fireballs.
+    pub embers: Vec<embers.Ember>
     pub boats: Vec<boats.Boat>
     pub carts: Vec<carts.Cart>
     pub riders: Vec<riding.Rider>
@@ -357,6 +359,7 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         hard: hard.NORMAL,
         rules: rules.new(),
         throws: [],
+        embers: [],
         boats: [],
         carts: [],
         riders: [],
@@ -414,6 +417,7 @@ priv fn Game.swap_slot(mut g: Game, slot: u64) {
     std.mem.swap(mut g.phantoms, mut s.phantoms)
     std.mem.swap(mut g.arrows, mut s.arrows)
     std.mem.swap(mut g.throws, mut s.throws)
+    std.mem.swap(mut g.embers, mut s.embers)
     std.mem.swap(mut g.boats, mut s.boats)
     std.mem.swap(mut g.carts, mut s.carts)
     std.mem.swap(mut g.riders, mut s.riders)
@@ -1268,6 +1272,7 @@ priv fn Game.step_dim(mut g: Game) {
     riding.tick(mut g)
     shots.tick(mut g)
     throws.tick(mut g)
+    embers.tick(mut g)
     tnt.tick(mut g)
     if g.dim == dims.OVERWORLD {
         phantom.tick(mut g)

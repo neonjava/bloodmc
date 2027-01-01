@@ -1,0 +1,361 @@
+/// Fireballs, and the blazes and ghasts that send them.
+///
+/// Why: these fly straight and ever faster, and can be hit back; arrows and thrown things fall.
+/// Done: small and large fireballs, fire and explosions where they land, hitting large ones back,
+/// how blazes charge, shoot, rise and strike, how ghasts drift, notice, open their mouth and shoot.
+/// TODO: wither skulls, dragon fireballs, wind charges and fire charges that players throw.
+/// Sources: watched on the official 26.3 server: 195 shots of 22 blazes and 52 of six ghasts;
+/// minecraft.wiki `Blaze`, `Ghast` and `Fireball`.
+namespace embers
+
+pub struct Ember {
+    id: u32
+    uuid: (u64, u64)
+    large: bool
+    at: body.Place
+    v: body.Place
+    /// Where it pushes itself.
+    way: body.Place
+    age: u32
+    who: fight.Striker
+    /// A player sent it back.
+    back: bool
+    seen: std.Set<i32>
+}
+
+const PUSH: f64 = 0.1
+const IN_AIR: f64 = 0.95
+const IN_WATER: f64 = 0.8
+const LASTS: u32 = 600
+const TELL_EVERY: u32 = 10
+/// What it meets is a little larger for it.
+const WIDER: f64 = 0.3
+const SMALL_HARM: f32 = 5.0
+const LARGE_HARM: f32 = 6.0
+const POWER: f32 = 1.0
+const BURNS: u32 = 100
+/// A ghast does not survive its own fireball.
+const RETURNED: f32 = 1000.0
+
+/// A blaze charges, shoots three times and rests.
+const CHARGES: u32 = 60
+const BETWEEN: u32 = 6
+const RESTS: u32 = 100
+const SHOTS: u32 = 3
+const STRIKES: u32 = 20
+const NEAR: f64 = 2.0
+/// Shots stray by this much times the root of the distance, on each side.
+const STRAYS: f64 = 1.1485
+/// How far above its prey it wants to hover, at the middle and at most more or less, and for how long.
+const HOVERS: f64 = 0.5
+const HOVERS_MORE: f64 = 6.89
+const HOVERS_FOR: u32 = 100
+const RISES: f64 = 0.3
+
+/// A ghast opens its mouth half way through the 20 ticks before a shot, and waits 40 after it.
+const COOLS: u32 = 40
+const WARNS: u32 = 50
+const SHOOTS: u32 = 60
+const MOUTH: f64 = 4.0
+/// It starts on a player only at about its own height.
+pub const LEVEL: f64 = 4.0
+const WANDERS: f64 = 16.0
+const DRIFTS: f64 = 0.91
+
+priv fn length(v: body.Place) -> f64 { (v.x * v.x + v.y * v.y + v.z * v.z).sqrt() }
+
+priv fn unit(v: body.Place) -> body.Place {
+    let far = length(v)
+    if far < 0.0001 { return body.Place { x: 0.0, y: -1.0, z: 0.0 } }
+    body.Place { x: v.x / far, y: v.y / far, z: v.z / far }
+}
+
+/// The speed after one tick.
+fn faster(v: body.Place, way: body.Place, keeps: f64) -> body.Place {
+    body.Place { x: (v.x + way.x * PUSH) * keeps, y: (v.y + way.y * PUSH) * keeps, z: (v.z + way.z * PUSH) * keeps }
+}
+
+/// Sends a fireball on its way.
+pub fn launch(mut g: game.Game, who: fight.Striker, large: bool, from: body.Place, toward: body.Place) {
+    let way = unit(toward)
+    let id = g.new_entity()
+    let e = Ember { id, uuid: (g.dice.long(), g.dice.long()), large, at: from, v: body.Place { x: way.x * PUSH, y: way.y * PUSH, z: way.z * PUSH }, way, age: 0, who: who.clone(), back: false, seen: std.Set.new() }
+    g.embers.push(move e)
+}
+
+priv fn Ember.tell(e: Ember, mut g: game.Game, id: u32, what: [u8]) { for fd in e.seen.items_view() { g.send(fd, id, what) } }
+
+priv fn Ember.show(mut e: Ember, mut g: game.Game) {
+    let place = world.key(e.at.x.floor().to_i32() >> 4, e.at.z.floor().to_i32() >> 4)
+    for fd in g.players.keys() {
+        let sees = match g.players.get_view(fd) {
+            .Some(p) => p.sees(place),
+            .None => false,
+        }
+        if sees && e.seen.insert(fd) {
+            let out = std.bytes.Bytes.new()
+            wire.put_varint(mut out, e.id)
+            out.push_u64_be(e.uuid.0)
+            out.push_u64_be(e.uuid.1)
+            wire.put_varint(mut out, if e.large { g.herd.fireballs.1 } else { g.herd.fireballs.0 })
+            for part in [e.at.x, e.at.y, e.at.z] { wire.put_f64(mut out, part) }
+            body.put_speed(mut out, e.v)
+            out.push_bytes([0u8, 0u8, 0u8])
+            wire.put_varint(mut out, e.who.entity)
+            g.send(fd, ids.PLAY_OUT_ADD_ENTITY, out)
+        } else if !sees && e.seen.remove(fd) {
+            g.send(fd, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(e.id))
+        }
+    }
+    for fd in e.seen.items_view().to_vec() { if !g.players.contains(fd) { let _ = e.seen.remove(fd) } }
+}
+
+priv fn Ember.moved(e: Ember, mut g: game.Game) {
+    let out = std.bytes.Bytes.new()
+    wire.put_varint(mut out, e.id)
+    wire.put_varint(mut out, 0)
+    for v in [e.at.x, e.at.y, e.at.z] { wire.put_f64(mut out, v) }
+    wire.put_f32(mut out, 0.0)
+    wire.put_f32(mut out, 0.0)
+    out.push_byte(0)
+    e.tell(mut g, ids.PLAY_OUT_ENTITY_POSITION_SYNC, out)
+    let m = std.bytes.Bytes.new()
+    wire.put_varint(mut m, e.id)
+    body.put_speed(mut m, e.v)
+    e.tell(mut g, ids.PLAY_OUT_SET_ENTITY_MOTION, m)
+}
+
+/// Whom it meets first, and after which part of its way.
+priv fn Ember.meets(e: Ember, g: game.Game, to: body.Place) -> (Option<i32>, Option<u32>, f64) {
+    let best = 2.0f64
+    let player = Option<i32>.None
+    let beast = Option<u32>.None
+    for fd in g.players.keys() {
+        let .Some(p) = g.players.get_view(fd) else { continue }
+        if !p.alive() || p.mode == join.SPECTATOR || p.entity == e.who.entity { continue }
+        if shots.enters([p.x - 0.3 - WIDER, p.y - WIDER, p.z - 0.3 - WIDER], [p.x + 0.3 + WIDER, p.y + 1.8 + WIDER, p.z + 0.3 + WIDER], e.at, to) is .Some(far) {
+            if far < best {
+                best = far
+                player = .Some(fd)
+            }
+        }
+    }
+    for b in g.beasts {
+        if b.is_dying() || b.id == e.who.entity { continue }
+        let half = b.half(g) + WIDER
+        if shots.enters([b.at.x - half, b.at.y - WIDER, b.at.z - half], [b.at.x + half, b.at.y + b.tall(g) + WIDER, b.at.z + half], e.at, to) is .Some(far) {
+            if far < best {
+                best = far
+                player = .None
+                beast = .Some(b.id)
+            }
+        }
+    }
+    (player, beast, best)
+}
+
+/// One tick of flight. False once it is gone.
+priv fn Ember.fly(mut e: Ember, mut g: game.Game) -> bool {
+    let here = wire.Block { x: e.at.x.floor().to_i32(), y: e.at.y.floor().to_i32(), z: e.at.z.floor().to_i32() }
+    let .Some(state) = g.world.block(here) else { return false }
+    e.v = faster(e.v, e.way, if g.table.has(state, blocks.HAS_WATER) { IN_WATER } else { IN_AIR })
+    let to = body.Place { x: e.at.x + e.v.x, y: e.at.y + e.v.y, z: e.at.z + e.v.z }
+    let wall = shots.wall(g, e.at, to)
+    let stops = match wall {
+        .Some(found) => found.0,
+        .None => 2.0,
+    }
+    let (player, beast, far) = e.meets(g, to)
+    let hits = far <= 1.0 && far <= stops
+    if !hits && stops > 1.0 {
+        e.at = to
+        e.age += 1
+        if e.age == 2 || e.age % TELL_EVERY == 0 { e.moved(mut g) }
+        return e.age < LASTS && to.y > -128.0 && to.y < 512.0
+    }
+    // A little before the wall, so that it bursts in the open.
+    let part = if hits { far } else { stops * 0.98 }
+    e.at = body.Place { x: e.at.x + e.v.x * part, y: e.at.y + e.v.y * part, z: e.at.z + e.v.z * part }
+    let harm = if e.large { LARGE_HARM } else { SMALL_HARM }
+    let breaks = g.rules.on("mob_griefing") || e.back
+    if hits && player is .Some(fd) {
+        let open = match g.players.get_view(fd) {
+            .Some(p) => health.hurts(p.mode),
+            .None => false,
+        }
+        if open && health.struck(mut g, fd, harm, "fireball", "death.attack.fireball", .Some(e.who.clone())) && !e.large {
+            health.heat(mut g, fd, BURNS.to_i32())
+        }
+    } else if hits && beast is .Some(id) {
+        if beasts.number(g, id) is .Some(i) {
+            let is_ghast = g.beasts[i].kind_name(g) == "ghast"
+            if beasts.hurt(mut g, i, if e.large && e.back && is_ghast { RETURNED } else { harm }, "fireball", .Some(e.who.clone())) && !e.large { beasts.kindle(mut g, id, BURNS) }
+        }
+    } else if !e.large && breaks && wall is .Some(found) {
+        // Fire on the side that it came from.
+        let front = wire.Block { x: e.at.x.floor().to_i32(), y: e.at.y.floor().to_i32(), z: e.at.z.floor().to_i32() }
+        if front.x != found.1.x || front.y != found.1.y || front.z != found.1.z { let _ = fire.set(mut g, front, 0) }
+    }
+    if e.large { blast.go_fire(mut g, e.at, POWER, e.who, if breaks { .Some } else { .Nothing }, breaks, "fireball", "death.attack.fireball") }
+    false
+}
+
+pub fn tick(mut g: game.Game) {
+    if g.embers.is_empty() { return }
+    let list = g.embers.clone()
+    g.embers.clear()
+    let kept: Vec<Ember> = []
+    for one in list {
+        let e = one.clone()
+        e.show(mut g)
+        if e.fly(mut g) { kept.push(move e) } else { e.tell(mut g, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(e.id)) }
+    }
+    for e in g.embers { kept.push(e.clone()) }
+    g.embers = move kept
+}
+
+/// A player hits a large one: it flies where they look and is theirs now. False if that is none.
+pub fn strike(mut g: game.Game, fd: i32, id: u32) -> bool {
+    let .Some(p) = g.players.get_view(fd) else { return false }
+    let eye = body.Place { x: p.x, y: p.y + 1.62, z: p.z }
+    let way = look(p.yaw, p.pitch)
+    let who = fight.Striker { entity: p.entity, name: p.name.clone(), at: body.Place { x: p.x, y: p.y, z: p.z } }
+    for i in 0..g.embers.len() {
+        if g.embers[i].id != id { continue }
+        let at = g.embers[i].at
+        if !g.embers[i].large || length(body.Place { x: at.x - eye.x, y: at.y - eye.y, z: at.z - eye.z }) > 5.0 { return true }
+        g.embers[i].way = way
+        g.embers[i].v = way
+        g.embers[i].who = who.clone()
+        g.embers[i].back = true
+        let e = g.embers[i].clone()
+        e.moved(mut g)
+        return true
+    }
+    false
+}
+
+/// The way somebody looks, one block long.
+fn look(yaw: f32, pitch: f32) -> body.Place {
+    let turned = yaw.to_f64() * std.f64.PI / 180.0
+    let down = pitch.to_f64() * std.f64.PI / 180.0
+    body.Place { x: -turned.sin() * down.cos(), y: -down.sin(), z: turned.cos() * down.cos() }
+}
+
+/// What a blaze does with its prey. True while it stays where it is.
+pub fn charge(mut b: beasts.Beast, mut g: game.Game, fd: i32, far: f64, eyes: body.Place) -> bool {
+    let .Some(p) = g.players.get_view(fd) else { return false }
+    let to = body.Place { x: p.x, y: p.y, z: p.z }
+    if b.turns > 0 { b.turns -= 1 } else {
+        b.turns = HOVERS_FOR
+        b.way.y = HOVERS + HOVERS_MORE * (g.dice.real() - g.dice.real())
+    }
+    if to.y + 1.62 > eyes.y + b.way.y { b.v.y += (RISES - b.v.y) * RISES }
+    let sees = beasts.sees(g, eyes, body.Place { x: to.x, y: to.y + 1.62, z: to.z })
+    if !sees { return false }
+    let me = fight.Striker { entity: b.id, name: "entity.minecraft.blaze", at: b.at }
+    if far < NEAR {
+        if b.bites > 0 { return false }
+        b.bites = STRIKES
+        b.tell(mut g, ids.PLAY_OUT_SWING_ANIMATION, fight.swinging(b.id))
+        let _ = health.struck(mut g, fd, g.herd.kinds[b.kind].harm, "mob_attack", "death.attack.mob", .Some(me))
+        return false
+    }
+    b.path.clear()
+    if b.bites > 0 { return true }
+    b.aims += 1
+    if b.aims == 1 {
+        b.bites = CHARGES
+        b.swells = true
+    } else if b.aims <= SHOTS + 1 {
+        b.bites = BETWEEN
+        let tall = b.tall(g)
+        let stray = far.sqrt() * STRAYS
+        let way = body.Place { x: to.x - b.at.x + stray * shots.chance(mut g), y: to.y + 0.9 - b.at.y - tall / 2.0, z: to.z - b.at.z + stray * shots.chance(mut g) }
+        g.noise("minecraft:entity.blaze.shoot", b.at, game.HOSTILE, 2.0, (g.dice.part() - g.dice.part()) * 0.2 + 1.0, -1)
+        launch(mut g, me, false, body.Place { x: b.at.x, y: b.at.y + tall / 2.0 + 0.5, z: b.at.z }, way)
+    } else {
+        b.aims = 0
+        b.bites = RESTS
+        b.swells = false
+    }
+    true
+}
+
+/// How a ghast gets ready and shoots: `fuse` counts.
+pub fn spit(mut b: beasts.Beast, mut g: game.Game, fd: i32, eyes: body.Place) {
+    let .Some(p) = g.players.get_view(fd) else { return }
+    let to = body.Place { x: p.x, y: p.y, z: p.z }
+    if !beasts.sees(g, eyes, body.Place { x: to.x, y: to.y + 1.62, z: to.z }) {
+        if b.fuse > COOLS { b.fuse -= 1 }
+        b.swells = b.fuse > WARNS
+        return
+    }
+    b.fuse += 1
+    if b.fuse == WARNS { g.noise("minecraft:entity.ghast.warn", b.at, game.HOSTILE, 10.0, (g.dice.part() - g.dice.part()) * 0.2 + 1.0, -1) }
+    if b.fuse >= SHOOTS {
+        b.fuse = 0
+        let ahead = unit(body.Place { x: to.x - b.at.x, y: 0.0, z: to.z - b.at.z })
+        let from = body.Place { x: b.at.x + ahead.x * MOUTH, y: b.at.y + b.tall(g) / 2.0 + 0.5, z: b.at.z + ahead.z * MOUTH }
+        g.noise("minecraft:entity.ghast.shoot", b.at, game.HOSTILE, 10.0, (g.dice.part() - g.dice.part()) * 0.2 + 1.0, -1)
+        let me = fight.Striker { entity: b.id, name: "entity.minecraft.ghast", at: b.at }
+        launch(mut g, me, true, from, body.Place { x: to.x - from.x, y: to.y + 0.9 - from.y, z: to.z - from.z })
+    }
+    b.swells = b.fuse > WARNS
+}
+
+/// A ghast that just saw somebody starts with a full wait behind it.
+pub fn ready(mut b: beasts.Beast) { b.fuse = COOLS }
+
+/// One tick of a ghast in the air. `way` is the place it drifts to.
+pub fn drift(mut b: beasts.Beast, mut g: game.Game) {
+    let half = b.half(g)
+    let tall = b.tall(g)
+    let gap = body.Place { x: b.way.x - b.at.x, y: b.way.y - b.at.y, z: b.way.z - b.at.z }
+    let far = length(gap)
+    if b.dying > 0 { b.turns = 1 } else if b.age < 2 || far < 1.0 || far > 60.0 {
+        b.way = body.Place { x: b.at.x + (g.dice.real() * 2.0 - 1.0) * WANDERS, y: b.at.y + (g.dice.real() * 2.0 - 1.0) * WANDERS, z: b.at.z + (g.dice.real() * 2.0 - 1.0) * WANDERS }
+    } else if b.turns > 0 { b.turns -= 1 } else {
+        b.turns = 1 + g.dice.below(5)
+        let way = unit(gap)
+        // Where there is no room it looks for another place.
+        let steps = far.ceil().to_u32()
+        let open = true
+        for i in 1..steps + 1 {
+            let f = i.to_f64()
+            if f > far { break }
+            if !body.free(g.table, g.world, body.Place { x: b.at.x + way.x * f, y: b.at.y + way.y * f, z: b.at.z + way.z * f }, half, tall) {
+                open = false
+                break
+            }
+        }
+        if open { b.v = body.Place { x: b.v.x + way.x * 0.1, y: b.v.y + way.y * 0.1, z: b.v.z + way.z * 0.1 } } else { b.way = b.at }
+    }
+    let m = body.go(g.table, g.world, b.at, half, tall, b.v)
+    b.at = m.at
+    b.peak = b.at.y
+    b.landed = m.landed
+    if m.landed || m.hit_head { b.v.y = 0.0 }
+    b.v = body.Place { x: b.v.x * DRIFTS, y: b.v.y * DRIFTS, z: b.v.z * DRIFTS }
+    let faces = b.v
+    if b.prey is .Some(fd) { if g.players.get_view(fd) is .Some(p) { faces = body.Place { x: p.x - b.at.x, y: 0.0, z: p.z - b.at.z } } }
+    b.yaw = (std.f64.atan2(-faces.x, faces.z) * 180.0 / std.f64.PI).to_f32()
+    b.head = b.yaw
+    b.pitch = 0.0
+}
+
+test "a fireball gets faster as officially measured" {
+    let way = body.Place { x: 1.0, y: 0.0, z: 0.0 }
+    let v = body.Place { x: 0.1, y: 0.0, z: 0.0 }
+    let at = 0.0f64
+    for _ in 0..2 {
+        v = faster(v, way, IN_AIR)
+        at += v.x
+    }
+    assert((at - 0.4655).abs() < 0.001)
+    for _ in 0..8 {
+        v = faster(v, way, IN_AIR)
+        at += v.x
+    }
+    assert((at - 5.277).abs() < 0.01)
+}

@@ -113,7 +113,7 @@ pub fn allows_spot(g: game.Game, name: str, at: wire.Block) -> bool {
     if bnm == "bedrock" { return false }
     if g.dim == dims.NETHER {
         if at.y >= dims.logical_height(dims.NETHER) { return false }
-        if (name == "hoglin" || name == "zombified_piglin") && bnm == "nether_wart_block" { return false }
+        if (name == "hoglin" || name == "piglin" || name == "zombified_piglin") && bnm == "nether_wart_block" { return false }
     }
     true
 }
@@ -127,7 +127,8 @@ pub fn allows_light(g: game.Game, name: str, group: u32, lamp: u8, sky: u8, dimm
     let dark = group == roster.MONSTER && name != "slime"
     if !dark { return true }
     if g.dim == dims.NETHER {
-        if name == "magma_cube" || name == "hoglin" { return true }
+        if name == "magma_cube" || name == "hoglin" || name == "piglin" { return true }
+        if name == "ghast" { return r.below(20) == 0 }
         if name == "zombified_piglin" { return lamp <= 11 }
         return lamp <= 7
     }

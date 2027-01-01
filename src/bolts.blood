@@ -1,0 +1,78 @@
+/// How piglins use a crossbow.
+///
+/// Why: loading, aiming and shooting take their own time, unlike a bow.
+/// Done: 25 ticks of loading with its three sounds, 20 to 39 of aiming, the bolt, standing still near
+/// enough, piglins that spare who wears gold.
+/// TODO: pillagers, fireworks, the loaded crossbow in the hand, enchantments.
+/// Sources: 16 shots watched on the official 26.3 server; minecraft.wiki `Crossbow` and `Piglin`.
+namespace bolts
+
+const LOADS: u32 = 25
+const AIMS: u32 = 20
+const REACH: f64 = 8.0
+/// When each sound of loading comes.
+const START: u32 = 5
+const MIDDLE: u32 = 13
+const END: u32 = 24
+const SPEED: f64 = 1.6
+const WALKS_ON: u32 = 5
+
+/// Whether it holds one.
+pub fn holds(g: game.Game, b: beasts.Beast) -> bool { !b.gear[0].is_empty() && g.items.kind(b.gear[0]).name == "minecraft:crossbow" }
+
+/// Whether it is loading now.
+pub fn loads(b: beasts.Beast) -> bool { b.aims > 0 }
+
+/// Stands, loads, aims and shoots. False while its prey is too far or hidden.
+pub fn use_it(mut b: beasts.Beast, mut g: game.Game, far: f64, eyes: body.Place, to: body.Place) -> bool {
+    let sees = beasts.sees(g, eyes, body.Place { x: to.x, y: to.y + 1.62, z: to.z })
+    if b.swells {
+        // It waits loaded, but shoots only at what it sees.
+        if b.fuse > 0 { b.fuse -= 1 } else if sees && far <= REACH * 2.0 {
+            shoot(mut b, mut g, eyes, to)
+            b.swells = false
+        }
+    } else if b.aims > 0 {
+        b.aims += 1
+        let part = b.aims - 1
+        let sound = if part == START { "start" } else if part == MIDDLE { "middle" } else if part == END { "end" } else { "" }
+        if sound != "" { g.noise("minecraft:item.crossbow.loading_$sound", b.at, game.HOSTILE, 0.5, 1.0, -1) }
+        if b.aims > LOADS {
+            b.aims = 0
+            b.swells = true
+            b.fuse = AIMS + g.dice.below(20)
+        }
+    } else if sees && far <= REACH {
+        b.aims = 1
+    }
+    // It walks on for a few steps after it began.
+    b.watches = if sees { b.watches + 1 } else { 0 }
+    let near = sees && far <= REACH
+    // `dry` is for fish; here it says that it stands.
+    b.dry = if !near { 0 } else if b.dry > 0 || b.watches > WALKS_ON && (b.aims > WALKS_ON || b.swells) { 1 } else { 0 }
+    let stays = b.dry > 0
+    if stays { b.path.clear() }
+    stays
+}
+
+priv fn shoot(mut b: beasts.Beast, mut g: game.Game, eyes: body.Place, to: body.Place) {
+    let from = body.Place { x: eyes.x, y: eyes.y - 0.1, z: eyes.z }
+    let x = to.x - from.x
+    let z = to.z - from.z
+    let y = to.y + 0.6 - from.y + (x * x + z * z).sqrt() * 0.2
+    let far = (x * x + y * y + z * z).sqrt()
+    let stray = shots.SPREAD * 6.0
+    let v = body.Place { x: (x / far + stray * shots.chance(mut g)) * SPEED, y: (y / far + stray * shots.chance(mut g)) * SPEED, z: (z / far + stray * shots.chance(mut g)) * SPEED }
+    let harm = 2.22 + 0.574 * shots.chance(mut g)
+    let .Some(item) = g.items.id("minecraft:arrow") else { return }
+    let me = fight.Striker { entity: b.id, name: "entity.minecraft.${g.herd.kinds[b.kind].name}", at: b.at }
+    shots.shoot(mut g, me, from, v, harm, false, item, shots.NOBODY)
+    g.arrows[g.arrows.len() - 1].bolt = true
+    g.noise("minecraft:item.crossbow.shoot", b.at, game.HOSTILE, 1.0, 1.0 / (g.dice.part() * 0.5 + 1.8) + 0.53, -1)
+}
+
+/// Whether a player wears gold, which piglins like.
+pub fn is_golden(g: game.Game, p: game.Player) -> bool {
+    for slot in 5..9u64 { if !p.slots[slot].is_empty() && g.items.kind(p.slots[slot]).name.starts_with("minecraft:golden_") { return true } }
+    false
+}

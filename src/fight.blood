@@ -55,6 +55,7 @@ pub fn attack(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.M
     let struck = wire.varint(mut r)?
     let .Some(p) = g.players.lookup(fd) else { return }
     if p.mode == join.SPECTATOR { return }
+    if embers.strike(mut g, fd, struck) { return }
     let eye = body.Place { x: p.x, y: p.y + EYES, z: p.z }
     let reach = (if p.mode == join.CREATIVE { CREATIVE_REACH } else { REACH }) + LATE
     let held = p.hand()

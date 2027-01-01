@@ -103,6 +103,27 @@ pub fn fireproof(name: str) -> bool {
     }
 }
 
+/// Whether water and rain hurt it.
+pub fn fears_water(name: str) -> bool {
+    match name {
+        "blaze" | "strider" => true,
+        _ => false,
+    }
+}
+
+/// Whether one never fights the other, even when it is hit by it.
+pub fn are_kin(a: str, b: str) -> bool { a.starts_with("piglin") && b.starts_with("piglin") || a == "blaze" && b == "blaze" }
+
+/// How high its eyes are, as a part of its height.
+pub fn eyes(name: str) -> f64 {
+    match name {
+        // 1.79 of 1.95 blocks; 2.6 of 4.
+        "piglin" | "piglin_brute" | "zombified_piglin" => 0.917_95,
+        "ghast" => 0.65,
+        _ => 0.85,
+    }
+}
+
 /// What it always holds.
 pub fn holds(name: str, mut r: rng.Rng) -> str {
     match name {
