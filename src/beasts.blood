@@ -1567,7 +1567,7 @@ priv fn whole(tag: nbt.Tag, name: str) -> i64 { (tag.at(name) ?? .Int(0)).whole(
 
 priv fn restore(mut g: game.Game, tag: nbt.Tag) {
     let name = (tag.at("id") ?? .Text("")).text()
-    if boats.restore(mut g, tag) || things.restore(mut g, tag) || orbs.restore(mut g, tag) { return }
+    if boats.restore(mut g, tag) || carts.restore(mut g, tag) || things.restore(mut g, tag) || orbs.restore(mut g, tag) { return }
     let .Some(kind) = known(g, name.strip_prefix("minecraft:") ?? "") else { return }
     let at = (tag.at("Pos") ?? .List([])).list()
     if at.len() != 3 { return }
@@ -1637,6 +1637,21 @@ pub fn keep(mut g: game.Game, needed: Option<std.Set<u64>>) {
         }
     }
     g.boats = move afloat
+    let rolling: Vec<carts.Cart> = []
+    for c in g.carts {
+        let k = world.key(low(c.at.x) >> 4, low(c.at.z) >> 4)
+        let stays = match needed {
+            .Some(set) => set.contains(k),
+            .None => true,
+        }
+        if stays { rolling.push(c.clone()) }
+        if by.index_of_opt(k) is .Some(i) {
+            by.with_value_mut(i) { mut v => v.push(c.saved(g)) }
+        } else {
+            by.insert(k, [c.saved(g)])
+        }
+    }
+    g.carts = move rolling
     for i in g.lying { store(mut by, i.place(), i.saved(g)) }
     for o in g.orbs { store(mut by, o.place(), o.saved()) }
     if needed is .Some(set) {

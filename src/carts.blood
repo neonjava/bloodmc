@@ -841,3 +841,80 @@ pub fn tick(mut g: game.Game) {
     for c in g.carts { if c.at.y >= -128.0 { kept.push(c.clone()) } }
     g.carts = move kept
 }
+
+/// Serializes a minecart in the official 26.3 entity NBT format.
+pub fn Cart.saved(c: Cart, g: game.Game) -> nbt.Tag {
+    let uuid: Vec<u32> = [(c.uuid.0 >> 32).to_u32(), (c.uuid.0 & 4_294_967_295).to_u32(), (c.uuid.1 >> 32).to_u32(), (c.uuid.1 & 4_294_967_295).to_u32()]
+    let fields: Vec<nbt.Field> = [
+        nbt.field("id", .Text("minecraft:${g.herd.carts[c.kind].0}")),
+        nbt.field("UUID", .Ints(move uuid)),
+        nbt.field("Pos", .List([.Double(c.at.x), .Double(c.at.y), .Double(c.at.z)])),
+        nbt.field("Motion", .List([.Double(c.v.x), .Double(c.v.y), .Double(c.v.z)])),
+        nbt.field("Rotation", .List([.Float(c.yaw), .Float(c.pitch)])),
+    ]
+    if !c.items.is_empty() {
+        let list: Vec<nbt.Tag> = []
+        for k in 0..c.items.len() {
+            if c.items[k].is_empty() { continue }
+            let entry = g.items.saved(c.items[k])
+            entry.push(nbt.field("Slot", .Byte(k.to_u8())))
+            list.push(.Group(move entry))
+        }
+        fields.push(nbt.field("Items", .List(move list)))
+    }
+    if c.kind == 2 {
+        fields.push(nbt.field("Enabled", .Byte(if c.enabled { 1u8 } else { 0u8 })))
+    }
+    if c.kind == 3 {
+        fields.push(nbt.field("Fuel", .Short(c.fuel.to_u16())))
+        fields.push(nbt.field("PushX", .Double(c.push_x)))
+        fields.push(nbt.field("PushZ", .Double(c.push_z)))
+    }
+    if c.kind == 4 {
+        fields.push(nbt.field("fuse", .Int(c.fuse)))
+    }
+    .Group(move fields)
+}
+
+/// Restores a minecart from a chunk entity NBT tag. False if it is not a minecart.
+pub fn restore(mut g: game.Game, tag: nbt.Tag) -> bool {
+    let name = (tag.at("id") ?? .Text("")).text()
+    for i in 0..g.herd.carts.len() {
+        if name != "minecraft:${g.herd.carts[i].0}" { continue }
+        let at = (tag.at("Pos") ?? .List([])).list()
+        if at.len() != 3 { return true }
+        let pos = body.Place { x: at[0].real_or(0.0), y: at[1].real_or(0.0), z: at[2].real_or(0.0) }
+        let id = add(mut g, i, pos)
+        let .Some(ci) = number(g, id) else { return true }
+        let c = g.carts[ci].clone()
+        let mot = (tag.at("Motion") ?? .List([])).list()
+        if mot.len() == 3 { c.v = body.Place { x: mot[0].real_or(0.0), y: mot[1].real_or(0.0), z: mot[2].real_or(0.0) } }
+        let rot = (tag.at("Rotation") ?? .List([])).list()
+        if rot.len() >= 1 { c.yaw = rot[0].real_or(0.0).to_f32() }
+        if rot.len() >= 2 { c.pitch = rot[1].real_or(0.0).to_f32() }
+        if !c.items.is_empty() {
+            for entry in (tag.at("Items") ?? .List([])).list() {
+                let slot = (entry.at("Slot") ?? .Byte(255)).whole() ?? -1
+                if slot >= 0 && slot.to_u64() < c.items.len() {
+                    c.items[slot.to_u64()] = g.items.restored(entry)
+                }
+            }
+        }
+        if i == 2 {
+            if tag.at("Enabled") is .Some(en) { c.enabled = (en.whole() ?? 1) != 0 }
+        }
+        if i == 3 {
+            let f = (tag.at("Fuel") ?? .Int(0)).whole() ?? 0
+            if f > 0 { c.fuel = f.to_u32() }
+            c.push_x = (tag.at("PushX") ?? .Double(0.0)).real_or(0.0)
+            c.push_z = (tag.at("PushZ") ?? .Double(0.0)).real_or(0.0)
+        }
+        if i == 4 {
+            let f = (tag.at("fuse") ?? tag.at("TNTFuse") ?? .Int(-1)).whole() ?? -1
+            c.fuse = f.to_i32()
+        }
+        g.carts[ci] = move c
+        return true
+    }
+    false
+}
