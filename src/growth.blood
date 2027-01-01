@@ -75,7 +75,8 @@ priv enum Kind {
     Plant { states: Vec<(u16, u32)> }
     /// A plant whose kind depends on the place.
     Flower { chooser: flowers.Chooser }
-    Disk { state: u16, radius: Number, half: i32, onto: Vec<u16> }
+    /// `rules` are asked first, the plain state is for what none of them takes.
+    Disk { state: u16, rules: Vec<(hidden.Ask, u16)>, radius: Number, half: i32, onto: Vec<u16> }
     /// `patch` is what grows at the foot of some.
     Tree { of: tree.Tree, patch: Option<u32> }
     Fallen { of: tree.Fallen }
@@ -513,7 +514,13 @@ priv fn Growth.feature(mut g: Growth, v: std.json.Value, name: str, t: blocks.Ta
             if state_of(list, t) is .Some(state) { onto.push(t.block(state)) }
             let made = states(density.part(v, "state_provider")?, t)
             if made.is_empty() { return .Nothing }
-            .Disk { state: made[0].0, radius: number(density.part(v, "radius")?), half: whole(v, "half_height", 1), onto: move onto }
+            let rules: Vec<(hidden.Ask, u16)> = []
+            let asked = view_or(density.part(v, "state_provider")?, "rules")
+            for i in 0..asked.len() {
+                let one = asked.at(i) catch { _ => .Null }
+                if state_of(view_or(one, "then"), t) is .Some(state) { rules.push((hidden.ask(view_or(one, "if_true"), t), state)) }
+            }
+            .Disk { state: made[0].0, rules: move rules, radius: number(density.part(v, "radius")?), half: whole(v, "half_height", 1), onto: move onto }
         },
         "minecraft:random_selector" => {
             let parts: Vec<(f32, u32)> = []
@@ -968,13 +975,21 @@ priv fn Growth.run(g: Growth, mut s: Site, t: blocks.Table, id: u32, root: u32, 
             }
         },
         .Flower(chooser) => { s.plant(t, at, chooser.pick(at, mut r)) },
-        .Disk { state, radius, half, onto } => {
+        .Disk { state, rules, radius, half, onto } => {
             let far = draw(radius, mut r)
             for dz in -far..far + 1 {
                 for dx in -far..far + 1 {
                     if dx * dx + dz * dz > far * far { continue }
-                    for dy in -half..half + 1 {
-                        if onto.contains(t.block(s.c.get(at.x + dx, at.y + dy, at.z + dz))) { s.c.set(at.x + dx, at.y + dy, at.z + dz, state) }
+                    for down in -half..half + 1 {
+                        let place = wire.Block { x: at.x + dx, y: at.y - down, z: at.z + dz }
+                        if !onto.contains(t.block(s.look(place))) { continue }
+                        let made = state
+                        for rule in rules {
+                            if !rule.0.holds(s, t, place) { continue }
+                            made = rule.1
+                            break
+                        }
+                        s.c.set(place.x, place.y, place.z, made)
                     }
                 }
             }

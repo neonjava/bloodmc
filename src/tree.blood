@@ -5,7 +5,8 @@
 /// Done: straight, fancy, forking, giant, jungle, dark oak, cherry and poplar trunks; the crowns that go
 /// with them; fallen trees; bee nests, vines, cocoa, leaf litter, podzol, pale moss, creaking hearts
 /// and shelf mushrooms.
-/// TODO: mangroves with their roots, bending azaleas and what hangs from leaves.
+/// Nearly: mangroves. Height and start are right, the turns of roots and branches are not yet.
+/// TODO: bending azaleas with their roots.
 /// Sources: minecraft.wiki `Tree`; the official data files; RustMC, which was compared with the
 /// official server.
 namespace tree
@@ -20,6 +21,8 @@ enum Trunk {
     Cherry { branches: growth.Number, length: growth.Number, low: i32, high: i32, end: growth.Number }
     /// Short branches to some sides, `above` rows below the top.
     Poplar { branches: growth.Number, above: i32 }
+    /// Branches that climb to the side, each with its own crown.
+    Climbing { chance: f32, steps: growth.Number, length: growth.Number }
 }
 
 enum Crown {
@@ -54,6 +57,8 @@ enum Extra {
     Heart { chance: f32, state: u16 }
     /// Mushrooms at the side of the lowest logs.
     Shelf { chance: f32, state: u16 }
+    /// Something below leaves, with `room` free blocks and none of its kind within `apart`.
+    Hanging { chance: f32, states: Vec<(u16, u32)>, room: i32, apart: i32 }
     Nothing
 }
 
@@ -68,7 +73,20 @@ priv struct Room {
     least: Option<i32>
 }
 
+/// Legs on which a trunk stands, out of the water.
+priv struct Roots {
+    lift: growth.Number
+    root: u16
+    muddy: u16
+    carpet: u16
+    above: f32
+    wide: i32
+    long: i32
+    skew: f32
+}
+
 pub struct Tree {
+    roots: Option<Roots>
     log: Vec<(u16, u32)>
     leaf: Vec<(u16, u32)>
     vines_block: bool
@@ -143,6 +161,12 @@ priv fn extras(v: std.json.Value, key: str, t: blocks.Table) -> Vec<Extra> {
             "minecraft:alter_ground" => .Podzol { state: t.id("minecraft:podzol") ?? 0 },
             "minecraft:creaking_heart" => .Heart { chance: chance(one, "probability"), state: t.with(t.with(t.id("minecraft:creaking_heart") ?? 0, "creaking_heart_state", "dormant"), "natural", "true") },
             "minecraft:shelf_mushroom" => .Shelf { chance: chance(one, "probability"), state: t.id("minecraft:shelf_mushroom") ?? 0 },
+            "minecraft:attached_to_leaves" => .Hanging {
+                chance: chance(one, "probability"),
+                states: hanging(growth.view_or(one, "block_provider").as_str() ?? "", t),
+                room: growth.whole(one, "required_empty_blocks", 1),
+                apart: growth.whole(one, "exclusion_radius_xz", 0),
+            },
             "minecraft:attached_to_logs" => .OnLogs { chance: chance(one, "probability"), states: growth.states(growth.view_or(one, "block_provider"), t) },
             "minecraft:place_on_ground" => .Litter {
                 tries: growth.whole(one, "tries", 128),
@@ -153,6 +177,13 @@ priv fn extras(v: std.json.Value, key: str, t: blocks.Table) -> Vec<Extra> {
             _ => .Nothing,
         })
     }
+    out
+}
+
+/// All ages of a plant that hangs. The file of the provider names them as a range.
+priv fn hanging(name: str, t: blocks.Table) -> Vec<(u16, u32)> {
+    let out: Vec<(u16, u32)> = []
+    if t.id(name) is .Some(plain) { for age in 0..5 { out.push((t.with(t.with(plain, "hanging", "true"), "age", "$age"), 1)) } }
     out
 }
 
@@ -203,11 +234,30 @@ pub fn parse(v: std.json.Value, t: blocks.Table) -> Tree fails { registry.Proble
             high: growth.whole(start, "max_inclusive", -3),
             end: growth.number(growth.view_or(trunk, "branch_end_offset_from_top")),
         },
+        "minecraft:upwards_branching_trunk_placer" => .Climbing {
+            chance: chance(trunk, "place_branch_per_log_probability"),
+            steps: growth.number(growth.view_or(trunk, "extra_branch_steps")),
+            length: growth.number(growth.view_or(trunk, "extra_branch_length")),
+        },
         "minecraft:poplar_trunk_placer" => .Poplar { branches: growth.number(growth.view_or(trunk, "branch_amount")), above: growth.whole(trunk, "trunk_height_above_branches", 4) },
         _ => .Straight,
     }
     let clipped = growth.view_or(size, "min_clipped_height")
+    let under = growth.view_or(v, "root_placer")
+    let paths = growth.view_or(under, "mangrove_root_placement")
     Tree {
+        roots: if under.is_null() { .None } else {
+            .Some(Roots {
+                lift: growth.number(growth.view_or(under, "trunk_offset_y")),
+                root: t.need("minecraft:mangrove_roots")?,
+                muddy: t.need("minecraft:muddy_mangrove_roots")?,
+                carpet: t.need("minecraft:moss_carpet")?,
+                above: chance(growth.view_or(under, "above_root_placement"), "above_root_placement_chance"),
+                wide: growth.whole(paths, "max_root_width", 8),
+                long: growth.whole(paths, "max_root_length", 15),
+                skew: chance(paths, "random_skew_chance"),
+            })
+        },
         log: growth.states(density.part(v, "trunk_provider")?, t),
         leaf: growth.states(density.part(v, "foliage_provider")?, t),
         vines_block: !(growth.view_or(v, "ignore_vines").as_bool() ?? false),
@@ -244,7 +294,8 @@ priv fn takes(s: growth.Site, t: blocks.Table, at: wire.Block) -> bool {
 }
 
 priv fn Tree.put_log(k: Tree, mut s: growth.Site, mut m: Made, t: blocks.Table, at: wire.Block, axis: str, mut r: rng.Rng) -> bool {
-    if !takes(s, t, at) || !chunk.in_height(at.y) { return false }
+    let through = k.roots is .Some(_) && t.is(s.look(at), "mangrove_logs_can_grow_through")
+    if !takes(s, t, at) && !through || !chunk.in_height(at.y) { return false }
     s.put(at, t.with(growth.pick(k.log, mut r), "axis", axis))
     m.logs.push(at)
     true
@@ -267,7 +318,8 @@ priv fn Tree.soil(k: Tree, mut s: growth.Site, mut m: Made, t: blocks.Table, tru
 }
 
 /// Grows a tree at a place, if it has room there. Its extras are for the caller to `hang`.
-pub fn Tree.grow(k: Tree, mut s: growth.Site, t: blocks.Table, at: wire.Block, mut r: rng.Rng) -> Option<Made> {
+pub fn Tree.grow(k: Tree, mut s: growth.Site, t: blocks.Table, ground: wire.Block, mut r: rng.Rng) -> Option<Made> {
+    let at = ground
     if k.log.is_empty() || k.leaf.is_empty() { return .None }
     let height = k.base + r.below(k.more_a + 1).to_i32() + r.below(k.more_b + 1).to_i32()
     let tall = match k.crown {
@@ -284,6 +336,7 @@ pub fn Tree.grow(k: Tree, mut s: growth.Site, t: blocks.Table, at: wire.Block, m
         let trunk = height - tall + 1
         radius += r.below(if trunk < 1 { 1 } else { trunk.to_u32() }).to_i32()
     }
+    if k.roots is .Some(legs) { at = over(ground, 0, growth.draw(legs.lift, mut r), 0) }
     if at.y <= chunk.MIN_Y || at.y + height >= chunk.MAX_Y { return .None }
     let free = k.space(s, t, height, at)
     if free < height {
@@ -291,6 +344,9 @@ pub fn Tree.grow(k: Tree, mut s: growth.Site, t: blocks.Table, at: wire.Block, m
         if free < least { return .None }
     }
     let m = Made { logs: [], leaves: [] }
+    if k.roots is .Some(legs) {
+        if !stand(mut s, t, legs, at, mut r) { return .None }
+    }
     let boughs = k.wood(mut s, mut m, t, free, at, mut r)
     for bough in boughs { k.green(mut s, mut m, t, bough, tall, radius, mut r) }
     if m.logs.is_empty() && m.leaves.is_empty() { return .None }
@@ -341,6 +397,50 @@ pub fn hashed(list: Vec<wire.Block>, rows: bool) -> Vec<u64> {
     out
 }
 
+/// Lets roots down from a trunk to the ground, one to each side and one below. None if one is too long.
+/// The draws follow the file; the turns of each root are not exactly the official ones.
+priv fn stand(mut s: growth.Site, t: blocks.Table, legs: Roots, trunk: wire.Block, mut r: rng.Rng) -> bool {
+    let top = over(trunk, 0, -1, 0)
+    let all: Vec<wire.Block> = [top]
+    for side in 0..4u64 {
+        let here = over(top, SIDE_X[side], 0, SIDE_Z[side])
+        let long = 0i32
+        while sinks(s, t, here) {
+            all.push(here)
+            long += 1
+            if long > legs.long { return false }
+            let down = over(here, 0, -1, 0)
+            let out = over(here, SIDE_X[side], 0, SIDE_Z[side])
+            let far = (here.x - trunk.x).abs() + (here.z - trunk.z).abs()
+            if far > legs.wide {
+                here = down
+            } else if r.part() < legs.skew {
+                // A step down and one out at once.
+                if sinks(s, t, down) { all.push(down) }
+                here = over(out, 0, -1, 0)
+            } else if r.coin() && sinks(s, t, out) {
+                here = out
+            } else {
+                here = down
+            }
+        }
+    }
+    for at in all {
+        let there = s.look(at)
+        if t.is(there, "logs") { continue }
+        let mud = t.name(there) == "minecraft:mud" || t.name(there) == "minecraft:muddy_mangrove_roots"
+        s.put(at, if mud { legs.muddy } else if t.has(there, blocks.HAS_WATER) { t.with(legs.root, "waterlogged", "true") } else { legs.root })
+        let above = over(at, 0, 1, 0)
+        if r.part() < legs.above && airy(s, t, above) { s.put(above, legs.carpet) }
+    }
+    true
+}
+
+/// Whether a root can go through a block.
+priv fn sinks(s: growth.Site, t: blocks.Table, at: wire.Block) -> bool {
+    passes(s, t, at) || t.is(s.look(at), "mangrove_roots_can_grow_through")
+}
+
 /// The height up to which a tree has room.
 priv fn Tree.space(k: Tree, s: growth.Site, t: blocks.Table, height: i32, at: wire.Block) -> i32 {
     for up in 0..height + 2 {
@@ -349,7 +449,7 @@ priv fn Tree.space(k: Tree, s: growth.Site, t: blocks.Table, height: i32, at: wi
         for dx in -size..size + 1 {
             for dz in -size..size + 1 {
                 let here = over(at, dx, up, dz)
-                if !passes(s, t, here) || k.vines_block && t.block(s.look(here)) == k.vine { return up - 2 }
+                if !passes(s, t, here) && !(k.roots is .Some(_) && t.is(s.look(here), "mangrove_logs_can_grow_through")) || k.vines_block && t.block(s.look(here)) == k.vine { return up - 2 }
             }
         }
     }
@@ -362,6 +462,29 @@ priv fn Tree.wood(k: Tree, mut s: growth.Site, mut m: Made, t: blocks.Table, hei
             k.soil(mut s, mut m, t, at)
             for up in 0..height { let _ = k.put_log(mut s, mut m, t, over(at, 0, up, 0), "y", mut r) }
             [Bough { at: over(at, 0, height, 0), radius: 0, wide: false }]
+        },
+        .Climbing { chance: often, steps, length } => {
+            let out: Vec<Bough> = []
+            for up in 0..height {
+                let _ = k.put_log(mut s, mut m, t, over(at, 0, up, 0), "y", mut r)
+                if up == height - 1 {
+                    out.push(Bough { at: over(at, 0, up + 1, 0), radius: 0, wide: false })
+                    continue
+                }
+                if r.part() >= often { continue }
+                let side = r.below(4).to_u64()
+                let reach = growth.draw(length, mut r)
+                let skip = reach - growth.draw(length, mut r) - 1
+                let left = growth.draw(steps, mut r)
+                let here = over(at, 0, up + (if skip < 0 { 0 } else { skip }), 0)
+                while left > 0 && here.y < at.y + height {
+                    here = over(here, SIDE_X[side], 1, SIDE_Z[side])
+                    let _ = k.put_log(mut s, mut m, t, here, "y", mut r)
+                    out.push(Bough { at: over(here, 0, 1, 0), radius: 0, wide: false })
+                    left -= 1
+                }
+            }
+            out
         },
         .Poplar { branches, above } => {
             k.soil(mut s, mut m, t, at)
@@ -983,6 +1106,23 @@ pub fn hang(mut s: growth.Site, m: Made, t: blocks.Table, extra: Extra, mut r: r
                     s.put(log, state)
                     break
                 }
+            }
+        },
+        .Hanging { chance, states, room, apart } => {
+            let order: Vec<wire.Block> = []
+            for leaf in m.leaves { order.push(leaf.0) }
+            shuffle(mut order, mut r)
+            let used: Vec<wire.Block> = []
+            for leaf in order {
+                let at = over(leaf, 0, -1, 0)
+                let near = false
+                for u in used { if u.y == at.y && (u.x - at.x).abs() <= apart && (u.z - at.z).abs() <= apart { near = true } }
+                if near || r.part() >= chance { continue }
+                let free = true
+                for down in 0..room { if !airy(s, t, over(at, 0, -down, 0)) { free = false } }
+                if !free { continue }
+                used.push(at)
+                s.put(at, growth.pick(states, mut r))
             }
         },
         .Shelf { chance, state } => {
