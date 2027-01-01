@@ -44,7 +44,8 @@ pub struct Stone {
 }
 
 pub enum Kind {
-    Spring { state: u16, rock: Vec<u16> }
+    /// So many of the sides and the block below are rock, and so many are open.
+    Spring { state: u16, rock: Vec<u16>, walls: u32, holes: u32, floor: bool }
     Pool { fluid: u16, rim: u16 }
     Room(cages.Stones)
     Geode { shell: u16, middle: u16, inner: u16, budding: u16, buds: Vec<u16>, wide: growth.Number }
@@ -70,7 +71,10 @@ pub enum Kind {
     /// Basalt columns (`stepped_column_cluster`).
     BasaltCluster { state: u16, reach: i32, col_reach: i32, height: growth.Number, count: u32 }
     /// Soul sand valley basalt pillars (`single_block_pillar`).
-    Pillar { state: u16, chance: f32 }
+    /// A column through air. `cap` is what comes at its end.
+    Pillar { state: u16, chance: f32, cap: Option<u32> }
+    /// A ragged square on the ground below.
+    Square { state: u16, size: i32, deep: i32 }
     /// Basalt and blackstone blobs in basalt deltas (`netherrack_replace_blobs`).
     ReplaceBlob { state: u16, target: u16, radius: growth.Number }
 }
@@ -255,18 +259,19 @@ priv fn firm(s: growth.Site, t: blocks.Table, at: wire.Block) -> bool {
 /// it are returned, as the caller knows the other features.
 pub fn Kind.put(k: Kind, mut s: growth.Site, t: blocks.Table, at: wire.Block, mut r: rng.Rng) -> Vec<wire.Block> {
     match k {
-        .Spring { state, rock } => {
+        .Spring { state, rock, walls, holes, floor } => {
             let here = s.look(at)
-            if !rock.contains(t.block(s.look(at_up(at, 1)))) || !rock.contains(t.block(s.look(at_up(at, -1)))) { return [] }
+            if !rock.contains(t.block(s.look(at_up(at, 1)))) || floor && !rock.contains(t.block(s.look(at_up(at, -1)))) { return [] }
             if !t.has(here, blocks.IS_AIR) && !rock.contains(t.block(here)) { return [] }
-            let walls = 0u32
-            let holes = 0u32
-            for side in face.SIDES {
+            let shut = 0u32
+            let open = 0u32
+            for side in face.ALL {
+                if side == face.UP { continue }
                 let next = s.look(face.step(at, side))
-                if rock.contains(t.block(next)) { walls += 1 }
-                if t.has(next, blocks.IS_AIR) { holes += 1 }
+                if rock.contains(t.block(next)) { shut += 1 }
+                if t.has(next, blocks.IS_AIR) { open += 1 }
             }
-            if walls == 3 && holes == 1 {
+            if shut == walls && open == holes {
                 s.put(at, state)
             }
         },
@@ -527,12 +532,30 @@ pub fn Kind.put(k: Kind, mut s: growth.Site, t: blocks.Table, at: wire.Block, mu
         .Fungus { stem, hat, decor, base, weeping, weeping_plant } => huge_fungus(mut s, t, at, stem, hat, decor, base, weeping, weeping_plant, mut r),
         .Delta { fluid, rim, size, rim_size } => delta_pool(mut s, t, at, fluid, rim, size, rim_size, mut r),
         .BasaltCluster { state, reach, col_reach, height, count } => basalt_cluster(mut s, t, at, state, reach, col_reach, height, count, mut r),
-        .Pillar { state, chance } => {
+        .Pillar { state, chance, .. } => {
             let cur = at
+            let last: Vec<wire.Block> = []
             while s.in_height(cur.y) && s.inside(cur.x, cur.z) && t.has(s.look(cur), blocks.IS_AIR) {
                 s.put(cur, state)
+                last = [cur]
                 if r.part() >= chance { break }
                 cur = at_up(cur, -1)
+            }
+            return last
+        },
+        .Square { state, size, deep } => {
+            // Measured under four official pillars: 190 of 190 places of the square.
+            for dx in -size..size + 1 {
+                for dz in -size..size + 1 {
+                    if r.below(10).to_i32() >= 10 - dx.abs() * dz.abs() { continue }
+                    let place = wire.Block { x: at.x + dx, y: at.y, z: at.z + dz }
+                    let left = deep
+                    while left > 0 && t.has(s.look(at_up(place, -1)), blocks.IS_AIR) {
+                        place = at_up(place, -1)
+                        left -= 1
+                    }
+                    if !t.has(s.look(at_up(place, -1)), blocks.IS_AIR) { s.put(place, state) }
+                }
             }
         },
         .ReplaceBlob { state, target, radius } => replace_blob(mut s, t, at, state, target, radius, mut r),

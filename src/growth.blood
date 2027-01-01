@@ -576,7 +576,13 @@ priv fn Growth.feature(mut g: Growth, v: std.json.Value, name: str, t: blocks.Ta
         },
         "minecraft:single_block_pillar" => {
             let .Some(state) = state_of(density.part(v, "block")?, t) else { return .Nothing }
-            .Hidden(.Pillar { state, chance: (view_or(v, "chance_to_continue").as_f64() ?? 0.9).to_f32() })
+            let cap = view_or(v, "cap_feature")
+            .Hidden(.Pillar { state, chance: (view_or(v, "chance_to_continue").as_f64() ?? 1.0).to_f32(), cap: if cap.is_null() { .None } else { .Some(g.place(cap, "$name cap", t)?) } })
+        },
+        "minecraft:projected_random_patchy_square" => {
+            let rules = view_or(density.part(v, "block")?, "rules")
+            let .Some(state) = state_of(view_or(rules.at(0) catch { _ => .Null }, "then"), t) else { return .Nothing }
+            .Hidden(.Square { state, size: whole(v, "size", 3), deep: whole(v, "max_projection_height", 3) })
         },
         "minecraft:netherrack_replace_blobs" => {
             let .Some(state) = state_of(density.part(v, "state")?, t) else { return .Nothing }
@@ -590,7 +596,7 @@ priv fn Growth.feature(mut g: Growth, v: std.json.Value, name: str, t: blocks.Ta
         },
         "minecraft:spring_feature" => match state_of(density.part(v, "state")?, t) {
             // It is a source, though it falls.
-            .Some(state) => .Hidden(.Spring { state, rock: hidden.list_of(view_or(v, "valid_blocks"), t) }),
+            .Some(state) => .Hidden(.Spring { state, rock: hidden.list_of(view_or(v, "valid_blocks"), t), walls: whole(v, "rock_count", 4).to_u32(), holes: whole(v, "hole_count", 1).to_u32(), floor: view_or(v, "requires_block_below").as_bool() ?? true }),
             .None => .Nothing,
         },
         "minecraft:lake" => {
@@ -676,6 +682,11 @@ pub fn Site.covered(s: Site, t: blocks.Table, at: wire.Block) -> bool {
 
 /// Puts a plant where it can stand, in both halves if it has two.
 priv fn Site.plant(mut s: Site, t: blocks.Table, at: wire.Block, state: u16) {
+    // What is no plant takes the place of anything.
+    if t.has(state, blocks.OPAQUE) && !t.is(state, "leaves") {
+        if s.inside(at.x, at.z) { s.c.set(at.x, at.y, at.z, state) }
+        return
+    }
     if !s.inside(at.x, at.z) || state == blocks.AIR || !s.stands(t, at.x, at.y, at.z, state) { return }
     let free = if t.has(state, blocks.HAS_WATER) { blocks.HAS_WATER } else { blocks.IS_AIR }
     if t.has(s.c.get(at.x, at.y, at.z), blocks.SOLID) || !t.has(s.c.get(at.x, at.y, at.z), free) { return }
@@ -966,6 +977,7 @@ priv fn Growth.run(g: Growth, mut s: Site, t: blocks.Table, id: u32, root: u32, 
         .Hidden(of) => {
             let places = of.put(mut s, t, at, mut r)
             if of is .Sculk(_) { s.failed = places.is_empty() }
+            if of is .Pillar { cap, .. } { if cap is .Some(end) { for place in places { g.run(mut s, t, end, root, 0, place, mut r, step) } } }
             if of is .Patch { plant, .. } { for place in places { g.run(mut s, t, plant, root, 0, place, mut r, step) } }
         },
         .Nothing => (),
