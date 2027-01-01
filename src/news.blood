@@ -11,9 +11,6 @@ namespace news
 /// Remembers that a block changed.
 pub fn note(mut g: game.Game, at: wire.Block) { let _ = g.news.insert(wire.pack(at)) }
 
-/// Whether clients move this block by themselves, and are not told of it.
-priv fn is_hidden(g: game.Game, state: u16) -> bool { support.short(g.table, state) == "moving_piston" }
-
 /// Shows one change at once, before something that needs it.
 pub fn now(mut g: game.Game, at: wire.Block) {
     if !g.news.contains(wire.pack(at)) { return }
@@ -23,7 +20,6 @@ pub fn now(mut g: game.Game, at: wire.Block) {
 
 priv fn one(mut g: game.Game, at: wire.Block) {
     let .Some(state) = g.world.block(at) else { return }
-    if is_hidden(g, state) { return }
     let b = std.bytes.Bytes.new()
     b.push_u64_be(wire.pack(at))
     wire.put_varint(mut b, state.to_u32())
@@ -60,7 +56,6 @@ pub fn tell(mut g: game.Game) {
         for packed in list {
             let at = wire.unpack(packed)
             let .Some(state) = g.world.block(at) else { continue }
-            if is_hidden(g, state) { continue }
             let cell = ((at.x & 15) << 8 | (at.z & 15) << 4 | (at.y & 15)).cast_unsigned().to_u64()
             wire.put_varlong(mut cells, state.to_u64() << 12 | cell)
             count += 1

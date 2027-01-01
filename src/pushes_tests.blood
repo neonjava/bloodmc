@@ -1,0 +1,13 @@
+namespace pushes
+
+test "pushed blocks move, break or stay" {
+    assert fate("stone") is .Moves
+    assert fate("rail") is .Moves
+    assert fate("white_glazed_terracotta") is .Moves
+    assert fate("melon") is .Breaks
+    assert fate("oak_door") is .Breaks
+    assert fate("oak_leaves") is .Breaks
+    assert fate("obsidian") is .Stays
+    assert fate("furnace") is .Stays
+    assert fate("oak_sign") is .Stays
+}

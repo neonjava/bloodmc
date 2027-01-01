@@ -260,7 +260,7 @@ pub fn tick(mut g: game.Game, fd: i32) {
 }
 
 /// Opens or closes what can be. False if the block does not react to a hand.
-priv fn open(mut g: game.Game, at: wire.Block, state: u16) -> bool {
+priv fn open(mut g: game.Game, fd: i32, at: wire.Block, state: u16) -> bool {
     let shut = g.table.value(state, "open")
     let by_hand = !g.table.block_name(state).contains("iron_")
     if shut.is_empty() || !by_hand { return false }
@@ -270,6 +270,9 @@ priv fn open(mut g: game.Game, at: wire.Block, state: u16) -> bool {
     if g.table.is(state, "doors") && shape.partner(g.table, state, at) is .Some(half) {
         if g.world.block(half) is .Some(there) { g.change(half, g.table.with(there, "open", next)) }
     }
+    // Who opens it hears it from their own client.
+    let mid = body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 }
+    g.noise(spark.creak(support.short(g.table, state), next == "true"), mid, 4, 1.0, 0.9 + g.dice.part() * 0.1, fd)
     g.settle([at])
     true
 }
@@ -306,7 +309,7 @@ pub fn use_on(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.M
     for c in [cx, cy, cz] { near = near && c >= -CLICK_ROOM && c <= 1.0 + CLICK_ROOM }
     if near && reaches(p, at) && p.mode != join.SPECTATOR {
         let state = g.world.block(at) ?? blocks.AIR
-        let used = !(p.sneaks && !p.hand().is_empty()) && hand == 0 && (open(mut g, at, state) || signs.touch(mut g, fd, p, at, state) || spark.touch(mut g, at, state) || tools.by_hand(mut g, fd, p, at, state) || sleep.use_bed(mut g, fd, at) || windows.open(mut g, fd, at, state))
+        let used = !(p.sneaks && !p.hand().is_empty()) && hand == 0 && (open(mut g, fd, at, state) || signs.touch(mut g, fd, p, at, state) || spark.touch(mut g, at, state) || tools.by_hand(mut g, fd, p, at, state) || sleep.use_bed(mut g, fd, at) || windows.open(mut g, fd, at, state))
         if !used { used = tools.use_on(mut g, fd, p, hand, at, side) }
         if !used { put_down(mut g, fd, p, hand, place.Click { at, side, cx, cy, cz, yaw: p.yaw, pitch: p.pitch, sneaks: p.sneaks }) }
     }
@@ -332,6 +335,7 @@ priv fn put_down(mut g: game.Game, fd: i32, p: game.Player, hand: u32, c: place.
         changed.push(e.at)
     }
     g.settle(changed)
+    for at in changed { spark.put_down(mut g, at) }
     if p.mode != join.CREATIVE {
         let .Some(i) = g.players.index_of_opt(fd) else { return }
         g.players.with_value_mut(i) { mut q =>

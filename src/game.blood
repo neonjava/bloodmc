@@ -169,7 +169,9 @@ pub struct Game {
     /// When each hopper works next.
     pub hoppers: Map<u64, u64>
     /// Blocks that changed, for redstone, and when a part of it acts.
-    pub sparks: Vec<wire.Block>
+    pub sparks: Vec<spark.Change>
+    /// When torches went out by power.
+    pub burns: Vec<(u64, u64)>
     /// Changed blocks that clients do not know of yet, and the last click of each player.
     pub news: std.Set<u64>
     pub acks: Map<i32, u32>
@@ -315,6 +317,7 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         cages: Map.new(),
         hoppers: Map.new(),
         sparks: [],
+        burns: [],
         news: std.Set.new(),
         acks: Map.new(),
         shoves: [],
@@ -725,11 +728,12 @@ priv fn Game.stream(mut g: Game, fd: i32) {
 
 /// Changes a block and shows it to everybody around. False where that is not possible.
 pub fn Game.change(mut g: Game, at: wire.Block, state: u16) -> bool {
-    if g.world.block(at) == .Some(state) { return true }
+    let old = g.world.block(at) ?? blocks.AIR
+    if old == state { return true }
     if !g.world.set(at, state, g.table) { return false }
     news.note(mut g, at)
     flow.wake(mut g, at)
-    spark.stir(mut g, at)
+    spark.stir(mut g, at, old, state)
     if support.short(g.table, state) == "hopper" { hoppers.know(mut g, at) }
     true
 }

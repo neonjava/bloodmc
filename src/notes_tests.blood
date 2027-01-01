@@ -1,0 +1,10 @@
+namespace notes
+
+test "the block below chooses the instrument, and a head above wins" {
+    assert instrument("air", "oak_planks") == "bass"
+    assert instrument("air", "stone") == "basedrum"
+    assert instrument("air", "sand") == "snare"
+    assert instrument("air", "gold_block") == "bell"
+    assert instrument("air", "dirt") == "harp"
+    assert instrument("zombie_head", "gold_block") == "zombie"
+}

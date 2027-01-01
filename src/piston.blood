@@ -14,21 +14,13 @@ const DROPS: u8 = 2
 
 pub fn is_one(name: str) -> bool { name == "piston" || name == "sticky_piston" }
 
-/// What happens to a block that is pushed.
-priv enum Fate { Moves, Breaks, Stays }
-
-priv fn fate(g: game.Game, at: wire.Block) -> Fate {
+priv fn fate(g: game.Game, at: wire.Block) -> pushes.Fate {
     let state = g.world.block(at) ?? return .Stays
+    if !chunk.in_height(at.y) { return .Stays }
+    if g.table.has(state, blocks.IS_AIR) { return .Breaks }
     let name = support.short(g.table, state)
-    if !chunk.in_height(at.y) || g.table.entity(state) is .Some(_) { return .Stays }
-    match name {
-        "obsidian" | "crying_obsidian" | "respawn_anchor" | "bedrock" | "reinforced_deepslate" | "piston_head" | "moving_piston" | "end_portal_frame" | "barrier" => return .Stays,
-        _ => (),
-    }
     if is_one(name) { return if g.table.value(state, "extended") == "true" { .Stays } else { .Moves } }
-    if g.table.has(state, blocks.IS_AIR | blocks.LIQUID | blocks.REPLACEABLE) || !g.table.has(state, blocks.SOLID) { return .Breaks }
-    if g.table.is(state, "doors") || g.table.is(state, "beds") || g.table.is(state, "leaves") || g.table.is(state, "shulker_boxes") || name == "cactus" || name == "melon" || name == "pumpkin" || name == "jack_o_lantern" || name == "bamboo" || name == "dragon_egg" { return .Breaks }
-    .Moves
+    pushes.fate(name)
 }
 
 /// Whether a block that moves takes its neighbours along.
@@ -124,17 +116,21 @@ priv fn show(mut g: game.Game, at: wire.Block, state: u16, what: u8, side: u32) 
     g.noise(if what == PUSHES { "minecraft:block.piston.extend" } else { "minecraft:block.piston.contract" }, mid, 4, 0.5, 0.6 + g.dice.part() * (if what == PUSHES { 0.25 } else { 0.15 }), -1)
 }
 
-/// Sends a block on its way to a place.
-priv fn send(mut g: game.Game, at: wire.Block, state: u16, side: u32, out: bool) {
+/// Sends a block on its way to a place. Clients move it by themselves, so they are told of it
+/// only if something `broke` there.
+priv fn send(mut g: game.Game, at: wire.Block, state: u16, side: u32, out: bool, broke: bool) {
     let way = g.table.id("minecraft:moving_piston") ?? blocks.AIR
     let _ = g.change(at, g.table.with(way, "facing", face.name(side)))
+    if !broke { let _ = g.news.remove(wire.pack(at)) }
     g.moving.push(Moving { at, state, until: g.tick + WAY, side, out })
 }
 
 /// Sends a whole load on its way.
 priv fn carry(mut g: game.Game, what: Load, side: u32, out: bool) {
+    let broke: Vec<wire.Block> = []
     for at in what.breaks {
         let there = g.world.block(at) ?? blocks.AIR
+        if !g.table.has(there, blocks.IS_AIR | blocks.LIQUID) { broke.push(at) }
         if !g.table.has(there, blocks.IS_AIR | blocks.LIQUID) { g.harvest(at, -1, items.NOTHING) }
     }
     let states: Vec<u16> = []
@@ -142,7 +138,7 @@ priv fn carry(mut g: game.Game, what: Load, side: u32, out: bool) {
     for at in what.moves {
         if !what.moves.contains(face.step(at, face.opposite(side))) { let _ = g.change(at, blocks.AIR) }
     }
-    for i in 0..what.moves.len() { send(mut g, face.step(what.moves[i], side), states[i], side, out) }
+    for i in 0..what.moves.len() { send(mut g, face.step(what.moves[i], side), states[i], side, out, broke.contains(face.step(what.moves[i], side))) }
 }
 
 /// Lets the pistons move that want to.
@@ -165,11 +161,15 @@ priv fn extend(mut g: game.Game, at: wire.Block, state: u16) {
     if !can(g, at, side) { return }
     let sticky = support.short(g.table, state) == "sticky_piston"
     show(mut g, at, state, PUSHES, side)
+    let broke = false
     if fate(g, front) is .Moves {
         if load(g, at, front, side) is .Some(what) { carry(mut g, what, side, true) }
-    } else if !g.table.has(g.world.block(front) ?? blocks.AIR, blocks.IS_AIR | blocks.LIQUID) { g.harvest(front, -1, items.NOTHING) }
+    } else if !g.table.has(g.world.block(front) ?? blocks.AIR, blocks.IS_AIR | blocks.LIQUID) {
+        broke = true
+        g.harvest(front, -1, items.NOTHING)
+    }
     let head = g.table.id("minecraft:piston_head") ?? blocks.AIR
-    send(mut g, front, g.table.with(g.table.with(head, "facing", face.name(side)), "type", if sticky { "sticky" } else { "normal" }), side, true)
+    send(mut g, front, g.table.with(g.table.with(head, "facing", face.name(side)), "type", if sticky { "sticky" } else { "normal" }), side, true, broke)
     let _ = g.change(at, g.table.with(state, "extended", "true"))
     g.settle([front])
 }
@@ -185,7 +185,7 @@ priv fn retract(mut g: game.Game, at: wire.Block, state: u16) {
     if sticky { for m in g.moving { if m.at == far && m.out && m.side == side { dropped = true } } }
     if dropped { let _ = arrive(mut g, far) }
     show(mut g, at, state, if dropped { DROPS } else { PULLS }, side)
-    send(mut g, at, g.table.with(state, "extended", "false"), side, false)
+    send(mut g, at, g.table.with(state, "extended", "false"), side, false, false)
     let _ = g.change(front, blocks.AIR)
     if sticky && !dropped && fate(g, far) is .Moves && !support.short(g.table, g.world.block(far) ?? blocks.AIR).ends_with("glazed_terracotta") {
         if load(g, at, far, face.opposite(side)) is .Some(what) { carry(mut g, what, face.opposite(side), false) }
@@ -212,6 +212,7 @@ priv fn land(mut g: game.Game, m: Moving) {
         if fits != m.state { let _ = g.change(m.at, fits) }
     }
     flow.wake(mut g, m.at)
+    spark.arrived(mut g, m.at)
     g.settle([m.at])
 }
 
