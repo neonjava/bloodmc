@@ -163,20 +163,29 @@ priv fn Land.shape(l: Land, h: Hills, mut c: chunk.Chunk, t: blocks.Table, mut m
     let raw: Vec<u16> = Vec.with_capacity(solid.len())
     let cut = h.caves.cut(c.x, c.z)
     let pools = h.caves.waters.pools(h.net, mut m, c.x, c.z)
+    // What the carvers leave, where they cut through rock. They come after the ground is laid, so the
+    // floor of a tunnel stays bare stone. Measured in an official world of plains only.
+    let dug: Vec<(u32, u16)> = []
     for i in 0..solid.len() {
         let v = solid[i]
-        if !cut.is_empty() && cut[i] { v = 0.0 }
-        if solid[i] > 0.0 && v > 0.0 {
+        let carved = !cut.is_empty() && cut[i]
+        if v > 0.0 {
             raw.push(l.stone)
-            continue
+            if !carved { continue }
+            v = 0.0
         }
         let col = (i / high).to_i32()
-        raw.push(match h.caves.waters.fill(h.net, mut pools, mut m, c.x * 16 + (col & 15), (i % high).to_i32() + chunk.MIN_Y, c.z * 16 + (col >> 4), v) {
+        let left = match h.caves.waters.fill(h.net, mut pools, mut m, c.x * 16 + (col & 15), (i % high).to_i32() + chunk.MIN_Y, c.z * 16 + (col >> 4), v) {
             .Stone => l.stone,
             .Air => blocks.AIR,
             .Water => l.water,
             .Lava => l.lava,
-        })
+        }
+        if solid[i] > 0.0 {
+            if left != l.stone { dug.push((i.to_u32(), left)) }
+        } else {
+            raw.push(left)
+        }
     }
 
     // The highest ground of each column.
@@ -244,8 +253,18 @@ priv fn Land.shape(l: Land, h: Hills, mut c: chunk.Chunk, t: blocks.Table, mut m
             if h.rules.at(h.net, mut p) is .Some(state) { raw[col * high + row] = state }
             if bottom == row { bottom = high }
         }
-        l.freeze(h, mut raw, c.biomes, col, t)
     }
+    // From the top down, so that grass that is cut away moves to the earth below it.
+    let n = dug.len()
+    while n > 0 {
+        n -= 1
+        let (at, left) = dug[n]
+        let i = at.to_u64()
+        let was = raw[i]
+        raw[i] = left
+        if t.is(was, "grass_blocks") && i % high > 0 && raw[i - 1] == l.dirt { raw[i - 1] = was }
+    }
+    for col in 0..chunk.LAYER { l.freeze(h, mut raw, c.biomes, col, t) }
 
     for i in 0..chunk.SECTIONS {
         let cells: Vec<u16> = Vec.with_capacity(chunk.SECTION_CELLS)
