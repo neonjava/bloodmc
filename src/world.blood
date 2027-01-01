@@ -115,11 +115,7 @@ pub fn World.take(mut w: World, move done: workers.Done, t: blocks.Table) {
             w.new.push((x, z, fresh))
             w.chunks.insert(k, Loaded { one: move one, shade: move shade, version: 0, packet: std.bytes.Bytes.new(), dressing: false, edits: 0, saved: 0, saving: false, broken, spill: move spill, fresh, poured: 0 })
             for dz in -1i32..2 {
-                for dx in -1i32..2 {
-                    if dx == 0 && dz == 0 { continue }
-                    w.pour(x, z, dx, dz, t)
-                    w.pour(x + dx, z + dz, -dx, -dz, t)
-                }
+                for dx in -1i32..2 { w.fill(x + dx, z + dz, t) }
             }
         },
         .Grown { made, .. } => w.grown.push(move made),
@@ -136,6 +132,19 @@ pub fn World.take(mut w: World, move done: workers.Done, t: blocks.Table) {
             w.chunks.with_value_mut(i) { mut v => v.dressing = false }
             if current { w.set_packet(i, move packet) }
         },
+    }
+}
+
+/// Puts into a chunk what grows out of its neighbours, as soon as all eight are there. They come in the
+/// order of their turns, so the land is the same in whatever order the threads are done.
+priv fn World.fill(mut w: World, x: i32, z: i32, t: blocks.Table) {
+    for i in 0i32..9 { if !w.chunks.contains(key(x + i % 3 - 1, z + i / 3 - 1)) { return } }
+    for turn in 0i32..4 {
+        for i in 0i32..9 {
+            let dx = i % 3 - 1
+            let dz = i / 3 - 1
+            if (dx != 0 || dz != 0) && area.turn(x + dx, z + dz) == turn { w.pour(x, z, dx, dz, t) }
+        }
     }
 }
 

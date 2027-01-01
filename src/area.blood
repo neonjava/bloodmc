@@ -3,6 +3,8 @@
 /// Why: trees, ores and plants reach over the border of a chunk, and what they find there decides
 /// how they go on. So they are given the bare land of the neighbours. What they change there is
 /// written down and done to the real neighbour later.
+/// Officially a chunk also sees what neighbours that came earlier have grown, so that no tree stands on
+/// their flowers. To get the same land in any order of loading, chunks have a fixed turn here.
 /// Done: reading and changing blocks over borders, and a store of bare land that all threads use.
 /// Sources: tests against the official server.
 namespace area
@@ -167,6 +169,39 @@ pub fn Area.stir(mut a: Area, t: blocks.Table) {
 /// The chunk in the middle, and what was changed around it.
 pub fn Area.done(a: Area) -> (chunk.Chunk, Vec<growth.Spill>) { (a.parts[a.parts.len() / 2].c.clone(), a.spill.clone()) }
 
+/// When a chunk has its turn: one of four groups, and no two neighbours are in the same one.
+pub fn turn(x: i32, z: i32) -> i32 {
+    if x & 1 == 0 { if z & 1 == 0 { 0 } else { 3 } } else if z & 1 == 0 { 2 } else { 1 }
+}
+
+/// What grew in a chunk, and what of it reaches out.
+pub struct Grown {
+    pub c: chunk.Chunk
+    pub spill: Vec<growth.Spill>
+}
+
+/// Puts neighbours that had their turn already in the place of their bare land, and does to all nine
+/// chunks what reaches out of those. `early` has them in the order of their turns.
+pub fn Area.join(mut a: Area, move early: Vec<Grown>, t: blocks.Table) {
+    let mid = a.parts.len() / 2
+    let done: Vec<bool> = Vec.filled<bool>(a.parts.len(), false)
+    for one in early {
+        let .Some(i) = a.part(one.c.x * 16, one.c.z * 16) else { continue }
+        a.parts[i].c = one.c.clone()
+        done[i] = true
+    }
+    for one in early {
+        let from = turn(one.c.x, one.c.z)
+        for s in one.spill {
+            let .Some(i) = a.part(s.x, s.z) else { continue }
+            // Who came later knew it already.
+            if done[i] && turn(s.x >> 4, s.z >> 4) > from || !growth.fits_in(a.parts[i].c, s, t) { continue }
+            a.parts[i].c.set(s.x, s.y, s.z, s.state)
+            if i == mid { if s.tag is .Some(tag) { a.parts[mid].c.tags.push(tag.clone()) } }
+        }
+    }
+}
+
 /// How many chunks of bare land are kept: two rings around a player who sees far.
 const KEPT: u64 = 320
 
@@ -177,9 +212,14 @@ pub struct Store {
     making: std.Set<u64>
     order: Vec<u64>
     next: u64
+    /// The same for chunks in which all has grown.
+    grown: Map<u64, Grown>
+    growing: std.Set<u64>
+    grown_order: Vec<u64>
+    grown_next: u64
 }
 
-pub fn Store.new() -> Store { Store { held: Map.new(), making: std.Set.new(), order: [], next: 0 } }
+pub fn Store.new() -> Store { Store { held: Map.new(), making: std.Set.new(), order: [], next: 0, grown: Map.new(), growing: std.Set.new(), grown_order: [], grown_next: 0 } }
 
 pub fn Store.find(s: Store, x: i32, z: i32) -> Option<Raw> { s.held.lookup(world.key(x, z)) }
 
@@ -202,6 +242,40 @@ pub fn Store.keep(mut s: Store, move raw: Raw) {
         s.next = (s.next + 1) % KEPT
     }
     s.held.insert(k, move raw)
+}
+
+pub fn Store.find_grown(s: Store, x: i32, z: i32) -> Option<Grown> { s.grown.lookup(world.key(x, z)) }
+
+/// As `ask`, for a chunk in which all has grown.
+pub fn Store.ask_grown(mut s: Store, x: i32, z: i32) -> (Option<Grown>, bool) {
+    let known = s.find_grown(x, z)
+    let mine = known.is_none() && s.growing.insert(world.key(x, z))
+    (known, mine)
+}
+
+pub fn Store.keep_grown(mut s: Store, move one: Grown) {
+    let k = world.key(one.c.x, one.c.z)
+    let _ = s.growing.remove(k)
+    if s.grown.contains(k) { return }
+    if s.grown_order.len() < KEPT {
+        s.grown_order.push(k)
+    } else {
+        let _ = s.grown.remove(s.grown_order[s.grown_next])
+        s.grown_order[s.grown_next] = k
+        s.grown_next = (s.grown_next + 1) % KEPT
+    }
+    s.grown.insert(k, move one)
+}
+
+/// Waits for a chunk that another thread grows. That one waits only for chunks with an earlier turn,
+/// so no two threads wait for each other.
+pub fn wait_grown(store: std.sync.Mutex<Store>, x: i32, z: i32) -> Option<Grown> needs { std.sys.Clock } {
+    for _ in 0..WAITS {
+        std.sys.Clock.sleep(std.time.nanos(WAIT_NS))
+        let found = store.with { mut s => s.find_grown(x, z) }
+        if found.is_some() { return found }
+    }
+    .None
 }
 
 /// How often and how long a thread waits for land that another one makes, before it makes it itself.

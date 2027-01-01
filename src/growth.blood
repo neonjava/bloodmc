@@ -764,6 +764,36 @@ pub fn Growth.decorate(g: Growth, move c: area.Area, t: blocks.Table) -> (chunk.
     s.c.done()
 }
 
+/// A chunk with all that grows in it after the neighbours that have an earlier turn, and what reaches
+/// into those. Neighbours with a later turn find the rest themselves.
+pub fn Growth.grown(g: Growth, store: std.sync.Mutex<area.Store>, x: i32, z: i32, t: blocks.Table, make: (i32, i32) -> chunk.Chunk) -> (chunk.Chunk, Vec<Spill>) needs { std.sys.Clock } {
+    let one = g.settled(store, x, z, t, make)
+    let own = area.turn(x, z)
+    let spill: Vec<Spill> = []
+    for s in one.spill { if area.turn(s.x >> 4, s.z >> 4) < own { spill.push(s.clone()) } }
+    (one.c.clone(), move spill)
+}
+
+priv fn Growth.settled(g: Growth, store: std.sync.Mutex<area.Store>, x: i32, z: i32, t: blocks.Table, make: (i32, i32) -> chunk.Chunk) -> area.Grown needs { std.sys.Clock } {
+    let (known, mine) = store.with { mut s => s.ask_grown(x, z) }
+    if known is .Some(one) { return one }
+    if !mine { if area.wait_grown(store, x, z) is .Some(one) { return one } }
+    let early: Vec<area.Grown> = []
+    for turn in 0..area.turn(x, z) {
+        for i in 0i32..9 {
+            let cx = x + i % 3 - 1
+            let cz = z + i / 3 - 1
+            if area.turn(cx, cz) == turn { early.push(g.settled(store, cx, cz, t, make)) }
+        }
+    }
+    let a = area.gather(store, x, z, t, make)
+    a.join(move early, t)
+    let (c, spill) = g.decorate(move a, t)
+    let one = area.Grown { c: move c, spill: move spill }
+    store.with { mut s => s.keep_grown(one.clone()) }
+    one
+}
+
 /// Lets one feature grow at a place. Tells which blocks came, with what was there in this chunk.
 pub fn Growth.alone(g: Growth, move c: chunk.Chunk, t: blocks.Table, name: str, at: wire.Block, seed: u64) -> Vec<(wire.Block, Option<u16>, u16)> {
     let .Some(id) = g.alone.lookup_str(name) else { return [] }

@@ -118,7 +118,7 @@ pub fn Land.make(l: Land, x: i32, z: i32, t: blocks.Table, mut m: caves.Memory) 
 pub fn Land.grown(l: Land, x: i32, z: i32, t: blocks.Table, mut m: caves.Memory, store: std.sync.Mutex<area.Store>) -> (chunk.Chunk, Vec<growth.Spill>) needs { std.sys.Clock } {
     if l.hills is .None { return (l.make(x, z, t, mut m), []) }
     match l.growth {
-        .Some(g) => g.decorate(area.gather(store, x, z, t) { a, b => l.make(a, b, t, mut m) }, t),
+        .Some(g) => g.grown(store, x, z, t) { a, b => l.make(a, b, t, mut m) },
         .None => (l.make(x, z, t, mut m), []),
     }
 }

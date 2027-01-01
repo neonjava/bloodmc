@@ -46,3 +46,11 @@ test "only one thread is told to make a piece of land" {
     let (known, mine) = s.ask(3, 4)
     assert known.is_some() && !mine
 }
+
+test "no two neighbours have the same turn" {
+    for x in -2i32..3 {
+        for z in -2i32..3 {
+            for i in 0i32..9 { if i != 4 { assert turn(x, z) != turn(x + i % 3 - 1, z + i / 3 - 1) } }
+        }
+    }
+}

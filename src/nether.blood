@@ -146,5 +146,5 @@ pub fn Nether.make(l: Nether, x: i32, z: i32, t: blocks.Table) -> chunk.Chunk {
 
 /// Generates a Nether chunk with all biome features decorated.
 pub fn Nether.grown(l: Nether, x: i32, z: i32, t: blocks.Table, store: std.sync.Mutex<area.Store>) -> (chunk.Chunk, Vec<growth.Spill>) needs { std.sys.Clock } {
-    l.growth.decorate(area.gather(store, x, z, t) { a, b => l.make(a, b, t) }, t)
+    l.growth.grown(store, x, z, t) { a, b => l.make(a, b, t) }
 }
