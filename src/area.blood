@@ -122,10 +122,46 @@ pub fn Area.tag(mut a: Area, at: wire.Block, move tag: nbt.Tag) {
     a.spill.push(growth.Spill { x: at.x, y: at.y, z: at.z, state, onto: .Was { state }, tag: .Some(move tag) })
 }
 
-/// Water or lava here must begin to flow.
-pub fn Area.stir(mut a: Area, at: wire.Block) {
+/// Lets bubbles rise above magma and soul sand, through all the still water there.
+pub fn Area.bubble(mut a: Area, t: blocks.Table) {
     let mid = a.parts.len() / 2
-    a.parts[mid].c.stirs.push(at)
+    let (.Some(magma), .Some(sand), .Some(bubbles), .Some(water)) = (t.id("minecraft:magma_block"), t.id("minecraft:soul_sand"), t.id("minecraft:bubble_column"), t.id("minecraft:water")) else { return }
+    for i in 0..a.parts[mid].c.sections.len() {
+        for k in 0..a.parts[mid].c.sections[i].cells.len() {
+            let state = a.parts[mid].c.sections[i].cells[k]
+            if state != magma && state != sand { continue }
+            let n = k.to_i32()
+            let x = a.x * 16 + (n & 15)
+            let z = a.z * 16 + (n >> 4 & 15)
+            let y = a.parts[mid].c.min_y + i.to_i32() * 16 + (n >> 8) + 1
+            while a.in_height(y) && a.get(x, y, z) == water {
+                a.set(x, y, z, t.with(bubbles, "drag", if state == magma { "true" } else { "false" }))
+                y += 1
+            }
+        }
+    }
+}
+
+/// Finds all water and lava of the middle chunk that must begin to flow: that with air below or beside it.
+/// Measured: in an official world none at all stands still next to air.
+pub fn Area.stir(mut a: Area, t: blocks.Table) {
+    let mid = a.parts.len() / 2
+    let found: Vec<wire.Block> = []
+    for i in 0..a.parts[mid].c.sections.len() {
+        let cells = a.parts[mid].c.sections[i].cells.len()
+        for k in 0..cells {
+            if !t.has(a.parts[mid].c.sections[i].cells[k], blocks.LIQUID) { continue }
+            let n = k.to_i32()
+            let at = wire.Block { x: a.x * 16 + (n & 15), y: a.parts[mid].c.min_y + i.to_i32() * 16 + (n >> 8), z: a.z * 16 + (n >> 4 & 15) }
+            for d in [(0i32, -1i32, 0i32), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)] {
+                if at.y + d.1 >= a.min_y && a.has(at.x + d.0, at.z + d.2) && t.has(a.get(at.x + d.0, at.y + d.1, at.z + d.2), blocks.IS_AIR) {
+                    found.push(at)
+                    break
+                }
+            }
+        }
+    }
+    a.parts[mid].c.stirs = move found
 }
 
 /// The chunk in the middle, and what was changed around it.

@@ -246,12 +246,16 @@ priv fn cave(s: growth.Site, t: blocks.Table, at: wire.Block, far: i32) -> Optio
     .Some((low, high))
 }
 
+/// Neither air nor a liquid, as far as is known.
+priv fn firm(s: growth.Site, t: blocks.Table, at: wire.Block) -> bool {
+    !t.has(s.look(at), blocks.IS_AIR | blocks.HAS_WATER | blocks.LIQUID)
+}
+
 /// Puts a feature of the kinds above at a place. The number of a plant feature and the places for
 /// it are returned, as the caller knows the other features.
 pub fn Kind.put(k: Kind, mut s: growth.Site, t: blocks.Table, at: wire.Block, mut r: rng.Rng) -> Vec<wire.Block> {
     match k {
         .Spring { state, rock } => {
-            if (at.x & 15) == 0 || (at.x & 15) == 15 || (at.z & 15) == 0 || (at.z & 15) == 15 { return [] }
             let here = s.look(at)
             if !rock.contains(t.block(s.look(at_up(at, 1)))) || !rock.contains(t.block(s.look(at_up(at, -1)))) { return [] }
             if !t.has(here, blocks.IS_AIR) && !rock.contains(t.block(here)) { return [] }
@@ -264,7 +268,6 @@ pub fn Kind.put(k: Kind, mut s: growth.Site, t: blocks.Table, at: wire.Block, mu
             }
             if walls == 3 && holes == 1 {
                 s.put(at, state)
-                s.c.stir(at)
             }
         },
         .Room(of) => cages.build(mut s, t, of, at, mut r),
@@ -274,12 +277,16 @@ pub fn Kind.put(k: Kind, mut s: growth.Site, t: blocks.Table, at: wire.Block, mu
             if !s.inside(at.x, at.z) || !t.has(s.look(at), blocks.HAS_WATER) { return [] }
             let y = at.y
             while at.y - y < 5 && t.has(s.look(wire.Block { x: at.x, y, z: at.z }), blocks.HAS_WATER) { y -= 1 }
-            for dx in -1i32..2 {
-                for dz in -1i32..2 {
-                    for dy in -1i32..2 {
+            if t.has(s.look(wire.Block { x: at.x, y, z: at.z }), blocks.HAS_WATER) { return [] }
+            // Measured: this order and these neighbours give 23 of 23 official blocks and no other.
+            for dz in -1i32..2 {
+                for dy in -1i32..2 {
+                    for dx in -1i32..2 {
                         let place = wire.Block { x: at.x + dx, y: y + dy, z: at.z + dz }
                         if r.part() >= 0.5 || !s.inside(place.x, place.z) { continue }
-                        if t.has(s.look(place), blocks.OPAQUE) && t.has(s.look(at_up(place, 1)), blocks.HAS_WATER) && t.has(s.look(at_up(place, -1)), blocks.OPAQUE) { s.put(place, state) }
+                        let shut = firm(s, t, place) && firm(s, t, at_up(place, -1))
+                        for side in face.SIDES { if !firm(s, t, face.step(place, side)) { shut = false } }
+                        if shut { s.put(place, state) }
                     }
                 }
             }

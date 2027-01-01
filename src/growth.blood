@@ -754,6 +754,8 @@ pub fn Growth.decorate(g: Growth, move c: area.Area, t: blocks.Table) -> (chunk.
             g.run(mut s, t, id, id, 0, start, mut r, step)
         }
     }
+    s.c.bubble(t)
+    s.c.stir(t)
     s.c.done()
 }
 

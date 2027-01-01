@@ -245,6 +245,7 @@ priv fn Land.shape(l: Land, h: Hills, mut c: chunk.Chunk, t: blocks.Table, mut m
         let (at, left) = dug[n]
         let i = at.to_u64()
         let was = raw[i]
+        if was == l.bedrock { continue }
         raw[i] = left
         if t.is(was, "grass_blocks") && i % high > 0 && raw[i - 1] == l.dirt { raw[i - 1] = was }
     }
