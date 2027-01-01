@@ -464,8 +464,17 @@ priv fn run(mut g: game.Game, fd: i32, text: str, words: [str]) fails { Wrong } 
             } else if cart is .Some(ck) {
                 let _ = carts.add(mut g, ck, at)
             } else {
-                let id = beasts.add(mut g, kind, at, false)
-                if words.len() > 5 { villagers.apply_summon(mut g, id, after(words, 5)) }
+                if words.len() > 5 {
+                    let data = snbt.read(after(words, 5)) catch { _ => fail wrong("argument.nbt.expected.value", "") }
+                    beasts.summon(mut g, kind, at, move data)
+                } else {
+                    let id = beasts.add(mut g, kind, at, false)
+                    // One made by a command does not pick things up unless the command says so.
+                    if g.folk.lookup(id) is .Some(f) {
+                        f.gathers = false
+                        g.folk.insert(id, move f)
+                    }
+                }
             }
             tell.push(("commands.summon.success", ["entity.minecraft.$name"]))
         },

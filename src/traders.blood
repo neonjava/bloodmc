@@ -353,17 +353,6 @@ pub fn think(mut b: beasts.Beast, mut g: game.Game) -> bool {
     false
 }
 
-/// Applies `DespawnDelay` from `/summon` SNBT.
-pub fn apply_summon(mut g: game.Game, id: u32, raw: str) {
-    let .Some(info) = g.traders.lookup(id) else { return }
-    if villagers.snbt_value(raw, "DespawnDelay") is .Some(v) {
-        let trimmed = v.replace("i", "").replace("I", "").replace("l", "").replace("L", "")
-        let n = std.num.parse_i64(trimmed) catch { _ => return }
-        info.despawn_delay = if n < 0 { 0 } else if n > 1_000_000 { 1_000_000 } else { n.to_i32() }
-        g.traders.insert(id, info)
-    }
-}
-
 /// Saves wandering trader / trader llama NBT fields.
 pub fn saved(g: game.Game, b: beasts.Beast, mut out: Vec<nbt.Field>) {
     let name = g.herd.kinds[b.kind].name

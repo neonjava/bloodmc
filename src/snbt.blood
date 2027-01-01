@@ -1,0 +1,161 @@
+/// Data written as text, as in `/summon villager ~ ~ ~ {Age:-100,Inventory:[{id:"bread"}]}`.
+///
+/// Why: commands give data in this form; it becomes the same tags that files hold, so that the code
+/// that loads a creature from a world also makes one from a command.
+/// Done: groups, lists, arrays, numbers with their letters, true and false, quoted and plain words.
+/// TODO: operations such as `bool()` and `uuid()`, numbers in hex or binary, escapes of other letters.
+/// Sources: minecraft.wiki `NBT format`, part "SNBT format".
+namespace snbt
+
+/// Groups and lists inside one another, at most; and how long the text may be.
+const DEEPEST: u32 = 64
+const LONGEST: u64 = 32_767
+
+pub struct Wrong {}
+
+struct Cursor {
+    text: str
+    at: u64
+}
+
+/// The data that the text describes. It has to be one group and nothing behind it.
+pub fn read(text: str) -> nbt.Tag fails { Wrong } {
+    if text.len() > LONGEST { fail Wrong {} }
+    let c = Cursor { text: text.clone(), at: 0 }
+    c.gap()
+    if c.now() != '{' { fail Wrong {} }
+    let out = c.value(0)?
+    c.gap()
+    if c.at < c.text.len() { fail Wrong {} }
+    out
+}
+
+/// The letter at the cursor, or 0 at the end.
+priv fn Cursor.now(c: Cursor) -> u8 { if c.at < c.text.len() { c.text.byte(c.at) } else { 0 } }
+
+priv fn Cursor.gap(mut c: Cursor) { while c.now() == ' ' || c.now() == '\n' || c.now() == '\t' { c.at += 1 } }
+
+/// Steps over this letter if it comes next.
+priv fn Cursor.eats(mut c: Cursor, letter: u8) -> bool {
+    c.gap()
+    if c.now() != letter { return false }
+    c.at += 1
+    true
+}
+
+priv fn Cursor.value(mut c: Cursor, depth: u32) -> nbt.Tag fails { Wrong } {
+    if depth > DEEPEST { fail Wrong {} }
+    c.gap()
+    if c.eats('{') {
+        let fields = Vec<nbt.Field>.new()
+        if c.eats('}') { return .Group(move fields) }
+        loop {
+            c.gap()
+            let name = if c.now() == '"' || c.now() == '\'' { c.quoted()? } else { c.plain() }
+            if name.is_empty() || !c.eats(':') { fail Wrong {} }
+            let inner = c.value(depth + 1)?
+            fields.push(nbt.field(name, move inner))
+            if c.eats('}') { return .Group(move fields) }
+            if !c.eats(',') { fail Wrong {} }
+            if c.eats('}') { return .Group(move fields) }
+        }
+    }
+    if c.eats('[') { return c.row(depth)? }
+    if c.now() == '"' || c.now() == '\'' { return .Text(c.quoted()?) }
+    let word = c.plain()
+    if word.is_empty() { fail Wrong {} }
+    meaning(word)
+}
+
+/// A list, or an array if it begins with its letter: `[I;1,2]`.
+priv fn Cursor.row(mut c: Cursor, depth: u32) -> nbt.Tag fails { Wrong } {
+    c.gap()
+    let sort = 0u8
+    if c.at + 1 < c.text.len() && c.text.byte(c.at + 1) == ';' {
+        sort = c.now()
+        if sort != 'I' && sort != 'B' && sort != 'L' { fail Wrong {} }
+        c.at += 2
+    }
+    let all = Vec<nbt.Tag>.new()
+    while !c.eats(']') {
+        if !all.is_empty() {
+            if !c.eats(',') { fail Wrong {} }
+            if c.eats(']') { break }
+        }
+        all.push(c.value(depth + 1)?)
+    }
+    if sort == 0 { return .List(move all) }
+    let ints = Vec<u32>.new()
+    let bytes = Vec<u8>.new()
+    let longs = Vec<u64>.new()
+    for one in all {
+        let .Some(n) = one.whole() else { fail Wrong {} }
+        if sort == 'I' { ints.push((n.cast_unsigned() & 4_294_967_295).to_u32()) } else if sort == 'B' { bytes.push((n.cast_unsigned() & 255).to_u8()) } else { longs.push(n.cast_unsigned()) }
+    }
+    if sort == 'I' { .Ints(move ints) } else if sort == 'B' { .Bytes(move bytes) } else { .Longs(move longs) }
+}
+
+priv fn Cursor.quoted(mut c: Cursor) -> str fails { Wrong } {
+    let end = c.now()
+    c.at += 1
+    let out = ""
+    let from = c.at
+    while c.now() != end {
+        if c.at >= c.text.len() { fail Wrong {} }
+        if c.now() == '\\' {
+            out = "$out${c.text[from..c.at]}"
+            c.at += 1
+            if c.now() != end && c.now() != '\\' { fail Wrong {} }
+            from = c.at
+        }
+        c.at += 1
+    }
+    out = "$out${c.text[from..c.at]}"
+    c.at += 1
+    out
+}
+
+/// A word without quotes: letters, digits and `_ - . +`.
+priv fn Cursor.plain(mut c: Cursor) -> str {
+    let from = c.at
+    loop {
+        let l = c.now()
+        let fits = (l >= 'a' && l <= 'z') || (l >= 'A' && l <= 'Z') || (l >= '0' && l <= '9') || l == '_' || l == '-' || l == '.' || l == '+'
+        if !fits { break }
+        c.at += 1
+    }
+    c.text[from..c.at].clone()
+}
+
+priv fn whole_of(word: str) -> Option<i64> {
+    let n = std.num.parse_i64(word) catch { _ => return .None }
+    .Some(n)
+}
+
+priv fn real_of(word: str) -> Option<f64> {
+    let x = std.num.parse_f64(word) catch { _ => return .None }
+    if x.is_finite() { .Some(x) } else { .None }
+}
+
+/// What a plain word means: a number with or without its letter, yes or no, or the word itself.
+pub fn meaning(word: str) -> nbt.Tag {
+    if word == "true" { return .Byte(1) }
+    if word == "false" { return .Byte(0) }
+    if whole_of(word) is .Some(n) {
+        if n >= std.i32.MIN.to_i64() && n <= std.i32.MAX.to_i64() { return .Int(n.to_i32()) }
+        return .Text(word.clone())
+    }
+    let first = word.byte(0)
+    if !(first >= '0' && first <= '9' || first == '-' || first == '+' || first == '.') { return .Text(word.clone()) }
+    if real_of(word) is .Some(x) { return .Double(x) }
+    let body = word[0..word.len() - 1].clone()
+    let last = word.byte(word.len() - 1)
+    if last == 'f' || last == 'F' { if real_of(body) is .Some(x) { return .Float(x.to_f32()) } }
+    if last == 'd' || last == 'D' { if real_of(body) is .Some(x) { return .Double(x) } }
+    if whole_of(body) is .Some(n) {
+        if (last == 'b' || last == 'B') && n >= -128 && n <= 255 { return .Byte((n.cast_unsigned() & 255).to_u8()) }
+        if (last == 's' || last == 'S') && n >= -32_768 && n <= 65_535 { return .Short((n.cast_unsigned() & 65_535).to_u16()) }
+        if last == 'l' || last == 'L' { return .Long(n.cast_unsigned()) }
+    }
+    .Text(word.clone())
+}

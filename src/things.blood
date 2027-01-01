@@ -250,7 +250,7 @@ pub fn tick(mut g: game.Game) {
         i.show(mut g)
         if i.age % TELL_EVERY == 0 { i.tell(mut g) }
         if i.delay == 0 && taken(mut g, mut i) { continue }
-        if i.delay == 0 && village_life.pickup_item(mut g, i.at, mut i.stack) {
+        if i.delay == 0 && village_life.pickup_item(mut g, i.id, i.at, mut i.stack) {
             for other in i.seen.items_view() { g.send(other, ids.PLAY_OUT_REMOVE_ENTITIES, gone(i.id)) }
             continue
         }

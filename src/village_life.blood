@@ -13,7 +13,16 @@
 namespace village_life
 
 const BED_RANGE: i32 = 48
-const FARM_RANGE: i32 = 8
+/// How high up in its block a bell can still be hit.
+const BELL_TOP: f32 = 0.8124
+/// How far a farmer sees fields, how long it works at one go, how long each plant takes, and how near it must be.
+const FARM_RANGE: i32 = 4
+const BOUT_TICKS: u64 = 200
+const PLOT_TICKS: u64 = 22
+const HAND_REACH: f64 = 1.6
+const SEEDS: [str; 4] = ["minecraft:wheat_seeds", "minecraft:carrot", "minecraft:potato", "minecraft:beetroot_seeds"]
+/// How many ticks two villagers court at least.
+const COURTS: u64 = 275
 const BREED_FOOD: u32 = 12
 const MAX_INV: u64 = 8
 const GOSSIP_DECAY_TICKS: u64 = 24_000
@@ -230,20 +239,25 @@ priv fn has_free_bed_for_baby(g: game.Game, b: beasts.Beast) -> bool {
     false
 }
 
+/// Whether a click on this side and at this height swings a bell: one on the ground along its
+/// beam, one on a wall across it, one under a ceiling from each side, and never from above, below
+/// or at the beam itself.
+pub fn swings(attachment: str, facing: str, side: u32, height: f32) -> bool {
+    if !face.is_side(side) || height > BELL_TOP { return false }
+    let along = if facing == "north" || facing == "south" { "z" } else { "x" }
+    match attachment {
+        "floor" => face.axis(side) == along,
+        "ceiling" => true,
+        _ => face.axis(side) != along,
+    }
+}
+
 /// Handles player right-clicking a bell. Returns true if the block was a bell and rang.
-pub fn ring_bell(mut g: game.Game, at: wire.Block, state: u16, side: u32) -> bool {
+pub fn ring_bell(mut g: game.Game, at: wire.Block, state: u16, side: u32, height: f32) -> bool {
     if support.short(g.table, state) != "bell" { return false }
     let attach = g.table.value(state, "attachment")
     let facing = g.table.value(state, "facing")
-    // Floor bells ring from sides; ceiling bells ring from any side; wall bells ring from sides.
-    if attach == "floor" && !face.is_side(side) { return false }
-    let dir = match facing {
-        "north" => 2u8,
-        "south" => 3u8,
-        "west" => 4u8,
-        _ => 5u8,
-    }
-    let _ = dir
+    if !swings(attach, facing, side, height) { return false }
     let b = std.bytes.Bytes.new()
     b.push_u64_be(wire.pack(at))
     b.push_byte(1)
@@ -270,7 +284,7 @@ pub fn ring_bell(mut g: game.Game, at: wire.Block, state: u16, side: u32) -> boo
 
 /// Checks if a lying item entity on the ground should be picked up by a nearby villager.
 /// Called from `things.tick` when `mob_griefing` is enabled. Returns true if the whole stack was taken.
-pub fn pickup_item(mut g: game.Game, item_pos: body.Place, mut stack: items.Stack) -> bool {
+pub fn pickup_item(mut g: game.Game, id: u32, item_pos: body.Place, mut stack: items.Stack) -> bool {
     if !g.rules.on("mob_griefing") || stack.is_empty() { return false }
     let item_name = g.items.kind(stack).name.clone()
     for bi in 0..g.beasts.len() {
@@ -278,10 +292,16 @@ pub fn pickup_item(mut g: game.Game, item_pos: body.Place, mut stack: items.Stac
         if b.dying > 0 || !villagers.is_villager(g.herd.kinds[b.kind].name) { continue }
         if (b.at.x - item_pos.x).abs() > 1.3 || (b.at.z - item_pos.z).abs() > 1.3 || (b.at.y - item_pos.y).abs() > 1.5 { continue }
         let .Some(f) = g.folk.lookup(b.id) else { continue }
-        if !wants_item(f.job, item_name) { continue }
+        if !f.gathers || !wants_item(f.job, item_name) { continue }
         let left = inv_add(g.items, mut f.inv, stack)
         if left == stack.count { continue }
         g.folk.insert(b.id, move f)
+        // Players see it fly to the villager.
+        let out = std.bytes.Bytes.new()
+        wire.put_varint(mut out, id)
+        wire.put_varint(mut out, b.id)
+        wire.put_varint(mut out, (stack.count - left).to_u32())
+        b.tell(mut g, ids.PLAY_OUT_TAKE_ITEM_ENTITY, out)
         stack = stack.with_count(left)
         if left == 0 { return true }
     }
@@ -323,60 +343,99 @@ priv fn step_farm(mut b: beasts.Beast, mut g: game.Game, mut f: villagers.Folk) 
             }
         }
     }
-    if (b.age + b.id) % 10 != 0 { return false }
-    let here = wire.Block { x: b.at.x.floor().to_i32(), y: b.at.y.floor().to_i32(), z: b.at.z.floor().to_i32() }
-    let has_seeds = inv_count(g.items, f.inv, "minecraft:wheat_seeds") > 0 || inv_count(g.items, f.inv, "minecraft:carrot") > 0 || inv_count(g.items, f.inv, "minecraft:potato") > 0 || inv_count(g.items, f.inv, "minecraft:beetroot_seeds") > 0
-    // Look for ripe crops or empty farmland within FARM_RANGE.
-    let best_pos = Option<wire.Block>.None
-    let best_dist = 1.0e9f64
-    let is_harvest = false
-    for dy in -1i32..2 {
-        for dz in -FARM_RANGE..FARM_RANGE + 1 {
-            for dx in -FARM_RANGE..FARM_RANGE + 1 {
-                let pos = wire.Block { x: here.x + dx, y: here.y + dy, z: here.z + dz }
-                let st = g.world.block(pos) ?? continue
-                let short = support.short(g.table, st)
-                let ripe = match short {
-                    "wheat" | "carrots" | "potatoes" => growing.age_of(g.table, st) >= 7,
-                    "beetroots" => growing.age_of(g.table, st) >= 3,
-                    _ => false,
-                }
-                let plantable = false
-                if !ripe && has_seeds && st == blocks.AIR {
-                    let under = g.world.block(face.step(pos, face.DOWN)) ?? blocks.AIR
-                    if support.short(g.table, under) == "farmland" { plantable = true }
-                }
-                if !ripe && !plantable { continue }
-                let d2 = (dx * dx + dz * dz).to_f64()
-                if d2 < best_dist {
-                    best_dist = d2
-                    best_pos = .Some(pos)
-                    is_harvest = ripe
-                }
-            }
-        }
+    if f.plots.is_empty() { return start_bout(mut b, mut g, mut f) }
+    if g.tick >= f.farms_until {
+        f.plots.clear()
+        return false
     }
-    let .Some(target) = best_pos else { return false }
-    if best_dist <= 2.25 {
-        if is_harvest {
-            let st = g.world.block(target) ?? return false
-            let block_name = g.table.block_name(st)
-            let full_name = g.table.name(st)
-            g.shatter(target, -1)
-            for one in g.loot.block(block_name, full_name, items.NOTHING, mut g.dice) {
-                let s = items.Stack { item: one.0, count: one.1.to_u8(), damage: 0, magic: 0, work: 0 }
-                let left = inv_add(g.items, mut f.inv, s)
-                if left > 0 { things.pop(mut g, target, s.with_count(left)) }
-            }
-            // Immediately replant if we have a seed/crop.
-            plant_at(mut g, mut f, target)
-        } else {
-            plant_at(mut g, mut f, target)
-        }
+    let at = f.plots[f.plots.len() - 1]
+    let mid = body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64(), z: at.z.to_f64() + 0.5 }
+    if beasts.away(b.at, mid) > HAND_REACH {
+        if b.path.is_empty() { villagers.walk_to(mut b, g, at, villagers.WALK_HASTE) }
         return true
     }
-    if b.path.is_empty() { villagers.walk_to(mut b, g, target, villagers.WALK_HASTE) }
+    if g.tick < f.farms_next { return true }
+    if is_ripe(g, at) {
+        // What falls is picked up like anything else on the ground.
+        let st = g.world.block(at) ?? return false
+        let (block_name, full_name) = (g.table.block_name(st).clone(), g.table.name(st).clone())
+        g.shatter(at, -1)
+        for one in g.loot.block(block_name, full_name, items.NOTHING, mut g.dice) {
+            things.pop(mut g, at, items.Stack { item: one.0, count: one.1.to_u8(), damage: 0, magic: 0, work: 0 })
+        }
+    }
+    if is_bare(g, at) { plant_at(mut g, mut f, at) }
+    // Without seeds it stays at the empty place, and that is all for this time.
+    if is_bare(g, at) {
+        f.plots.clear()
+        f.farms_again = g.tick + BOUT_TICKS
+        return true
+    }
+    let _ = f.plots.pop() ?? at
+    // Now and then it has had enough before everything is done; measured, not known.
+    if g.dice.below(4) == 0 { f.plots.clear() }
+    f.farms_next = g.tick + PLOT_TICKS
     true
+}
+
+priv fn is_ripe(g: game.Game, at: wire.Block) -> bool {
+    let st = g.world.block(at) ?? return false
+    match support.short(g.table, st) {
+        "wheat" | "carrots" | "potatoes" => growing.age_of(g.table, st) >= 7,
+        "beetroots" => growing.age_of(g.table, st) >= 3,
+        _ => false,
+    }
+}
+
+/// Farmland with nothing on it.
+priv fn is_bare(g: game.Game, at: wire.Block) -> bool {
+    if g.world.block(at) != .Some(blocks.AIR) { return false }
+    support.short(g.table, g.world.block(face.step(at, face.DOWN)) ?? blocks.AIR) == "farmland"
+}
+
+/// Now and then a farmer begins to work on what lies next to it, or walks to other farmland.
+priv fn start_bout(mut b: beasts.Beast, mut g: game.Game, mut f: villagers.Folk) -> bool {
+    if f.farms_again == 0 { f.farms_again = g.tick + 20 + g.dice.below(200).to_u64() }
+    if g.tick < f.farms_again { return false }
+    f.farms_again = g.tick + 60 + g.dice.below(300).to_u64()
+    let here = wire.Block { x: b.at.x.floor().to_i32(), y: (b.at.y + 0.2).floor().to_i32(), z: b.at.z.floor().to_i32() }
+    let seeds = false
+    for name in SEEDS { if inv_count(g.items, f.inv, name) > 0 { seeds = true } }
+    for dy in -1i32..2 {
+        for dz in -1i32..2 {
+            for dx in -1i32..2 {
+                let at = wire.Block { x: here.x + dx, y: here.y + dy, z: here.z + dz }
+                if is_ripe(g, at) || (seeds && is_bare(g, at)) {
+                    f.plots.push(at)
+                    // In any order.
+                    let last = f.plots.len() - 1
+                    let other = g.dice.below(f.plots.len().to_u32()).to_u64()
+                    let old = f.plots[other]
+                    f.plots[other] = f.plots[last]
+                    f.plots[last] = old
+                }
+            }
+        }
+    }
+    if !f.plots.is_empty() {
+        f.farms_until = g.tick + BOUT_TICKS
+        f.farms_next = g.tick
+        return true
+    }
+    // Nothing here: some field around.
+    let fields = Vec<wire.Block>.new()
+    for dy in -2i32..3 {
+        for dz in -FARM_RANGE..FARM_RANGE + 1 {
+            for dx in -FARM_RANGE..FARM_RANGE + 1 {
+                let at = wire.Block { x: here.x + dx, y: here.y + dy, z: here.z + dz }
+                if support.short(g.table, g.world.block(at) ?? blocks.AIR) == "farmland" { fields.push(face.step(at, face.UP)) }
+            }
+        }
+    }
+    if fields.is_empty() || !b.path.is_empty() { return false }
+    let goal = fields[g.dice.below(fields.len().to_u32()).to_u64()]
+    villagers.walk_to(mut b, g, goal, villagers.WALK_HASTE)
+    false
 }
 
 priv fn plant_at(mut g: game.Game, mut f: villagers.Folk, at: wire.Block) {
@@ -455,7 +514,10 @@ priv fn step_breed(mut b: beasts.Beast, mut g: game.Game, mut f: villagers.Folk)
             break
         }
     }
-    if partner_id == 0 { return false }
+    if partner_id == 0 {
+        f.courts = 0
+        return false
+    }
     if beasts.away(b.at, partner_pos) > 2.5 {
         let goal = wire.Block { x: partner_pos.x.floor().to_i32(), y: partner_pos.y.floor().to_i32(), z: partner_pos.z.floor().to_i32() }
         villagers.walk_to(mut b, g, goal, villagers.WALK_HASTE)
@@ -467,6 +529,16 @@ priv fn step_breed(mut b: beasts.Beast, mut g: game.Game, mut f: villagers.Folk)
         b.event(mut g, villagers.EVENT_ANGRY)
         return false
     }
+    // They stand together for a while first.
+    if f.courts == 0 {
+        f.courts = g.tick + COURTS + g.dice.below(50).to_u64()
+        b.event(mut g, villagers.EVENT_HEARTS)
+    }
+    if g.tick < f.courts {
+        b.path.clear()
+        return true
+    }
+    f.courts = 0
     eat_for_breeding(g.items, mut f)
     if f.food_level < BREED_FOOD { return false }
     let .Some(pf) = g.folk.lookup(partner_id) else { return false }
@@ -598,7 +670,7 @@ pub fn step_day(mut b: beasts.Beast, mut g: game.Game, mut f: villagers.Folk) ->
     step_share_food(b, mut g, mut f)
     if step_breed(mut b, mut g, mut f) { return true }
     // 5. Walk toward nearby food items on the ground if hungry (or farmer).
-    if g.rules.on("mob_griefing") && (b.age + b.id) % 15 == 0 && (total_food(g.items, f) < BREED_FOOD || f.job == villagers.FARMER) {
+    if f.gathers && g.rules.on("mob_griefing") && (b.age + b.id) % 15 == 0 && (total_food(g.items, f) < BREED_FOOD || f.job == villagers.FARMER) {
         for lying in g.lying {
             let pos = lying.place()
             if beasts.away(b.at, pos) < 8.0 && wants_item(f.job, g.items.kind(lying.stack_of()).name) {

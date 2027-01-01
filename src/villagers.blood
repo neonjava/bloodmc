@@ -143,6 +143,15 @@ pub struct Folk {
     pub last_gossip_decay: u64
     /// Food level for breeding (12 points required to be willing) and 8-slot inventory.
     pub food_level: u32
+    /// Whether it picks things up, and when two that court have their young.
+    pub gathers: bool
+    pub courts: u64
+    /// What a farmer still wants to look at in this bout of work, when the bout ends, when its hands
+    /// are free again and when the next bout may begin.
+    pub plots: Vec<wire.Block>
+    pub farms_until: u64
+    pub farms_next: u64
+    pub farms_again: u64
     pub inv: Vec<items.Stack>
     /// Zombie villager curing state: remaining weakness ticks, conversion countdown (-1 = inactive), curer UUID.
     pub weakness: u32
@@ -177,6 +186,12 @@ pub fn default_folk(biome: u32) -> Folk {
         bell_alert: 0,
         last_gossip_decay: 0,
         food_level: 0,
+        gathers: true,
+        courts: 0,
+        plots: [],
+        farms_until: 0,
+        farms_next: 0,
+        farms_again: 0,
         inv: [],
         weakness: 0,
         cure_time: -1,
@@ -1111,6 +1126,7 @@ pub fn saved(g: game.Game, b: beasts.Beast, mut out: Vec<nbt.Field>) {
     if name == "villager" {
         out.push(nbt.field("Xp", .Int(f.xp.to_i32())))
         out.push(nbt.field("FoodLevel", .Byte(f.food_level.to_u8())))
+        out.push(nbt.field("CanPickUpLoot", .Byte(if f.gathers { 1 } else { 0 })))
         out.push(nbt.field("RestocksToday", .Int(f.restocks_today.to_i32())))
         out.push(nbt.field("LastRestock", .Long(f.last_restock)))
         if !f.inv.is_empty() {
@@ -1174,6 +1190,7 @@ pub fn restore_folk(tag: nbt.Tag, fallback_biome: u32) -> Folk {
             f.level = if lv < 1 { 1 } else if lv > 5 { 5 } else { lv.to_u32() }
         }
     }
+    f.gathers = ((tag.at("CanPickUpLoot") ?? .Byte(0)).whole() ?? 0) != 0
     if tag.at("Xp") is .Some(x) {
         let xp = x.whole() ?? 0
         f.xp = if xp < 0 { 0 } else if xp > 1_000_000 { 1_000_000 } else { xp.to_u32() }
@@ -1264,94 +1281,4 @@ pub fn restore(mut g: game.Game, mut b: beasts.Beast, tag: nbt.Tag) {
         }
     }
     g.folk.insert(b.id, move f)
-}
-
-/// Parses a plain text value for `key:` inside a flat or nested SNBT compound string.
-pub fn snbt_value(text: str, key: str) -> Option<str> {
-    let needle = "$key:"
-    let pos = text.find(needle) catch { _ => return .None }
-    let start = pos + needle.len()
-    while start < text.len() && text.byte(start) == ' ' { start += 1 }
-    if start >= text.len() { return .None }
-    if text.byte(start) == '"' || text.byte(start) == '\'' {
-        let quote = text.byte(start)
-        let i = start + 1
-        while i < text.len() && text.byte(i) != quote { i += 1 }
-        return .Some(text[start + 1..i].clone())
-    }
-    let i = start
-    while i < text.len() {
-        let c = text.byte(i)
-        if c == ',' || c == '}' || c == ']' || c == ' ' { break }
-        i += 1
-    }
-    .Some(text[start..i].clone())
-}
-
-priv fn strip_num_suffix(s: str) -> str {
-    let out = s.clone()
-    for suf in ["b", "B", "s", "S", "l", "L", "f", "F", "d", "D"] {
-        if out.ends_with(suf) { out = (out.strip_suffix(suf) ?? out).clone() }
-    }
-    out
-}
-
-priv fn parse_int(s: str) -> Option<i64> {
-    let v = std.num.parse_i64(strip_num_suffix(s)) catch { _ => return .None }
-    .Some(v)
-}
-
-priv fn parse_real(s: str) -> Option<f64> {
-    let v = std.num.parse_f64(strip_num_suffix(s)) catch { _ => return .None }
-    .Some(v)
-}
-
-/// Applies optional SNBT passed to `/summon` (e.g. `{Age:-24000,VillagerData:{type:"minecraft:desert",profession:"minecraft:librarian",level:3},NoAI:1b}`).
-pub fn apply_summon(mut g: game.Game, id: u32, raw: str) {
-    if raw.is_empty() || raw.len() > 2048 { return }
-    let .Some(idx) = beasts.number(g, id) else { return }
-    let b = g.beasts[idx].clone()
-    let name = g.herd.kinds[b.kind].name
-    if snbt_value(raw, "Age") is .Some(v) {
-        if parse_int(v) is .Some(age) {
-            if age < 0 { b.grown = if age < -24_000 { -24_000 } else { age.to_i32() } } else { b.grown = 0 }
-        }
-    }
-    if snbt_value(raw, "IsBaby") is .Some(v) {
-        if parse_int(v) is .Some(flag) {
-            if flag != 0 { b.grown = std.i32.MIN + 1 }
-        }
-    }
-    if snbt_value(raw, "Health") is .Some(v) {
-        if parse_real(v) is .Some(hp) {
-            let most = g.herd.kinds[b.kind].health.to_f64()
-            if hp.is_finite() && hp > 0.0 { b.health = (if hp > most { most } else { hp }).to_f32() }
-        }
-    }
-    if has_data(name) {
-        let f = g.folk.lookup(id) ?? default_folk(biome_at(g, b.at))
-        if snbt_value(raw, "type") is .Some(v) { if type_id(v) is .Some(tid) { f.biome = tid } }
-        if snbt_value(raw, "profession") is .Some(v) { if job_id(v) is .Some(jid) { f.job = jid } }
-        if snbt_value(raw, "level") is .Some(v) {
-            if parse_int(v) is .Some(lv) {
-                f.level = if lv < 1 { 1 } else if lv > 5 { 5 } else { lv.to_u32() }
-            }
-        }
-        if snbt_value(raw, "Xp") is .Some(v) {
-            if parse_int(v) is .Some(xp) {
-                f.xp = if xp < 0 { 0 } else if xp > 1_000_000 { 1_000_000 } else { xp.to_u32() }
-            }
-        }
-        if snbt_value(raw, "NoAI") is .Some(v) {
-            if parse_int(v) is .Some(flag) { f.no_ai = flag != 0 }
-        }
-        if snbt_value(raw, "ConversionTime") is .Some(v) {
-            if parse_int(v) is .Some(ct) {
-                f.cure_time = if ct < 0 { -1 } else if ct > 100_000 { 100_000 } else { ct.to_i32() }
-            }
-        }
-        g.folk.insert(id, move f)
-    }
-    g.beasts[idx] = move b
-    traders.apply_summon(mut g, id, raw)
 }

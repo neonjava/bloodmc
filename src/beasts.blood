@@ -1785,6 +1785,14 @@ priv fn Beast.saved(b: Beast, g: game.Game) -> nbt.Tag {
 
 priv fn whole(tag: nbt.Tag, name: str) -> i64 { (tag.at(name) ?? .Int(0)).whole() ?? 0 }
 
+/// Makes a creature with data from a command. It gets nothing by chance then, not even a bow.
+pub fn summon(mut g: game.Game, kind: u64, at: body.Place, move data: nbt.Tag) {
+    let tag = data.put("id", .Text("minecraft:${g.herd.kinds[kind].name}"))
+    tag = tag.put("Pos", .List([.Double(at.x), .Double(at.y), .Double(at.z)]))
+    if tag.at("equipment") is .None { tag = tag.put("equipment", .Group([])) }
+    restore(mut g, tag)
+}
+
 priv fn restore(mut g: game.Game, tag: nbt.Tag) {
     let name = (tag.at("id") ?? .Text("")).text()
     if boats.restore(mut g, tag) || carts.restore(mut g, tag) || things.restore(mut g, tag) || orbs.restore(mut g, tag) { return }

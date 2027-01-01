@@ -38,11 +38,10 @@ removed or is written down here.
 
 1. Bugs that players find
 2. Comparing what exists with the official server, part by part
-3. Villages, villagers and trading
-4. Minecarts and all rails
-5. The Nether and its portals
-6. The End and the dragon
-7. Sorting the code into folders by topic
+3. The Nether, the End and their portals
+4. Villages, strongholds and all other structures
+5. The creatures that are missing, up to the dragon
+6. Sorting the code into folders by topic
 
 Each new part is compared with the official server before the next one starts.
 

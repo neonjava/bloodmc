@@ -1,0 +1,42 @@
+/// Tests of data written as text.
+namespace snbt
+
+test "groups, lists and numbers" {
+    let t = read("{Age:-24000, Health:5.5f,NoAI:1b,VillagerData:{type:\"minecraft:desert\",level:3},Inventory:[{id:bread,count:6}],UUID:[I;1,-1],Xp:7L}")?
+    assert (t.at("Age") ?? .Int(0)).whole() == .Some(-24_000)
+    assert (t.at("Health") ?? .Int(0)).real() == .Some(5.5)
+    assert (t.at("NoAI") ?? .Int(0)).whole() == .Some(1)
+    assert ((t.at("VillagerData") ?? .Int(0)).at("type") ?? .Int(0)).text() == "minecraft:desert"
+    assert (t.at("Inventory") ?? .Int(0)).list().len() == 1
+    assert ((t.at("Inventory") ?? .Int(0)).list()[0].at("id") ?? .Int(0)).text() == "bread"
+    assert (t.at("Xp") ?? .Int(0)).whole() == .Some(7)
+    assert t.at("Missing") is .None
+}
+
+test "quotes inside quotes" {
+    let t = read("{a:'it \\'is\\'', b:\"x y\"}")?
+    assert (t.at("a") ?? .Int(0)).text() == "it 'is'"
+    assert (t.at("b") ?? .Int(0)).text() == "x y"
+}
+
+test "broken text is refused" {
+    for bad in ["", "{", "{a}", "{a:}", "{a:1", "{a:1}x", "[1]", "{a:[1,2}", "{a:\"x}", "{a:[Q;1]}", "{a:\"x\\"] {
+        let refused = false
+        let _ = read(bad) catch { _ => {
+            refused = true
+            .Int(0)
+        } }
+        assert refused
+    }
+}
+
+test "too deep is refused" {
+    let t = "1"
+    for _ in 0..80 { t = "[$t]" }
+    let refused = false
+    let _ = read("{a:$t}") catch { _ => {
+        refused = true
+        .Int(0)
+    } }
+    assert refused
+}

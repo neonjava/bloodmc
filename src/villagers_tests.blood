@@ -44,16 +44,6 @@ test "damaged villager NBT is clamped safely" {
     assert g.xp == 1_000_000
 }
 
-test "snbt_value parses summon fields" {
-    let s = "{Age:-24000,VillagerData:{type:\"minecraft:desert\",profession:\"minecraft:librarian\",level:3},NoAI:1b}"
-    assert snbt_value(s, "Age") == .Some("-24000")
-    assert snbt_value(s, "type") == .Some("minecraft:desert")
-    assert snbt_value(s, "profession") == .Some("minecraft:librarian")
-    assert snbt_value(s, "level") == .Some("3")
-    assert snbt_value(s, "NoAI") == .Some("1b")
-    assert snbt_value(s, "Missing") == .None
-}
-
 test "all 13 workstations map to their professions" {
     assert job_of_block("blast_furnace") == .Some(ARMORER)
     assert job_of_block("smoker") == .Some(BUTCHER)
@@ -149,4 +139,15 @@ test "zombie infection chance follows difficulty" {
     assert easy_hits == 0
     assert hard_hits == 100
     assert normal_hits > 30 && normal_hits < 70
+}
+
+test "a bell swings only along its beam" {
+    assert village_life.swings("floor", "east", 4, 0.5)
+    assert village_life.swings("floor", "east", 5, 0.8)
+    assert !village_life.swings("floor", "east", 2, 0.5)
+    assert !village_life.swings("floor", "east", 4, 0.82)
+    assert !village_life.swings("single_wall", "north", 2, 0.5)
+    assert village_life.swings("double_wall", "south", 5, 0.5)
+    assert village_life.swings("ceiling", "north", 3, 0.5)
+    assert !village_life.swings("ceiling", "north", 1, 0.5)
 }
