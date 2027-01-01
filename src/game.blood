@@ -170,6 +170,12 @@ pub struct Game {
     pub hoppers: Map<u64, u64>
     /// Blocks that changed, for redstone, and when a part of it acts.
     pub sparks: Vec<wire.Block>
+    /// Changed blocks that clients do not know of yet, and the last click of each player.
+    pub news: std.Set<u64>
+    pub acks: Map<i32, u32>
+    /// Pistons that want to move, out or in, and the blocks that are on their way.
+    pub shoves: Vec<piston.Shove>
+    pub moving: Vec<piston.Moving>
     /// The looting of the blow that is dealt now.
     pub looting: u32
     pub charms: charms.Rules
@@ -309,6 +315,10 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         cages: Map.new(),
         hoppers: Map.new(),
         sparks: [],
+        news: std.Set.new(),
+        acks: Map.new(),
+        shoves: [],
+        moving: [],
         looting: 0,
         charms: move rules,
         clicks: Map.new(),
@@ -717,10 +727,7 @@ priv fn Game.stream(mut g: Game, fd: i32) {
 pub fn Game.change(mut g: Game, at: wire.Block, state: u16) -> bool {
     if g.world.block(at) == .Some(state) { return true }
     if !g.world.set(at, state, g.table) { return false }
-    let b = std.bytes.Bytes.new()
-    b.push_u64_be(wire.pack(at))
-    wire.put_varint(mut b, state.to_u32())
-    g.tell_near(at.x >> 4, at.z >> 4, ids.PLAY_OUT_BLOCK_UPDATE, b, -1)
+    news.note(mut g, at)
     flow.wake(mut g, at)
     spark.stir(mut g, at)
     if support.short(g.table, state) == "hopper" { hoppers.know(mut g, at) }
@@ -958,6 +965,15 @@ priv fn Game.ask_alive(mut g: Game, fd: i32) {
 pub fn Game.step(mut g: Game) {
     g.tick += 1
     g.time += 1
+    // First what waited, then clients are told, then everything that moves by itself.
+    spark.tick(mut g)
+    flow.tick(mut g)
+    sand.tick(mut g)
+    growing.tick(mut g)
+    weather.tick(mut g)
+    spark.settle(mut g)
+    news.tell(mut g)
+    piston.shove(mut g)
     for fd in g.players.keys() {
         g.ask_alive(fd)
         health.tick(mut g, fd)
@@ -973,17 +989,15 @@ pub fn Game.step(mut g: Game) {
     riding.tick(mut g)
     shots.tick(mut g)
     throws.tick(mut g)
-    flow.tick(mut g)
-    sand.tick(mut g)
     tnt.tick(mut g)
-    growing.tick(mut g)
-    weather.tick(mut g)
     phantom.tick(mut g)
     hard.soothe(mut g)
     cages.tick(mut g)
     for fd in g.players.keys() { effects.feel_tool(mut g, fd) }
-    spark.tick(mut g)
+    spark.feel(mut g)
     hoppers.tick(mut g)
+    piston.tick(mut g)
+    spark.settle(mut g)
     orbs.tick(mut g)
     sleep.tick(mut g)
     if g.tick % TIME_TICKS == 0 {

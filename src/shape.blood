@@ -121,6 +121,10 @@ pub fn fit(t: blocks.Table, w: world.World, at: wire.Block, state: u16) -> u16 {
         let above = w.block(face.step(at, face.UP)) ?? return state
         return t.with(state, "snowy", if t.is(above, "snow") { "true" } else { "false" })
     }
+    if name == "note_block" {
+        let above = support.short(t, w.block(face.step(at, face.UP)) ?? blocks.AIR)
+        return t.with(state, "instrument", notes.instrument(above, support.short(t, w.block(face.step(at, face.DOWN)) ?? blocks.AIR)))
+    }
     if name.starts_with("attached_") {
         let side = face.named(t.value(state, "facing")) ?? return state
         let next = w.block(face.step(at, side)) ?? return state

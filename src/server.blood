@@ -157,6 +157,7 @@ priv fn read_client(mut s: Server, fd: i32) -> bool needs { std.sys.Net, std.sys
     for p in packets {
         let known: bool = try {
             s.g.packet(fd, p)?
+            spark.settle(mut s.g)
             true
         } catch { wire.Malformed {} => false }
         if !known { return false }
@@ -224,6 +225,7 @@ priv fn write_level(s: Server) needs { std.sys.Fs, std.sys.Stdio } {
 
 /// Saves everything before the end and waits until it is done.
 priv fn save_all(mut s: Server, jobs: std.sync.Channel<workers.Job>, done: std.sync.Channel<workers.Done>) needs { std.sys.Fs, std.sys.Stdio } {
+    piston.finish_all(mut s.g)
     s.g.save_players()
     beasts.keep(mut s.g, .None)
     write_files(mut s)
@@ -242,6 +244,7 @@ priv fn tick(mut s: Server, mut poll: std.sys.Poller, jobs: std.sync.Channel<wor
     while done.try_recv() is .Ok(work) { s.g.world.take(move work, s.g.table) }
     s.g.step()
     if s.ticks % SAVE_TICKS == 0 {
+        piston.finish_all(mut s.g)
         s.g.save_players()
         beasts.keep(mut s.g, .None)
         let _ = s.g.world.save()

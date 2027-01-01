@@ -3,8 +3,8 @@
 /// Why: doors, lamps, traps and machines work by it.
 /// Done: levers, buttons, pressure plates, redstone blocks, torches, wire, repeaters; lamps,
 /// doors, trapdoors, gates, TNT, hoppers, droppers, observers, pistons (`piston`), comparators.
-/// TODO: rails, note blocks, dispensers with bone meal, armor, boats and shears, locked
-/// repeaters, torches that burn out.
+/// note blocks (`notes`), copper bulbs, repeaters that lock.
+/// TODO: rails, dispensers with bone meal, armor, boats and shears, torches that burn out.
 /// Sources: minecraft.wiki `Redstone mechanics`, `Redstone Dust`, `Redstone Repeater`.
 namespace spark
 
@@ -26,8 +26,8 @@ fn is_button(name: str) -> bool { name.ends_with("_button") }
 /// Whether anything here has to do with power.
 fn is_part(name: str) -> bool {
     match name {
-        "redstone_wire" | "redstone_torch" | "redstone_wall_torch" | "repeater" | "comparator" | "redstone_lamp" | "tnt" | "hopper" | "dropper" | "dispenser" | "piston" | "sticky_piston" | "piston_head" => true,
-        _ => name.ends_with("_door") || name.ends_with("_trapdoor") || name.ends_with("_fence_gate"),
+        "redstone_wire" | "redstone_torch" | "redstone_wall_torch" | "repeater" | "comparator" | "redstone_lamp" | "tnt" | "hopper" | "dropper" | "dispenser" | "piston" | "sticky_piston" | "piston_head" | "note_block" => true,
+        _ => name.ends_with("copper_bulb") || name.ends_with("_door") || name.ends_with("_trapdoor") || name.ends_with("_fence_gate"),
     }
 }
 
@@ -164,6 +164,7 @@ priv fn signal(g: game.Game, at: wire.Block) -> u8 {
 priv fn fullness(g: game.Game, at: wire.Block) -> Option<u8> {
     let (name, state) = name_at(g, at)
     if name == "composter" { return .Some((std.num.parse_u32(g.table.value(state, "level")) ?? 0).to_u8()) }
+    if name.ends_with("copper_bulb") { return .Some(if g.table.value(state, "lit") == "true" { FULL } else { 0u8 }) }
     if name == "cake" { return .Some((14 - 2 * (std.num.parse_u32(g.table.value(state, "bites")) ?? 0)).to_u8()) }
     let size = hoppers.size(name)
     if size == 0 { return .None }
@@ -215,6 +216,17 @@ priv fn later(mut g: game.Game, at: wire.Block, ticks: u64) {
     if !g.clicks.contains(wire.pack(at)) { g.clicks.insert(wire.pack(at), g.tick + ticks) }
 }
 
+/// Whether a repeater or comparator at its side holds a repeater as it is.
+priv fn is_held(g: game.Game, at: wire.Block, state: u16) -> bool {
+    let front = held(g, state)
+    for side in [face.left(front), face.right(front)] {
+        let next = face.step(at, side)
+        let name = name_at(g, next).0
+        if (name == "repeater" || name == "comparator") && gives(g, next, face.opposite(side), false, false) > 0 { return true }
+    }
+    false
+}
+
 /// A repeater or a torch as it should be.
 priv fn should(g: game.Game, at: wire.Block, name: str, state: u16) -> bool {
     if name == "repeater" { return from_side(g, at, face.opposite(held(g, state)), true) > 0 }
@@ -236,6 +248,12 @@ priv fn react(mut g: game.Game, at: wire.Block) {
             if compared(g, at, state) != signal(g, at) { later(mut g, at, 2) }
         },
         "repeater" => {
+            let locked = if is_held(g, at, state) { "true" } else { "false" }
+            if g.table.value(state, "locked") != locked {
+                state = g.table.with(state, "locked", locked)
+                let _ = g.change(at, state)
+            }
+            if locked == "true" { return }
             let wait = (std.num.parse_u64(g.table.value(state, "delay")) ?? 1) * 2
             if (g.table.value(state, "powered") == "true") != should(g, at, name, state) { later(mut g, at, wait) }
         },
@@ -264,14 +282,34 @@ priv fn react(mut g: game.Game, at: wire.Block) {
         },
         "piston" | "sticky_piston" | "piston_head" => {
             if piston.torn(mut g, at, name, state) || name == "piston_head" { return }
-            if !g.clicks.contains(wire.pack(at)) && piston.starts(mut g, at, state, pushed(g, at, state)) { later(mut g, at, 2) }
+            piston.want(mut g, at, state, pushed(g, at, state))
         },
-        _ => swing(mut g, at, name, state),
+        "note_block" => {
+            let on = comes(g, at, true) > 0
+            if on == (g.table.value(state, "powered") == "true") { return }
+            let _ = g.change(at, g.table.with(state, "powered", if on { "true" } else { "false" }))
+            if on { notes.play(mut g, at) }
+        },
+        _ => if name.ends_with("copper_bulb") { bulb(mut g, at, state) } else { swing(mut g, at, name, state) },
     }
 }
 
+/// A copper bulb changes its light each time power comes, and keeps it.
+priv fn bulb(mut g: game.Game, at: wire.Block, state: u16) {
+    let on = comes(g, at, true) > 0
+    if on == (g.table.value(state, "powered") == "true") { return }
+    let next = g.table.with(state, "powered", if on { "true" } else { "false" })
+    if on {
+        let lit = g.table.value(state, "lit") == "true"
+        next = g.table.with(next, "lit", if lit { "false" } else { "true" })
+        g.noise(if lit { "minecraft:block.copper_bulb.turn_off" } else { "minecraft:block.copper_bulb.turn_on" }, middle(at), 4, 1.0, 1.0, -1)
+    }
+    let _ = g.change(at, next)
+}
+
 /// Whether a piston has power: from all sides but its front, or from those of the block above.
-priv fn pushed(g: game.Game, at: wire.Block, state: u16) -> bool {
+/// Whether power comes to a piston, also through the place above it.
+pub fn pushed(g: game.Game, at: wire.Block, state: u16) -> bool {
     let front = face.named(g.table.value(state, "facing")) ?? face.UP
     for side in face.ALL { if side != front && from_side(g, at, side, true) > 0 { return true } }
     let above = face.step(at, face.UP)
@@ -327,6 +365,10 @@ pub fn touch(mut g: game.Game, at: wire.Block, state: u16) -> bool {
         later(mut g, at, if name.starts_with("stone") || name.starts_with("polished") { 20 } else { 30 })
         return true
     }
+    if name == "note_block" {
+        notes.tune(mut g, at, state)
+        return true
+    }
     if name == "comparator" {
         let less = g.table.value(state, "mode") == "compare"
         let _ = g.change(at, g.table.with(state, "mode", if less { "subtract" } else { "compare" }))
@@ -347,6 +389,7 @@ priv fn act(mut g: game.Game, at: wire.Block) {
     match name {
         "redstone_torch" | "redstone_wall_torch" => { let _ = g.change(at, g.table.with(state, "lit", if should(g, at, name, state) { "true" } else { "false" })) },
         "repeater" => {
+            if g.table.value(state, "locked") == "true" { return }
             let on = should(g, at, name, state)
             let was = g.table.value(state, "powered") == "true"
             // A short pulse still goes through.
@@ -366,11 +409,6 @@ priv fn act(mut g: game.Game, at: wire.Block) {
         },
         "redstone_lamp" => { if comes(g, at, true) == 0 { let _ = g.change(at, g.table.with(state, "lit", "false")) } },
         "dropper" | "dispenser" => throw(mut g, at, state, name),
-        "piston" | "sticky_piston" => {
-            piston.ends(mut g, at, state, g.table.value(state, "extended") != "true")
-            // The power may have changed while it moved.
-            stir(mut g, at)
-        },
         "observer" => {
             let was = g.table.value(state, "powered") == "true"
             let _ = g.change(at, g.table.with(state, "powered", if was { "false" } else { "true" }))
@@ -500,7 +538,8 @@ priv fn press(mut g: game.Game, at: wire.Block, name: str, state: u16) {
 }
 
 /// Looks whether somebody steps on a plate.
-priv fn feel(mut g: game.Game) {
+pub fn feel(mut g: game.Game) {
+    if g.tick % 2 != 0 { return }
     let steps: Vec<body.Place> = []
     for p in g.players.values_view() { steps.push(body.Place { x: p.x, y: p.y, z: p.z }) }
     for b in g.beasts { steps.push(b.at) }
@@ -520,13 +559,17 @@ priv fn watch(mut g: game.Game, at: wire.Block, side: u32) {
 }
 
 pub fn tick(mut g: game.Game) {
-    if g.tick % 2 == 0 { feel(mut g) }
     let due: Vec<u64> = []
     for i in 0..g.clicks.len() { if g.clicks.values_view()[i] <= g.tick { due.push(g.clicks.keys()[i]) } }
     for packed in due {
         let _ = g.clicks.remove(packed)
         act(mut g, wire.unpack(packed))
+        settle(mut g)
     }
+}
+
+/// Lets everything around changed blocks follow, at once.
+pub fn settle(mut g: game.Game) {
     let done = 0u64
     while !g.sparks.is_empty() && done < MOST {
         let list = g.sparks.clone()

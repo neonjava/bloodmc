@@ -1,0 +1,288 @@
+/// Note blocks.
+///
+/// Why: they make music, and machines use them to watch and to be watched.
+/// Done: which instrument sounds over which block and under which head, tuning, power.
+/// TODO: a blow with the hand that lets them sound, heads of players with their own sound.
+/// Sources: minecraft.wiki `Note Block`. The instrument over each block was read from the
+/// official 26.3 server by putting a note block over every block there is.
+namespace notes
+
+const TONES: u32 = 25
+const MIDDLE: f32 = 12.0
+/// The slider for records and note blocks.
+const SLIDER: u32 = 2
+
+/// The head over a note block that gives it a voice.
+priv fn voice(name: str) -> Option<str> {
+    match name {
+        "zombie_head" => .Some("zombie"),
+        "skeleton_skull" => .Some("skeleton"),
+        "creeper_head" => .Some("creeper"),
+        "dragon_head" => .Some("dragon"),
+        "wither_skeleton_skull" => .Some("wither_skeleton"),
+        "piglin_head" => .Some("piglin"),
+        "player_head" => .Some("custom_head"),
+        _ => .None,
+    }
+}
+
+/// The instrument between two blocks.
+pub fn instrument(above: str, below: str) -> str {
+    if voice(above) is .Some(name) { return name }
+    match below {
+        "acacia_fence" | "acacia_fence_gate" | "acacia_hanging_sign" | "acacia_log" |
+            "acacia_planks" | "acacia_pressure_plate" | "acacia_shelf" | "acacia_sign" |
+            "acacia_slab" | "acacia_stairs" | "acacia_trapdoor" | "acacia_wall_hanging_sign" |
+            "acacia_wall_sign" | "acacia_wood" | "bamboo_block" | "bamboo_fence" |
+            "bamboo_fence_gate" | "bamboo_hanging_sign" | "bamboo_mosaic" | "bamboo_mosaic_slab" |
+            "bamboo_mosaic_stairs" | "bamboo_planks" | "bamboo_pressure_plate" | "bamboo_shelf" |
+            "bamboo_sign" | "bamboo_slab" | "bamboo_stairs" | "bamboo_trapdoor" |
+            "bamboo_wall_hanging_sign" | "bamboo_wall_sign" | "barrel" | "bee_nest" | "beehive" |
+            "birch_fence" | "birch_fence_gate" | "birch_hanging_sign" | "birch_log" |
+            "birch_planks" | "birch_pressure_plate" | "birch_shelf" | "birch_sign" |
+            "birch_slab" | "birch_stairs" | "birch_trapdoor" | "birch_wall_hanging_sign" |
+            "birch_wall_sign" | "birch_wood" | "black_banner" | "black_wall_banner" |
+            "blue_banner" | "blue_wall_banner" | "bookshelf" | "brown_banner" |
+            "brown_mushroom_block" | "brown_wall_banner" | "campfire" | "cartography_table" |
+            "cherry_fence" | "cherry_fence_gate" | "cherry_hanging_sign" | "cherry_log" |
+            "cherry_planks" | "cherry_pressure_plate" | "cherry_shelf" | "cherry_sign" |
+            "cherry_slab" | "cherry_stairs" | "cherry_trapdoor" | "cherry_wall_hanging_sign" |
+            "cherry_wall_sign" | "cherry_wood" | "chest" | "chiseled_bookshelf" | "composter" |
+            "crafting_table" | "crimson_fence" | "crimson_fence_gate" | "crimson_hanging_sign" |
+            "crimson_hyphae" | "crimson_planks" | "crimson_pressure_plate" | "crimson_shelf" |
+            "crimson_sign" | "crimson_slab" | "crimson_stairs" | "crimson_stem" |
+            "crimson_trapdoor" | "crimson_wall_hanging_sign" | "crimson_wall_sign" |
+            "cyan_banner" | "cyan_wall_banner" | "dark_oak_fence" | "dark_oak_fence_gate" |
+            "dark_oak_hanging_sign" | "dark_oak_log" | "dark_oak_planks" |
+            "dark_oak_pressure_plate" | "dark_oak_shelf" | "dark_oak_sign" | "dark_oak_slab" |
+            "dark_oak_stairs" | "dark_oak_trapdoor" | "dark_oak_wall_hanging_sign" |
+            "dark_oak_wall_sign" | "dark_oak_wood" | "daylight_detector" | "fletching_table" |
+            "gray_banner" | "gray_wall_banner" | "green_banner" | "green_wall_banner" |
+            "jukebox" | "jungle_fence" | "jungle_fence_gate" | "jungle_hanging_sign" |
+            "jungle_log" | "jungle_planks" | "jungle_pressure_plate" | "jungle_shelf" |
+            "jungle_sign" | "jungle_slab" | "jungle_stairs" | "jungle_trapdoor" |
+            "jungle_wall_hanging_sign" | "jungle_wall_sign" | "jungle_wood" | "lectern" |
+            "light_blue_banner" | "light_blue_wall_banner" | "light_gray_banner" |
+            "light_gray_wall_banner" | "lime_banner" | "lime_wall_banner" | "loom" |
+            "magenta_banner" | "magenta_wall_banner" | "mangrove_fence" | "mangrove_fence_gate" |
+            "mangrove_hanging_sign" | "mangrove_log" | "mangrove_planks" |
+            "mangrove_pressure_plate" | "mangrove_roots" | "mangrove_shelf" | "mangrove_sign" |
+            "mangrove_slab" | "mangrove_stairs" | "mangrove_trapdoor" |
+            "mangrove_wall_hanging_sign" | "mangrove_wall_sign" | "mangrove_wood" |
+            "mushroom_stem" | "note_block" | "oak_fence" | "oak_fence_gate" | "oak_hanging_sign" |
+            "oak_log" | "oak_planks" | "oak_pressure_plate" | "oak_shelf" | "oak_sign" |
+            "oak_slab" | "oak_stairs" | "oak_trapdoor" | "oak_wall_hanging_sign" |
+            "oak_wall_sign" | "oak_wood" | "orange_banner" | "orange_wall_banner" |
+            "pale_oak_fence" | "pale_oak_fence_gate" | "pale_oak_hanging_sign" | "pale_oak_log" |
+            "pale_oak_planks" | "pale_oak_pressure_plate" | "pale_oak_shelf" | "pale_oak_sign" |
+            "pale_oak_slab" | "pale_oak_stairs" | "pale_oak_trapdoor" |
+            "pale_oak_wall_hanging_sign" | "pale_oak_wall_sign" | "pale_oak_wood" |
+            "pink_banner" | "pink_wall_banner" | "poplar_fence" | "poplar_fence_gate" |
+            "poplar_hanging_sign" | "poplar_log" | "poplar_planks" | "poplar_pressure_plate" |
+            "poplar_shelf" | "poplar_sign" | "poplar_slab" | "poplar_stairs" | "poplar_trapdoor" |
+            "poplar_wall_hanging_sign" | "poplar_wall_sign" | "poplar_wood" | "purple_banner" |
+            "purple_wall_banner" | "red_banner" | "red_mushroom_block" | "red_wall_banner" |
+            "smithing_table" | "soul_campfire" | "spruce_fence" | "spruce_fence_gate" |
+            "spruce_hanging_sign" | "spruce_log" | "spruce_planks" | "spruce_pressure_plate" |
+            "spruce_shelf" | "spruce_sign" | "spruce_slab" | "spruce_stairs" | "spruce_trapdoor" |
+            "spruce_wall_hanging_sign" | "spruce_wall_sign" | "spruce_wood" |
+            "stripped_acacia_log" | "stripped_acacia_wood" | "stripped_bamboo_block" |
+            "stripped_birch_log" | "stripped_birch_wood" | "stripped_cherry_log" |
+            "stripped_cherry_wood" | "stripped_crimson_hyphae" | "stripped_crimson_stem" |
+            "stripped_dark_oak_log" | "stripped_dark_oak_wood" | "stripped_jungle_log" |
+            "stripped_jungle_wood" | "stripped_mangrove_log" | "stripped_mangrove_wood" |
+            "stripped_oak_log" | "stripped_oak_wood" | "stripped_pale_oak_log" |
+            "stripped_pale_oak_wood" | "stripped_poplar_log" | "stripped_poplar_wood" |
+            "stripped_spruce_log" | "stripped_spruce_wood" | "stripped_warped_hyphae" |
+            "stripped_warped_stem" | "trapped_chest" | "warped_fence" | "warped_fence_gate" |
+            "warped_hanging_sign" | "warped_hyphae" | "warped_planks" | "warped_pressure_plate" |
+            "warped_shelf" | "warped_sign" | "warped_slab" | "warped_stairs" | "warped_stem" |
+            "warped_trapdoor" | "warped_wall_hanging_sign" | "warped_wall_sign" | "white_banner" |
+            "white_wall_banner" | "yellow_banner" | "yellow_wall_banner" => "bass",
+        "andesite" | "andesite_slab" | "andesite_stairs" | "andesite_wall" | "basalt" |
+            "bedrock" | "black_concrete" | "black_concrete_slab" | "black_concrete_stairs" |
+            "black_glazed_terracotta" | "black_terracotta" | "blackstone" | "blackstone_slab" |
+            "blackstone_stairs" | "blackstone_wall" | "blast_furnace" | "blue_concrete" |
+            "blue_concrete_slab" | "blue_concrete_stairs" | "blue_glazed_terracotta" |
+            "blue_terracotta" | "brain_coral_block" | "brick_slab" | "brick_stairs" |
+            "brick_wall" | "bricks" | "brown_concrete" | "brown_concrete_slab" |
+            "brown_concrete_stairs" | "brown_glazed_terracotta" | "brown_terracotta" |
+            "bubble_coral_block" | "calcite" | "chiseled_cinnabar" | "chiseled_deepslate" |
+            "chiseled_nether_bricks" | "chiseled_polished_blackstone" | "chiseled_quartz_block" |
+            "chiseled_red_sandstone" | "chiseled_resin_bricks" | "chiseled_sandstone" |
+            "chiseled_stone_bricks" | "chiseled_sulfur" | "chiseled_tuff" |
+            "chiseled_tuff_bricks" | "cinnabar" | "cinnabar_brick_slab" |
+            "cinnabar_brick_stairs" | "cinnabar_brick_wall" | "cinnabar_bricks" |
+            "cinnabar_slab" | "cinnabar_stairs" | "cinnabar_wall" | "coal_block" | "coal_ore" |
+            "cobbled_deepslate" | "cobbled_deepslate_slab" | "cobbled_deepslate_stairs" |
+            "cobbled_deepslate_wall" | "cobblestone" | "cobblestone_slab" | "cobblestone_stairs" |
+            "cobblestone_wall" | "copper_ore" | "cracked_deepslate_bricks" |
+            "cracked_deepslate_tiles" | "cracked_nether_bricks" |
+            "cracked_polished_blackstone_bricks" | "cracked_stone_bricks" | "creaking_heart" |
+            "crimson_nylium" | "crying_obsidian" | "cut_red_sandstone" |
+            "cut_red_sandstone_slab" | "cut_sandstone" | "cut_sandstone_slab" | "cyan_concrete" |
+            "cyan_concrete_slab" | "cyan_concrete_stairs" | "cyan_glazed_terracotta" |
+            "cyan_terracotta" | "dark_prismarine" | "dark_prismarine_slab" |
+            "dark_prismarine_stairs" | "dead_brain_coral_block" | "dead_bubble_coral_block" |
+            "dead_fire_coral_block" | "dead_horn_coral_block" | "dead_tube_coral_block" |
+            "deepslate" | "deepslate_brick_slab" | "deepslate_brick_stairs" |
+            "deepslate_brick_wall" | "deepslate_bricks" | "deepslate_coal_ore" |
+            "deepslate_copper_ore" | "deepslate_diamond_ore" | "deepslate_emerald_ore" |
+            "deepslate_gold_ore" | "deepslate_iron_ore" | "deepslate_lapis_ore" |
+            "deepslate_redstone_ore" | "deepslate_tile_slab" | "deepslate_tile_stairs" |
+            "deepslate_tile_wall" | "deepslate_tiles" | "diamond_ore" | "diorite" |
+            "diorite_slab" | "diorite_stairs" | "diorite_wall" | "dispenser" | "dripstone_block" |
+            "dropper" | "emerald_ore" | "enchanting_table" | "end_portal_frame" | "end_stone" |
+            "end_stone_brick_slab" | "end_stone_brick_stairs" | "end_stone_brick_wall" |
+            "end_stone_bricks" | "ender_chest" | "fire_coral_block" | "furnace" |
+            "gilded_blackstone" | "gold_ore" | "granite" | "granite_slab" | "granite_stairs" |
+            "granite_wall" | "gray_concrete" | "gray_concrete_slab" | "gray_concrete_stairs" |
+            "gray_glazed_terracotta" | "gray_terracotta" | "green_concrete" |
+            "green_concrete_slab" | "green_concrete_stairs" | "green_glazed_terracotta" |
+            "green_terracotta" | "horn_coral_block" | "iron_ore" | "lapis_ore" |
+            "light_blue_concrete" | "light_blue_concrete_slab" | "light_blue_concrete_stairs" |
+            "light_blue_glazed_terracotta" | "light_blue_terracotta" | "light_gray_concrete" |
+            "light_gray_concrete_slab" | "light_gray_concrete_stairs" |
+            "light_gray_glazed_terracotta" | "light_gray_terracotta" | "lime_concrete" |
+            "lime_concrete_slab" | "lime_concrete_stairs" | "lime_glazed_terracotta" |
+            "lime_terracotta" | "magenta_concrete" | "magenta_concrete_slab" |
+            "magenta_concrete_stairs" | "magenta_glazed_terracotta" | "magenta_terracotta" |
+            "magma_block" | "mossy_cobblestone" | "mossy_cobblestone_slab" |
+            "mossy_cobblestone_stairs" | "mossy_cobblestone_wall" | "mossy_stone_brick_slab" |
+            "mossy_stone_brick_stairs" | "mossy_stone_brick_wall" | "mossy_stone_bricks" |
+            "mud_brick_slab" | "mud_brick_stairs" | "mud_brick_wall" | "mud_bricks" |
+            "nether_brick_fence" | "nether_brick_slab" | "nether_brick_stairs" |
+            "nether_brick_wall" | "nether_bricks" | "nether_gold_ore" | "nether_quartz_ore" |
+            "netherrack" | "observer" | "obsidian" | "orange_concrete" | "orange_concrete_slab" |
+            "orange_concrete_stairs" | "orange_glazed_terracotta" | "orange_terracotta" |
+            "petrified_oak_slab" | "pink_concrete" | "pink_concrete_slab" |
+            "pink_concrete_stairs" | "pink_glazed_terracotta" | "pink_terracotta" |
+            "polished_andesite" | "polished_andesite_slab" | "polished_andesite_stairs" |
+            "polished_basalt" | "polished_blackstone" | "polished_blackstone_brick_slab" |
+            "polished_blackstone_brick_stairs" | "polished_blackstone_brick_wall" |
+            "polished_blackstone_bricks" | "polished_blackstone_pressure_plate" |
+            "polished_blackstone_slab" | "polished_blackstone_stairs" |
+            "polished_blackstone_wall" | "polished_cinnabar" | "polished_cinnabar_slab" |
+            "polished_cinnabar_stairs" | "polished_cinnabar_wall" | "polished_deepslate" |
+            "polished_deepslate_slab" | "polished_deepslate_stairs" | "polished_deepslate_wall" |
+            "polished_diorite" | "polished_diorite_slab" | "polished_diorite_stairs" |
+            "polished_granite" | "polished_granite_slab" | "polished_granite_stairs" |
+            "polished_sulfur" | "polished_sulfur_slab" | "polished_sulfur_stairs" |
+            "polished_sulfur_wall" | "polished_tuff" | "polished_tuff_slab" |
+            "polished_tuff_stairs" | "polished_tuff_wall" | "potent_sulfur" | "prismarine" |
+            "prismarine_brick_slab" | "prismarine_brick_stairs" | "prismarine_bricks" |
+            "prismarine_slab" | "prismarine_stairs" | "prismarine_wall" | "purple_concrete" |
+            "purple_concrete_slab" | "purple_concrete_stairs" | "purple_glazed_terracotta" |
+            "purple_terracotta" | "purpur_block" | "purpur_pillar" | "purpur_slab" |
+            "purpur_stairs" | "quartz_block" | "quartz_bricks" | "quartz_pillar" | "quartz_slab" |
+            "quartz_stairs" | "raw_copper_block" | "raw_gold_block" | "raw_iron_block" |
+            "red_concrete" | "red_concrete_slab" | "red_concrete_stairs" |
+            "red_glazed_terracotta" | "red_nether_brick_slab" | "red_nether_brick_stairs" |
+            "red_nether_brick_wall" | "red_nether_bricks" | "red_sandstone" |
+            "red_sandstone_slab" | "red_sandstone_stairs" | "red_sandstone_wall" |
+            "red_terracotta" | "redstone_ore" | "reinforced_deepslate" | "resin_block" |
+            "resin_brick_slab" | "resin_brick_stairs" | "resin_brick_wall" | "resin_bricks" |
+            "respawn_anchor" | "sandstone" | "sandstone_slab" | "sandstone_stairs" |
+            "sandstone_wall" | "smoker" | "smooth_basalt" | "smooth_quartz" |
+            "smooth_quartz_slab" | "smooth_quartz_stairs" | "smooth_red_sandstone" |
+            "smooth_red_sandstone_slab" | "smooth_red_sandstone_stairs" | "smooth_sandstone" |
+            "smooth_sandstone_slab" | "smooth_sandstone_stairs" | "smooth_stone" |
+            "smooth_stone_slab" | "spawner" | "stone" | "stone_brick_slab" |
+            "stone_brick_stairs" | "stone_brick_wall" | "stone_bricks" | "stone_pressure_plate" |
+            "stone_slab" | "stone_stairs" | "stonecutter" | "sulfur" | "sulfur_brick_slab" |
+            "sulfur_brick_stairs" | "sulfur_brick_wall" | "sulfur_bricks" | "sulfur_slab" |
+            "sulfur_stairs" | "sulfur_wall" | "terracotta" | "trial_spawner" |
+            "tube_coral_block" | "tuff" | "tuff_brick_slab" | "tuff_brick_stairs" |
+            "tuff_brick_wall" | "tuff_bricks" | "tuff_slab" | "tuff_stairs" | "tuff_wall" |
+            "vault" | "warped_nylium" | "white_concrete" | "white_concrete_slab" |
+            "white_concrete_stairs" | "white_glazed_terracotta" | "white_terracotta" |
+            "yellow_concrete" | "yellow_concrete_slab" | "yellow_concrete_stairs" |
+            "yellow_glazed_terracotta" | "yellow_terracotta" => "basedrum",
+        "beacon" | "black_stained_glass" | "black_stained_glass_pane" | "blue_stained_glass" |
+            "blue_stained_glass_pane" | "brown_stained_glass" | "brown_stained_glass_pane" |
+            "conduit" | "cyan_stained_glass" | "cyan_stained_glass_pane" | "glass" |
+            "glass_pane" | "gray_stained_glass" | "gray_stained_glass_pane" |
+            "green_stained_glass" | "green_stained_glass_pane" | "light_blue_stained_glass" |
+            "light_blue_stained_glass_pane" | "light_gray_stained_glass" |
+            "light_gray_stained_glass_pane" | "lime_stained_glass" | "lime_stained_glass_pane" |
+            "magenta_stained_glass" | "magenta_stained_glass_pane" | "orange_stained_glass" |
+            "orange_stained_glass_pane" | "pink_stained_glass" | "pink_stained_glass_pane" |
+            "purple_stained_glass" | "purple_stained_glass_pane" | "red_stained_glass" |
+            "red_stained_glass_pane" | "sea_lantern" | "tinted_glass" | "white_stained_glass" |
+            "white_stained_glass_pane" | "yellow_stained_glass" | "yellow_stained_glass_pane" => "hat",
+        "black_wool" | "black_wool_slab" | "black_wool_stairs" | "blue_wool" | "blue_wool_slab" |
+            "blue_wool_stairs" | "brown_wool" | "brown_wool_slab" | "brown_wool_stairs" |
+            "cyan_wool" | "cyan_wool_slab" | "cyan_wool_stairs" | "gray_wool" | "gray_wool_slab" |
+            "gray_wool_stairs" | "green_wool" | "green_wool_slab" | "green_wool_stairs" |
+            "light_blue_wool" | "light_blue_wool_slab" | "light_blue_wool_stairs" |
+            "light_gray_wool" | "light_gray_wool_slab" | "light_gray_wool_stairs" | "lime_wool" |
+            "lime_wool_slab" | "lime_wool_stairs" | "magenta_wool" | "magenta_wool_slab" |
+            "magenta_wool_stairs" | "orange_wool" | "orange_wool_slab" | "orange_wool_stairs" |
+            "pink_wool" | "pink_wool_slab" | "pink_wool_stairs" | "purple_wool" |
+            "purple_wool_slab" | "purple_wool_stairs" | "red_wool" | "red_wool_slab" |
+            "red_wool_stairs" | "white_wool" | "white_wool_slab" | "white_wool_stairs" |
+            "yellow_wool" | "yellow_wool_slab" | "yellow_wool_stairs" => "guitar",
+        "bone_block" => "xylophone",
+        "chiseled_copper" | "copper_block" | "cut_copper" | "cut_copper_slab" |
+            "cut_copper_stairs" | "waxed_chiseled_copper" | "waxed_copper_block" |
+            "waxed_cut_copper" | "waxed_cut_copper_slab" | "waxed_cut_copper_stairs" => "trumpet",
+        "clay" => "flute",
+        "emerald_block" => "bit",
+        "exposed_chiseled_copper" | "exposed_copper" | "exposed_cut_copper" |
+            "exposed_cut_copper_slab" | "exposed_cut_copper_stairs" |
+            "waxed_exposed_chiseled_copper" | "waxed_exposed_copper" |
+            "waxed_exposed_cut_copper" | "waxed_exposed_cut_copper_slab" |
+            "waxed_exposed_cut_copper_stairs" => "trumpet_exposed",
+        "glowstone" => "pling",
+        "gold_block" => "bell",
+        "hay_block" => "banjo",
+        "black_concrete_powder" | "blue_concrete_powder" | "brown_concrete_powder" |
+            "cyan_concrete_powder" | "gravel" | "gray_concrete_powder" | "green_concrete_powder" |
+            "heavy_core" | "light_blue_concrete_powder" | "light_gray_concrete_powder" |
+            "lime_concrete_powder" | "magenta_concrete_powder" | "orange_concrete_powder" |
+            "pink_concrete_powder" | "purple_concrete_powder" | "red_concrete_powder" |
+            "red_sand" | "sand" | "white_concrete_powder" | "yellow_concrete_powder" => "snare",
+        "iron_block" => "iron_xylophone",
+        "oxidized_chiseled_copper" | "oxidized_copper" | "oxidized_cut_copper" |
+            "oxidized_cut_copper_slab" | "oxidized_cut_copper_stairs" |
+            "waxed_oxidized_chiseled_copper" | "waxed_oxidized_copper" |
+            "waxed_oxidized_cut_copper" | "waxed_oxidized_cut_copper_slab" |
+            "waxed_oxidized_cut_copper_stairs" => "trumpet_oxidized",
+        "packed_ice" => "chime",
+        "pumpkin" => "didgeridoo",
+        "soul_sand" => "cow_bell",
+        "waxed_weathered_chiseled_copper" | "waxed_weathered_copper" |
+            "waxed_weathered_cut_copper" | "waxed_weathered_cut_copper_slab" |
+            "waxed_weathered_cut_copper_stairs" | "weathered_chiseled_copper" |
+            "weathered_copper" | "weathered_cut_copper" | "weathered_cut_copper_slab" |
+            "weathered_cut_copper_stairs" => "trumpet_weathered",
+        _ => "harp",
+    }
+}
+
+/// Lets a note block sound, if it has room or a head over it.
+pub fn play(mut g: game.Game, at: wire.Block) {
+    let state = g.world.block(at) ?? return
+    let over = g.world.block(face.step(at, face.UP)) ?? blocks.AIR
+    let tool = g.table.value(state, "instrument")
+    let speaks = voice(support.short(g.table, over)) is .Some(_)
+    if !speaks && !g.table.has(over, blocks.IS_AIR) { return }
+    let note = std.num.parse_u32(g.table.value(state, "note")) ?? 0
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(wire.pack(at))
+    b.push_byte(0)
+    b.push_byte(0)
+    wire.put_varint(mut b, g.table.block(state).to_u32())
+    g.tell_near(at.x >> 4, at.z >> 4, ids.PLAY_OUT_BLOCK_EVENT, b, -1)
+    let pitch = if speaks { 1.0f32 } else { ((note.to_f32() - MIDDLE) / MIDDLE).exp2() }
+    let name = if speaks { "imitate.$tool" } else { tool }
+    let mid = body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 }
+    g.noise("minecraft:block.note_block.$name", mid, SLIDER, 3.0, pitch, -1)
+}
+
+/// A hand tunes it one tone higher.
+pub fn tune(mut g: game.Game, at: wire.Block, state: u16) {
+    let note = std.num.parse_u32(g.table.value(state, "note")) ?? 0
+    let _ = g.change(at, g.table.with(state, "note", "${(note + 1) % TONES}"))
+    play(mut g, at)
+}

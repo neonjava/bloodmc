@@ -69,10 +69,10 @@ priv fn reaches(p: game.Player, at: wire.Block) -> bool {
     far <= limit * limit
 }
 
+/// Answers a click, after its changes were shown.
 pub fn ack(mut g: game.Game, fd: i32, sequence: u32) {
-    let b = std.bytes.Bytes.new()
-    wire.put_varint(mut b, sequence)
-    g.send(fd, ids.PLAY_OUT_BLOCK_CHANGED_ACK, b)
+    let last = g.acks.get_cloned(fd) ?? 0
+    g.acks.insert(fd, if sequence > last { sequence } else { last })
 }
 
 /// Shows a client what is really there.

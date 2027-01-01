@@ -1,0 +1,81 @@
+/// What clients are told about changed blocks.
+///
+/// Why: the official server shows all changes of a tick together, after the blocks that waited
+/// have acted. What happens in between, such as a wire that loses its power step by step, is
+/// never seen, and what a click causes is seen in the next tick.
+/// Done: single changes, many changes in one section, answers to clicks.
+/// Sources: minecraft.wiki `Java Edition protocol/Packets`; the order was measured on the
+/// official 26.3 server.
+namespace news
+
+/// Remembers that a block changed.
+pub fn note(mut g: game.Game, at: wire.Block) { let _ = g.news.insert(wire.pack(at)) }
+
+/// Whether clients move this block by themselves, and are not told of it.
+priv fn is_hidden(g: game.Game, state: u16) -> bool { support.short(g.table, state) == "moving_piston" }
+
+/// Shows one change at once, before something that needs it.
+pub fn now(mut g: game.Game, at: wire.Block) {
+    if !g.news.contains(wire.pack(at)) { return }
+    let _ = g.news.remove(wire.pack(at))
+    one(mut g, at)
+}
+
+priv fn one(mut g: game.Game, at: wire.Block) {
+    let .Some(state) = g.world.block(at) else { return }
+    if is_hidden(g, state) { return }
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(wire.pack(at))
+    wire.put_varint(mut b, state.to_u32())
+    g.tell_near(at.x >> 4, at.z >> 4, ids.PLAY_OUT_BLOCK_UPDATE, b, -1)
+}
+
+/// The number by which a section is known.
+priv fn section(at: wire.Block) -> u64 {
+    let x = (at.x >> 4).cast_unsigned().to_u64() & 4_194_303
+    let z = (at.z >> 4).cast_unsigned().to_u64() & 4_194_303
+    let y = (at.y >> 4).cast_unsigned().to_u64() & 1_048_575
+    x << 42 | z << 20 | y
+}
+
+/// Shows everything that changed since the last time, and then answers clicks.
+pub fn tell(mut g: game.Game) {
+    let parts: Map<u64, Vec<u64>> = Map.new()
+    for packed in g.news.items_view() {
+        let k = section(wire.unpack(packed))
+        let list = parts.remove(k) ?? []
+        list.push(packed)
+        parts.insert(k, move list)
+    }
+    g.news.clear()
+    for k in parts.keys() {
+        let .Some(list) = parts.get_cloned(k) else { continue }
+        let first = wire.unpack(list[0])
+        if list.len() == 1 {
+            one(mut g, first)
+            continue
+        }
+        let count = 0u32
+        let cells = std.bytes.Bytes.new()
+        for packed in list {
+            let at = wire.unpack(packed)
+            let .Some(state) = g.world.block(at) else { continue }
+            if is_hidden(g, state) { continue }
+            let cell = ((at.x & 15) << 8 | (at.z & 15) << 4 | (at.y & 15)).cast_unsigned().to_u64()
+            wire.put_varlong(mut cells, state.to_u64() << 12 | cell)
+            count += 1
+        }
+        if count == 0 { continue }
+        let b = std.bytes.Bytes.new()
+        b.push_u64_be(k)
+        wire.put_varint(mut b, count)
+        b.push_bytes(cells)
+        g.tell_near(first.x >> 4, first.z >> 4, ids.PLAY_OUT_SECTION_BLOCKS_UPDATE, b, -1)
+    }
+    for fd in g.acks.keys() {
+        let .Some(sequence) = g.acks.remove(fd) else { continue }
+        let b = std.bytes.Bytes.new()
+        wire.put_varint(mut b, sequence)
+        g.send(fd, ids.PLAY_OUT_BLOCK_CHANGED_ACK, b)
+    }
+}
