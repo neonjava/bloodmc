@@ -1,0 +1,9 @@
+namespace crowd
+
+test "two that touch push each other by the official force" {
+    let a = shares(0.2, 0.0) ?? (0.0, 0.0)
+    assert a.0 > 0.022_35 && a.0 < 0.022_37 && a.1 == 0.0
+    let b = shares(0.4, 0.3) ?? (0.0, 0.0)
+    assert b.0 > 0.0316 && b.0 < 0.0317 && b.1 > 0.0237 && b.1 < 0.0238
+    assert shares(0.0, 0.005) is .None
+}

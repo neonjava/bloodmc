@@ -1,0 +1,93 @@
+/// Creatures push each other, and players push them.
+///
+/// Why: a herd spreads out, and monsters stand around a player instead of inside.
+/// Done: the push between creatures and by players, the harm of too many in one place.
+/// TODO: pushed armor stands and boats.
+/// Sources: minecraft.wiki `Entity` (collision) and `Game rule`; compared with the official 26.3
+/// server, which tells the speed that each push leaves.
+namespace crowd
+
+const FORCE: f64 = 0.05
+/// Creatures by the chunk they stand in.
+pub struct Crowd { by: Map<u64, Vec<u64>> }
+
+/// Notes where all creatures stand.
+pub fn all(g: game.Game) -> Crowd {
+    let by: Map<u64, Vec<u64>> = Map.new()
+    for i in 0..g.beasts.len() {
+        let b = g.beasts[i]
+        if b.id == 0 || b.is_dying() || g.herd.kinds[b.kind].name == "bat" { continue }
+        let k = world.key(b.at.x.floor().to_i32() >> 4, b.at.z.floor().to_i32() >> 4)
+        if by.index_of_opt(k) is .Some(n) { by.with_value_mut(n) { mut v => v.push(i) } } else { by.insert(k, [i]) }
+    }
+    Crowd { by }
+}
+
+/// How two that stand this far apart push each other.
+pub fn shares(dx: f64, dz: f64) -> Option<(f64, f64)> {
+    let most = if dx.abs() > dz.abs() { dx.abs() } else { dz.abs() }
+    if most < 0.01 { return .None }
+    let far = most.sqrt()
+    let force = FORCE * (if far > 1.0 { 1.0 / far } else { 1.0 }) / far
+    .Some((dx * force, dz * force))
+}
+
+/// Those whose bodies touch this one.
+fn Crowd.touching(c: Crowd, g: game.Game, at: body.Place, half: f64, tall: f64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    // The widest creature reaches this far into the next chunk.
+    let edge = half + 2.0
+    for cx in ((at.x - edge).floor().to_i32() >> 4)..((at.x + edge).floor().to_i32() >> 4) + 1 {
+        for cz in ((at.z - edge).floor().to_i32() >> 4)..((at.z + edge).floor().to_i32() >> 4) + 1 {
+            let .Some(list) = c.by.get_view(world.key(cx, cz)) else { continue }
+            for i in list {
+                let o = g.beasts[i]
+                let wide = half + o.half(g)
+                if o.id == 0 || o.is_dying() || (o.at.x - at.x).abs() >= wide || (o.at.z - at.z).abs() >= wide { continue }
+                if o.at.y < at.y + tall && at.y < o.at.y + o.tall(g) { out.push(i) }
+            }
+        }
+    }
+    out
+}
+
+/// A creature pushes those it touches and itself. True if it is hurt by too many.
+pub fn press(c: Crowd, mut b: beasts.Beast, mut g: game.Game) -> bool {
+    if g.herd.kinds[b.kind].name == "bat" { return false }
+    let near = c.touching(g, b.at, b.half(g), b.tall(g))
+    let others = 0u32
+    for i in near {
+        let at = g.beasts[i].at
+        if g.beasts[i].id == b.id { continue }
+        others += 1
+        let .Some(by) = shares(at.x - b.at.x, at.z - b.at.z) else { continue }
+        b.v.x -= by.0
+        b.v.z -= by.1
+        b.pressed = true
+        g.beasts[i].v.x += by.0
+        g.beasts[i].v.z += by.1
+        g.beasts[i].pressed = true
+    }
+    let most = (g.rules.number("max_entity_cramming") ?? 24)
+    most > 0 && others.to_i32() > most - 1 && g.dice.below(4) == 0
+}
+
+/// Players push the creatures they touch. Their own programs push them back.
+pub fn by_players(c: Crowd, mut g: game.Game) {
+    for fd in g.players.keys() {
+        let .Some(p) = g.players.get_view(fd) else { continue }
+        if !p.alive() || p.mode == join.SPECTATOR { continue }
+        let at = body.Place { x: p.x, y: p.y, z: p.z }
+        let on = riding.of(g, fd)
+        for i in c.touching(g, at, 0.3, health.tall(p)) {
+            let o = g.beasts[i]
+            if on == .Some(o.id) { continue }
+            let .Some(one) = shares(o.at.x - at.x, o.at.z - at.z) else { continue }
+            // The first push moved it already when the second comes.
+            let .Some(two) = shares(o.at.x - at.x + one.0, o.at.z - at.z + one.1) else { continue }
+            g.beasts[i].v.x += one.0 + two.0
+            g.beasts[i].v.z += one.1 + two.1
+            g.beasts[i].pressed = true
+        }
+    }
+}

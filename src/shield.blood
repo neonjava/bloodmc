@@ -66,8 +66,7 @@ pub fn stops(mut g: game.Game, fd: i32, harm: f32, kind: str, by: fight.Striker)
             wire.put_varint(mut b, DOWN.to_u32())
             g.send(fd, ids.PLAY_OUT_COOLDOWN, b)
         }
-    } else {
-        g.noise("minecraft:item.shield.block", at, game.PLAYERS, 1.0, pitch, -1)
     }
+    if !broken { g.noise("minecraft:item.shield.block", at, game.PLAYERS, 1.0, pitch, -1) }
     true
 }

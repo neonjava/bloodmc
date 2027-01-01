@@ -105,6 +105,16 @@ pub struct Beast {
     struck: u32
     /// Whether it was pushed since the last tick.
     shoved: bool
+    /// Whether others that touch it pushed it in this tick.
+    pressed: bool
+    /// Whether it runs after its prey, when it may start again, and when it plans its way anew.
+    chases: bool
+    tries: u32
+    plans: u32
+    /// Where its prey was when it planned.
+    ran_to: body.Place
+    /// The speed that was told last.
+    told_v: body.Place
     /// A calf while below 0; in love while `love` counts; no love before `rests` is over.
     grown: i32
     love: u32
@@ -317,6 +327,12 @@ pub fn add(mut g: game.Game, kind: u64, at: body.Place, calf: bool) -> u32 {
         flees: 0,
         struck: 0,
         shoved: false,
+        pressed: false,
+        chases: false,
+        tries: 0,
+        plans: 0,
+        ran_to: at,
+        told_v: body.Place { x: 0.0, y: -0.0784, z: 0.0 },
         grown: if calf { CALF } else { 0 },
         love: 0,
         rests: 0,
@@ -640,6 +656,21 @@ priv fn Beast.harness(b: Beast, g: game.Game) -> std.bytes.Bytes {
     out
 }
 
+/// Whether its speed is another than the one told last.
+priv fn Beast.speeds_up(b: Beast) -> bool {
+    let v = b.rests_at()
+    (v.x - b.told_v.x).abs() + (v.y - b.told_v.y).abs() + (v.z - b.told_v.z).abs() > 0.000_5
+}
+
+/// Tells how fast it is.
+priv fn Beast.tell_speed(mut b: Beast, mut g: game.Game) {
+    b.told_v = b.rests_at()
+    let m = std.bytes.Bytes.new()
+    wire.put_varint(mut m, b.id)
+    body.put_speed(mut m, b.told_v)
+    b.tell(mut g, ids.PLAY_OUT_SET_ENTITY_MOTION, m)
+}
+
 /// Tells how it moved and looks.
 priv fn Beast.news(mut b: Beast, mut g: game.Game) {
     let now = b.state()
@@ -928,7 +959,7 @@ priv fn Beast.hunt(mut b: Beast, mut g: game.Game, eyes: body.Place) {
     let k = g.herd.kinds[b.kind]
     let own = if k.ender { 1.5f64 } else { 1.0 }
     let walks = k.gait == .Walks || k.gait == .Both
-    if walks && (b.path.is_empty() || (b.age + b.id) % (if far > 16.0 { 20 } else { 8 }) == 0) { b.walk_to(g, wire.Block { x: low(to.x), y: low(to.y + 0.2), z: low(to.z) }, own) }
+    if walks && !b.chase(mut g, to, far, own) { return }
     // Spiders leap at what is near.
     if k.climbs && b.landed && far > 2.0 && far < 4.0 && g.dice.below(5) == 0 {
         b.v = body.Place { x: b.v.x * 0.2 + (to.x - b.at.x) / far * 0.4, y: 0.4, z: b.v.z * 0.2 + (to.z - b.at.z) / far * 0.4 }
@@ -939,12 +970,35 @@ priv fn Beast.hunt(mut b: Beast, mut g: game.Game, eyes: body.Place) {
     let harm = if k.gait == .Hops && b.size > 1 { b.size.to_f32() } else { k.harm }
     if harm > 0.0 && !b.gear[0].is_empty() { harm += g.items.kind(b.gear[0]).damage.to_f32() - g.items.kinds[0].damage.to_f32() }
     if harm > 0.0 && !k.shoots && b.bites == 0 && (b.at.x - to.x).abs() < wide && (b.at.z - to.z).abs() < wide && to.y < b.at.y + b.tall(g) && to.y + 1.8 > b.at.y && sees(g, eyes, body.Place { x: to.x, y: to.y + 1.0, z: to.z }) {
-        b.bites = 20
-        b.tell(mut g, ids.PLAY_OUT_SWING_ANIMATION, fight.swinging(b.id))
+        // Slimes hurt whoever they touch, as often as it can be hurt.
+        b.bites = if k.gait == .Hops { 0 } else { 20 }
+        if k.gait != .Hops { b.tell(mut g, ids.PLAY_OUT_SWING_ANIMATION, fight.swinging(b.id)) }
         let me = fight.Striker { entity: b.id, name: "entity.minecraft.${k.name}", at: b.at }
         if health.struck(mut g, fd, harm, "mob_attack", "death.attack.mob", .Some(me)) { effects.bite(mut g, fd, k.name) }
         let _ = entity
     }
+}
+
+/// Runs after its prey. Once it got there it gives up, and it starts anew at most once a second,
+/// then ready to strike at once. False while it does not run.
+priv fn Beast.chase(mut b: Beast, mut g: game.Game, to: body.Place, far: f64, haste: f64) -> bool {
+    let goal = wire.Block { x: low(to.x), y: low(to.y + 0.2), z: low(to.z) }
+    if !b.chases {
+        if b.age < b.tries { return false }
+        b.tries = b.age + 20
+        b.chases = true
+        b.bites = 0
+    } else if b.path.is_empty() {
+        b.chases = false
+        return false
+    } else {
+        if b.plans > 0 { b.plans -= 1 }
+        if b.plans > 0 || away(to, b.ran_to) < 1.0 && g.dice.below(20) != 0 { return true }
+    }
+    b.ran_to = to
+    b.plans = 4 + g.dice.below(7) + (if far > 32.0 { 10 } else if far > 16.0 { 5 } else { 0 })
+    b.walk_to(g, goal, haste)
+    true
 }
 
 /// Throws the potion that harms a player most, or drinks one that heals. True while it stands.
@@ -1129,7 +1183,7 @@ priv fn Beast.move_on(mut b: Beast, mut g: game.Game) {
         let dz = next.z.to_f64() + 0.5 - b.at.z
         let far = (dx * dx + dz * dz).sqrt()
         let up = next.y.to_f64() - b.at.y
-        if far < (if half > 0.4 { half } else { 0.4 }) && up.abs() < 1.1 {
+        if far < (if half > 0.375 { half } else { 0.75 - half }) && up.abs() < 1.1 {
             let rest: Vec<wire.Block> = []
             for i in 1..b.path.len() { rest.push(b.path[i]) }
             b.path = move rest
@@ -1248,6 +1302,7 @@ pub fn tick(mut g: game.Game) {
     let list = g.beasts.clone()
     // The list stays whole for those who look for others; new ones come after it.
     let count = list.len()
+    let close = crowd.all(g)
     for i in 0..count {
         let b = g.beasts[i].clone()
         // A peaceful world has no monsters.
@@ -1258,13 +1313,10 @@ pub fn tick(mut g: game.Game) {
             continue
         }
         b.show(mut g)
-        // All pushes since the last tick are told as one.
+        // A blow is told as it was, before the ground slows it.
         if b.shoved {
             b.shoved = false
-            let m = std.bytes.Bytes.new()
-            wire.put_varint(mut m, b.id)
-            body.put_speed(mut m, b.v)
-            b.tell(mut g, ids.PLAY_OUT_SET_ENTITY_MOTION, m)
+            b.tell_speed(mut g)
         }
         if b.dying > 0 {
             b.dying += 1
@@ -1304,6 +1356,7 @@ pub fn tick(mut g: game.Game) {
                 b.think(mut g)
                 b.move_on(mut g)
             }
+            if crowd.press(close, mut b, mut g) { b.wounds(mut g, 6.0, "cramming") }
             b.suffer(mut g)
             b.news(mut g)
             if leaves && b.leaves(mut g) {
@@ -1313,8 +1366,16 @@ pub fn tick(mut g: game.Game) {
         }
         g.beasts[i] = move b
     }
+    crowd.by_players(close, mut g)
     let kept: Vec<Beast> = []
-    for b in g.beasts { if b.id != 0 { kept.push(b.clone()) } }
+    // What they push each other is told when all have moved.
+    for i in 0..g.beasts.len() {
+        let b = g.beasts[i].clone()
+        if b.id == 0 { continue }
+        if b.pressed || (b.age + b.id) % TELL_EVERY == 0 && b.speeds_up() { b.tell_speed(mut g) }
+        b.pressed = false
+        kept.push(move b)
+    }
     g.beasts = move kept
     settle(mut g)
     appear(mut g)
