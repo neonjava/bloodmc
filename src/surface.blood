@@ -2,8 +2,8 @@
 ///
 /// Why: the land is made of stone first; the material rules of the official data files then say
 /// which stone becomes what.
-/// Done: all conditions and rules of the Overworld but ore veins.
-/// TODO: ore veins, icebergs, the pillars of eroded badlands, the soft borders of biomes.
+/// Done: all conditions and rules of the Overworld.
+/// TODO: icebergs, the pillars of eroded badlands, the soft borders of biomes.
 /// Sources: minecraft.wiki `Surface rule`; RustMC's tests against the official server.
 namespace surface
 
@@ -13,6 +13,7 @@ enum Op {
     Sequence
     When
     Bands
+    Vein
     /// Conditions.
     Biome
     Noise
@@ -46,8 +47,31 @@ priv struct Rule {
     forks: Option<rng.Forks> = .None
 }
 
+/// A large vein of ore: what it is made of, and the functions that say where.
+priv struct Vein {
+    rule: u32
+    ore: u16
+    raw: u16
+    filler: u16
+    raw_chance: f32
+    density: u32
+    richness: u32
+    gap: u32
+    /// The rows that can have any.
+    from: i32
+    to: i32
+}
+
+/// What a large vein makes of the blocks of a chunk, by the rule. Empty if there is none.
+pub struct Veins {
+    rule: Vec<u32>
+    state: Vec<u16>
+}
+
 pub struct Rules {
     rules: Vec<Rule>
+    veins: Vec<Vein>
+    ores: rng.Forks
     names: Map<str, u32>
     root: u32
     ground: u32
@@ -77,6 +101,9 @@ pub struct Spot {
     pub water: i32
     pub biome: u8
     pub steep: bool
+    /// The rule of the large vein here and its block.
+    vein: u32
+    lode: u16
     /// The first guess of the surface, and how deep the soil is.
     guess: i32
     depth: i32
@@ -96,7 +123,8 @@ pub fn load_for(mut n: density.Net, t: blocks.Table, r: registry.Registries, rul
     let second = n.noise("minecraft:surface_secondary")?
     let shift = n.noise("minecraft:clay_bands_offset")?
     let clay = if rule_name == "minecraft:overworld" { bands(n, t)? } else { [] }
-    let s = Rules { rules: [], names: Map.new(), root: 0, ground, second, bands_shift: shift, bands: move clay, forks: n.forks, min_y, max_y }
+    let ores = n.forks.named("minecraft:ore")
+    let s = Rules { rules: [], veins: [], ores: ores.forks(), names: Map.new(), root: 0, ground, second, bands_shift: shift, bands: move clay, forks: n.forks, min_y, max_y }
     s.root = s.named(mut n, t, r, "material_rule", rule_name)?
     s
 }
@@ -149,7 +177,26 @@ priv fn Rules.rule(mut s: Rules, mut n: density.Net, t: blocks.Table, r: registr
             s.push(Rule { op: .Block, state: t.need(name)? })
         },
         "minecraft:bandlands" => s.push(Rule { op: .Bands }),
-        "minecraft:ore_vein" => s.push(Rule { op: .Sequence }),
+        "minecraft:ore_vein" => {
+            let id = s.push(Rule { op: .Vein })
+            let name = density.text(v, "density")?
+            // The function of the official files is a range of heights with the rest inside.
+            let heights = density.json(n.dir, "density_function", name)?
+            let limited = density.text(heights, "type")? == "minecraft:range_choice" && density.text(heights, "input")? == "minecraft:y"
+            s.veins.push(Vein {
+                rule: id,
+                ore: t.need(density.text(v, "ore_block")?)?,
+                raw: t.need(density.text(v, "raw_ore_block")?)?,
+                filler: t.need(density.text(v, "filler_block")?)?,
+                raw_chance: density.real(v, "raw_ore_chance")?.to_f32(),
+                density: n.named(name)?,
+                richness: n.named(density.text(v, "richness")?)?,
+                gap: n.named(density.text(v, "filler_gap")?)?,
+                from: if limited { density.real(heights, "min_inclusive")?.to_i32() } else { s.min_y },
+                to: if limited { density.real(heights, "max_exclusive")?.to_i32() } else { s.max_y },
+            })
+            id
+        },
         _ => fail bad("the rule $kind is not known"),
     }
 }
@@ -249,12 +296,56 @@ pub fn Rules.column(s: Rules, n: density.Net, x: i32, z: i32, guess: f32) -> Spo
     let noise = n.sample(s.ground, x.to_f64(), 0.0, z.to_f64()).to_f64()
     let depth = (noise * 2.75 + 3.0 + r.real() * 0.25).to_i32()
     Spot {
-        x, z, y: 0, above: 0, below: 0, water: DRY, biome: 0, steep: false,
+        x, z, y: 0, above: 0, below: 0, water: DRY, biome: 0, steep: false, vein: 0, lode: 0,
         guess: guess.floor().to_i32() + depth - UNSURE,
         depth,
         second: n.sample(s.second, x.to_f64(), 0.0, z.to_f64()),
         known: Vec.filled<Option<f32>>(n.stacks.len(), .None),
     }
+}
+
+/// Finds the large veins of a chunk. `g` is the grid of all its blocks, by column from the bottom up.
+pub fn Rules.lodes(s: Rules, n: density.Net, mut g: density.Grid, cx: i32, cz: i32) -> Veins {
+    let out = Veins { rule: [], state: [] }
+    let high = (s.max_y - s.min_y).to_u64()
+    for v in s.veins {
+        let rows: Vec<u32> = []
+        for col in 0..chunk.LAYER {
+            for y in v.from..v.to { rows.push((col * high + (y - s.min_y).to_u64()).to_u32()) }
+        }
+        let dense = n.work(mut g, v.density, rows)
+        let hits: Vec<u32> = []
+        let much: Vec<f32> = []
+        for i in 0..rows.len() {
+            if dense[i] > 0.0 {
+                hits.push(rows[i])
+                much.push(dense[i])
+            }
+        }
+        if hits.is_empty() { continue }
+        if out.rule.is_empty() {
+            out.rule = Vec.filled<u32>(chunk.LAYER * high, 0)
+            out.state = Vec.filled<u16>(chunk.LAYER * high, 0)
+        }
+        let rich = n.work(mut g, v.richness, hits)
+        let gap = n.work(mut g, v.gap, hits)
+        for i in 0..hits.len() {
+            let at = hits[i].to_u64()
+            let col = (at / high).to_i32()
+            let r = s.ores.at(cx * 16 + (col & 15), (at % high).to_i32() + s.min_y, cz * 16 + (col >> 4))
+            if r.part() > much[i] { continue }
+            out.rule[at] = v.rule
+            out.state[at] = if r.part() < rich[i] && gap[i] < 0.0 { if r.part() < v.raw_chance { v.raw } else { v.ore } } else { v.filler }
+        }
+    }
+    out
+}
+
+/// Tells a spot about the large vein at its place in the chunk.
+pub fn Veins.tell(v: Veins, mut p: Spot, at: u64) {
+    if v.rule.is_empty() { return }
+    p.vein = v.rule[at]
+    p.lode = v.state[at]
 }
 
 /// What the stone at a spot becomes. None if it stays stone.
@@ -271,6 +362,7 @@ priv fn Rules.run(s: Rules, n: density.Net, mut p: Spot, i: u64) -> Option<u16> 
             .None
         },
         .When => if s.holds(n, mut p, s.rules[i].a.to_u64()) { s.run(n, mut p, s.rules[i].b.to_u64()) } else { .None },
+        .Vein => if p.lode != 0 && p.vein.to_u64() == i { .Some(p.lode) } else { .None },
         .Bands => {
             let shift = (n.sample(s.bands_shift, p.x.to_f64(), 0.0, p.z.to_f64()) * 4.0 + 0.5).floor().to_i32()
             let count = BAND_COUNT.to_i32()

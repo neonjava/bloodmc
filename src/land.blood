@@ -200,6 +200,7 @@ priv fn Land.shape(l: Land, h: Hills, mut c: chunk.Chunk, t: blocks.Table, mut m
         }
     }
 
+    let veins = h.rules.lodes(h.net, mut g, c.x, c.z)
     // The ground, from the top down.
     let guesses: Vec<f32> = []
     for col in [0u64, 4, 20, 24] { guesses.push(h.net.one(mut corners, h.guess, col, 0)) }
@@ -240,6 +241,7 @@ priv fn Land.shape(l: Land, h: Hills, mut c: chunk.Chunk, t: blocks.Table, mut m
             p.below = (row - bottom).to_i32() + 1
             p.y = y
             p.biome = c.biomes[(row >> 2) * 16 + (z >> 2) * 4 + (x >> 2)]
+            veins.tell(mut p, col * high + row)
             if h.rules.at(h.net, mut p) is .Some(state) { raw[col * high + row] = state }
             if bottom == row { bottom = high }
         }

@@ -112,7 +112,7 @@ const HOSTS: [str; 9] = ["stone", "granite", "diorite", "andesite", "tuff", "dee
 enum Onto {
     Air
     /// An ore: into those of `HOSTS` whose bit is set.
-    Hosts { bits: u16 }
+    Hosts { bits: u16, buried: bool }
     /// Dirt and grass.
     Soil
     /// All but what may never be replaced.
@@ -767,8 +767,10 @@ priv fn Growth.run(g: Growth, mut s: Site, t: blocks.Table, id: u32, root: u32, 
                 at = wire.Block { x: at.x, y: s.top(t, at.x, at.z, floor), z: at.z }
             },
             .Biome => {
-                if !s.inside(at.x, at.z) || !s.c.in_height(at.y) { return }
-                let cube = ((at.y - s.c.min_y) >> 2) * 16 + ((at.z & 15) >> 2) * 4 + ((at.x & 15) >> 2)
+                if !s.inside(at.x, at.z) { return }
+                // What begins below or above the world counts as in its lowest or highest row.
+                let row = if at.y < s.c.min_y { s.c.min_y } else if at.y >= s.c.max_y() { s.c.max_y() - 1 } else { at.y }
+                let cube = ((row - s.c.min_y) >> 2) * 16 + ((at.z & 15) >> 2) * 4 + ((at.x & 15) >> 2)
                 let biome = s.c.biomes[cube.to_u64()].to_u64()
                 if step >= g.of_biome[biome].len() || !g.of_biome[biome][step].contains(root) { return }
             },
@@ -834,7 +836,11 @@ priv fn Growth.run(g: Growth, mut s: Site, t: blocks.Table, id: u32, root: u32, 
             .Unknown => return,
         }
     }
-    if !s.c.in_height(at.y) || at.y >= g.max_y { return }
+    if !s.c.in_height(at.y) || at.y >= g.max_y {
+        // A vein may begin below the world and still reach into it.
+        if g.placed[i].kind is .Ore { size, hidden, targets } { vein(mut s, t, at, size, hidden, targets, mut r) }
+        return
+    }
     match g.placed[i].kind {
         .Ore { size, hidden, targets } => vein(mut s, t, at, size, hidden, targets, mut r),
         .ScatteredOre { size, hidden, targets } => scattered_vein(mut s, t, at, size, hidden, targets, mut r),
@@ -919,7 +925,14 @@ priv fn bare(s: Site, t: blocks.Table, at: wire.Block) -> bool {
 }
 
 /// Hands an ore block over to the next chunk, with the hosts that each of its rules allows there.
-priv fn spill_ore(mut s: Site, t: blocks.Table, at: wire.Block, targets: Vec<Ore>) {
+priv fn spill_ore(mut s: Site, t: blocks.Table, at: wire.Block, targets: Vec<Ore>, hidden: f32, mut r: rng.Rng) {
+    // The official server draws a number for each block in ground that the ore can replace, over there
+    // too. What is there is not known here, so the ground is taken to be as high as at the nearest
+    // column of this chunk.
+    let x = if at.x < s.c.x * 16 { 0 } else if at.x > s.c.x * 16 + 15 { 15 } else { at.x & 15 }
+    let z = if at.z < s.c.z * 16 { 0 } else if at.z > s.c.z * 16 + 15 { 15 } else { at.z & 15 }
+    let ground = at.y < s.floor[(z * 16 + x).to_u64()]
+    let buried = hidden >= 1.0 || hidden > 0.0 && ground && r.part() < hidden
     let had = 0u16
     for ore in targets {
         let bits = 0u16
@@ -930,7 +943,7 @@ priv fn spill_ore(mut s: Site, t: blocks.Table, at: wire.Block, targets: Vec<Ore
         // The first rule that fits wins.
         bits = bits & ~had
         had = had | bits
-        if bits != 0 { s.spill.push(Spill { x: at.x, y: at.y, z: at.z, state: ore.state, onto: .Hosts { bits } }) }
+        if bits != 0 { s.spill.push(Spill { x: at.x, y: at.y, z: at.z, state: ore.state, onto: .Hosts { bits, buried } }) }
     }
 }
 
@@ -994,7 +1007,7 @@ priv fn vein(mut s: Site, t: blocks.Table, at: wire.Block, size: u32, hidden: f3
                             break
                         }
                     } else if s.beside(bx, bz) {
-                        spill_ore(mut s, t, place, targets)
+                        spill_ore(mut s, t, place, targets, hidden, mut r)
                     }
                 }
             }
@@ -1032,7 +1045,7 @@ priv fn scattered_vein(mut s: Site, t: blocks.Table, at: wire.Block, size: u32, 
         let p = wire.Block { x: at.x + dx, y: at.y + dy, z: at.z + dz }
         if !s.c.in_height(p.y) { continue }
         if !s.inside(p.x, p.z) {
-            if s.beside(p.x, p.z) { spill_ore(mut s, t, p, targets) }
+            if s.beside(p.x, p.z) { spill_ore(mut s, t, p, targets, hidden, mut r) }
             continue
         }
         let there = s.c.get(p.x, p.y, p.z)
@@ -1050,7 +1063,13 @@ pub fn fits_in(c: chunk.Chunk, one: Spill, t: blocks.Table) -> bool {
     let there = c.get(one.x, one.y, one.z)
     match one.onto {
         .Air => t.has(there, blocks.REPLACEABLE) && !t.has(there, blocks.LIQUID),
-        .Hosts { bits } => {
+        .Hosts { bits, buried } => {
+            if buried {
+                for side in face.ALL {
+                    let next = face.step(wire.Block { x: one.x, y: one.y, z: one.z }, side)
+                    if next.x >> 4 == c.x && next.z >> 4 == c.z && t.has(c.get(next.x, next.y, next.z), blocks.IS_AIR) { return false }
+                }
+            }
             let name = support.short(t, there)
             for i in 0..HOSTS.len { if bits & 1u16 << i.to_u16() != 0 && HOSTS[i] == name { return true } }
             false
