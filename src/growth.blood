@@ -86,6 +86,7 @@ priv enum Kind {
     All { parts: Vec<u32> }
     Hidden { of: hidden.Kind }
     Huge { mushroom: huge.Mushroom }
+    Ice { spike: spikes.Spike }
     /// Snow and ice for the whole chunk.
     Freeze
     Nothing
@@ -477,6 +478,10 @@ priv fn Growth.feature(mut g: Growth, v: std.json.Value, name: str, t: blocks.Ta
             if kind == "minecraft:scattered_ore" { .ScatteredOre { size: sz, hidden: hid, targets: move targets } } else { .Ore { size: sz, hidden: hid, targets: move targets } }
         },
         "minecraft:freeze_top_layer" => .Freeze,
+        "minecraft:spike" => match spikes.read(v, t) {
+            .Some(spike) => .Ice(move spike),
+            .None => .Nothing,
+        },
         "minecraft:huge_red_mushroom" | "minecraft:huge_brown_mushroom" => match huge.read(v, t, kind == "minecraft:huge_red_mushroom") {
             .Some(mushroom) => .Huge(move mushroom),
             .None => .Nothing,
@@ -922,6 +927,7 @@ priv fn Growth.run(g: Growth, mut s: Site, t: blocks.Table, id: u32, root: u32, 
             s.failed = false
         },
         .Huge(mushroom) => { s.failed = !mushroom.put(mut s, t, at, mut r) },
+        .Ice(spike) => { spike.put(mut s, t, at, mut r) },
         .Freeze => {
             for z in at.z..at.z + 16 {
                 for x in at.x..at.x + 16 { g.frost.column(mut s.c, t, x, s.top(t, x, z, false), z) }

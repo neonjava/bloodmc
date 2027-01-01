@@ -1,0 +1,75 @@
+/// Ice spikes.
+///
+/// Why: they make the ice spikes biome.
+/// Done: short and tall spikes with their ragged edges and the legs below them.
+/// Sources: minecraft.wiki `Ice Spikes`; measured in an official world of ice spikes only: height and width of
+/// 32 of 32 first spikes, and nearly all blocks of 72 spikes, from the same random numbers.
+namespace spikes
+
+pub struct Spike {
+    state: u16
+    onto: hidden.Ask
+    through: hidden.Ask
+}
+
+/// One spike in so many is a tall one.
+const TALL: u32 = 60
+/// Legs end above this height.
+const LOWEST: i32 = 50
+/// Blocks at the edge of a row that are left out.
+const WHOLE: f32 = 0.75
+
+pub fn read(v: std.json.Value, t: blocks.Table) -> Option<Spike> {
+    let state = growth.state_of(growth.view_or(v, "state"), t)?
+    .Some(Spike { state, onto: hidden.ask(growth.view_or(v, "can_place_on"), t), through: hidden.ask(growth.view_or(v, "can_replace"), t) })
+}
+
+priv fn Spike.may(k: Spike, s: growth.Site, t: blocks.Table, at: wire.Block) -> bool {
+    let state = s.look(at)
+    t.has(state, blocks.IS_AIR) || state == k.state || k.through.holds(s, t, at)
+}
+
+pub fn Spike.put(k: Spike, mut s: growth.Site, t: blocks.Table, start: wire.Block, mut r: rng.Rng) {
+    let at = start
+    while at.y > 2 && t.has(s.look(at), blocks.IS_AIR) { at.y -= 1 }
+    if !k.onto.holds(s, t, at) { return }
+    at.y += r.below(4).to_i32()
+    let high = r.below(4).to_i32() + 7
+    let wide = high / 4 + r.below(2).to_i32()
+    if wide > 1 && r.below(TALL) == 0 { at.y += 10 + r.below(30).to_i32() }
+    for row in 0..high {
+        let far = (1.0f32 - row.to_f32() / high.to_f32()) * wide.to_f32()
+        let n = far.ceil().to_i32()
+        for dx in -n..n + 1 {
+            let a = dx.abs().to_f32() - 0.25
+            for dz in -n..n + 1 {
+                let b = dz.abs().to_f32() - 0.25
+                if (dx != 0 || dz != 0) && a * a + b * b > far * far { continue }
+                if (dx.abs() == n || dz.abs() == n) && r.part() > WHOLE { continue }
+                let up = wire.Block { x: at.x + dx, y: at.y + row, z: at.z + dz }
+                if k.may(s, t, up) { s.put(up, k.state) }
+                let down = wire.Block { x: up.x, y: at.y - row, z: up.z }
+                if row != 0 && n > 1 && k.may(s, t, down) { s.put(down, k.state) }
+            }
+        }
+    }
+    let foot = if wide > 1 { 1i32 } else { 0i32 }
+    for dx in -foot..foot + 1 {
+        for dz in -foot..foot + 1 {
+            let y = at.y - 1
+            // The legs at the corners have gaps.
+            let left = if dx != 0 && dz != 0 { r.below(5).to_i32() } else { LOWEST }
+            while y > LOWEST {
+                let place = wire.Block { x: at.x + dx, y, z: at.z + dz }
+                if !k.may(s, t, place) { break }
+                s.put(place, k.state)
+                y -= 1
+                left -= 1
+                if left <= 0 {
+                    y -= r.below(5).to_i32() + 1
+                    left = r.below(5).to_i32()
+                }
+            }
+        }
+    }
+}
