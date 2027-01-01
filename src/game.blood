@@ -147,6 +147,7 @@ pub struct Game {
     pub hard: u8
     pub throws: Vec<throws.Thrown>
     pub boats: Vec<boats.Boat>
+    pub carts: Vec<carts.Cart>
     pub riders: Vec<riding.Rider>
     /// Blocks in the air, and what flows and falls soon.
     pub fallers: Vec<sand.Faller>
@@ -294,6 +295,7 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         hard: hard.NORMAL,
         throws: [],
         boats: [],
+        carts: [],
         riders: [],
         fallers: [],
         charges: [],
@@ -970,6 +972,7 @@ pub fn Game.step(mut g: Game) {
     things.tick(mut g)
     beasts.tick(mut g)
     boats.tick(mut g)
+    carts.tick(mut g)
     riding.tick(mut g)
     shots.tick(mut g)
     throws.tick(mut g)

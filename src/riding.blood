@@ -107,6 +107,7 @@ priv struct Where {
 
 priv fn where(g: game.Game, mount: u32) -> Option<Where> {
     for b in g.boats { if b.id == mount { return .Some(Where { at: b.at, yaw: b.yaw, half: boats.HALF, tall: boats.TALL, seat: b.seat(g) }) } }
+    for c in g.carts { if c.id == mount { return .Some(Where { at: c.at, yaw: c.yaw, half: carts.HALF, tall: carts.TALL, seat: 0.35 }) } }
     let .Some(i) = beasts.number(g, mount) else { return .None }
     let b = g.beasts[i]
     if b.is_dying() { return .None }

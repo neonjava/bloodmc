@@ -286,6 +286,16 @@ priv fn run(mut g: game.Game, fd: i32, text: str, words: [str]) fails { Wrong } 
             }
         },
         "kill" => {
+            if words.len() > 1 && words[1].starts_with("@e[type=") && words[1].ends_with("]") {
+                let raw = words[1][8..words[1].len() - 1].clone()
+                let target = (raw.strip_prefix("minecraft:") ?? raw).clone()
+                if carts.kind_of(g, target) is .Some(_) {
+                    let dead = carts.kill_by_type(mut g, target.clone())
+                    tell.push(("commands.kill.success.multiple", ["$dead"]))
+                    for line in tell { g.send(fd, ids.PLAY_OUT_SYSTEM_CHAT, talk.line(line.0, line.1, "")) }
+                    return
+                }
+            }
             for one in if words.len() > 1 { who(mut g, fd, words[1])? } else { one_of(fd) } {
                 let _ = health.hurt(mut g, one, 1.0e9, "generic_kill", "death.attack.genericKill")
                 tell.push(("commands.kill.success.single", [name_of(g, one)]))
@@ -344,14 +354,15 @@ priv fn run(mut g: game.Game, fd: i32, text: str, words: [str]) fails { Wrong } 
             need(words, 2)?
             let name = words[1].strip_prefix("minecraft:") ?? words[1]
             let bolt = name == "lightning_bolt"
+            let cart = carts.kind_of(g, name)
             let kind = beasts.known(g, name) ?? g.herd.kinds.len()
-            if kind == g.herd.kinds.len() && !bolt { fail wrong("commands.summon.failed", "") }
+            if kind == g.herd.kinds.len() && !bolt && cart is .None { fail wrong("commands.summon.failed", "") }
             let at = body.Place { x: p.x, y: p.y, z: p.z }
             if words.len() > 4 {
                 at = body.Place { x: along(words[2], p.x, true)?, y: along(words[3], p.y, false)?, z: along(words[4], p.z, true)? }
                 if !chunk.in_height(at.y.floor().to_i32()) || at.x.abs() > 3.0e7 || at.z.abs() > 3.0e7 { fail wrong("commands.summon.invalidPosition", "") }
             }
-            if bolt { weather.strike(mut g, at) } else { let _ = beasts.add(mut g, kind, at, false) }
+            if bolt { weather.strike(mut g, at) } else if cart is .Some(ck) { let _ = carts.add(mut g, ck, at) } else { let _ = beasts.add(mut g, kind, at, false) }
             tell.push(("commands.summon.success", ["entity.minecraft.$name"]))
         },
         "setblock" => {

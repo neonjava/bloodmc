@@ -241,7 +241,7 @@ pub fn detector_signal(g: game.Game, at: wire.Block) -> u8 {
 pub fn check_detector(mut g: game.Game, at: wire.Block) {
     let state = g.world.block(at) ?? return
     if support.short(g.table, state) != "detector_rail" { return }
-    let active = false
+    let active = carts.on_detector(g, at)
     let next = g.table.with(state, "powered", if active { "true" } else { "false" })
     if next != state { let _ = g.change(at, next) }
     if active { spark.delay(mut g, at, DETECTOR_HOLD) }
