@@ -26,6 +26,11 @@ pub struct Cart {
     pub passenger: Option<u32>
     pub items: Vec<items.Stack>
     pub enabled: bool
+    pub fuel: u32
+    pub push_x: f64
+    pub push_z: f64
+    pub fuse: i32
+    fall_top: f64
     seen: std.Set<i32>
     told: body.Place
     told_yaw: f32
@@ -75,6 +80,11 @@ pub fn add(mut g: game.Game, kind: u64, at: body.Place) -> u32 {
         passenger: .None,
         items: Vec.filled<items.Stack>(cap, items.NOTHING),
         enabled: true,
+        fuel: 0,
+        push_x: 0.0,
+        push_z: 0.0,
+        fuse: -1,
+        fall_top: at.y,
         seen: std.Set.new(),
         told: at,
         told_yaw: 0.0,
@@ -219,6 +229,25 @@ pub fn touch(mut g: game.Game, fd: i32, id: u32) -> bool {
         windows.open_cart(mut g, fd, id, 27, 2, "entity.minecraft.chest_minecart")
     } else if name == "hopper_minecart" {
         windows.open_cart(mut g, fd, id, 5, 16, "entity.minecraft.hopper_minecart")
+    } else if name == "furnace_minecart" {
+        let slot = game.BAR + p.held
+        let s = p.slots[slot]
+        if !s.is_empty() {
+            let item = g.items.kind(s).name.clone()
+            if (item == "minecraft:coal" || item == "minecraft:charcoal") && g.carts[i].fuel + 3_600 <= 32_000 {
+                let dx = c.at.x - p.x
+                let dz = c.at.z - p.z
+                let d = (dx * dx + dz * dz).sqrt()
+                g.carts[i].fuel += 3_600
+                if d > 0.001 {
+                    g.carts[i].push_x = dx / d
+                    g.carts[i].push_z = dz / d
+                }
+                let updated = g.carts[i].clone()
+                updated.tell(mut g, ids.PLAY_OUT_SET_ENTITY_DATA, updated.looks())
+                hands.use_up(mut g, fd, slot, items.NOTHING)
+            }
+        }
     }
     true
 }
@@ -398,7 +427,8 @@ priv fn Cart.along_rail(mut c: Cart, mut g: game.Game, cell: wire.Block, state: 
     }
 
     // Move by clamped horizontal velocity, checking solid walls.
-    let cap = if wet { WATER_MAX_SPEED } else { MAX_SPEED }
+    let cap = if c.kind == 3 { if wet { 0.15 } else { 0.2 } } else if wet { WATER_MAX_SPEED } else { MAX_SPEED }
+    let speed_before = (c.v.x * c.v.x + c.v.z * c.v.z).sqrt()
     let mx = clamp_f64(c.v.x, -cap, cap)
     let mz = clamp_f64(c.v.z, -cap, cap)
     // Lift slightly when climbing a slope so the block underneath doesn't snag the cart.
@@ -407,8 +437,10 @@ priv fn Cart.along_rail(mut c: Cart, mut g: game.Game, cell: wire.Block, state: 
     let moved = body.go(g.table, g.world, probe, HALF, TALL, body.Place { x: mx, y: 0.0, z: mz })
     c.at.x = moved.at.x
     c.at.z = moved.at.z
+    let crashed = (moved.at.x - probe.x - mx).abs() > 0.0001 || (moved.at.z - probe.z - mz).abs() > 0.0001
     if (moved.at.x - probe.x - mx).abs() > 0.0001 { c.v.x = 0.0 }
     if (moved.at.z - probe.z - mz).abs() > 0.0001 { c.v.z = 0.0 }
+    if c.kind == 4 && crashed && speed_before >= 0.2 { c.fuse = 0 }
 
     // Set Y along the rail (flat or ascending).
     if seg_sq > 0.0 && climbing {
@@ -438,10 +470,26 @@ priv fn Cart.along_rail(mut c: Cart, mut g: game.Game, cell: wire.Block, state: 
         }
     }
 
+    // Furnace minecart propulsion when fueled.
+    if c.kind == 3 && c.fuel > 0 {
+        let plen = (c.push_x * c.push_x + c.push_z * c.push_z).sqrt()
+        if plen > 0.0001 {
+            c.v.x += c.push_x / plen * 0.02
+            c.v.z += c.push_z / plen * 0.02
+        }
+        let h = (c.v.x * c.v.x + c.v.z * c.v.z).sqrt()
+        if h > 0.001 {
+            c.push_x = c.v.x / h
+            c.push_z = c.v.z / h
+        }
+    }
+
     // Natural friction: 0.997 with a rider, 0.98..0.965 for container carts, 0.96 empty.
     let has_rider = riding.count(g, c.id) > 0 || c.passenger is .Some(_)
     let drag: f64 = if has_rider {
         0.997
+    } else if c.kind == 3 {
+        if c.fuel > 0 { 0.98 } else { 0.94 }
     } else if !c.items.is_empty() {
         let part = 0.0f64
         for s in c.items { if !s.is_empty() { part += s.count.to_f64() / g.items.kind(s).stack.to_f64() } }
@@ -454,9 +502,13 @@ priv fn Cart.along_rail(mut c: Cart, mut g: game.Game, cell: wire.Block, state: 
     c.v.y = 0.0
     c.v.z *= drag
 
-    // Powered activator rail ejects riders from normal carts and disables hopper carts.
+    // Powered activator rail ejects riders from normal carts, disables hopper carts, and primes TNT carts.
     if name == "activator_rail" {
         if c.kind == 2 { c.enabled = !powered }
+        if powered && c.kind == 4 && c.fuse < 0 {
+            c.fuse = 80
+            g.noise("minecraft:entity.tnt.primed", c.at, 4, 1.0, 1.0, -1)
+        }
         if powered && c.kind == 0 {
             if riding.count(g, c.id) > 0 || c.passenger is .Some(_) {
                 c.shakes = SHAKES
@@ -499,13 +551,16 @@ priv fn Cart.along_rail(mut c: Cart, mut g: game.Game, cell: wire.Block, state: 
 /// One tick of motion off rails (ground friction, air drag, gravity).
 priv fn Cart.off_rail(mut c: Cart, g: game.Game, wet: bool) {
     c.on_rail = false
+    if c.at.y > c.fall_top { c.fall_top = c.at.y }
     c.v.y -= if wet { WATER_GRAVITY } else { GRAVITY }
-    let cap = if wet { WATER_MAX_SPEED } else { MAX_SPEED }
+    let cap = if c.kind == 3 { if wet { 0.15 } else { 0.2 } } else if wet { WATER_MAX_SPEED } else { MAX_SPEED }
     c.v.x = clamp_f64(c.v.x, -cap, cap)
     c.v.z = clamp_f64(c.v.z, -cap, cap)
     let m = body.go(g.table, g.world, c.at, HALF, TALL, c.v)
     c.at = m.at
     if m.landed {
+        if c.kind == 4 && c.fall_top - c.at.y >= 3.0 { c.fuse = 0 }
+        c.fall_top = c.at.y
         c.v = body.Place { x: c.v.x * 0.5, y: 0.0, z: c.v.z * 0.5 }
     } else {
         let drag = if wet { 0.8 } else { 0.95 }
@@ -645,6 +700,7 @@ priv fn Cart.looks(c: Cart) -> std.bytes.Bytes {
     wire.put_varint(mut out, if c.side { 1 } else { std.u32.MAX })
     out.push_bytes([10u8, 3u8])
     wire.put_f32(mut out, c.harm)
+    if c.kind == 3 { out.push_bytes([14u8, 8u8, if c.fuel > 0 { 1u8 } else { 0u8 }]) }
     out.push_byte(255)
     out
 }
@@ -688,9 +744,40 @@ pub fn tick(mut g: game.Game) {
             let wet = in_water(g, c.at)
             c.push_from_living(g)
             if find_rail(g, c.at) is .Some(found) {
+                c.fall_top = c.at.y
                 c.along_rail(mut g, found.0, found.1, wet)
             } else {
                 c.off_rail(g, wet)
+            }
+            // Furnace minecart burns 1 tick of fuel per tick.
+            if c.kind == 3 && c.fuel > 0 {
+                c.fuel -= 1
+                if c.fuel == 0 {
+                    c.push_x = 0.0
+                    c.push_z = 0.0
+                    c.tell(mut g, ids.PLAY_OUT_SET_ENTITY_DATA, c.looks())
+                }
+            }
+            // TNT minecart ignites in fire or lava, and explodes when fuse reaches 0.
+            if c.kind == 4 {
+                let cell = wire.Block { x: c.at.x.floor().to_i32(), y: c.at.y.floor().to_i32(), z: c.at.z.floor().to_i32() }
+                if chunk.in_height(cell.y) {
+                    let st = g.world.block(cell) ?? blocks.AIR
+                    let nm = support.short(g.table, st)
+                    if nm == "fire" || nm == "soul_fire" || g.table.has(st, blocks.HAS_LAVA) { c.fuse = 0 }
+                }
+                if c.fuse > 0 {
+                    c.fuse -= 1
+                }
+                if c.fuse == 0 {
+                    let speed = (c.v.x * c.v.x + c.v.z * c.v.z).sqrt()
+                    let bonus = (speed * 1.5).to_f32()
+                    let power = 4.0f32 + (if bonus > 1.0 { 1.0 } else { bonus })
+                    let who = fight.Striker { entity: c.id, name: "entity.minecraft.tnt_minecart", at: c.at }
+                    c.tell(mut g, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(c.id))
+                    blast.go(mut g, body.Place { x: c.at.x, y: c.at.y + 0.06, z: c.at.z }, power, who, true)
+                    c.at.y = -200.0
+                }
             }
             if c.v.x * c.v.x + c.v.z * c.v.z > 0.000_01 {
                 c.yaw = (c.v.z.atan2(c.v.x) * 180.0 / std.f64.PI).to_f32()
