@@ -338,6 +338,7 @@ priv fn put_down(mut g: game.Game, fd: i32, p: game.Player, hand: u32, c: place.
     }
     g.settle(changed)
     for at in changed { spark.put_down(mut g, at) }
+    treads.placed(mut g, edits[0].at, edits[0].state, fd)
     if p.mode != join.CREATIVE {
         let .Some(i) = g.players.index_of_opt(fd) else { return }
         g.players.with_value_mut(i) { mut q =>

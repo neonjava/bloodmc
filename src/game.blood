@@ -69,6 +69,8 @@ pub struct Player {
     /// Whether others have to be told of a move.
     moved: bool
     pub sneaks: bool
+    /// How far they walked since a step was heard.
+    trod: f64
     pub input: u8
     /// The items they carry, by the slots of their own window, and which of the bar is held.
     pub slots: Vec<items.Stack>
@@ -160,6 +162,8 @@ pub struct Game {
     pub living: Vec<u64>
     pub waits: flow.Waiting
     sounds: Map<str, u32>
+    /// How blocks sound that were walked on or placed.
+    voices: Map<u16, str>
     /// The numbers of the kinds of damage.
     pub harms: Map<str, u32>
     /// The numbers of the kinds of chat lines.
@@ -315,6 +319,7 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         living: [],
         waits: flow.none(),
         sounds: move sounds,
+        voices: Map.new(),
         harms: move harms,
         lines: move lines,
         ops: move ops,
@@ -438,6 +443,7 @@ pub fn Game.join(mut g: Game, fd: i32, move file: Option<nbt.Tag>) {
         answered: true,
         moved: false,
         sneaks: false,
+        trod: 0.0,
         input: 0,
         slots: Vec.filled<items.Stack>(SLOTS, items.NOTHING),
         held: 0,
@@ -656,6 +662,13 @@ priv fn Game.walk(mut g: Game, fd: i32, id: u32, mut r: std.bytes.Reader) fails 
     let jumps = p.ground && flags & 1 == 0 && y > from
     if jumps { p.health.tire(if p.sprints { 0.2 } else { 0.05 }) }
     if p.sprints && flags & 1 != 0 { p.health.tire((((x - p.x) * (x - p.x) + (z - p.z) * (z - p.z)).sqrt() * 0.1).to_f32()) }
+    let walked = ((x - p.x) * (x - p.x) + (z - p.z) * (z - p.z)).sqrt()
+    let steps = false
+    if !rides && !p.sneaks && p.ground && flags & 1 != 0 && p.mode != join.SPECTATOR {
+        p.trod += walked * treads.LENGTH
+        steps = p.trod >= 1.0
+        if steps { p.trod -= p.trod.floor() }
+    }
     p.moved = p.moved || far > 0.0 || yaw != p.yaw || pitch != p.pitch
     p.x = x
     p.y = y
@@ -665,6 +678,10 @@ priv fn Game.walk(mut g: Game, fd: i32, id: u32, mut r: std.bytes.Reader) fails 
     p.ground = flags & 1 != 0
     let crossed = chunk_of(x) != p.cx || chunk_of(z) != p.cz
     g.players.insert(fd, move p)
+    if steps {
+        let under = g.world.block(wire.Block { x: x.floor().to_i32(), y: (y - 0.2).floor().to_i32(), z: z.floor().to_i32() }) ?? blocks.AIR
+        treads.under_foot(mut g, under, body.Place { x, y, z }, PLAYERS, fd)
+    }
     health.fell(mut g, fd, from)
     if crossed { g.recentre(fd) }
 }
@@ -759,6 +776,9 @@ pub fn Game.left_behind(g: Game, state: u16) -> u16 {
 pub const PLAYERS: u32 = 7
 /// Monsters.
 pub const HOSTILE: u32 = 5
+pub const BLOCKS: u32 = 4
+/// How far a sound is heard; loud ones further.
+priv const HEARD: f64 = 16.0
 
 /// Lets those around hear a sound.
 pub fn Game.noise(mut g: Game, name: str, at: body.Place, slider: u32, volume: f32, pitch: f32, except: i32) {
@@ -770,7 +790,12 @@ pub fn Game.noise(mut g: Game, name: str, at: body.Place, slider: u32, volume: f
     wire.put_f32(mut b, volume)
     wire.put_f32(mut b, pitch)
     b.push_u64_be(g.dice.long())
-    g.tell_near(chunk_of(at.x), chunk_of(at.z), ids.PLAY_OUT_SOUND, b, except)
+    let far = if volume > 1.0 { HEARD * volume.to_f64() } else { HEARD }
+    for fd in g.players.keys() {
+        if fd == except { continue }
+        let .Some(p) = g.players.get_view(fd) else { continue }
+        if (p.x - at.x) * (p.x - at.x) + (p.y - at.y) * (p.y - at.y) + (p.z - at.z) * (p.z - at.z) < far * far { g.send(fd, ids.PLAY_OUT_SOUND, b) }
+    }
 }
 
 /// Shows a player to all others and all others to them.

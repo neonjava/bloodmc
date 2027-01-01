@@ -105,6 +105,10 @@ pub struct Beast {
     struck: u32
     /// Whether it was pushed since the last tick.
     shoved: bool
+    /// For how long it has been in a world that it cannot stand.
+    soured: u32
+    /// How far it walked since its last step was heard.
+    trod: f64
     /// Whether others that touch it pushed it in this tick.
     pressed: bool
     /// Whether it runs after its prey, when it may start again, and when it plans its way anew.
@@ -327,6 +331,8 @@ pub fn add(mut g: game.Game, kind: u64, at: body.Place, calf: bool) -> u32 {
         flees: 0,
         struck: 0,
         shoved: false,
+        soured: 0,
+        trod: 0.0,
         pressed: false,
         chases: false,
         tries: 0,
@@ -462,9 +468,10 @@ priv fn Beast.cry(b: Beast, mut g: game.Game, of: str) {
     let what = of.clone()
     let k = g.herd.kinds[b.kind]
     // Some sound like others.
-    let name = if k.name == "cave_spider" { "spider" } else if k.name == "mooshroom" { "cow" } else { k.name.clone() }
+    let name = if k.name == "cave_spider" { "spider" } else if k.name == "mooshroom" { "cow" } else if k.name == "giant" { "hostile" } else { k.name.clone() }
     if k.gait == .Hops && b.size == 1 { what = "${what}_small" }
     if name == "turtle" && what == "ambient" { what = "ambient_land" }
+    if foes.thinks(k.name) && k.name != "ravager" && b.prey is .Some(_) && what == "ambient" { what = "angry" }
     if k.ender && b.prey is .Some(_) && what == "ambient" { what = "scream" }
     let slider = if k.hunts { 5u32 } else { 6u32 }
     let volume = if name == "cow" { 0.4f32 } else { 1.0f32 }
@@ -483,7 +490,7 @@ pub fn hurt(mut g: game.Game, i: u64, harm: f32, kind: str, by: Option<fight.Str
     if counts <= 0.0 { return false }
     if health.armor_helps(kind) {
         let worn = gear.armor(g.items, b.gear)
-        let own = if gear.is_zombie(g.herd.kinds[b.kind].name) { 2.0f32 } else { 0.0f32 }
+        let own = foes.armor(g.herd.kinds[b.kind].name) * (if g.herd.kinds[b.kind].gait == .Hops { b.size.to_f32() } else { 1.0 })
         if worn.0 + own > 0.0 { counts = health.through_armor(counts, worn.0 + own, worn.1) }
     }
     b.last = sore
@@ -499,7 +506,8 @@ pub fn hurt(mut g: game.Game, i: u64, harm: f32, kind: str, by: Option<fight.Str
         out.push_byte(0)
         b.tell(mut g, ids.PLAY_OUT_DAMAGE_EVENT, out)
         if by is .Some(who) {
-            b.v = fight.pushed(b.rests_at(), b.at, who.at, b.landed, fight.PUSH)
+            let felt = fight.PUSH * (1.0 - foes.firmness(g.herd.kinds[b.kind].name))
+            if felt > 0.0 { b.v = fight.pushed(b.rests_at(), b.at, who.at, b.landed, felt) }
             b.shoved = true
             b.struck = b.age + 100
             if g.herd.kinds[b.kind].hunts || g.herd.kinds[b.kind].angers {
@@ -599,7 +607,9 @@ priv fn Beast.rests_at(b: Beast) -> body.Place { body.Place { x: b.v.x, y: if b.
 pub fn push(mut g: game.Game, id: u32, from: body.Place, force: f64) {
     let .Some(i) = number(g, id) else { return }
     let b = g.beasts[i].clone()
-    b.v = fight.pushed(b.rests_at(), b.at, from, b.landed, force)
+    let felt = force * (1.0 - foes.firmness(g.herd.kinds[b.kind].name))
+    if felt <= 0.0 { return }
+    b.v = fight.pushed(b.rests_at(), b.at, from, b.landed, felt)
     b.shoved = true
     g.beasts[i] = move b
 }
@@ -638,7 +648,7 @@ priv fn Beast.show(mut b: Beast, mut g: game.Game) {
             g.send(fd, ids.PLAY_OUT_SET_ENTITY_DATA, b.looks(g))
             if b.saddle { g.send(fd, ids.PLAY_OUT_SET_EQUIPMENT, b.harness(g)) }
             if riding.count(g, b.id) > 0 { g.send(fd, ids.PLAY_OUT_SET_PASSENGERS, riding.seats(g, b.id)) }
-            if !gear.is_empty(b.gear) { g.send(fd, ids.PLAY_OUT_SET_EQUIPMENT, gear.shown(b.id, b.gear)) }
+            if !gear.is_empty(b.gear) { g.send(fd, ids.PLAY_OUT_SET_EQUIPMENT, gear.shown(b.id, b.gear, false)) }
         } else if !sees && b.seen.remove(fd) {
             g.send(fd, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(b.id))
         }
@@ -729,7 +739,7 @@ pub fn nearest(g: game.Game, at: body.Place, within: f64, fits: game.Player -> b
         let .Some(p) = g.players.get_view(fd) else { continue }
         if !p.alive() || p.mode == join.SPECTATOR { continue }
         let far = away(at, place_of(p))
-        if far < best && fits(p) {
+        if (far < best || out is .None && far <= within) && fits(p) {
             best = far
             out = .Some(fd)
         }
@@ -776,6 +786,8 @@ pub fn is_open(g: game.Game, at: wire.Block) -> bool {
 
 /// What it does of its own will.
 priv fn Beast.think(mut b: Beast, mut g: game.Game) {
+    // Giants only stand there.
+    if g.herd.kinds[b.kind].name == "giant" { return }
     if g.herd.kinds[b.kind].name == "phantom" { return }
     if riding.carry(mut b, mut g) { return }
     if riding.driver(g, b.id) is .Some(_) {
@@ -921,7 +933,7 @@ priv fn Beast.hunt(mut b: Beast, mut g: game.Game, eyes: body.Place) {
     if b.bites > 0 { b.bites -= 1 }
     if b.prey is .Some(fd) {
         let keeps = match g.players.get_view(fd) {
-            .Some(p) => p.alive() && health.hurts(p.mode) && away(b.at, place_of(p)) < SEES + 5.0,
+            .Some(p) => p.alive() && health.hurts(p.mode) && away(b.at, place_of(p)) < (if b.struck > b.age { SEES } else { foes.sight(k.name) }) + 5.0,
             .None => false,
         }
         if !keeps {
@@ -930,10 +942,13 @@ priv fn Beast.hunt(mut b: Beast, mut g: game.Game, eyes: body.Place) {
             b.swells = false
         }
     }
+    // It may start a chase once a second, whether there is somebody or not.
+    let ready = b.age >= b.tries
+    if ready { b.tries = b.age + 20 }
     if b.prey is .None {
         if !k.hunts { return }
         if (b.age + b.id) % 10 != 0 || k.climbs && is_day(g) && is_open(g, block(b)) { return }
-        let within = if k.climbs { 16.0 } else { SEES }
+        let within = foes.sight(k.name)
         let found = nearest(g, b.at, within) { p => health.hurts(p.mode) && sees(g, eyes, body.Place { x: p.x, y: p.y + 1.62, z: p.z }) }
         if found is .None { return }
         b.prey = found
@@ -957,21 +972,35 @@ priv fn Beast.hunt(mut b: Beast, mut g: game.Game, eyes: body.Place) {
     }
     b.aims = 0
     let k = g.herd.kinds[b.kind]
-    let own = if k.ender { 1.5f64 } else { 1.0 }
+    let own = foes.haste(k.name)
     let walks = k.gait == .Walks || k.gait == .Both
-    if walks && !b.chase(mut g, to, far, own) { return }
+    let wide = b.half(g) + 0.83 + 0.3
+    let reaches = (b.at.x - to.x).abs() < wide && (b.at.z - to.z).abs() < wide && to.y < b.at.y + b.tall(g) && to.y + 1.8 > b.at.y
+    if walks && foes.thinks(k.name) {
+        // These stand still while they can reach it.
+        if reaches { b.path.clear() } else if b.path.is_empty() || away(to, b.ran_to) >= 1.0 {
+            b.ran_to = to
+            b.walk_to(g, wire.Block { x: low(to.x), y: low(to.y + 0.2), z: low(to.z) }, own)
+        }
+    } else if walks && !b.chase(mut g, to, far, own, ready) { return }
     // Spiders leap at what is near.
     if k.climbs && b.landed && far > 2.0 && far < 4.0 && g.dice.below(5) == 0 {
         b.v = body.Place { x: b.v.x * 0.2 + (to.x - b.at.x) / far * 0.4, y: 0.4, z: b.v.z * 0.2 + (to.z - b.at.z) / far * 0.4 }
         b.landed = false
     }
-    let wide = b.half(g) + 0.83 + 0.3
     // A slime hits as hard as it is large; the smallest not at all.
-    let harm = if k.gait == .Hops && b.size > 1 { b.size.to_f32() } else { k.harm }
+    let harm = if k.name == "magma_cube" { b.size.to_f32() + 2.0 } else if k.gait == .Hops && b.size > 1 { b.size.to_f32() } else { k.harm }
     if harm > 0.0 && !b.gear[0].is_empty() { harm += g.items.kind(b.gear[0]).damage.to_f32() - g.items.kinds[0].damage.to_f32() }
-    if harm > 0.0 && !k.shoots && b.bites == 0 && (b.at.x - to.x).abs() < wide && (b.at.z - to.z).abs() < wide && to.y < b.at.y + b.tall(g) && to.y + 1.8 > b.at.y && sees(g, eyes, body.Place { x: to.x, y: to.y + 1.0, z: to.z }) {
+    if harm > 0.0 && !k.shoots && b.bites == 0 && reaches && sees(g, eyes, body.Place { x: to.x, y: to.y + 1.0, z: to.z }) {
         // Slimes hurt whoever they touch, as often as it can be hurt.
-        b.bites = if k.gait == .Hops { 0 } else { 20 }
+        b.bites = if k.gait == .Hops { 0 } else { foes.pause(k.name) }
+        harm = foes.blow(k.name, harm, mut g.dice)
+        if foes.cries(k.name) { b.cry(mut g, "attack") }
+        // The young of hoglins hardly hurt, but are quick.
+        if b.grown < 0 && foes.turns_into(k.name) == "zoglin" || b.grown < 0 && k.name == "zoglin" {
+            harm = 0.5
+            b.bites = 16
+        }
         if k.gait != .Hops { b.tell(mut g, ids.PLAY_OUT_SWING_ANIMATION, fight.swinging(b.id)) }
         let me = fight.Striker { entity: b.id, name: "entity.minecraft.${k.name}", at: b.at }
         if health.struck(mut g, fd, harm, "mob_attack", "death.attack.mob", .Some(me)) { effects.bite(mut g, fd, k.name) }
@@ -981,11 +1010,10 @@ priv fn Beast.hunt(mut b: Beast, mut g: game.Game, eyes: body.Place) {
 
 /// Runs after its prey. Once it got there it gives up, and it starts anew at most once a second,
 /// then ready to strike at once. False while it does not run.
-priv fn Beast.chase(mut b: Beast, mut g: game.Game, to: body.Place, far: f64, haste: f64) -> bool {
+priv fn Beast.chase(mut b: Beast, mut g: game.Game, to: body.Place, far: f64, haste: f64, ready: bool) -> bool {
     let goal = wire.Block { x: low(to.x), y: low(to.y + 0.2), z: low(to.z) }
     if !b.chases {
-        if b.age < b.tries { return false }
-        b.tries = b.age + 20
+        if !ready { return false }
         b.chases = true
         b.bites = 0
     } else if b.path.is_empty() {
@@ -1233,6 +1261,7 @@ priv fn Beast.move_on(mut b: Beast, mut g: game.Game) {
             b.v.y = JUMP
         }
     }
+    if b.landed && !swims { b.tread(mut g, ((m.at.x - b.at.x) * (m.at.x - b.at.x) + (m.at.z - b.at.z) * (m.at.z - b.at.z)).sqrt()) }
     b.at = m.at
     if b.at.y > b.peak { b.peak = b.at.y }
     if m.landed {
@@ -1249,6 +1278,35 @@ priv fn Beast.move_on(mut b: Beast, mut g: game.Game) {
         if k.glides && !m.landed && b.v.y < 0.0 { b.v.y *= 0.6 }
     }
     b.landed = m.landed
+}
+
+/// Hoglins and piglins do not stand this world for long.
+priv fn Beast.sour(mut b: Beast, mut g: game.Game) {
+    let into = foes.turns_into(g.herd.kinds[b.kind].name)
+    if into == "" || b.dying > 0 { return }
+    b.soured += 1
+    if b.soured < foes.SOURS { return }
+    let .Some(kind) = known(g, into) else { return }
+    g.noise("minecraft:entity.${g.herd.kinds[b.kind].name}.converted_to_zombified", b.at, game.HOSTILE, 1.0, 1.0, -1)
+    let id = add(mut g, kind, b.at, b.grown < 0)
+    if number(g, id) is .Some(i) {
+        g.beasts[i].yaw = b.yaw
+        g.beasts[i].head = b.head
+        if into == "zombified_piglin" { g.beasts[i].gear = b.gear.clone() }
+    }
+    b.tell(mut g, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(b.id))
+    b.id = 0
+}
+
+/// Its feet are heard once in so many blocks.
+priv fn Beast.tread(mut b: Beast, mut g: game.Game, far: f64) {
+    b.trod += far * treads.LENGTH
+    if b.trod < 1.0 { return }
+    b.trod -= 1.0
+    let k = g.herd.kinds[b.kind]
+    let slider = if k.group == roster.MONSTER { 5u32 } else { 6u32 }
+    let under = g.world.block(wire.Block { x: low(b.at.x), y: low(b.at.y - 0.2), z: low(b.at.z) }) ?? blocks.AIR
+    treads.step(mut g, k.name, b.grown < 0, under, b.at, slider)
 }
 
 /// Is hurt while it is out of the list.
@@ -1273,12 +1331,14 @@ priv fn Beast.suffer(mut b: Beast, mut g: game.Game) {
             if b.dying == 0 { let _ = b.leap(mut g, .None) }
         }
     }
-    if g.table.has(here, blocks.HAS_LAVA) {
+    let proof = foes.fireproof(g.herd.kinds[b.kind].name)
+    if proof { b.fire = 0 }
+    if !proof && g.table.has(here, blocks.HAS_LAVA) {
         b.fire = 300
         b.wounds(mut g, 4.0, "lava")
     }
     let name = support.short(g.table, here)
-    if name == "fire" || name == "soul_fire" {
+    if !proof && (name == "fire" || name == "soul_fire") {
         if b.fire < 160 { b.fire = 160 }
         b.wounds(mut g, 1.0, "in_fire")
     }
@@ -1287,7 +1347,7 @@ priv fn Beast.suffer(mut b: Beast, mut g: game.Game) {
             b.fire = 160
         } else if gear.shades(g.items, mut b.gear, mut g.dice) {
             b.event(mut g, gear.break_event())
-            b.tell(mut g, ids.PLAY_OUT_SET_EQUIPMENT, gear.shown(b.id, b.gear))
+            b.tell(mut g, ids.PLAY_OUT_SET_EQUIPMENT, gear.shown(b.id, b.gear, true))
         }
     }
     if b.fire > 0 {
@@ -1358,6 +1418,7 @@ pub fn tick(mut g: game.Game) {
             }
             if crowd.press(close, mut b, mut g) { b.wounds(mut g, 6.0, "cramming") }
             b.suffer(mut g)
+            b.sour(mut g)
             b.news(mut g)
             if leaves && b.leaves(mut g) {
                 b.tell(mut g, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(b.id))

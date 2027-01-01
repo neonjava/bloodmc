@@ -1,0 +1,146 @@
+/// What sets each fighter apart: its armor, how firm it stands, how far it sees, how it strikes.
+///
+/// Why: most monsters fight alike and differ in numbers only; here those are in one place.
+/// Done: armor, firmness, sight, pauses, haste, the chance in how hard hoglins and golems hit, throws,
+/// what they hold, what does not burn.
+/// TODO: piglins that trade and hunt, hoglins that fear warped fungus, the ravager's roar.
+/// Sources: minecraft.wiki pages of each; `/attribute` and blows on the official 26.3 server.
+namespace foes
+
+/// The armor that is its own.
+pub fn armor(name: str) -> f32 {
+    match name {
+        "zombie" | "husk" | "zombie_villager" | "drowned" | "zombified_piglin" => 2.0,
+        "magma_cube" => 3.0,
+        "wither" => 4.0,
+        _ => 0.0,
+    }
+}
+
+/// The share of a push that it does not feel.
+pub fn firmness(name: str) -> f64 {
+    match name {
+        "iron_golem" | "warden" => 1.0,
+        "ravager" => 0.75,
+        "hoglin" | "zoglin" => 0.6,
+        "nautilus" | "zombie_nautilus" => 0.3,
+        _ => 0.0,
+    }
+}
+
+/// How far it notices players.
+pub fn sight(name: str) -> f64 {
+    match name {
+        "ghast" => 100.0,
+        "enderman" => 64.0,
+        "blaze" => 48.0,
+        "wither" => 40.0,
+        "zombie" | "husk" | "zombie_villager" | "drowned" | "zombified_piglin" => 35.0,
+        "pillager" | "ravager" | "fox" | "creaking" => 32.0,
+        "warden" | "breeze" => 24.0,
+        "polar_bear" => 20.0,
+        "vindicator" | "piglin_brute" | "evoker" => 12.0,
+        _ => 16.0,
+    }
+}
+
+/// Ticks between two blows.
+pub fn pause(name: str) -> u32 {
+    match name {
+        "hoglin" | "zoglin" => 41,
+        "ravager" => 29,
+        "piglin_brute" | "piglin" => 21,
+        _ => 20,
+    }
+}
+
+/// How much faster than usual it runs at its prey.
+pub fn haste(name: str) -> f64 {
+    match name {
+        "enderman" => 1.5,
+        "wither_skeleton" => 1.2,
+        "ravager" => 1.1667,
+        _ => 1.0,
+    }
+}
+
+/// How hard one blow is, from its strength.
+pub fn blow(name: str, harm: f32, mut r: rng.Rng) -> f32 {
+    match name {
+        "hoglin" | "zoglin" | "iron_golem" => {
+            let half = (harm / 2.0).floor()
+            half + r.below(harm.floor().to_u32()).to_f32()
+        },
+        _ => harm,
+    }
+}
+
+/// The push of its blow on a player who was pushed already.
+pub fn hurls(name: str, v: body.Place, at: body.Place, from: body.Place, landed: bool, mut r: rng.Rng) -> body.Place {
+    match name {
+        "ravager" => fight.pushed(v, at, from, landed, 0.75),
+        // These toss it up and aside.
+        "hoglin" | "zoglin" => {
+            let x = at.x - from.x
+            let z = at.z - from.z
+            let far = (x * x + z * z).sqrt()
+            if far < 0.0001 { return v }
+            // Any direction, in whole steps of a radian.
+            let angle = r.below(21).to_f64() - 10.0
+            let force = r.real() * 0.5 + 0.2
+            let (sx, cx) = (angle.sin(), angle.cos())
+            body.Place { x: v.x + (x / far * cx + z / far * sx) * force, y: v.y + r.real() * 0.5, z: v.z + (z / far * cx - x / far * sx) * force }
+        },
+        _ => v,
+    }
+}
+
+/// Whether fire and lava do nothing to it.
+pub fn fireproof(name: str) -> bool {
+    match name {
+        "wither_skeleton" | "zombified_piglin" | "zoglin" | "magma_cube" | "blaze" | "ghast" | "strider" | "wither" | "warden" | "vex" | "shulker" | "ender_dragon" => true,
+        _ => false,
+    }
+}
+
+/// What it always holds.
+pub fn holds(name: str, mut r: rng.Rng) -> str {
+    match name {
+        "wither_skeleton" => "stone_sword",
+        "vindicator" => "iron_axe",
+        "piglin_brute" => "golden_axe",
+        "piglin" => if r.below(2) == 0 { "crossbow" } else { "golden_sword" },
+        "zombified_piglin" => if r.below(20) == 0 { "warped_fungus_on_a_stick" } else { "golden_sword" },
+        "pillager" => "crossbow",
+        "illusioner" => "bow",
+        _ => "",
+    }
+}
+
+/// Whether it goes after its prey without a pause and stands still where it can strike.
+pub fn thinks(name: str) -> bool {
+    match name {
+        "hoglin" | "zoglin" | "piglin" | "piglin_brute" | "ravager" => true,
+        _ => false,
+    }
+}
+
+/// Ticks that a hoglin or a piglin lives outside the Nether.
+pub const SOURS: u32 = 300
+
+/// What it becomes there.
+pub fn turns_into(name: str) -> str {
+    match name {
+        "hoglin" => "zoglin",
+        "piglin" | "piglin_brute" => "zombified_piglin",
+        _ => "",
+    }
+}
+
+/// Whether its blow is heard.
+pub fn cries(name: str) -> bool {
+    match name {
+        "hoglin" | "zoglin" | "ravager" => true,
+        _ => false,
+    }
+}

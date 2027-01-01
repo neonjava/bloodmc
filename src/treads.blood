@@ -1,0 +1,224 @@
+/// What each block sounds like: when it is placed, walked on or broken.
+///
+/// Why: others hear who builds and who comes near.
+/// Done: a voice for every block, steps of creatures and players, placed blocks.
+/// TODO: the official files do not hold these, so a new version needs a new measurement.
+/// Sources: every block placed once on the official 26.3 server, heard by a second player; a few that
+/// cannot be placed by hand from minecraft.wiki `Block` pages.
+namespace treads
+
+/// Blocks by their voice; a star stands for the rest of a name. All others sound like stone.
+const VOICES: [(str, str); 124] = [
+    ("amethyst_block", "amethyst_block budding_amethyst"),
+    ("amethyst_cluster", "amethyst_cluster"),
+    ("ancient_debris", "ancient_debris"),
+    ("anvil", "*_anvil anvil bell"),
+    ("azalea", "azalea"),
+    ("azalea_leaves", "azalea_leaves flowering_azalea_leaves"),
+    ("bamboo_sapling", "bamboo"),
+    ("bamboo_wood", "bamboo_mosaic_* bamboo_block bamboo_button bamboo_door bamboo_fence bamboo_fence_gate bamboo_mosaic bamboo_planks bamboo_pressure_plate bamboo_sign bamboo_slab bamboo_stairs bamboo_trapdoor stripped_bamboo_block"),
+    ("bamboo_wood_hanging_sign", "bamboo_hanging_sign"),
+    ("basalt", "*_basalt basalt"),
+    ("big_dripleaf", "big_*"),
+    ("bone_block", "bone_block"),
+    ("cactus_flower", "cactus_flower"),
+    ("calcite", "calcite"),
+    ("candle", "*_candle candle"),
+    ("cave_vines", "cave_*"),
+    ("chain", "*_chain"),
+    ("cherry_leaves", "cherry_leaves"),
+    ("cherry_sapling", "cherry_sapling"),
+    ("cherry_wood", "stripped_cherry_* cherry_button cherry_door cherry_fence cherry_fence_gate cherry_log cherry_planks cherry_pressure_plate cherry_sign cherry_slab cherry_stairs cherry_trapdoor cherry_wood"),
+    ("cherry_wood_hanging_sign", "cherry_hanging_sign"),
+    ("chiseled_bookshelf", "chiseled_bookshelf"),
+    ("cinnabar", "cinnabar_* polished_cinnabar_* *_cinnabar cinnabar"),
+    ("cobweb", "cobweb"),
+    ("copper", "*_copper *_copper_slab *_copper_stairs *_copper_trapdoor *_copper_door *_copper_chest *_copper_bars *_lightning_rod copper_bars copper_block copper_chest copper_door copper_trapdoor lightning_rod waxed_copper_block"),
+    ("copper_bulb", "*_bulb"),
+    ("copper_golem_statue", "*_golem_statue"),
+    ("copper_grate", "*_grate"),
+    ("coral_block", "brain_coral_block bubble_coral_block fire_coral_block honeycomb_block horn_coral_block tube_coral_block"),
+    ("creaking_heart", "creaking_heart"),
+    ("crop", "pitcher_* beetroots carrots potatoes torchflower_crop wheat"),
+    ("decorated_pot", "decorated_pot"),
+    ("deepslate", "cobbled_* deepslate deepslate_coal_ore deepslate_copper_ore deepslate_diamond_ore deepslate_emerald_ore deepslate_gold_ore deepslate_iron_ore deepslate_lapis_ore deepslate_redstone_ore infested_deepslate reinforced_deepslate"),
+    ("deepslate_bricks", "deepslate_brick_* chiseled_deepslate cracked_deepslate_bricks deepslate_bricks"),
+    ("deepslate_tiles", "deepslate_tile_* *_tiles"),
+    ("dried_ghast", "dried_ghast"),
+    ("dripstone_block", "dripstone_block"),
+    ("flowering_azalea", "flowering_azalea"),
+    ("froglight", "*_froglight"),
+    ("frogspawn", "frogspawn"),
+    ("fungus", "*_fungus"),
+    ("gilded_blackstone", "gilded_blackstone"),
+    ("glass", "*_glass *_pane *_ice end_portal_frame glass glowstone ice redstone_lamp sea_lantern"),
+    ("grass", "*_tulip *_grass *_eyeblossom *_oak_sapling *_oak_leaves acacia_leaves acacia_sapling allium azure_bluet birch_leaves birch_sapling blue_orchid brown_mushroom bush cornflower dandelion dead_bush dirt_path dried_kelp_block fern glow_lichen golden_dandelion grass_block hay_block jungle_leaves jungle_sapling large_fern lilac lily_of_the_valley mangrove_leaves mangrove_propagule mycelium oak_leaves oak_sapling oxeye_daisy peony poplar_sapling poppy red_mushroom rose_bush spruce_leaves spruce_sapling sugar_cane sunflower target tnt torchflower wither_rose"),
+    ("gravel", "clay coarse_dirt dirt farmland gravel podzol"),
+    ("hanging_roots", "hanging_roots"),
+    ("hanging_sign", "*_oak_hanging_sign acacia_hanging_sign birch_hanging_sign jungle_hanging_sign mangrove_hanging_sign oak_hanging_sign poplar_hanging_sign spruce_hanging_sign"),
+    ("heavy_core", "heavy_core"),
+    ("honey_block", "honey_block"),
+    ("iron", "heavy_weighted_pressure_plate iron_bars iron_block iron_door iron_trapdoor"),
+    ("ladder", "ladder"),
+    ("lantern", "*_copper_lantern copper_lantern lantern soul_lantern"),
+    ("large_amethyst_bud", "medium_amethyst_bud"),
+    ("leaf_litter", "leaf_litter"),
+    ("lily_pad", "lily_pad"),
+    ("lodestone", "lodestone"),
+    ("mangrove_roots", "mangrove_roots"),
+    ("medium_amethyst_bud", "large_amethyst_bud"),
+    ("metal", "*_rail diamond_block emerald_block gold_block hopper light_weighted_pressure_plate rail redstone_block sniffer_egg turtle_egg"),
+    ("moss", "moss_block pale_moss_block"),
+    ("moss_carpet", "moss_carpet pale_hanging_moss pale_moss_carpet"),
+    ("mud", "mud"),
+    ("mud_bricks", "mud_*"),
+    ("muddy_mangrove_roots", "muddy_mangrove_roots"),
+    ("nether_bricks", "red_nether_* nether_brick_* *_nether_bricks nether_bricks"),
+    ("nether_gold_ore", "nether_gold_ore"),
+    ("nether_ore", "nether_quartz_ore"),
+    ("nether_sprouts", "nether_sprouts"),
+    ("nether_wart", "nether_wart"),
+    ("nether_wood", "crimson_button crimson_door crimson_fence crimson_fence_gate crimson_planks crimson_pressure_plate crimson_sign crimson_slab crimson_stairs crimson_trapdoor warped_button warped_door warped_fence warped_fence_gate warped_planks warped_pressure_plate warped_sign warped_slab warped_stairs warped_trapdoor"),
+    ("nether_wood_hanging_sign", "crimson_hanging_sign warped_hanging_sign"),
+    ("netherite_block", "netherite_block"),
+    ("netherrack", "netherrack"),
+    ("nylium", "*_nylium"),
+    ("packed_mud", "packed_mud"),
+    ("pink_petals", "pink_petals wildflowers"),
+    ("pointed_dripstone", "pointed_dripstone"),
+    ("polished_deepslate", "polished_deepslate_* polished_deepslate"),
+    ("polished_tuff", "polished_tuff_* polished_tuff"),
+    ("poplar_leaves", "*_poplar_leaves"),
+    ("potent_sulfur", "potent_sulfur"),
+    ("powder_snow", "powder_snow"),
+    ("red_shrub", "red_shrub"),
+    ("resin", "resin_block resin_clump"),
+    ("resin_bricks", "resin_brick_* chiseled_resin_bricks resin_bricks"),
+    ("rooted_dirt", "rooted_dirt"),
+    ("roots", "crimson_roots warped_roots"),
+    ("sand", "*_concrete_powder red_sand sand"),
+    ("scaffolding", "scaffolding"),
+    ("sculk", "sculk"),
+    ("sculk_catalyst", "sculk_catalyst"),
+    ("sculk_sensor", "*_sensor"),
+    ("sculk_shrieker", "sculk_shrieker"),
+    ("sculk_vein", "sculk_vein"),
+    ("shelf", "*_shelf"),
+    ("shelf_mushroom", "shelf_mushroom"),
+    ("shroomlight", "shroomlight"),
+    ("slime_block", "sea_pickle slime_block"),
+    ("small_amethyst_bud", "small_amethyst_bud"),
+    ("small_dripleaf", "small_dripleaf"),
+    ("snow", "snow snow_block"),
+    ("soul_sand", "soul_sand"),
+    ("soul_soil", "soul_soil"),
+    ("spawner", "spawner"),
+    ("sponge", "sponge"),
+    ("spore_blossom", "spore_blossom"),
+    ("stem", "*_hyphae crimson_stem stripped_crimson_stem stripped_warped_stem warped_stem"),
+    ("straw_bed", "straw_bed"),
+    ("sulfur", "polished_sulfur_* sulfur_brick_* chiseled_sulfur polished_sulfur sulfur sulfur_bricks sulfur_slab sulfur_stairs sulfur_wall"),
+    ("sulfur_spike", "sulfur_spike"),
+    ("suspicious_gravel", "suspicious_gravel"),
+    ("suspicious_sand", "suspicious_sand"),
+    ("sweet_berry_bush", "firefly_bush sweet_berry_bush"),
+    ("trial_spawner", "trial_spawner"),
+    ("tuff", "chiseled_tuff tuff tuff_slab tuff_stairs tuff_wall"),
+    ("tuff_bricks", "tuff_brick_* chiseled_tuff_bricks tuff_bricks"),
+    ("vault", "vault"),
+    ("vine", "vine"),
+    ("wart_block", "*_wart_block"),
+    ("weeping_vines", "weeping_* twisting_*"),
+    ("wet_grass", "brain_coral brain_coral_fan bubble_coral bubble_coral_fan fire_coral fire_coral_fan horn_coral horn_coral_fan kelp kelp_plant seagrass tall_seagrass tube_coral tube_coral_fan"),
+    ("wet_sponge", "wet_sponge"),
+    ("wood", "*_banner *_oak_log *_oak_wood *_torch chorus_* *_oak_fence_gate stripped_jungle_* *_mushroom_block *_oak_planks *_oak_trapdoor stripped_spruce_* attached_* *_oak_button *_oak_fence *_oak_stairs *_oak_sign *_oak_door stripped_mangrove_* *_oak_pressure_plate stripped_poplar_* stripped_birch_* stripped_acacia_* acacia_button acacia_door acacia_fence acacia_fence_gate acacia_log acacia_planks acacia_pressure_plate acacia_sign acacia_slab acacia_stairs acacia_trapdoor acacia_wood barrel bee_nest beehive birch_button birch_door birch_fence birch_fence_gate birch_log birch_planks birch_pressure_plate birch_sign birch_slab birch_stairs birch_trapdoor birch_wood black_bed blue_bed bookshelf brown_bed campfire cartography_table carved_pumpkin chest cocoa composter crafting_table cyan_bed dark_oak_slab daylight_detector end_rod fletching_table gray_bed green_bed jack_o_lantern jukebox jungle_button jungle_door jungle_fence jungle_fence_gate jungle_log jungle_planks jungle_pressure_plate jungle_sign jungle_slab jungle_stairs jungle_trapdoor jungle_wood lectern light_blue_bed light_gray_bed lime_bed loom magenta_bed mangrove_button mangrove_door mangrove_fence mangrove_fence_gate mangrove_log mangrove_planks mangrove_pressure_plate mangrove_sign mangrove_slab mangrove_stairs mangrove_trapdoor mangrove_wood melon melon_stem mushroom_stem note_block oak_button oak_door oak_fence oak_fence_gate oak_log oak_planks oak_pressure_plate oak_sign oak_slab oak_stairs oak_trapdoor oak_wood orange_bed pale_oak_slab pink_bed poplar_button poplar_door poplar_fence poplar_fence_gate poplar_log poplar_planks poplar_pressure_plate poplar_sign poplar_slab poplar_stairs poplar_trapdoor poplar_wood pumpkin pumpkin_stem purple_bed red_bed smithing_table soul_campfire spruce_button spruce_door spruce_fence spruce_fence_gate spruce_log spruce_planks spruce_pressure_plate spruce_sign spruce_slab spruce_stairs spruce_trapdoor spruce_wood torch trapped_chest tripwire_hook white_bed yellow_bed"),
+    ("wool", "*_wool_slab *_wool_stairs *_wool black_carpet blue_carpet brown_carpet cactus cake candle_cake cyan_carpet fire gray_carpet green_carpet light_blue_carpet light_gray_carpet lime_carpet magenta_carpet orange_carpet pink_carpet purple_carpet red_carpet soul_fire white_carpet yellow_carpet"),
+]
+
+/// Steps that are heard in one block of way.
+pub const LENGTH: f64 = 0.6
+const SOFT: f32 = 0.15
+
+/// Whether a pattern of the list means a name.
+pub fn fits(pattern: str, name: str) -> bool {
+    if pattern.starts_with("*") { return name.ends_with(pattern.strip_prefix("*") ?? "") }
+    if pattern.ends_with("*") { return name.starts_with(pattern.strip_suffix("*") ?? "") }
+    pattern == name
+}
+
+/// The voice of a block by its name.
+pub fn voice(name: str) -> str {
+    // What hangs on a wall sounds as it does on the floor.
+    let own = name.replace("_wall_", "_").replace("wall_torch", "torch").replace("_candle_cake", "_wool")
+    for exact in [true, false] {
+        for v in VOICES { for part in v.1.split(" ") { if part.contains("*") != exact && fits(part, own) { return v.0.clone() } } }
+    }
+    "stone"
+}
+
+/// The voice of a block that is looked up once only.
+priv fn heard(mut g: game.Game, state: u16) -> str {
+    if g.voices.lookup(state) is .Some(v) { return v }
+    let v = voice(support.short(g.table, state))
+    g.voices.insert(state, v.clone())
+    v
+}
+
+/// How loud and how high a voice is.
+pub fn strength(voice: str) -> (f32, f32) {
+    match voice {
+        "anvil" => (0.3, 1.0),
+        "metal" => (1.0, 1.5),
+        "dried_ghast" => (1.0, 1.25),
+        _ => (1.0, 1.0),
+    }
+}
+
+/// Everybody but the builder hears that a block was placed.
+pub fn placed(mut g: game.Game, at: wire.Block, state: u16, by: i32) {
+    let v = heard(mut g, state)
+    let (loud, high) = strength(v)
+    let middle = body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 }
+    let name = if v == "crop" || v == "nether_wart" { "minecraft:item.$v.plant" } else { "minecraft:block.$v.place" }
+    g.noise(name, middle, game.BLOCKS, (loud + 1.0) / 2.0, high * 0.8, by)
+}
+
+/// Creatures that go without a sound.
+priv fn is_quiet(name: str) -> bool {
+    match name {
+        "silverfish" | "endermite" | "slime" | "magma_cube" | "rabbit" | "turtle" | "giant" => true,
+        _ => false,
+    }
+}
+
+/// Whose steps a creature has.
+priv fn feet(name: str) -> str {
+    match name {
+        "cave_spider" => "spider",
+        "mooshroom" => "cow",
+        "zombified_piglin" => "zombie",
+        "trader_llama" => "llama",
+        _ => name.clone(),
+    }
+}
+
+/// One step of a creature on a block.
+pub fn step(mut g: game.Game, name: str, young: bool, under: u16, at: body.Place, slider: u32) {
+    if is_quiet(name) || under == blocks.AIR { return }
+    let own = feet(name)
+    if young && g.sounds.contains("minecraft:entity.baby_$own.step") { own = "baby_$own" }
+    let called = "minecraft:entity.$own.step"
+    if g.sounds.contains(called) {
+        g.noise(called, at, slider, SOFT, 1.0, -1)
+        return
+    }
+    under_foot(mut g, under, at, slider, -1)
+}
+
+/// A step that sounds like the ground. The one who makes it hears it from the own program.
+pub fn under_foot(mut g: game.Game, under: u16, at: body.Place, slider: u32, by: i32) {
+    if under == blocks.AIR { return }
+    let v = heard(mut g, under)
+    let (loud, high) = strength(v)
+    g.noise("minecraft:block.$v.step", at, slider, loud * SOFT, high, by)
+}

@@ -212,7 +212,7 @@ pub fn steered(g: game.Game, b: beasts.Beast) -> bool {
 /// Kinds that carry players, and whether they must be tamed for it.
 priv fn carries(name: str) -> (bool, bool) {
     match name {
-        "horse" | "donkey" | "llama" => (true, true),
+        "horse" | "donkey" | "mule" | "llama" | "trader_llama" | "skeleton_horse" | "zombie_horse" => (true, true),
         "camel" | "pig" => (true, false),
         _ => (false, false),
     }

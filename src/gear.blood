@@ -57,6 +57,8 @@ pub fn chosen(kinds: items.Items, name: str, bow: bool, time: i64, level: u8, mu
         if r.part() < 0.03 { out[1] = one(kinds, "nautilus_shell") }
         return out
     }
+    let own = foes.holds(name, mut r)
+    if own != "" { out[0] = one(kinds, own) }
     if !bow && !is_zombie(name) { return out }
     if r.part() < 0.15 * danger(time, level) {
         let best = r.below(3).to_u64()
@@ -83,13 +85,16 @@ pub fn is_empty(has: [items.Stack]) -> bool {
     true
 }
 
-/// The packet that shows all of it.
-pub fn shown(id: u32, has: [items.Stack]) -> std.bytes.Bytes {
+/// The packet that shows what it has, or also where it has nothing.
+pub fn shown(id: u32, has: [items.Stack], all: bool) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     wire.put_varint(mut out, id)
+    let last = 0u64
+    for i in 0..SLOTS { if all || !has[i].is_empty() { last = i } }
     for i in 0..SLOTS {
+        if !all && has[i].is_empty() { continue }
         // The high bit says that more follows.
-        out.push_byte(if i + 1 < SLOTS { i.to_u8() | 128 } else { i.to_u8() })
+        out.push_byte(if i < last { i.to_u8() | 128 } else { i.to_u8() })
         has[i].put(mut out)
     }
     out

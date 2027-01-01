@@ -1,0 +1,17 @@
+namespace treads
+
+test "every block has its own voice" {
+    assert voice("dirt") == "gravel"
+    assert voice("oak_planks") == "wood"
+    assert voice("white_wool") == "wool"
+    assert voice("cobblestone") == "stone"
+    assert voice("oak_wall_sign") == voice("oak_sign")
+    assert voice("red_candle_cake") == "wool"
+    assert voice("amethyst_cluster") == "amethyst_cluster"
+}
+
+test "a star stands for the rest of a name" {
+    assert fits("*_wool", "red_wool")
+    assert fits("mud_*", "mud_bricks")
+    assert !fits("mud", "mud_bricks")
+}

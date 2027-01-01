@@ -414,6 +414,11 @@ pub fn struck(mut g: game.Game, fd: i32, full: f32, kind: str, words: str, by: O
     }
     if fresh && by is .Some(who) {
         let v = fight.pushed(body.Place { x: 0.0, y: -0.0784, z: 0.0 }, at, who.at, p_ground, fight.PUSH)
+        // The blow of a creature comes in the middle of a tick and is told at its end.
+        if beasts.number(g, who.entity) is .Some(k) {
+            v = foes.hurls(g.herd.kinds[g.beasts[k].kind].name, v, at, who.at, p_ground, mut g.dice)
+            v = body.Place { x: v.x * (if p_ground { 0.546 } else { 0.91 }), y: (v.y - 0.08) * 0.98, z: v.z * (if p_ground { 0.546 } else { 0.91 }) }
+        }
         let m = std.bytes.Bytes.new()
         wire.put_varint(mut m, entity)
         body.put_speed(mut m, v)
