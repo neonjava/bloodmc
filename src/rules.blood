@@ -10,7 +10,7 @@
 namespace rules
 
 /// The name of each rule and its value in a new world. 0 and 1 stand for off and on.
-const ALL: [(str, i32, bool); 46] = [
+const ALL: [(str, i32, bool); 47] = [
     ("advance_time", 1, true), ("advance_weather", 1, true), ("allow_entering_nether_using_portals", 1, true),
     ("block_drops", 1, true), ("block_explosion_drop_decay", 1, true), ("command_block_output", 1, true),
     ("command_blocks_work", 1, true), ("drowning_damage", 1, true), ("elytra_movement_check", 1, true),
@@ -24,7 +24,7 @@ const ALL: [(str, i32, bool); 46] = [
     ("projectiles_can_break_blocks", 1, true), ("pvp", 1, true), ("random_tick_speed", 3, false),
     ("reduced_debug_info", 0, true), ("respawn_radius", 10, false), ("send_command_feedback", 1, true),
     ("show_death_messages", 1, true), ("spawn_mobs", 1, true), ("spawn_monsters", 1, true),
-    ("spawn_phantoms", 1, true), ("spawner_blocks_work", 1, true), ("spread_vines", 1, true),
+    ("spawn_phantoms", 1, true), ("spawn_wandering_traders", 1, true), ("spawner_blocks_work", 1, true), ("spread_vines", 1, true),
     ("tnt_explodes", 1, true), ("tnt_explosion_drop_decay", 0, true), ("universal_anger", 0, true),
     ("water_source_conversion", 1, true),
 ]

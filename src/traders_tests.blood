@@ -1,0 +1,30 @@
+namespace traders
+
+test "wandering trader spawn clock escalates chance from 2.5% to 5% to 7.5%" {
+    let c = new_clock()
+    let r = rng.of_seed(123)
+    assert c.spawn_delay == 24_000
+    assert c.spawn_chance == 25
+    // Advance 24,000 ticks -> first roll at 25/1000, chance climbs to 50
+    for _ in 0..24_000u32 { let _ = step_clock(mut c, mut r) }
+    assert c.spawn_chance == 50
+    // Another 24,000 ticks -> chance climbs to 75 and caps there
+    for _ in 0..24_000u32 { let _ = step_clock(mut c, mut r) }
+    assert c.spawn_chance == 75
+    for _ in 0..24_000u32 { let _ = step_clock(mut c, mut r) }
+    assert c.spawn_chance == 75
+}
+
+test "wandering trader spawn spread over 400 cycles matches 7.5% rate" {
+    let c = new_clock()
+    c.spawn_chance = 75
+    let r = rng.of_seed(999)
+    let hits = 0u32
+    for _ in 0..400u32 {
+        c.tick_delay = 1
+        c.spawn_delay = 1_200
+        if step_clock(mut c, mut r) { hits += 1 }
+    }
+    // Expected: 400 * 0.075 = 30 (allow wide statistical range 12..55)
+    assert hits >= 12 && hits <= 55
+}

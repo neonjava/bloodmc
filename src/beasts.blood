@@ -350,6 +350,7 @@ pub fn add(mut g: game.Game, kind: u64, at: body.Place, calf: bool) -> u32 {
     g.beasts.push(move b)
     villagers.on_add(mut g, id, g.herd.kinds[kind].name, at)
     golems.on_add(mut g, id, g.herd.kinds[kind].name)
+    traders.on_add(mut g, id, g.herd.kinds[kind].name)
     id
 }
 
@@ -389,14 +390,14 @@ priv fn Beast.state(b: Beast, g: game.Game) -> u32 {
     if b.sits { n = n | 1 << 20 }
     if b.saddle { n = n | 1 << 27 }
     if !b.owner.is_empty() { n = n | 1 << 21 | b.collar.to_u32() << 22 }
-    n ^ villagers.state(g, b.id).wrapping_mul(2_654_435_761) ^ golems.state(g, b.id).wrapping_mul(40_503)
+    n ^ villagers.state(g, b.id).wrapping_mul(2_654_435_761) ^ golems.state(g, b.id).wrapping_mul(40_503) ^ traders.state(g, b.id).wrapping_mul(65_537)
 }
 
 priv fn Beast.looks(b: Beast, g: game.Game) -> std.bytes.Bytes {
     let k = g.herd.kinds[b.kind]
     let out = std.bytes.Bytes.new()
     wire.put_varint(mut out, b.id)
-    out.push_bytes([0u8, 0u8, if b.fire > 0 { 1u8 } else { 0u8 }])
+    out.push_bytes([0u8, 0u8, (if b.fire > 0 { 1u8 } else { 0u8 }) | (if traders.is_invisible(g, b.id) { 32u8 } else { 0u8 })])
     if k.shoots { out.push_bytes([8u8, 0u8, if b.aims > 0 { 1u8 } else { 0u8 }]) }
     out.push_bytes([9u8, 3u8])
     wire.put_f32(mut out, b.health)
@@ -449,7 +450,7 @@ priv fn Beast.cry(b: Beast, mut g: game.Game, of: str) {
     let what = of.clone()
     let k = g.herd.kinds[b.kind]
     // Some sound like others.
-    let name = if k.name == "cave_spider" { "spider" } else if k.name == "mooshroom" { "cow" } else { k.name.clone() }
+    let name = if k.name == "cave_spider" { "spider" } else if k.name == "mooshroom" { "cow" } else if k.name == "trader_llama" { "llama" } else { k.name.clone() }
     if k.gait == .Hops && b.size == 1 { what = "${what}_small" }
     if name == "turtle" && what == "ambient" { what = "ambient_land" }
     if k.ender && b.prey is .Some(_) && what == "ambient" { what = "scream" }
@@ -522,6 +523,7 @@ pub fn hurt(mut g: game.Game, i: u64, harm: f32, kind: str, by: Option<fight.Str
         b.cry(mut g, "hurt")
         villagers.on_hurt(mut g, b.id, by)
         golems.on_hurt(mut g, b, old_hp)
+        traders.on_hurt(mut g, b.id, by)
         if g.herd.kinds[b.kind].ender && g.dice.below(10) != 0 { let _ = b.leap(mut g, .None) }
     }
     g.beasts[i] = move b
@@ -762,6 +764,7 @@ priv fn Beast.think(mut b: Beast, mut g: game.Game) {
     if riding.carry(mut b, mut g) { return }
     if villagers.think(mut b, mut g) { return }
     if golems.think(mut b, mut g) { return }
+    if traders.think(mut b, mut g) { return }
     if riding.driver(g, b.id) is .Some(_) {
         if b.path.is_empty() && !b.sits && b.owner.is_empty() { b.roam(mut g, 5, 1.2) }
         return
@@ -1290,6 +1293,7 @@ pub fn tick(mut g: game.Game) {
                 b.tell(mut g, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(b.id))
                 villagers.forget(mut g, b.id)
                 golems.forget(mut g, b.id)
+                traders.forget(mut g, b.id)
                 b.id = 0
             }
         } else if g.world.block(wire.Block { x: low(b.at.x), y: 0, z: low(b.at.z) }) is .Some(_) {
@@ -1329,6 +1333,7 @@ pub fn tick(mut g: game.Game) {
                 b.tell(mut g, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(b.id))
                 villagers.forget(mut g, b.id)
                 golems.forget(mut g, b.id)
+                traders.forget(mut g, b.id)
                 b.id = 0
             }
         }
@@ -1513,7 +1518,7 @@ pub fn interact(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire
     if b.dying > 0 || p.mode == join.SPECTATOR || away(place_of(p), b.at) > 6.0 { return }
     let slot = if hand == 0 { game.BAR + p.held } else { game.SLOTS - 1 }
     let s = p.slots[slot]
-    if riding.touch(mut g, fd, p, mut b, slot) || pets.touch(mut g, fd, p, mut b, slot) || villagers.interact(mut g, fd, p, mut b, slot) || golems.interact(mut g, fd, p, mut b, slot) {
+    if riding.touch(mut g, fd, p, mut b, slot) || pets.touch(mut g, fd, p, mut b, slot) || villagers.interact(mut g, fd, p, mut b, slot) || golems.interact(mut g, fd, p, mut b, slot) || traders.interact(mut g, fd, p, mut b, slot) {
         fight.swing(mut g, fd)
         if number(g, id) is .Some(n) { g.beasts[n] = move b }
         return
@@ -1600,6 +1605,7 @@ priv fn Beast.saved(b: Beast, g: game.Game) -> nbt.Tag {
     if k.lays { out.push(nbt.field("EggLayTime", .Int(b.egg.to_i32()))) }
     villagers.saved(g, b, mut out)
     golems.saved(g, b, mut out)
+    traders.saved(g, b, mut out)
     .Group(move out)
 }
 
@@ -1644,6 +1650,7 @@ priv fn restore(mut g: game.Game, tag: nbt.Tag) {
     if turned.len() == 2 { b.yaw = turned[0].real_or(0.0).to_f32() }
     villagers.restore(mut g, mut b, tag)
     golems.restore(mut g, b, tag)
+    traders.restore(mut g, b, tag)
     g.beasts[i] = move b
 }
 
@@ -1670,6 +1677,7 @@ pub fn keep(mut g: game.Game, needed: Option<std.Set<u64>>) {
     for id in dropped {
         villagers.forget(mut g, id)
         golems.forget(mut g, id)
+        traders.forget(mut g, id)
     }
     let afloat: Vec<boats.Boat> = []
     for b in g.boats {

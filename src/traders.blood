@@ -1,0 +1,393 @@
+/// Wandering traders and trader llamas: spawning cycle, offers, dusk invisibility, despawning
+/// and llama escorts.
+///
+/// Why: wandering traders visit players periodically with 9 rotating trades from the official
+/// 26.3 trade sets, escorted by two trader llamas.
+/// Done: natural spawn clock (24000 ticks, 2.5% -> 5% -> 7.5% chance), 2 trader llamas per
+/// spawned trader, 9 official offers (2 buying + 5 common + 2 uncommon), invisibility at dusk
+/// and milk at dawn, fleeing zombies, despawn delay (48000 ticks), llama escort following and
+/// spitting defense, 26.3 NBT saving (`DespawnDelay`, `Offers`).
+/// TODO: visual leash rendering packet (`set_entity_link`) between trader and llamas, llama spit
+/// projectile entity.
+/// Sources: minecraft.wiki `Wandering Trader`, `Trader Llama`; official 26.3
+/// `trade_set/wandering_trader/*` and live server measurements.
+namespace traders
+
+pub const DEFAULT_DESPAWN: i32 = 48_000
+const SPAWN_TICK_STEP: u32 = 1_200
+const SPAWN_DELAY: i32 = 24_000
+const MIN_CHANCE: u32 = 25
+const MAX_CHANCE: u32 = 75
+const CHANCE_STEP: u32 = 25
+
+/// Natural wandering trader spawn timer stored on `game.Game`.
+@derive(Copy, Eq)
+pub struct Clock {
+    pub tick_delay: u32
+    pub spawn_delay: i32
+    /// Out of 1000 (25 = 2.5%, 50 = 5%, 75 = 7.5%).
+    pub spawn_chance: u32
+}
+
+/// Extra per-entity state for a wandering trader or trader llama.
+@derive(Copy, Eq)
+pub struct Info {
+    /// Ticks remaining before despawning (-1 = never despawn, e.g. summoned without delay).
+    pub despawn_delay: i32
+    /// Wandering trader: invisible at night after drinking invisibility potion.
+    pub invisible: bool
+    /// Trader llama: entity ID of its wandering trader (0 = none).
+    pub trader_id: u32
+    /// Cooldown ticks between llama spit attacks.
+    pub spit_cd: u32
+}
+
+pub fn new_clock() -> Clock {
+    Clock { tick_delay: SPAWN_TICK_STEP, spawn_delay: SPAWN_DELAY, spawn_chance: MIN_CHANCE }
+}
+
+pub fn is_trader(name: str) -> bool { name == "wandering_trader" }
+
+pub fn is_llama(name: str) -> bool { name == "trader_llama" }
+
+pub fn is_any(name: str) -> bool { name == "wandering_trader" || name == "trader_llama" }
+
+/// Advances the natural spawn clock by one tick. Returns true when a spawn attempt should fire.
+pub fn step_clock(mut c: Clock, mut r: rng.Rng) -> bool {
+    if c.tick_delay > 1 {
+        c.tick_delay -= 1
+        return false
+    }
+    c.tick_delay = SPAWN_TICK_STEP
+    c.spawn_delay -= SPAWN_TICK_STEP.to_i32()
+    if c.spawn_delay > 0 { return false }
+    c.spawn_delay = SPAWN_DELAY
+    let chance = c.spawn_chance
+    c.spawn_chance = if c.spawn_chance + CHANCE_STEP > MAX_CHANCE { MAX_CHANCE } else { c.spawn_chance + CHANCE_STEP }
+    r.below(100) < chance && r.below(10) == 0
+}
+
+pub fn on_add(mut g: game.Game, id: u32, name: str) {
+    if !is_any(name) { return }
+    // Default despawn delay is 0 (doesn't auto-despawn when summoned unless DespawnDelay is set,
+    // matching vanilla's default 0; natural spawner sets 48000!).
+    g.traders.insert(id, Info { despawn_delay: 0, invisible: false, trader_id: 0, spit_cd: 0 })
+    if is_trader(name) {
+        let f = villagers.default_folk(villagers.PLAINS)
+        g.folk.insert(id, move f)
+    }
+    if is_llama(name) {
+        if beasts.number(g, id) is .Some(bi) {
+            // Trader llama max health is random 15..30 in vanilla.
+            let hp = (15 + g.dice.below(16)).to_f32()
+            g.beasts[bi].health = hp
+        }
+    }
+}
+
+pub fn forget(mut g: game.Game, id: u32) {
+    let _ = g.traders.remove(id)
+}
+
+pub fn state(g: game.Game, id: u32) -> u32 {
+    let .Some(info) = g.traders.get_view(id) else { return 0 }
+    if info.invisible { 1u32 } else { 0u32 }
+}
+
+/// Returns whether entity `id` is an invisible wandering trader (adds 0x20 flag to entity byte 0).
+pub fn is_invisible(g: game.Game, id: u32) -> bool {
+    match g.traders.get_view(id) {
+        .Some(info) => info.invisible,
+        .None => false,
+    }
+}
+
+/// Spawns a wandering trader with 2 trader llamas at `at`, all with 48000-tick despawn delay.
+pub fn spawn_caravan(mut g: game.Game, at: body.Place) -> Option<u32> {
+    let .Some(wt_kind) = beasts.known(g, "wandering_trader") else { return .None }
+    let wt_id = beasts.add(mut g, wt_kind, at, false)
+    g.traders.insert(wt_id, Info { despawn_delay: DEFAULT_DESPAWN, invisible: false, trader_id: 0, spit_cd: 0 })
+    if beasts.known(g, "trader_llama") is .Some(ll_kind) {
+        for off in [-1.5f64, 1.5f64] {
+            let lpos = body.Place { x: at.x + off, y: at.y, z: at.z }
+            let lid = beasts.add(mut g, ll_kind, lpos, false)
+            g.traders.insert(lid, Info { despawn_delay: DEFAULT_DESPAWN, invisible: false, trader_id: wt_id, spit_cd: 0 })
+        }
+    }
+    .Some(wt_id)
+}
+
+/// Global tick for the natural wandering trader spawner.
+pub fn tick(mut g: game.Game) {
+    if !g.rules.on("spawn_wandering_traders") || !g.rules.on("spawn_mobs") || g.players.is_empty() { return }
+    let c = g.trader_clock
+    let fire = step_clock(mut c, mut g.dice)
+    g.trader_clock = c
+    if !fire { return }
+    // Don't spawn if a wandering trader already exists in the world.
+    for b in g.beasts {
+        if b.dying == 0 && is_trader(g.herd.kinds[b.kind].name) { return }
+    }
+    let fds = g.players.keys()
+    let fd = fds[g.dice.below(fds.len().to_u32()).to_u64()]
+    let .Some(p) = g.players.get_view(fd) else { return }
+    let px = p.x.floor().to_i32()
+    let pz = p.z.floor().to_i32()
+    for _ in 0..10u32 {
+        let x = px + g.dice.below(97).to_i32() - 48
+        let z = pz + g.dice.below(97).to_i32() - 48
+        if (x - px).abs() < 8 && (z - pz).abs() < 8 { continue }
+        let y = chunk.MAX_Y - 2
+        while y > chunk.MIN_Y + 1 {
+            if paths.stands(g, x, y, z, 2) {
+                let at = body.Place { x: x.to_f64() + 0.5, y: y.to_f64(), z: z.to_f64() + 0.5 }
+                if spawn_caravan(mut g, at) is .Some(_) {
+                    g.trader_clock.spawn_chance = MIN_CHANCE
+                }
+                return
+            }
+            y -= 1
+        }
+    }
+}
+
+/// Handles player right-clicking a wandering trader -> opens merchant GUI with 9 official offers.
+pub fn interact(mut g: game.Game, fd: i32, p: game.Player, mut b: beasts.Beast, slot: u64) -> bool {
+    let name = g.herd.kinds[b.kind].name
+    if !is_trader(name) { return false }
+    let s = p.slots[slot]
+    if !s.is_empty() && g.items.kind(s).name == "minecraft:wandering_trader_spawn_egg" { return false }
+    if slot >= game.SLOTS - 1 { return true }
+    let f = g.folk.lookup(b.id) ?? villagers.default_folk(villagers.PLAINS)
+    let eyes = body.Place { x: b.at.x, y: b.at.y + 1.62, z: b.at.z }
+    b.face(body.Place { x: p.x, y: p.y + 1.62, z: p.z }, eyes)
+    if f.offers.is_empty() {
+        f.offers = trades.roll_wandering(mut g)
+    }
+    g.folk.insert(b.id, move f)
+    if !trades.open_screen(mut g, fd, b.id, "entity.minecraft.wandering_trader") {
+        let pitch = (g.dice.part() - g.dice.part()) * 0.2 + 1.0
+        g.noise("minecraft:entity.wandering_trader.no", b.at, 6, 1.0, pitch, -1)
+    }
+    true
+}
+
+/// Alerts escort trader llamas when their wandering trader is hurt.
+pub fn on_hurt(mut g: game.Game, id: u32, attacker: Option<fight.Striker>) {
+    let .Some(who) = attacker else { return }
+    let .Some(bi) = beasts.number(g, id) else { return }
+    if !is_trader(g.herd.kinds[g.beasts[bi].kind].name) { return }
+    for tid in g.traders.keys() {
+        let .Some(info) = g.traders.get_view(tid) else { continue }
+        if info.trader_id != id { continue }
+        if beasts.number(g, tid) is .Some(li) {
+            if beasts.number(g, who.entity) is .Some(_) {
+                g.beasts[li].foe = .Some(who.entity)
+            } else {
+                for fd in g.players.keys() {
+                    if g.players.get_view(fd) is .Some(p) {
+                        if p.entity == who.entity && health.hurts(p.mode) { g.beasts[li].prey = .Some(fd) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One AI tick for a wandering trader or trader llama. Returns true if handled.
+pub fn think(mut b: beasts.Beast, mut g: game.Game) -> bool {
+    let name = g.herd.kinds[b.kind].name
+    if !is_any(name) { return false }
+    let info = g.traders.lookup(b.id) ?? Info { despawn_delay: 0, invisible: false, trader_id: 0, spit_cd: 0 }
+    if is_trader(name) {
+        let f = g.folk.lookup(b.id) ?? villagers.default_folk(villagers.PLAINS)
+        let trading = f.customer is .Some(_)
+        // Despawn timer counts down only when > 0 and not trading.
+        if info.despawn_delay > 0 && !trading {
+            info.despawn_delay -= 1
+            if info.despawn_delay == 0 {
+                g.noise("minecraft:entity.wandering_trader.disappeared", b.at, 6, 1.0, 1.0, -1)
+                villagers.forget(mut g, b.id)
+                forget(mut g, b.id)
+                b.tell(mut g, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(b.id))
+                b.id = 0
+                return true
+            }
+        }
+        // Stand still and face customer while trading.
+        if f.customer is .Some(cfd) {
+            let active = match g.players.get_view(cfd) {
+                .Some(p) => {
+                    if p.open == (windows.Open.Merchant { entity: b.id }) {
+                        let eyes = body.Place { x: b.at.x, y: b.at.y + 1.62, z: b.at.z }
+                        b.face(body.Place { x: p.x, y: p.y + 1.62, z: p.z }, eyes)
+                        true
+                    } else {
+                        false
+                    }
+                },
+                .None => false,
+            }
+            if active {
+                b.path.clear()
+                g.traders.insert(b.id, info)
+                return true
+            }
+            f.customer = .None
+            g.folk.insert(b.id, move f)
+        }
+        // Drink invisibility at night, milk at dawn.
+        let night = !beasts.is_day(g)
+        if night && !info.invisible {
+            info.invisible = true
+            g.noise("minecraft:entity.wandering_trader.drink_potion", b.at, 6, 1.0, 1.0, -1)
+        } else if !night && info.invisible {
+            info.invisible = false
+            g.noise("minecraft:entity.wandering_trader.drink_milk", b.at, 6, 1.0, 1.0, -1)
+        }
+        // Flee from zombies.
+        let threat = Option<body.Place>.None
+        let best = 8.0f64
+        for other in g.beasts {
+            if other.dying > 0 || !villagers.is_threat(g.herd.kinds[other.kind].name) { continue }
+            let far = beasts.away(b.at, other.at)
+            if far < best {
+                best = far
+                threat = .Some(other.at)
+            }
+        }
+        if threat is .Some(th) {
+            if b.path.is_empty() || (b.age + b.id) % 10 == 0 {
+                let dx = b.at.x - th.x
+                let dz = b.at.z - th.z
+                let d = (dx * dx + dz * dz).sqrt()
+                let ux = if d > 0.01 { dx / d } else { 1.0 }
+                let uz = if d > 0.01 { dz / d } else { 0.0 }
+                let tx = (b.at.x + ux * 12.0).floor().to_i32()
+                let tz = (b.at.z + uz * 12.0).floor().to_i32()
+                let ty = b.at.y.floor().to_i32()
+                b.walk_to(g, wire.Block { x: tx, y: ty, z: tz }, villagers.FLEE_HASTE)
+            }
+            g.traders.insert(b.id, info)
+            return true
+        }
+        // Calm wandering at villager walk speed (0.5).
+        if b.path.is_empty() && g.dice.below(120) == 0 {
+            let hx = b.at.x.floor().to_i32() + g.dice.below(17).to_i32() - 8
+            let hz = b.at.z.floor().to_i32() + g.dice.below(17).to_i32() - 8
+            let hy = b.at.y.floor().to_i32()
+            if paths.stands(g, hx, hy, hz, 2) { b.walk_to(g, wire.Block { x: hx, y: hy, z: hz }, villagers.WALK_HASTE) }
+        }
+        g.traders.insert(b.id, info)
+        return true
+    }
+    // Trader llama behavior: despawn timer when untamed, spit defense, follow trader.
+    if info.spit_cd > 0 { info.spit_cd -= 1 }
+    if info.despawn_delay > 0 && b.owner.is_empty() {
+        info.despawn_delay -= 1
+        if info.despawn_delay == 0 {
+            forget(mut g, b.id)
+            b.tell(mut g, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(b.id))
+            b.id = 0
+            return true
+        }
+    }
+    // Defend against foe or hostile player with spit (1 damage).
+    if b.foe is .Some(fid) {
+        if beasts.number(g, fid) is .Some(fi) {
+            let target = g.beasts[fi].clone()
+            let far = beasts.away(b.at, target.at)
+            if target.dying > 0 || far > 16.0 {
+                b.foe = .None
+            } else {
+                let eyes = body.Place { x: b.at.x, y: b.at.y + 1.5, z: b.at.z }
+                b.face(body.Place { x: target.at.x, y: target.at.y + 1.0, z: target.at.z }, eyes)
+                if info.spit_cd == 0 && far <= 10.0 {
+                    info.spit_cd = 40
+                    g.noise("minecraft:entity.llama.spit", b.at, 6, 1.0, 1.0, -1)
+                    let me = fight.Striker { entity: b.id, name: "entity.minecraft.trader_llama", at: b.at }
+                    let _ = beasts.hurt(mut g, fi, 1.0, "mob_attack", .Some(me))
+                }
+                g.traders.insert(b.id, info)
+                return true
+            }
+        } else {
+            b.foe = .None
+        }
+    }
+    if b.prey is .Some(pfd) {
+        if g.players.get_view(pfd) is .Some(p) {
+            let to = body.Place { x: p.x, y: p.y, z: p.z }
+            let far = beasts.away(b.at, to)
+            if !p.alive() || !health.hurts(p.mode) || far > 16.0 {
+                b.prey = .None
+            } else {
+                let eyes = body.Place { x: b.at.x, y: b.at.y + 1.5, z: b.at.z }
+                b.face(body.Place { x: p.x, y: p.y + 1.62, z: p.z }, eyes)
+                if info.spit_cd == 0 && far <= 10.0 {
+                    info.spit_cd = 40
+                    g.noise("minecraft:entity.llama.spit", b.at, 6, 1.0, 1.0, -1)
+                    let me = fight.Striker { entity: b.id, name: "entity.minecraft.trader_llama", at: b.at }
+                    let _ = health.struck(mut g, pfd, 1.0, "mob_attack", "death.attack.mob", .Some(me))
+                }
+                g.traders.insert(b.id, info)
+                return true
+            }
+        } else {
+            b.prey = .None
+        }
+    }
+    // Follow escorted wandering trader.
+    if info.trader_id != 0 {
+        if beasts.number(g, info.trader_id) is .Some(ti) {
+            let tr = g.beasts[ti].at
+            let far = beasts.away(b.at, tr)
+            if far > 4.0 && far < 24.0 && (b.path.is_empty() || (b.age + b.id) % 15 == 0) {
+                b.walk_to(g, wire.Block { x: tr.x.floor().to_i32(), y: tr.y.floor().to_i32(), z: tr.z.floor().to_i32() }, 1.2)
+            }
+        } else {
+            info.trader_id = 0
+        }
+    }
+    g.traders.insert(b.id, info)
+    false
+}
+
+/// Applies `DespawnDelay` from `/summon` SNBT.
+pub fn apply_summon(mut g: game.Game, id: u32, raw: str) {
+    let .Some(info) = g.traders.lookup(id) else { return }
+    if villagers.snbt_value(raw, "DespawnDelay") is .Some(v) {
+        let trimmed = v.replace("i", "").replace("I", "").replace("l", "").replace("L", "")
+        let n = std.num.parse_i64(trimmed) catch { _ => return }
+        info.despawn_delay = if n < 0 { 0 } else if n > 1_000_000 { 1_000_000 } else { n.to_i32() }
+        g.traders.insert(id, info)
+    }
+}
+
+/// Saves wandering trader / trader llama NBT fields.
+pub fn saved(g: game.Game, b: beasts.Beast, mut out: Vec<nbt.Field>) {
+    let name = g.herd.kinds[b.kind].name
+    if !is_any(name) { return }
+    if g.traders.get_view(b.id) is .Some(info) {
+        out.push(nbt.field("DespawnDelay", .Int(info.despawn_delay)))
+    }
+    if is_trader(name) {
+        if g.folk.get_view(b.id) is .Some(f) {
+            if !f.offers.is_empty() { out.push(nbt.field("Offers", trades.saved(g.items, f.offers))) }
+        }
+    }
+}
+
+/// Safely restores wandering trader / trader llama NBT fields.
+pub fn restore(mut g: game.Game, b: beasts.Beast, tag: nbt.Tag) {
+    let name = g.herd.kinds[b.kind].name
+    if !is_any(name) { return }
+    let raw_d = (tag.at("DespawnDelay") ?? .Int(0)).whole() ?? 0
+    let despawn_delay = if raw_d < 0 { 0i32 } else if raw_d > 1_000_000 { 1_000_000i32 } else { raw_d.to_i32() }
+    g.traders.insert(b.id, Info { despawn_delay, invisible: false, trader_id: 0, spit_cd: 0 })
+    if is_trader(name) {
+        let f = villagers.default_folk(villagers.PLAINS)
+        if tag.at("Offers") is .Some(off) { f.offers = trades.restored(g.items, off) }
+        g.folk.insert(b.id, move f)
+    }
+}

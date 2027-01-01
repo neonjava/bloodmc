@@ -1353,4 +1353,5 @@ pub fn apply_summon(mut g: game.Game, id: u32, raw: str) {
         g.folk.insert(id, move f)
     }
     g.beasts[idx] = move b
+    traders.apply_summon(mut g, id, raw)
 }

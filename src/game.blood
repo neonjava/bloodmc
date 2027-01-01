@@ -145,6 +145,9 @@ pub struct Game {
     pub folk: Map<u32, villagers.Folk>
     /// Extra state for iron golems and snow golems, keyed by entity ID.
     pub golems: Map<u32, golems.State>
+    /// Extra state for wandering traders and trader llamas, plus the natural spawn clock.
+    pub traders: Map<u32, traders.Info>
+    pub trader_clock: traders.Clock
     /// In how many seconds phantoms may come.
     pub phantoms: u32
     pub arrows: Vec<shots.Arrow>
@@ -306,6 +309,8 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         beasts: [],
         folk: Map.new(),
         golems: Map.new(),
+        traders: Map.new(),
+        trader_clock: traders.new_clock(),
         arrows: [],
         sky: weather.new(weather.still()),
         phantoms: 0,
@@ -1010,6 +1015,7 @@ pub fn Game.step(mut g: Game) {
     throws.tick(mut g)
     tnt.tick(mut g)
     phantom.tick(mut g)
+    traders.tick(mut g)
     hard.soothe(mut g)
     cages.tick(mut g)
     for fd in g.players.keys() { effects.feel_tool(mut g, fd) }
