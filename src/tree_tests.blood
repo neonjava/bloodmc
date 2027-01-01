@@ -1,0 +1,14 @@
+/// Tests of the order in which a tree gets its extras.
+namespace tree
+
+priv fn at(x: i32, y: i32) -> wire.Block { wire.Block { x, y, z: 0 } }
+
+test "each place comes once, from the lowest up and by its slot" {
+    assert hashed([at(3, 1), at(1, 1), at(3, 1), at(2, 0)], true) == [3u64, 1, 0]
+}
+
+test "places in one slot stay in the order in which they came" {
+    // With 16 slots, 16 further along x is the same slot.
+    let list: Vec<wire.Block> = [wire.Block { x: 17, y: 0, z: 0 }, wire.Block { x: 1, y: 0, z: 0 }]
+    assert hashed(list, false) == [0u64, 1]
+}

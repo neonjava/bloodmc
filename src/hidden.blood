@@ -60,7 +60,7 @@ pub enum Kind {
     Vines { state: u16 }
     Bamboo { state: u16, podzol: u16, chance: f32 }
     /// Moss or clay on the ground of a cave, with plants on it. `up` for the ceiling.
-    Patch { state: u16, onto: str, plant: u32, chance: f32, wide: growth.Number, tall: i32, up: bool, wet: bool }
+    Patch { state: u16, onto: str, plant: u32, chance: f32, wide: growth.Number, tall: i32, up: bool, wet: bool, edge: f32, deep: growth.Number, deeper: f32 }
     Column { pieces: Vec<Piece>, onto: Ask, up: bool, tip: bool }
     /// Glowstone blobs and weeping-vine wart clusters (`random_neighbor_spread`).
     Spread { state: u16, neighbors: Vec<u16>, attempts: u32, xz: growth.Number, y: growth.Number }
@@ -444,17 +444,18 @@ pub fn Kind.put(k: Kind, mut s: growth.Site, t: blocks.Table, at: wire.Block, mu
                 s.put(at_up(at, i), if left == 0 { t.with(made, "stage", "1") } else { made })
             }
         },
-        .Patch { state, onto, chance, wide, tall, up, wet, .. } => {
+        .Patch { state, onto, wide, tall, up, wet, edge, deep, deeper, .. } => {
             let rx = growth.draw(wide, mut r) + 1
             let rz = growth.draw(wide, mut r) + 1
             let out: Vec<wire.Block> = []
+            let laid: Vec<wire.Block> = []
             let way = if up { 1i32 } else { -1i32 }
             let water = t.id("minecraft:water") ?? AIR
             for dx in -rx..rx + 1 {
                 for dz in -rz..rz + 1 {
                     let at_x = dx.abs() == rx
                     let at_z = dz.abs() == rz
-                    if at_x && at_z || (at_x || at_z) && r.part() >= 0.3 { continue }
+                    if at_x && at_z || (at_x || at_z) && r.part() > edge { continue }
                     let place = wire.Block { x: at.x + dx, y: at.y, z: at.z + dz }
                     if !s.inside(place.x, place.z) { continue }
                     // To the ground: down through air, or up out of rock.
@@ -470,12 +471,25 @@ pub fn Kind.put(k: Kind, mut s: growth.Site, t: blocks.Table, at: wire.Block, mu
                     }
                     let ground = at_up(place, way)
                     if !t.has(s.look(place), blocks.IS_AIR) || !t.is(s.look(ground), onto) { continue }
-                    s.put(ground, state)
-                    if wet && walled(s, t, ground) {
-                        s.put(ground, water)
-                        if r.part() < chance { out.push(ground) }
-                    } else if r.part() < chance { out.push(place) }
+                    let rows = growth.draw(deep, mut r)
+                    if deeper > 0.0 && r.part() < deeper { rows += 1 }
+                    let down = ground
+                    for _ in 0..rows {
+                        if !t.is(s.look(down), onto) { break }
+                        s.put(down, state)
+                        down = at_up(down, way)
+                    }
+                    laid.push(ground)
                 }
+            }
+            if wet {
+                let pools: Vec<wire.Block> = []
+                for place in laid { if walled(s, t, place) { pools.push(place) } }
+                for place in pools { s.put(place, water) }
+                laid = pools
+            }
+            for i in tree.hashed(laid, false) {
+                out.push(if wet { laid[i] } else { at_up(laid[i], -way) })
             }
             return out
         },

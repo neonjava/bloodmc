@@ -76,7 +76,8 @@ priv enum Kind {
     /// A plant whose kind depends on the place.
     Flower { chooser: flowers.Chooser }
     Disk { state: u16, radius: Number, half: i32, onto: Vec<u16> }
-    Tree { of: tree.Tree }
+    /// `patch` is what grows at the foot of some.
+    Tree { of: tree.Tree, patch: Option<u32> }
     Fallen { of: tree.Fallen }
     /// Tries the parts with their chances, else the last.
     Choice { parts: Vec<(f32, u32)>, last: u32 }
@@ -592,7 +593,7 @@ priv fn Growth.feature(mut g: Growth, v: std.json.Value, name: str, t: blocks.Ta
         "minecraft:vegetation_patch" | "minecraft:waterlogged_vegetation_patch" => {
             let ground = states(density.part(v, "ground_state")?, t)
             if ground.is_empty() { return .Nothing }
-            .Hidden(.Patch { state: ground[0].0, onto: hidden.tag_of(v, "replaceable"), plant: g.place(density.part(v, "vegetation_feature")?, "$name plant", t)?, chance: density.real(v, "vegetation_chance")?.to_f32(), wide: number(density.part(v, "xz_radius")?), tall: whole(v, "vertical_range", 5), up: view_or(v, "surface").as_str() == .Some("ceiling"), wet: kind == "minecraft:waterlogged_vegetation_patch" })
+            .Hidden(.Patch { state: ground[0].0, onto: hidden.tag_of(v, "replaceable"), plant: g.place(density.part(v, "vegetation_feature")?, "$name plant", t)?, chance: density.real(v, "vegetation_chance")?.to_f32(), wide: number(density.part(v, "xz_radius")?), tall: whole(v, "vertical_range", 5), up: view_or(v, "surface").as_str() == .Some("ceiling"), wet: kind == "minecraft:waterlogged_vegetation_patch", edge: density.real(v, "extra_edge_column_chance")?.to_f32(), deep: number(density.part(v, "depth")?), deeper: density.real(v, "extra_bottom_block_chance")?.to_f32() })
         },
         "minecraft:spring_feature" => match state_of(density.part(v, "state")?, t) {
             // It is a source, though it falls.
@@ -630,7 +631,12 @@ priv fn Growth.feature(mut g: Growth, v: std.json.Value, name: str, t: blocks.Ta
         },
         "minecraft:vines" => .Hidden(.Vines(t.need("minecraft:vine")?)),
         "minecraft:bamboo" => .Hidden(.Bamboo { state: t.need("minecraft:bamboo")?, podzol: t.need("minecraft:podzol")?, chance: density.real(v, "probability")?.to_f32() }),
-        "minecraft:tree" => .Tree { of: tree.parse(v, t)? },
+        "minecraft:tree" => {
+            let of = tree.parse(v, t)?
+            let patch = Option<u32>.None
+            for extra in of.extras { if extra is .MossBelow { .. } { patch = .Some(g.place(density.json(g.dir, "feature", "minecraft:pale_moss_patch")?, "$name patch", t)?) } }
+            .Tree { of: move of, patch }
+        },
         "minecraft:fallen_tree" => .Fallen { of: tree.parse_fallen(v, t) },
         _ => .Nothing,
     }
@@ -695,6 +701,29 @@ priv fn Site.plant(mut s: Site, t: blocks.Table, at: wire.Block, state: u16) {
         s.c.set(at.x, at.y + 1, at.z, t.with(state, "half", "upper"))
     }
     s.c.set(at.x, at.y, at.z, state)
+}
+
+/// A moss carpet goes up the walls beside it. Measured on 366 official sides with two blocks of wall
+/// and air above: 179 go up a second block.
+priv fn Site.climb(mut s: Site, t: blocks.Table, at: wire.Block, state: u16, mut r: rng.Rng) {
+    let above = wire.Block { x: at.x, y: at.y + 1, z: at.z }
+    let free = t.has(s.look(above), blocks.IS_AIR)
+    let low = state
+    let high = t.with(state, "bottom", "false")
+    let any = false
+    for i in 0..4u64 {
+        let side = [face.NORTH, face.EAST, face.SOUTH, face.WEST][i]
+        let name = ["north", "east", "south", "west"][i]
+        if !t.has(s.look(face.step(at, side)), blocks.OPAQUE) { continue }
+        let up = free && t.has(s.look(face.step(above, side)), blocks.OPAQUE) && r.coin()
+        low = t.with(low, name, if up { "tall" } else { "low" })
+        if up {
+            high = t.with(high, name, "low")
+            any = true
+        }
+    }
+    s.put(at, low)
+    if any { s.put(above, high) }
 }
 
 /// The first free row above all that stands in a column, plants too.
@@ -929,7 +958,15 @@ priv fn Growth.run(g: Growth, mut s: Site, t: blocks.Table, id: u32, root: u32, 
     match g.placed[i].kind {
         .Ore { size, hidden, targets } => vein(mut s, t, at, size, hidden, targets, mut r),
         .ScatteredOre { size, hidden, targets } => scattered_vein(mut s, t, at, size, hidden, targets, mut r),
-        .Plant(list) => { s.plant(t, at, pick(list, mut r)) },
+        .Plant(list) => {
+            let state = pick(list, mut r)
+            s.plant(t, at, state)
+            if t.value(state, "bottom") == "true" && s.inside(at.x, at.z) && s.look(at) == state {
+                // The chance is not from the draws of the chunk: with it there, all that follows is off.
+                let own = r.clone()
+                s.climb(t, at, state, mut own)
+            }
+        },
         .Flower(chooser) => { s.plant(t, at, chooser.pick(at, mut r)) },
         .Disk { state, radius, half, onto } => {
             let far = draw(radius, mut r)
@@ -956,7 +993,14 @@ priv fn Growth.run(g: Growth, mut s: Site, t: blocks.Table, id: u32, root: u32, 
             let which = parts[r.below(parts.len().to_u32()).to_u64()]
             g.run(mut s, t, which, root, 0, at, mut r, step)
         },
-        .Tree { of } => { if s.inside(at.x, at.z) { of.grow(mut s, t, at, mut r) } },
+        .Tree { of, patch } => {
+            if !s.inside(at.x, at.z) { return }
+            let .Some(made) = of.grow(mut s, t, at, mut r) else { return }
+            for extra in of.extras {
+                let .Some(foot) = tree.hang(mut s, made, t, extra, mut r) else { continue }
+                if patch is .Some(moss) { g.run(mut s, t, moss, root, 0, foot, mut r, step) }
+            }
+        },
         .Fallen { of } => { if s.inside(at.x, at.z) { of.lie(mut s, t, at, mut r) } },
         .Weighted(parts) => {
             let which = pick_part(parts, mut r) ?? return
@@ -978,7 +1022,7 @@ priv fn Growth.run(g: Growth, mut s: Site, t: blocks.Table, id: u32, root: u32, 
             let places = of.put(mut s, t, at, mut r)
             if of is .Sculk(_) { s.failed = places.is_empty() }
             if of is .Pillar { cap, .. } { if cap is .Some(end) { for place in places { g.run(mut s, t, end, root, 0, place, mut r, step) } } }
-            if of is .Patch { plant, .. } { for place in places { g.run(mut s, t, plant, root, 0, place, mut r, step) } }
+            if of is .Patch { plant, chance, .. } { for place in places { if r.part() < chance { g.run(mut s, t, plant, root, 0, place, mut r, step) } } }
         },
         .Nothing => (),
     }
