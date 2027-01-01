@@ -220,7 +220,7 @@ priv fn write_files(mut s: Server) needs { std.sys.Fs, std.sys.Stdio } {
 }
 
 priv fn write_level(s: Server) needs { std.sys.Fs, std.sys.Stdio } {
-    saves.store_level(s.settings.root, saves.Level { seed: s.g.info.seed, age: s.g.tick, time: s.g.time, sky: s.g.sky.clocks, hard: s.g.hard }) catch { e => std.sys.Stdio.eprintln("not saved: ${e.what}") }
+    saves.store_level(s.settings.root, saves.Level { seed: s.g.info.seed, age: s.g.tick, time: s.g.time, sky: s.g.sky.clocks, hard: s.g.hard, rules: s.g.rules.saved() }) catch { e => std.sys.Stdio.eprintln("not saved: ${e.what}") }
 }
 
 /// Saves everything before the end and waits until it is done.

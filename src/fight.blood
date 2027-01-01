@@ -105,7 +105,7 @@ pub fn attack(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.M
         if away(eye, there, 0.3, 1.8) > reach { return }
         let now = g.tick
         if g.players.index_of_opt(fd) is .Some(k) { g.players.with_value_mut(k) { mut q => q.struck_at = now } }
-        landed = health.hurts(o.mode) && health.struck(mut g, other, harm + magic.sharper(held, "player").to_f32() * charge, "player_attack", "death.attack.player", .Some(me.clone()))
+        landed = g.rules.on("pvp") && health.hurts(o.mode) && health.struck(mut g, other, harm + magic.sharper(held, "player").to_f32() * charge, "player_attack", "death.attack.player", .Some(me.clone()))
     }
     let sound = if !landed { "nodamage" } else if rams { "knockback" } else if critical { "crit" } else if strong && sword && p.ground { "sweep" } else if strong { "strong" } else { "weak" }
     g.noise("minecraft:entity.player.attack.$sound", me.at, game.PLAYERS, 1.0, 1.0, -1)

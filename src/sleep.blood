@@ -107,6 +107,13 @@ priv fn occupy(mut g: game.Game, at: wire.Block, by: bool) {
     }
 }
 
+/// How many of all players have to sleep.
+priv fn needed(g: game.Game, all: u32) -> u32 {
+    let share = (g.rules.number("players_sleeping_percentage") ?? 100).to_u64()
+    let n = (all.to_u64() * share + 99) / 100
+    if n < 1 { 1 } else { n.to_u32() }
+}
+
 /// Tells everybody how many sleep.
 priv fn count(mut g: game.Game) {
     let all = 0u32
@@ -117,7 +124,7 @@ priv fn count(mut g: game.Game) {
         if p.nap is .Some(_) { asleep += 1 }
     }
     for fd in g.players.keys() {
-        if asleep >= all { above_bar(mut g, fd, "sleep.skipping_night", []) } else { above_bar(mut g, fd, "sleep.players_sleeping", ["$asleep", "$all"]) }
+        if asleep >= needed(g, all) { above_bar(mut g, fd, "sleep.skipping_night", []) } else { above_bar(mut g, fd, "sleep.players_sleeping", ["$asleep", "${needed(g, all)}"]) }
     }
 }
 
@@ -179,7 +186,7 @@ pub fn tick(mut g: game.Game) {
         g.players.with_value_mut(i) { mut q => if q.nap is .Some(nap) { q.nap = .Some(Nap { bed: nap.bed, ticks: nap.ticks + 1 }) } }
     }
     if nappers.is_empty() { return }
-    if deep >= all {
+    if deep >= needed(g, all) {
         g.time = (g.time / DAY + 1) * DAY
         weather.clear_up(mut g)
         let now = join.clock(g.info, g.tick, g.time)

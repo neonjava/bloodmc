@@ -95,7 +95,9 @@ pub fn tick(mut g: game.Game) {
     }
     for change in g.world.take_grown() { put_grown(mut g, change) }
     let picked: Vec<(wire.Block, u16)> = []
-    for place in g.living { g.world.pick(place, g.ways, SPEED, mut g.dice, mut picked) }
+    let asked = g.rules.number("random_tick_speed") ?? 3
+    let speed = if asked > 4_096 { 4_096u32 } else { asked.to_u32() }
+    for place in g.living { g.world.pick(place, g.ways, speed, mut g.dice, mut picked) }
     for one in picked {
         // An earlier one may have changed it.
         if g.world.block(one.0) == .Some(one.1) { live(mut g, one.0, one.1) }

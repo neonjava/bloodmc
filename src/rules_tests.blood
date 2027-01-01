@@ -1,0 +1,13 @@
+namespace rules
+
+test "rules are set by their words" {
+    let r = new()
+    assert r.on("fall_damage") && !r.on("keep_inventory")
+    assert r.take("keep_inventory", "true") && r.on("keep_inventory")
+    assert !r.take("keep_inventory", "7") && !r.take("random_tick_speed", "true")
+    assert r.take("random_tick_speed", "30") && r.said("random_tick_speed") == "30"
+    assert !r.take("no_such_rule", "true")
+    assert r.take("fall_damage", "false") && r.spares("fall") && !r.spares("lava")
+    let back = read(.Group(r.saved()))
+    assert back.on("keep_inventory") && back.spares("fall")
+}

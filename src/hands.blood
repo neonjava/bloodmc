@@ -11,8 +11,6 @@ namespace hands
 const REACH: f64 = 4.5
 const CREATIVE_REACH: f64 = 5.0
 const REACH_ROOM: f64 = 1.0
-const EYES: f64 = 1.62
-const EYES_SNEAKING: f64 = 1.27
 
 /// Share of the work after which a client may say that it is done.
 const DONE_FROM: f32 = 0.7
@@ -60,7 +58,7 @@ pub struct Dig {
 priv fn reaches(p: game.Player, at: wire.Block) -> bool {
     let limit = (if p.mode == join.CREATIVE { CREATIVE_REACH } else { REACH }) + REACH_ROOM
     let far = 0.0f64
-    let eyes = p.y + (if p.sneaks { EYES_SNEAKING } else { EYES })
+    let eyes = p.y + health.eyes(p)
     for pair in [(p.x, at.x), (eyes, at.y), (p.z, at.z)] {
         let low = pair.1.to_f64()
         let d = if pair.0 < low { low - pair.0 } else if pair.0 > low + 1.0 { pair.0 - low - 1.0 } else { 0.0 }
@@ -90,7 +88,7 @@ priv fn work(g: game.Game, p: game.Player, state: u16) -> f32 {
     if hard < 0.0 { return 0.0 }
     if hard == 0.0 { return 1.0 }
     let (speed, right) = g.items.digs(p.hand(), state, g.table)
-    let eyes = wire.Block { x: p.x.floor().to_i32(), y: (p.y + EYES).floor().to_i32(), z: p.z.floor().to_i32() }
+    let eyes = wire.Block { x: p.x.floor().to_i32(), y: (p.y + health.eyes(p)).floor().to_i32(), z: p.z.floor().to_i32() }
     if right && speed > 1.0 { speed += magic.digs(p.hand()).to_f32() }
     if g.table.has(g.world.block(eyes) ?? blocks.AIR, blocks.HAS_WATER) && magic.level(p.slots[5], "aqua_affinity") == 0 { speed = speed / HINDERED }
     if !p.ground { speed = speed / HINDERED }

@@ -145,6 +145,7 @@ pub struct Game {
     pub sky: weather.Sky
     /// How hard it is, from 0 to 3.
     pub hard: u8
+    pub rules: rules.Rules
     pub throws: Vec<throws.Thrown>
     pub boats: Vec<boats.Boat>
     pub riders: Vec<riding.Rider>
@@ -280,7 +281,7 @@ pub fn Game.save_players(mut g: Game) {
     }
 }
 
-pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.Table, move kinds: items.Items, move drops: loot.Loot, move herd: beasts.Book, move book: recipes.Book, move sounds: Map<str, u32>, move harms: Map<str, u32>, move lines: Map<str, u32>, move rules: charms.Rules, move ops: Vec<str>, item_type: u32, seed: i64) -> Game {
+pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.Table, move kinds: items.Items, move drops: loot.Loot, move herd: beasts.Book, move book: recipes.Book, move sounds: Map<str, u32>, move harms: Map<str, u32>, move lines: Map<str, u32>, move charm_rules: charms.Rules, move ops: Vec<str>, item_type: u32, seed: i64) -> Game {
     Game {
         conns: Map.new(),
         players: Map.new(),
@@ -300,6 +301,7 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         sky: weather.new(weather.still()),
         phantoms: 0,
         hard: hard.NORMAL,
+        rules: rules.new(),
         throws: [],
         boats: [],
         riders: [],
@@ -323,7 +325,7 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         shoves: [],
         moving: [],
         looting: 0,
-        charms: move rules,
+        charms: move charm_rules,
         clicks: Map.new(),
         writers: Map.new(),
         lying: [],
@@ -846,6 +848,7 @@ pub fn Game.harvest(mut g: Game, at: wire.Block, except: i32, tool: items.Stack)
     let name = g.table.name(state)
     let block = g.table.block_name(state)
     g.shatter(at, except)
+    if !g.rules.on("block_drops") { return }
     for one in g.loot.block(block, name, tool, mut g.dice) { things.pop(mut g, at, items.Stack { item: one.0, count: one.1.to_u8(), damage: 0, magic: 0, work: 0 }) }
 }
 
@@ -968,7 +971,7 @@ priv fn Game.ask_alive(mut g: Game, fd: i32) {
 /// One twentieth of a second.
 pub fn Game.step(mut g: Game) {
     g.tick += 1
-    g.time += 1
+    if g.rules.on("advance_time") { g.time += 1 }
     // First what waited, then clients are told, then everything that moves by itself.
     spark.tick(mut g)
     flow.tick(mut g)

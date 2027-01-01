@@ -209,7 +209,7 @@ pub fn tick(mut g: game.Game) {
         return
     }
     g.phantoms = 60 + g.dice.below(60)
-    if beasts.is_day(g) || g.hard == hard.PEACEFUL { return }
+    if !g.rules.on("spawn_phantoms") || !g.rules.on("spawn_mobs") || beasts.is_day(g) || g.hard == hard.PEACEFUL { return }
     let .Some(kind) = beasts.known(g, "phantom") else { return }
     for fd in g.players.keys() {
         let .Some(p) = g.players.lookup(fd) else { continue }

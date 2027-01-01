@@ -91,6 +91,6 @@ pub fn tick(mut g: game.Game) {
             continue
         }
         for fd in c.seen.items_view() { g.send(fd, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(c.id)) }
-        blast.go(mut g, body.Place { x: c.at.x, y: c.at.y + 0.06, z: c.at.z }, POWER, c.who.clone(), true)
+        blast.go(mut g, body.Place { x: c.at.x, y: c.at.y + 0.98 / 16.0, z: c.at.z }, POWER, c.who.clone(), if g.rules.on("tnt_explosion_drop_decay") { .Some } else { .All })
     }
 }

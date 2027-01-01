@@ -77,6 +77,56 @@ priv fn after(words: [str], n: u64) -> str {
 
 priv fn need(words: [str], n: u64) fails { Wrong } { if words.len() < n { fail wrong("command.unknown.command", "") } }
 
+/// The item that a word means, with its potion and enchantments.
+priv fn item_of(g: game.Game, word: str) -> items.Stack fails { Wrong } {
+    let named = word.split("[")[0].clone()
+    let item = if named.contains(":") { named } else { "minecraft:$named" }
+    // Only the potion is read of what stands in the brackets.
+    let brew = 0u16
+    if word.contains("potion_contents=") {
+        let inside = word.split("potion_contents=")[1].replace("{potion:", "").replace("}", "").replace("]", "").replace("\"", "")
+        let .Some(n) = effects.potion_named(inside) else { fail wrong("argument.item.id.invalid", inside) }
+        brew = n
+    }
+    let charm = 0u64
+    if word.contains("enchantments=") {
+        let inside = word.split("enchantments={")[1].split("}")[0].clone()
+        let .Some(all) = magic.read(inside) else { fail wrong("argument.item.id.invalid", inside) }
+        charm = all
+    }
+    let .Some(id) = g.items.id(item) else { fail wrong("argument.item.id.invalid", item) }
+    items.Stack { item: id, count: 1, damage: brew, magic: charm, work: 0 }
+}
+
+/// The place of a slot by its name, such as `armor.head` or `container.3`.
+priv fn slot_of(name: str) -> Option<u64> {
+    match name {
+        "armor.head" => return .Some(5),
+        "armor.chest" => return .Some(6),
+        "armor.legs" => return .Some(7),
+        "armor.feet" => return .Some(8),
+        "weapon.offhand" => return .Some(game.SLOTS - 1),
+        _ => (),
+    }
+    let parts = name.split(".")
+    if parts.len() != 2 { return .None }
+    let n = std.num.parse_u64(parts[1]) catch { _ => return .None }
+    match parts[0] {
+        "hotbar" => if n < 9 { .Some(game.BAR + n) } else { .None },
+        "inventory" => if n < 27 { .Some(9 + n) } else { .None },
+        "container" => if n < 9 { .Some(game.BAR + n) } else if n < 36 { .Some(n) } else { .None },
+        _ => .None,
+    }
+}
+
+/// The kinds of creatures that a word such as `@e[type=pig]` means. Nothing if it means players.
+priv fn kinds_of(word: str) -> Option<str> {
+    if !word.starts_with("@e") { return .None }
+    if !word.contains("type=") { return .Some("") }
+    let name = word.split("type=")[1].split(",")[0].split("]")[0].replace("minecraft:", "")
+    if name == "player" { .None } else { .Some(name) }
+}
+
 /// The players that a word means.
 priv fn who(mut g: game.Game, fd: i32, word: str) -> Vec<i32> fails { Wrong } {
     let all = g.players.keys()
@@ -214,22 +264,9 @@ priv fn run(mut g: game.Game, fd: i32, text: str, words: [str]) fails { Wrong } 
         },
         "give" => {
             need(words, 3)?
-            let named = words[2].split("[")[0].clone()
-            let item = if named.contains(":") { named } else { "minecraft:$named" }
-            // Only the potion is read of what stands in the brackets.
-            let brew = 0u16
-            if words[2].contains("potion_contents=") {
-                let inside = words[2].split("potion_contents=")[1].replace("{potion:", "").replace("}", "").replace("]", "").replace("\"", "")
-                let .Some(n) = effects.potion_named(inside) else { fail wrong("argument.item.id.invalid", inside) }
-                brew = n
-            }
-            let charm = 0u64
-            if words[2].contains("enchantments=") {
-                let inside = words[2].split("enchantments={")[1].split("}")[0].clone()
-                let .Some(all) = magic.read(inside) else { fail wrong("argument.item.id.invalid", inside) }
-                charm = all
-            }
-            let .Some(id) = g.items.id(item) else { fail wrong("argument.item.id.invalid", item) }
+            let one_item = item_of(g, words[2])?
+            let id = one_item.item
+            let item = g.items.kinds[id.to_u64()].name.clone()
             let count = if words.len() > 3 { std.num.parse_u32(words[3]) catch { _ => fail wrong("parsing.int.invalid", words[3]) } } else { 1 }
             if count == 0 || count > MOST_GIVEN { fail wrong("parsing.int.invalid", words[3]) }
             for one in who(mut g, fd, words[1])? {
@@ -238,9 +275,9 @@ priv fn run(mut g: game.Game, fd: i32, text: str, words: [str]) fails { Wrong } 
                 while left > 0 {
                     let n = if left > most { most } else { left }
                     left -= n
-                    let s = items.Stack { item: id, count: n.to_u8(), damage: brew, magic: charm, work: 0 }
+                    let s = items.Stack { item: id, count: n.to_u8(), damage: one_item.damage, magic: one_item.magic, work: 0 }
                     let over = g.give(one, s)
-                    if over > 0 { things.throw(mut g, one, items.Stack { item: id, count: over, damage: brew, magic: charm, work: 0 }) }
+                    if over > 0 { things.throw(mut g, one, items.Stack { item: id, count: over, damage: one_item.damage, magic: one_item.magic, work: 0 }) }
                 }
                 tell.push(("commands.give.success.single", ["$count", "[${item.strip_prefix("minecraft:") ?? item}]", name_of(g, one)]))
             }
@@ -286,9 +323,78 @@ priv fn run(mut g: game.Game, fd: i32, text: str, words: [str]) fails { Wrong } 
             }
         },
         "kill" => {
-            for one in if words.len() > 1 { who(mut g, fd, words[1])? } else { one_of(fd) } {
+            let players = if words.len() < 2 { one_of(fd) } else if kinds_of(words[1]) is .Some(_) { g.players.keys() } else { who(mut g, fd, words[1])? }
+            if words.len() > 1 && kinds_of(words[1]) is .Some(name) {
+                let count = 0u64
+                for i in 0..g.beasts.len() {
+                    if g.beasts[i].is_dying() || !name.is_empty() && g.herd.kinds[g.beasts[i].kind].name != name { continue }
+                    if beasts.hurt(mut g, i, 1.0e9, "generic_kill", .None) { count += 1 }
+                }
+                if name.is_empty() || name == "item" {
+                    count += g.lying.len()
+                    things.clear(mut g)
+                }
+                if count == 0 && !name.is_empty() { fail wrong("argument.entity.notfound.entity", "") }
+                if count > 0 { tell.push(("commands.kill.success.multiple", ["$count"])) }
+                if !name.is_empty() { players = [] }
+            }
+            for one in players {
                 let _ = health.hurt(mut g, one, 1.0e9, "generic_kill", "death.attack.genericKill")
                 tell.push(("commands.kill.success.single", [name_of(g, one)]))
+            }
+        },
+        "gamerule" => {
+            need(words, 2)?
+            let name = words[1].strip_prefix("minecraft:") ?? words[1]
+            if g.rules.number(name) is .None { fail wrong("argument.resource.not_found", name) }
+            if words.len() == 2 {
+                tell.push(("commands.gamerule.query", [name, g.rules.said(name)]))
+            } else {
+                if !g.rules.take(name, words[2]) { fail wrong("command.unknown.argument", words[2]) }
+                if name == "immediate_respawn" {
+                    let now = if g.rules.on(name) { 1.0f32 } else { 0.0f32 }
+                    g.tell(ids.PLAY_OUT_GAME_EVENT, join.event(join.RESPAWNS_AT_ONCE, now), -1)
+                }
+                tell.push(("commands.gamerule.set", [name, g.rules.said(name)]))
+            }
+        },
+        "item" => {
+            // item replace entity WHO SLOT with ITEM [COUNT], or block X Y Z SLOT with ITEM [COUNT].
+            need(words, 7)?
+            if words[1] != "replace" { fail wrong("command.unknown.argument", words[1]) }
+            let in_block = words[2] == "block"
+            let at = if in_block { 6u64 } else { 4u64 }
+            need(words, at + 3)?
+            if words[at + 1] != "with" { fail wrong("command.unknown.argument", words[at + 1]) }
+            let s = item_of(g, words[at + 2])?
+            if words.len() > at + 3 {
+                let n = std.num.parse_u32(words[at + 3]) catch { _ => fail wrong("parsing.int.invalid", words[at + 3]) }
+                if n == 0 || n > g.items.kinds[s.item.to_u64()].stack.to_u32() { fail wrong("parsing.int.invalid", words[at + 3]) }
+                s.count = n.to_u8()
+            }
+            if g.items.kinds[s.item.to_u64()].name == "minecraft:air" { s = items.NOTHING }
+            if in_block {
+                let p = g.players.lookup(fd) ?? return
+                let place = place_of(p, words, 3)?
+                let size = hoppers.size(support.short(g.table, g.world.block(place) ?? blocks.AIR))
+                let n = std.num.parse_u64(words[6].strip_prefix("container.") ?? "") catch { _ => fail wrong("slot.unknown", words[6]) }
+                if size == 0 || n >= size { fail wrong("commands.item.target.not_a_container", "") }
+                let slots = windows.stored(g, place, size)
+                slots[n] = s
+                windows.keep(mut g, place, slots)
+                windows.refresh(mut g, place)
+                tell.push(("commands.item.block.set.success", ["${place.x}", "${place.y}", "${place.z}", words[8].clone()]))
+            } else {
+                let to = words[4].clone()
+                let hand = to == "weapon.mainhand" || to == "weapon"
+                let .Some(fixed) = (if hand { Option<u64>.Some(0) } else { slot_of(to) }) else { fail wrong("slot.unknown", to) }
+                for one in who(mut g, fd, words[3])? {
+                    let .Some(i) = g.players.index_of_opt(one) else { continue }
+                    let slot = if hand { game.BAR + g.players.values_view()[i].held } else { fixed }
+                    g.players.with_value_mut(i) { mut q => q.slots[slot] = s }
+                    g.show_slot(one, slot)
+                    tell.push(("commands.item.entity.set.success.single", [name_of(g, one), words[6].clone()]))
+                }
             }
         },
         "difficulty" => {
@@ -480,6 +586,12 @@ priv fn commands() -> Vec<Node> {
     times.push(part("time", .Number { low: 0, high: 2_147_483_647 }, []))
     let add: Vec<Node> = [part("time", .Number { low: 0, high: 2_147_483_647 }, [])]
     out.push(word("time", [word("set", move times), word("add", move add), word("query", [word("daytime", []), word("gametime", [])])]))
+    let switches: Vec<Node> = []
+    for name in rules.names() { switches.push(word(name, [part("value", .Text, [])]).or_end()) }
+    out.push(word("gamerule", move switches))
+    let what: Vec<Node> = [part("item", .Item, [part("count", .Number { low: 1, high: 99 }, [])]).or_end()]
+    let else_what: Vec<Node> = [part("item", .Item, [part("count", .Number { low: 1, high: 99 }, [])]).or_end()]
+    out.push(word("item", [word("replace", [word("entity", [part("targets", .Players, [part("slot", .Text, [word("with", move what)])])]), word("block", [part("pos", .Place, [part("slot", .Text, [word("with", move else_what)])])])])]))
     out.push(word("summon", [part("entity", .Beast, [part("pos", .Place, [])]).or_end()]))
     out.push(word("setblock", [part("pos", .Place, [part("block", .State, [])])]))
     out.push(word("fill", [part("from", .Place, [part("to", .Place, [part("block", .State, [])])])]))

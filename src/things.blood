@@ -363,3 +363,9 @@ pub fn forget(mut g: game.Game, needed: std.Set<u64>) {
         }
     }
 }
+
+/// Takes away everything that lies around.
+pub fn clear(mut g: game.Game) {
+    for i in g.lying { g.tell_near(i.at.x.floor().to_i32() >> 4, i.at.z.floor().to_i32() >> 4, ids.PLAY_OUT_REMOVE_ENTITIES, gone(i.id), -1) }
+    g.lying.clear()
+}

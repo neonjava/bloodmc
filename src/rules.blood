@@ -1,0 +1,101 @@
+/// Game rules: what an operator switches on and off in a world.
+///
+/// Why: worlds are made for different games, and the official server has a command for it.
+/// Done: all rules can be set, asked and are saved. These work: time, weather, monsters,
+/// phantoms, kinds of damage, healing, what is kept at death, drops, griefing, fights, TNT,
+/// water and lava, random ticks, sleep, messages, respawning at once.
+/// TODO: the others, which belong to parts that are not there yet.
+/// Sources: minecraft.wiki `Game rule`; the names and values were asked from the official
+/// 26.3 server.
+namespace rules
+
+/// The name of each rule and its value in a new world. 0 and 1 stand for off and on.
+const ALL: [(str, i32, bool); 46] = [
+    ("advance_time", 1, true), ("advance_weather", 1, true), ("allow_entering_nether_using_portals", 1, true),
+    ("block_drops", 1, true), ("block_explosion_drop_decay", 1, true), ("command_block_output", 1, true),
+    ("command_blocks_work", 1, true), ("drowning_damage", 1, true), ("elytra_movement_check", 1, true),
+    ("ender_pearls_vanish_on_death", 1, true), ("entity_drops", 1, true), ("fall_damage", 1, true),
+    ("fire_damage", 1, true), ("forgive_dead_players", 1, true), ("freeze_damage", 1, true),
+    ("global_sound_events", 1, true), ("immediate_respawn", 0, true), ("keep_inventory", 0, true),
+    ("lava_source_conversion", 0, true), ("limited_crafting", 0, true), ("locator_bar", 1, true),
+    ("log_admin_commands", 1, true), ("max_block_modifications", 32_768, false), ("max_entity_cramming", 24, false),
+    ("max_snow_accumulation_height", 1, false), ("mob_drops", 1, true), ("mob_explosion_drop_decay", 1, true),
+    ("mob_griefing", 1, true), ("natural_health_regeneration", 1, true), ("players_sleeping_percentage", 100, false),
+    ("projectiles_can_break_blocks", 1, true), ("pvp", 1, true), ("random_tick_speed", 3, false),
+    ("reduced_debug_info", 0, true), ("respawn_radius", 10, false), ("send_command_feedback", 1, true),
+    ("show_death_messages", 1, true), ("spawn_mobs", 1, true), ("spawn_monsters", 1, true),
+    ("spawn_phantoms", 1, true), ("spawner_blocks_work", 1, true), ("spread_vines", 1, true),
+    ("tnt_explodes", 1, true), ("tnt_explosion_drop_decay", 0, true), ("universal_anger", 0, true),
+    ("water_source_conversion", 1, true),
+]
+
+pub struct Rules { set: Map<str, i32> }
+
+pub fn new() -> Rules { Rules { set: Map.new() } }
+
+priv fn of(name: str) -> Option<(str, i32, bool)> {
+    for r in ALL { if r.0 == name { return .Some((r.0.clone(), r.1, r.2)) } }
+    .None
+}
+
+/// The value of a rule. Nothing if there is no such rule.
+pub fn Rules.number(r: Rules, name: str) -> Option<i32> {
+    let .Some(rule) = of(name) else { return .None }
+    .Some(r.set.lookup(name) ?? rule.1)
+}
+
+pub fn Rules.on(r: Rules, name: str) -> bool { (r.number(name) ?? 0) != 0 }
+
+/// The value as the command says it.
+pub fn Rules.said(r: Rules, name: str) -> str {
+    let n = r.number(name) ?? 0
+    match of(name) {
+        .Some(rule) => if rule.2 { if n != 0 { "true" } else { "false" } } else { "$n" },
+        .None => "",
+    }
+}
+
+/// Sets a rule by the word of a command. False if the word does not fit.
+pub fn Rules.take(mut r: Rules, name: str, word: str) -> bool {
+    let .Some(rule) = of(name) else { return false }
+    let n = match word {
+        "true" => if rule.2 { 1i32 } else { return false },
+        "false" => if rule.2 { 0i32 } else { return false },
+        _ => if rule.2 { return false } else { std.num.parse_i32(word) catch { _ => return false } },
+    }
+    if n < 0 { return false }
+    r.set.insert(name.clone(), n)
+    true
+}
+
+pub fn names() -> Vec<str> {
+    let out: Vec<str> = []
+    for r in ALL { out.push(r.0.clone()) }
+    out
+}
+
+pub fn Rules.saved(r: Rules) -> Vec<nbt.Field> {
+    let out: Vec<nbt.Field> = []
+    for name in r.set.keys() { out.push(nbt.field(name, .Int(r.set.lookup(name) ?? 0))) }
+    out
+}
+
+pub fn read(tag: nbt.Tag) -> Rules {
+    let r = new()
+    for one in ALL {
+        if tag.at(one.0) is .Some(v) { if v.whole() is .Some(n) { if n >= 0 && n <= 2_147_483_647 { r.set.insert(one.0.clone(), n.to_i32()) } } }
+    }
+    r
+}
+
+/// Whether this kind of damage is switched off.
+pub fn Rules.spares(r: Rules, kind: str) -> bool {
+    let name = match kind {
+        "fall" | "stalagmite" | "ender_pearl" | "fly_into_wall" => "fall_damage",
+        "in_fire" | "on_fire" | "lava" | "hot_floor" | "campfire" => "fire_damage",
+        "drown" => "drowning_damage",
+        "freeze" => "freeze_damage",
+        _ => return false,
+    }
+    !r.on(name)
+}

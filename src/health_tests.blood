@@ -3,13 +3,13 @@ namespace health
 test "food heals and gets used up" {
     let h = new()
     h.points = 10.0
-    for _ in 0..10 { assert !h.digest(hard.NORMAL) }
+    for _ in 0..10 { assert !h.digest(hard.NORMAL, true) }
     assert h.points > 10.8 && h.points < 10.9
     h.food = 18
     h.saturation = 0.0
     h.exhaustion = 0.0
     h.points = 10.0
-    for _ in 0..80 { let _ = h.digest(hard.NORMAL) }
+    for _ in 0..80 { let _ = h.digest(hard.NORMAL, true) }
     assert h.points == 11.0
 }
 
@@ -20,7 +20,7 @@ test "without food a player starves to half a heart" {
     h.points = 2.0
     let hits = 0u32
     for _ in 0..240 {
-        if h.digest(hard.NORMAL) {
+        if h.digest(hard.NORMAL, true) {
             h.points -= 1.0
             hits += 1
         }

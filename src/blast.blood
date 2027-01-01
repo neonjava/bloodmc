@@ -191,7 +191,8 @@ priv fn seen(g: game.Game, at: body.Place, feet: body.Place, half: f64, tall: f6
         while y <= 1.0 {
             let z = 0.0f64
             while z <= 1.0 {
-                let from = body.Place { x: feet.x + (x - 0.5) * half * 2.0 + shift, y: feet.y + y * tall, z: feet.z + (z - 0.5) * half * 2.0 + shift }
+                // The line from the feet must not begin in the ground.
+                let from = body.Place { x: feet.x + (x - 0.5) * half * 2.0 + shift, y: feet.y + y * tall + 0.000_001, z: feet.z + (z - 0.5) * half * 2.0 + shift }
                 all += 1.0
                 // A wall that the line only touches at its end hides nothing.
                 let hidden = match shots.wall(g, from, body.Place { x: at.x, y: at.y + 0.000_001, z: at.z }) {
@@ -223,9 +224,13 @@ priv fn hit(g: game.Game, at: body.Place, power: f32, feet: body.Place, half: f6
     .Some((((force * force + force) / 2.0 * HARM * reach + 1.0).to_f32(), body.Place { x: dx / far * force, y: up / far * force, z: dz / far * force }))
 }
 
-/// Blows up at a place. With `whole` every broken block leaves its drops.
-pub fn go(mut g: game.Game, at: body.Place, power: f32, who: fight.Striker, whole: bool) {
-    let blocks_hit = reached(mut g, at, power)
+/// What an explosion leaves of blocks: it breaks none, or some or all of them leave drops.
+pub enum Loot { Nothing, Some, All }
+
+/// Blows up at a place.
+pub fn go(mut g: game.Game, at: body.Place, power: f32, who: fight.Striker, left: Loot) {
+    let blocks_hit = if left is .Nothing { std.Set.new() } else { reached(mut g, at, power) }
+    let whole = left is .All
     let pushed: Map<i32, body.Place> = Map.new()
     for fd in g.players.keys() {
         let .Some(p) = g.players.get_view(fd) else { continue }

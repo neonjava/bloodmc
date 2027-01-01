@@ -167,11 +167,11 @@ priv fn level_at(g: game.Game, at: wire.Block, lava: bool) -> Option<Fluid> {
         if f.source { sources += 1 }
         if f.amount > most { most = f.amount }
     }
-    if !lava && sources >= 2 {
+    if sources >= 2 && g.rules.on(if lava { "lava_source_conversion" } else { "water_source_conversion" }) {
         let below = g.world.block(face.step(at, face.DOWN)) ?? blocks.AIR
         let firm = g.table.is(below, "blocks_motion") && !g.table.has(below, blocks.LIQUID)
         let same = match fluid_of(g.table, below) {
-            .Some(f) => !f.lava && f.source,
+            .Some(f) => f.lava == lava && f.source,
             .None => false,
         }
         if firm || same { return .Some(Fluid { lava, amount: FULL, falls: false, source: true }) }
@@ -421,7 +421,7 @@ pub fn bucket(mut g: game.Game, fd: i32, slot: u64) -> bool {
 priv fn look(g: game.Game, p: game.Player, fluids: bool) -> Option<(wire.Block, u32)> {
     let yaw = p.yaw.to_f64() * std.f64.PI / 180.0
     let pitch = p.pitch.to_f64() * std.f64.PI / 180.0
-    let from = body.Place { x: p.x, y: p.y + (if p.sneaks { 1.27 } else { 1.62 }), z: p.z }
+    let from = body.Place { x: p.x, y: p.y + health.eyes(p), z: p.z }
     let reach = if p.mode == join.CREATIVE { 5.0 } else { 4.5 }
     let last = wire.Block { x: from.x.floor().to_i32(), y: from.y.floor().to_i32(), z: from.z.floor().to_i32() }
     let far = 0.0f64

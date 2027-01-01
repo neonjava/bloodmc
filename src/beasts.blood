@@ -101,6 +101,8 @@ pub struct Beast {
     /// Until when it runs away, and when a player hit it last.
     flees: u32
     struck: u32
+    /// Whether it was pushed since the last tick.
+    shoved: bool
     /// A calf while below 0; in love while `love` counts; no love before `rests` is over.
     grown: i32
     love: u32
@@ -150,6 +152,8 @@ pub const COLORS: [str; 16] = ["white", "orange", "magenta", "light_blue", "yell
 
 const GRAVITY: f64 = 0.08
 const DRAG: f64 = 0.98
+/// How much of its speed a creature can add in the air.
+const STEERS: f64 = 0.02
 const GRIP: f64 = 0.454
 const JUMP: f64 = 0.42
 const CALF: i32 = -24_000
@@ -309,6 +313,7 @@ pub fn add(mut g: game.Game, kind: u64, at: body.Place, calf: bool) -> u32 {
         bites: 0,
         flees: 0,
         struck: 0,
+        shoved: false,
         grown: if calf { CALF } else { 0 },
         love: 0,
         rests: 0,
@@ -475,13 +480,9 @@ pub fn hurt(mut g: game.Game, i: u64, harm: f32, kind: str, by: Option<fight.Str
         out.push_byte(0)
         b.tell(mut g, ids.PLAY_OUT_DAMAGE_EVENT, out)
         if by is .Some(who) {
-            b.v = fight.pushed(b.v, b.at, who.at, b.landed, fight.PUSH)
-            b.landed = false
+            b.v = fight.pushed(b.rests_at(), b.at, who.at, b.landed, fight.PUSH)
+            b.shoved = true
             b.struck = b.age + 100
-            let m = std.bytes.Bytes.new()
-            wire.put_varint(mut m, b.id)
-            body.put_speed(mut m, b.v)
-            b.tell(mut g, ids.PLAY_OUT_SET_ENTITY_MOTION, m)
             if g.herd.kinds[b.kind].hunts || g.herd.kinds[b.kind].angers {
                 for fd in g.players.keys() { if g.players.get_view(fd) is .Some(p) { if p.entity == who.entity && health.hurts(p.mode) && b.owner != p.uuid { b.prey = .Some(fd) } } }
                 // Hit by another creature, it fights that one.
@@ -564,29 +565,28 @@ priv fn stares(g: game.Game, p: game.Player, eyes: body.Place) -> bool {
 pub fn shove(mut g: game.Game, id: u32, by: body.Place) {
     let .Some(i) = number(g, id) else { return }
     let b = g.beasts[i].clone()
-    b.v = body.Place { x: b.v.x + by.x, y: b.v.y + by.y, z: b.v.z + by.z }
-    let m = std.bytes.Bytes.new()
-    wire.put_varint(mut m, b.id)
-    body.put_speed(mut m, b.v)
-    b.tell(mut g, ids.PLAY_OUT_SET_ENTITY_MOTION, m)
+    let v = b.rests_at()
+    b.v = body.Place { x: v.x + by.x, y: v.y + by.y, z: v.z + by.z }
+    b.shoved = true
     g.beasts[i] = move b
 }
 
 pub fn Beast.is_dying(b: Beast) -> bool { b.dying > 0 }
 
+/// The speed of a creature. One that stands is still pulled down a little.
+priv fn Beast.rests_at(b: Beast) -> body.Place { body.Place { x: b.v.x, y: if b.landed && b.v.y == 0.0 { -0.0784 } else { b.v.y }, z: b.v.z } }
+
 /// Pushes a creature away from a place.
 pub fn push(mut g: game.Game, id: u32, from: body.Place, force: f64) {
     let .Some(i) = number(g, id) else { return }
     let b = g.beasts[i].clone()
-    b.v = fight.pushed(b.v, b.at, from, b.landed, force)
-    let m = std.bytes.Bytes.new()
-    wire.put_varint(mut m, b.id)
-    body.put_speed(mut m, b.v)
-    b.tell(mut g, ids.PLAY_OUT_SET_ENTITY_MOTION, m)
+    b.v = fight.pushed(b.rests_at(), b.at, from, b.landed, force)
+    b.shoved = true
     g.beasts[i] = move b
 }
 
 priv fn drop(mut g: game.Game, b: Beast) {
+    if !g.rules.on("mob_drops") { return }
     if b.saddle { if g.items.id("minecraft:saddle") is .Some(item) { things.scatter(mut g, b.at, items.Stack { item, count: 1, damage: 0, magic: 0, work: 0 }) } }
     if b.struck > b.age { for s in gear.left(g.items, b.gear, mut g.dice) { things.scatter(mut g, b.at, s) } }
     if b.grown < 0 { return }
@@ -1014,7 +1014,8 @@ priv fn Beast.swell(mut b: Beast, mut g: game.Game, far: f64, sees_it: bool) -> 
     b.fuse += 1
     if b.fuse >= 30 {
         let me = fight.Striker { entity: b.id, name: "entity.minecraft.${g.herd.kinds[b.kind].name}", at: b.at }
-        blast.go(mut g, b.at, 3.0, me, false)
+        let breaks = g.rules.on("mob_griefing")
+        blast.go(mut g, b.at, 3.0, me, if !breaks { .Nothing } else if g.rules.on("mob_explosion_drop_decay") { .Some } else { .All })
         b.dying = DIES_FOR + 1
     }
     true
@@ -1149,20 +1150,21 @@ priv fn Beast.move_on(mut b: Beast, mut g: game.Game) {
             if b.stuck > 60 { b.path.clear() }
         }
     }
+    // The speed of this tick moves it first; the ground, the air and its weight slow it after.
     let hold = if b.landed { GRIP } else { 0.09 }
-    b.v.x = b.v.x * (1.0 - hold) + x * hold
-    b.v.z = b.v.z * (1.0 - hold) + z * hold
-    if wet || lava {
-        b.v.x = b.v.x * 0.8 + x * 0.1
-        b.v.z = b.v.z * 0.8 + z * 0.1
+    let swims = wet || lava
+    if swims {
+        b.v.x = (b.v.x * (1.0 - hold) + x * hold) * 0.8 + x * 0.1
+        b.v.z = (b.v.z * (1.0 - hold) + z * hold) * 0.8 + z * 0.1
         b.v.y = b.v.y * 0.8 + 0.025
         if g.world.block(face.step(block(b), face.UP)) is .Some(over) { if g.table.has(over, blocks.LIQUID) { b.v.y += 0.02 } else if x != 0.0 || z != 0.0 { b.v.y += 0.015 } }
         b.peak = b.at.y
-    } else if jumps && b.landed {
-        b.v.y = JUMP
     } else {
-        b.v.y = (b.v.y - GRAVITY) * DRAG
-        if k.glides && b.v.y < 0.0 { b.v.y *= 0.6 }
+        // In the air it can hardly steer.
+        let pull = if b.landed { GRIP } else { STEERS * GRIP / (k.speed * b.haste) }
+        b.v.x += x * pull
+        b.v.z += z * pull
+        if jumps && b.landed { b.v.y = JUMP }
     }
     let m = body.go(g.table, g.world, b.at, half, tall, b.v)
     if m.hit_wall {
@@ -1183,6 +1185,12 @@ priv fn Beast.move_on(mut b: Beast, mut g: game.Game) {
         if fell > 0.0 && !k.glides && !k.climbs { b.wounds(mut g, (fell + 0.000_001).floor().to_f32(), "fall") }
     }
     if m.hit_head { b.v.y = 0.0 }
+    if !swims {
+        b.v.x *= 1.0 - hold
+        b.v.z *= 1.0 - hold
+        b.v.y = (b.v.y - GRAVITY) * DRAG
+        if k.glides && !m.landed && b.v.y < 0.0 { b.v.y *= 0.6 }
+    }
     b.landed = m.landed
 }
 
@@ -1247,6 +1255,14 @@ pub fn tick(mut g: game.Game) {
             continue
         }
         b.show(mut g)
+        // All pushes since the last tick are told as one.
+        if b.shoved {
+            b.shoved = false
+            let m = std.bytes.Bytes.new()
+            wire.put_varint(mut m, b.id)
+            body.put_speed(mut m, b.v)
+            b.tell(mut g, ids.PLAY_OUT_SET_ENTITY_MOTION, m)
+        }
         if b.dying > 0 {
             b.dying += 1
             b.move_on(mut g)
@@ -1403,7 +1419,8 @@ pub fn light_at(g: game.Game, at: wire.Block) -> (u8, u8) {
 
 /// Monsters come where it is dark, fish where there is water.
 priv fn appear(mut g: game.Game) {
-    appear_of(mut g, roster.MONSTER)
+    if !g.rules.on("spawn_mobs") { return }
+    if g.rules.on("spawn_monsters") { appear_of(mut g, roster.MONSTER) }
     // The others are few; one group each tick is enough.
     appear_of(mut g, roster.AMBIENT + (g.tick % 5).to_u32())
 }

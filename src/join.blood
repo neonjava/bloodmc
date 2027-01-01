@@ -31,6 +31,7 @@ const WARNING_TICKS: u32 = 300
 
 /// The game event that lets the client wait for the chunks around it.
 pub const WAIT_FOR_CHUNKS: u8 = 13
+pub const RESPAWNS_AT_ONCE: u8 = 11
 
 const TICKS_PER_SECOND: f32 = 20.0
 

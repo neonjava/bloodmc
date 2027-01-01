@@ -4,7 +4,7 @@
 /// Done: falls and what softens them, drowning, lava, fire, cactus, bushes, magma, campfires,
 /// suffocating, the void, hunger, healing, starving, armor, eating and drinking, death messages,
 /// dropping everything, respawning.
-/// TODO: freezing, enchantments
+/// TODO: enchantments
 /// other than normal, game rules.
 /// Sources: minecraft.wiki `Damage`, `Hunger`, `Armor` and `Java Edition protocol`; RustMC's tests
 /// against the official server.
@@ -32,6 +32,10 @@ pub struct Health {
     /// What the client knows.
     told: (f32, u32, f32)
     told_looks: (u8, i32, u8, u32)
+    /// How long powder snow has been around, in ticks.
+    pub cold: i32
+    /// How the player holds themself: standing, sneaking, or lying to swim and crawl.
+    pub pose: u8
 }
 
 /// Eating or drinking.
@@ -54,6 +58,15 @@ const TOUCH: f64 = 1.0e-5
 const SAFE_FALL: f64 = 3.0
 const VOID: f64 = -128.0
 const LIES: u64 = 20
+/// Snow: when it hurts, how often, and how fast it goes.
+const COLD: i32 = 140
+const COLD_HURTS: u64 = 40
+const THAWS: i32 = 2
+const STANDS: u8 = 0
+const LIES_FLAT: u8 = 3
+const SNEAKS: u8 = 5
+const FLAT: f64 = 0.6
+const FLAT_EYES: f64 = 0.4
 const WEAR_FROM: f32 = 4.0
 const HIGH: f64 = 5.0
 
@@ -63,7 +76,7 @@ const EVENT_SMOKE: u8 = 60
 const EVENT_DROWNS: u8 = 67
 
 pub fn new() -> Health {
-    Health { points: MOST, extra: 0.0, food: FULL, saturation: 5.0, exhaustion: 0.0, clock: 0, air: AIR, fire: 0, peak: .None, safe: 0, last: 0.0, lies: .None, told: (0.0, 0, 0.0), told_looks: (0, AIR, 0, 0) }
+    Health { points: MOST, extra: 0.0, food: FULL, saturation: 5.0, exhaustion: 0.0, clock: 0, air: AIR, fire: 0, peak: .None, safe: 0, last: 0.0, lies: .None, told: (0.0, 0, 0.0), told_looks: (0, AIR, 0, 0), cold: 0, pose: STANDS }
 }
 
 /// Reads the health of a player's file.
@@ -75,12 +88,13 @@ pub fn read(file: nbt.Tag) -> Health {
     h.saturation = (file.at("foodSaturationLevel") ?? .Float(5.0)).real_or(5.0).to_f32().clamp(0.0, 20.0)
     h.exhaustion = (file.at("foodExhaustionLevel") ?? .Float(0.0)).real_or(0.0).to_f32().clamp(0.0, 40.0)
     h.air = (file.at("Air") ?? .Short(300)).real_or(300.0).clamp(-20.0, 300.0).to_i32()
+    h.cold = (file.at("TicksFrozen") ?? .Int(0)).real_or(0.0).clamp(0.0, 140.0).to_i32()
     h
 }
 
 pub fn Health.write(h: Health, move file: nbt.Tag) -> nbt.Tag {
     let t = file.put("Health", .Float(h.points)).put("foodLevel", .Int(h.food.to_i32())).put("foodSaturationLevel", .Float(h.saturation)).put("AbsorptionAmount", .Float(h.extra))
-    t.put("foodExhaustionLevel", .Float(h.exhaustion)).put("Air", .Short(if h.air < 0 { 0 } else { h.air.to_u16() }))
+    t.put("foodExhaustionLevel", .Float(h.exhaustion)).put("TicksFrozen", .Int(h.cold)).put("Air", .Short(if h.air < 0 { 0 } else { h.air.to_u16() }))
 }
 
 pub fn Health.tire(mut h: Health, by: f32) {
@@ -113,7 +127,7 @@ pub fn through_armor(damage: f32, armor: f32, tough: f32) -> f32 {
 }
 
 /// Healing and hunger of one tick. True if the player starves.
-pub fn Health.digest(mut h: Health, level: u8) -> bool {
+pub fn Health.digest(mut h: Health, level: u8, heals: bool) -> bool {
     if h.exhaustion > 4.0 {
         h.exhaustion -= 4.0
         if h.saturation > 0.0 {
@@ -122,7 +136,7 @@ pub fn Health.digest(mut h: Health, level: u8) -> bool {
             h.food -= 1
         }
     }
-    let hurt = h.points > 0.0 && h.points < MOST
+    let hurt = heals && h.points > 0.0 && h.points < MOST
     let quick = hurt && h.food >= FULL && h.saturation > 0.0
     if quick || hurt && h.food >= 18 {
         h.clock += 1
@@ -183,11 +197,29 @@ priv struct Around {
     hits: Vec<(f32, str)>
     fire: bool
     web: bool
+    snow: bool
+}
+
+/// How tall a player is now.
+pub fn tall(p: game.Player) -> f64 { if p.health.pose == LIES_FLAT { FLAT } else if p.sneaks { 1.5 } else { TALL } }
+
+/// How high the eyes of a player are now.
+pub fn eyes(p: game.Player) -> f64 { if p.health.pose == LIES_FLAT { FLAT_EYES } else if p.sneaks { 1.27 } else { EYES } }
+
+/// How a player has to hold themself: somebody who does not fit anywhere else crawls.
+priv fn pose(g: game.Game, p: game.Player, a: Around) -> u8 {
+    let swims = p.sprints && a.water && !p.flies && (a.drowns || p.health.pose == LIES_FLAT)
+    if swims { return LIES_FLAT }
+    let at = body.Place { x: p.x, y: p.y + TOUCH, z: p.z }
+    let half = HALF - TOUCH
+    if p.mode == join.SPECTATOR || !body.free(g.table, g.world, at, half, FLAT - TOUCH * 2.0) { return if p.sneaks { SNEAKS } else { STANDS } }
+    if !body.free(g.table, g.world, at, half, 1.5 - TOUCH * 2.0) { return LIES_FLAT }
+    if p.sneaks || !body.free(g.table, g.world, at, half, TALL - TOUCH * 2.0) { SNEAKS } else { STANDS }
 }
 
 priv fn look(g: game.Game, p: game.Player) -> Around {
-    let a = Around { water: false, lava: false, drowns: false, wall: false, hits: [], fire: false, web: false }
-    let tall = if p.sneaks { 1.5 } else { TALL }
+    let a = Around { water: false, lava: false, drowns: false, wall: false, hits: [], fire: false, web: false, snow: false }
+    let tall = tall(p)
     for x in low(p.x - HALF + TOUCH)..low(p.x + HALF - TOUCH) + 1 {
         for z in low(p.z - HALF + TOUCH)..low(p.z + HALF - TOUCH) + 1 {
             for y in low(p.y + TOUCH)..low(p.y + tall - TOUCH) + 1 {
@@ -209,6 +241,7 @@ priv fn look(g: game.Game, p: game.Player) -> Around {
                         if p.moved && g.table.value(state, "age") != "0" { a.hits.push((1.0, "sweet_berry_bush")) }
                     },
                     "cobweb" => { a.web = true },
+                    "powder_snow" => { a.snow = true },
                     "campfire" => { if g.table.value(state, "lit") == "true" { a.hits.push((1.0, "campfire")) } },
                     "soul_campfire" => { if g.table.value(state, "lit") == "true" { a.hits.push((2.0, "campfire")) } },
                     _ => (),
@@ -220,7 +253,7 @@ priv fn look(g: game.Game, p: game.Player) -> Around {
             }
         }
     }
-    let eye = p.y + (if p.sneaks { 1.27 } else { EYES })
+    let eye = p.y + eyes(p)
     let (there, high) = fluid(g, low(p.x), low(eye), low(p.z))
     a.drowns = there is .Water && (eye < eye.floor() + high || fluid(g, low(p.x), low(eye) + 1, low(p.z)).0 is .Water)
     for x in low(p.x - HALF * 0.8)..low(p.x + HALF * 0.8) + 1 {
@@ -280,11 +313,11 @@ pub fn fell(mut g: game.Game, fd: i32, from: f64) {
     let _ = hurt(mut g, fd, harm.to_f32(), kind, words)
 }
 
-/// Whether armor holds this kind of damage back.
+/// Whether armor holds this kind of damage back. The official list of those that it does not.
 pub fn armor_helps(kind: str) -> bool {
     match kind {
-        "lava" | "in_fire" | "hot_floor" | "campfire" | "cactus" | "sweet_berry_bush" | "player_attack" | "mob_attack" | "arrow" | "explosion" => true,
-        _ => false,
+        "on_fire" | "in_wall" | "cramming" | "drown" | "fly_into_wall" | "generic" | "wither" | "dragon_breath" | "starve" | "fall" | "ender_pearl" | "freeze" | "stalagmite" | "magic" | "indirect_magic" | "out_of_world" | "generic_kill" | "sonic_boom" | "outside_border" => false,
+        _ => true,
     }
 }
 
@@ -308,11 +341,14 @@ pub fn hurt(mut g: game.Game, fd: i32, harm: f32, kind: str, words: str) -> bool
 /// Hurts a player. True if it counted.
 pub fn struck(mut g: game.Game, fd: i32, full: f32, kind: str, words: str, by: Option<fight.Striker>) -> bool {
     let harm = full
-    if by is .Some(who) { if kind == "explosion" || beasts.number(g, who.entity) is .Some(_) { harm = hard.scaled(g.hard, full) } }
+    // Explosions depend on the difficulty, whoever made them.
+    let scales = kind == "explosion" || kind == "player_explosion" || kind == "bad_respawn_point"
+    if by is .Some(who) { scales = scales || beasts.number(g, who.entity) is .Some(_) }
+    if scales { harm = hard.scaled(g.hard, full) }
     if by is .Some(who) { if shield.stops(mut g, fd, harm, kind, who) { return false } }
     let .Some(i) = g.players.index_of_opt(fd) else { return false }
     let p = g.players.values_view()[i].clone()
-    if !p.alive() || harm <= 0.0 || effects.cools(p, kind) { return false }
+    if !p.alive() || harm <= 0.0 || effects.cools(p, kind) || g.rules.spares(kind) { return false }
     let shields = effects.level(p, "resistance").to_f32()
     let fresh = p.health.safe == 0
     let counts = if fresh { harm } else { harm - p.health.last }
@@ -368,6 +404,7 @@ pub fn struck(mut g: game.Game, fd: i32, full: f32, kind: str, words: str, by: O
         g.tell_near(low(at.x) >> 4, low(at.z) >> 4, ids.PLAY_OUT_DAMAGE_EVENT, b, -1)
         let cry = match kind {
             "drown" => "hurt_drown",
+            "freeze" => "hurt_freeze",
             "in_fire" | "on_fire" | "lava" | "hot_floor" | "campfire" => "hurt_on_fire",
             "sweet_berry_bush" => "hurt_sweet_berry_bush",
             _ => "hurt",
@@ -396,7 +433,6 @@ pub fn struck(mut g: game.Game, fd: i32, full: f32, kind: str, words: str, by: O
         }
     }
     if dead { die(mut g, fd, words, by) }
-    tell(mut g, fd)
     true
 }
 
@@ -436,7 +472,11 @@ priv fn die(mut g: game.Game, fd: i32, words: str, by: Option<fight.Striker>) {
     if by is .Some(who) { names.push(who.name.clone()) }
     wire.put_filled(mut kill, words, names, "")
     g.send(fd, ids.PLAY_OUT_PLAYER_COMBAT_KILL, kill)
-    g.tell(ids.PLAY_OUT_SYSTEM_CHAT, talk.line(words, names, ""), -1)
+    if g.rules.on("show_death_messages") { g.tell(ids.PLAY_OUT_SYSTEM_CHAT, talk.line(words, names, ""), -1) }
+    if g.rules.on("keep_inventory") {
+        event(mut g, entity, at, EVENT_DIES, -1)
+        return
+    }
     let lost = if p_level(g, fd) * 7 > 100 { 100 } else { p_level(g, fd) * 7 }
     orbs.spill(mut g, at, lost)
     if g.players.index_of_opt(fd) is .Some(k) { g.players.with_value_mut(k) { mut q => q.xp = orbs.none() } }
@@ -540,7 +580,9 @@ pub fn looks(p: game.Player) -> std.bytes.Bytes {
     b.push_bytes([0u8, 0u8, flags | unseen(p)])
     b.push_bytes([1u8, 1u8])
     wire.put_varint(mut b, (if p.health.air < 0 { 0i32 } else { p.health.air }).to_u32())
-    b.push_bytes([6u8, 20u8, if p.nap is .Some(_) { 2u8 } else if p.sneaks { 5u8 } else { 0u8 }])
+    b.push_bytes([7u8, 1u8])
+    wire.put_varint(mut b, p.health.cold.to_u32())
+    b.push_bytes([6u8, 20u8, if p.nap is .Some(_) { 2u8 } else { p.health.pose }])
     b.push_bytes([14u8, 11u8, if p.nap is .Some(_) { 1u8 } else { 0u8 }])
     if p.nap is .Some(nap) { b.push_u64_be(wire.pack(nap.bed)) }
     let hand = if p.eats is .Some(m) { if m.slot == game.SLOTS - 1 { 3u8 } else { 1u8 } } else if p.draws is .Some(d) { if d.0 == game.SLOTS - 1 { 3u8 } else { 1u8 } } else { 0u8 }
@@ -562,7 +604,7 @@ priv fn show_looks(mut g: game.Game, fd: i32) {
     let p = g.players.values_view()[i]
     let hand = if p.eats is .Some(_) || p.draws is .Some(_) { 16u8 } else { 0u8 }
     let flags = (if p.health.fire > 0 { 1u8 } else { 0u8 }) | (if p.sneaks { 2u8 } else { 0u8 }) | (if p.sprints { 8u8 } else { 0u8 }) | (if p.nap is .Some(_) { 4u8 } else { 0u8 }) | hand
-    let around = p.health.extra.to_u32()
+    let around = (p.health.extra.to_u32() * 200 + p.health.cold.to_u32()) * 8 + p.health.pose.to_u32()
     for e in p.effects { around = around * 41 % 1_000_003 + e.kind + 1 }
     let now = (flags, p.health.air, p.health.points.to_u8(), around)
     if now == p.health.told_looks { return }
@@ -670,19 +712,23 @@ pub fn tick(mut g: game.Game, fd: i32) {
     if p.mode != join.SPECTATOR {
         let a = look(g, p)
         let harmed = hurts(p.mode)
+        let holds_as = pose(g, p, a)
         let rained = p.health.fire > 0 && weather.wets(g, wire.Block { x: low(p.x), y: low(p.y + 1.0), z: low(p.z) })
         let floats = effects.level(p, "levitation") + effects.level(p, "slow_falling") > 0
-        let starves = false
-        let level = g.hard
         let breathes = effects.level(p, "water_breathing") + effects.level(p, "conduit_power") > 0
         // Respiration: most ticks take no air.
         let holds = g.dice.below(magic.level(p.slots[5], "respiration") + 1) != 0
+        // Anything of leather keeps the snow out.
+        let warm = false
+        for slot in 5..9u64 { if !p.slots[slot].is_empty() && g.items.kind(p.slots[slot]).name.starts_with("minecraft:leather_") { warm = true } }
+        let since = g.tick
         let flicker = g.dice.below(2).to_i32()
         g.players.with_value_mut(i) { mut q =>
             let h = q.health
+            h.pose = holds_as
             if a.water || a.web || floats { h.peak = .None }
             if a.lava && h.peak is .Some(peak) { h.peak = .Some(q.y + (peak - q.y) / 2.0) }
-            if a.water || rained { h.fire = 0 }
+            if a.water || a.snow || rained { h.fire = 0 }
             if h.fire > 0 {
                 if h.fire % 20 == 0 && !a.lava && harmed { hits.push((1.0, "on_fire")) }
                 h.fire -= 1
@@ -701,23 +747,32 @@ pub fn tick(mut g: game.Game, fd: i32) {
                     h.air = if h.air + 4 > AIR { AIR } else { h.air + 4 }
                 }
                 if a.wall { hits.push((1.0, "in_wall")) }
+                h.cold = if a.snow && !warm { if h.cold < COLD { h.cold + 1 } else { COLD } } else if h.cold > THAWS { h.cold - THAWS } else { 0 }
+                if h.cold >= COLD && since % COLD_HURTS == 0 { hits.push((1.0, "freeze")) }
                 for one in a.hits { hits.push((one.0, one.1.clone())) }
                 if a.fire { h.fire = if h.fire + flicker > 160 { h.fire + flicker } else { 160 } }
                 if a.lava {
                     if h.fire < 300 { h.fire = 300 }
                     hits.push((4.0, "lava"))
                 }
-                starves = h.digest(level)
             }
             q.health = h
         }
-        if starves { hits.push((1.0, "starve")) }
         if harmed && p.y < VOID && g.tick % 10 == 0 { hits.push((4.0, "out_of_world")) }
     }
     for one in hits {
         if one.1 == "drown" { event(mut g, p.entity, body.Place { x: p.x, y: p.y, z: p.z }, EVENT_DROWNS, -1) }
         let _ = hurt(mut g, fd, one.0, one.1, words_of(one.1))
     }
+    // Eating and healing come after what hurts in the same tick.
+    let starves = false
+    if hurts(p.mode) {
+        let level = g.hard
+        let heals = g.rules.on("natural_health_regeneration")
+        if g.players.index_of_opt(fd) is .Some(k) { g.players.with_value_mut(k) { mut q => if q.alive() { starves = q.health.digest(level, heals) } } }
+    }
+    if starves { let _ = hurt(mut g, fd, 1.0, "starve", words_of("starve")) }
+    if g.players.get_view(fd) is .Some(q) { if q.health.cold != p.health.cold { effects.pace(mut g, fd) } }
     tell(mut g, fd)
     show_looks(mut g, fd)
 }

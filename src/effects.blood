@@ -131,7 +131,7 @@ pub fn tell_all(mut g: game.Game, fd: i32) {
 }
 
 /// The speeds that effects change; the client does not work them out by itself.
-priv fn pace(mut g: game.Game, fd: i32) {
+pub fn pace(mut g: game.Game, fd: i32) {
     let .Some(p) = g.players.get_view(fd) else { return }
     let b = std.bytes.Bytes.new()
     wire.put_varint(mut b, p.entity)
@@ -140,6 +140,7 @@ priv fn pace(mut g: game.Game, fd: i32) {
     if p.sprints { walk.push(("minecraft:sprinting", 0.3)) }
     if level(p, "speed") > 0 { walk.push(("minecraft:effect.speed", 0.2 * level(p, "speed").to_f64())) }
     if level(p, "slowness") > 0 { walk.push(("minecraft:effect.slowness", -0.15 * level(p, "slowness").to_f64())) }
+    if p.health.cold > 0 { walk.push((SNOWED, -0.05 * p.health.cold.to_f64() / 140.0)) }
     let hit: Vec<(str, f64)> = []
     if level(p, "haste") > 0 { hit.push(("minecraft:effect.haste", 0.1 * level(p, "haste").to_f64())) }
     if level(p, "mining_fatigue") > 0 { hit.push(("minecraft:effect.mining_fatigue", -0.1 * level(p, "mining_fatigue").to_f64())) }
@@ -152,8 +153,8 @@ priv fn pace(mut g: game.Game, fd: i32) {
         for m in one.2 {
             wire.put_text(mut b, m.0)
             wire.put_f64(mut b, m.1)
-            // Times the whole.
-            b.push_byte(2)
+            // Snow takes a part away, the others work on the whole.
+            b.push_byte(if m.0 == SNOWED { 0 } else { 2 })
         }
     }
     let digs = magic.digs(p.hand())
@@ -174,6 +175,7 @@ priv fn pace(mut g: game.Game, fd: i32) {
     g.send(fd, ids.PLAY_OUT_UPDATE_ATTRIBUTES, b)
 }
 
+const SNOWED: str = "minecraft:powder_snow"
 const MOVEMENT_SPEED: u32 = 26
 const MINING_EFFICIENCY: u32 = 24
 const WATER_MOVEMENT: u32 = 37

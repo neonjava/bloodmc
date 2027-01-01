@@ -131,7 +131,9 @@ priv fn top(g: game.Game, x: i32, z: i32) -> Option<i32> {
 
 pub fn tick(mut g: game.Game) {
     let c = g.sky.clocks
-    if c.clear > 0 {
+    if !g.rules.on("advance_weather") {
+        // The sky stays as it is.
+    } else if c.clear > 0 {
         g.sky.clocks = Clocks { clear: c.clear - 1, rain: 1, thunder: 1, rains: false, thunders: false }
     } else {
         let t = turn(c.thunder, c.thunders, THUNDER, mut g.dice)
