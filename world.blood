@@ -33,6 +33,9 @@ pub struct World {
     making: std.Set<u64>
     /// Work for the threads that was not handed out yet.
     pub jobs: Vec<workers.Job>
+    /// Land that is asked for and not yet given to a thread, and how much the threads have.
+    line: Vec<u64>
+    pub busy: u32
     burning: Vec<wire.Block>
     /// The spawners and hoppers of new chunks.
     cages: Vec<wire.Block>
@@ -42,7 +45,10 @@ pub struct World {
     grown: Vec<workers.Sprout>
 }
 
-pub fn World.new() -> World { World { chunks: Map.new(), making: std.Set.new(), jobs: [], burning: [], cages: [], new: [], grown: [] } }
+/// How much land the threads may have at once.
+const MOST_BUSY: u32 = 128
+
+pub fn World.new() -> World { World { chunks: Map.new(), making: std.Set.new(), jobs: [], line: [], busy: 0, burning: [], cages: [], new: [], grown: [] } }
 
 /// One number for a chunk's place.
 pub fn key(x: i32, z: i32) -> u64 { x.cast_unsigned().to_u64() << 32 | z.cast_unsigned().to_u64() }
@@ -57,7 +63,7 @@ pub fn World.count(w: World) -> u64 { w.chunks.len() }
 pub fn World.want(mut w: World, x: i32, z: i32) -> bool {
     let k = key(x, z)
     if w.chunks.contains(k) { return true }
-    if w.making.insert(k) { w.jobs.push(.Make { x, z }) }
+    if w.making.insert(k) { w.line.push(k) }
     false
 }
 
@@ -96,6 +102,7 @@ pub fn World.take(mut w: World, move done: workers.Done, t: blocks.Table) {
                 w.burning.push(wire.Block { x: ((tag.at("x") ?? .Int(0)).whole() ?? 0).to_i32(), y: ((tag.at("y") ?? .Int(0)).whole() ?? 0).to_i32(), z: ((tag.at("z") ?? .Int(0)).whole() ?? 0).to_i32() })
             }
             let _ = w.making.remove(k)
+            w.busy = w.busy.saturating_sub(1)
             w.new.push((x, z, fresh))
             w.chunks.insert(k, Loaded { one: move one, shade: move shade, version: 0, packet: std.bytes.Bytes.new(), dressing: false, edits: 0, saved: 0, saving: false, broken, spill: move spill, fresh, poured: 0 })
             for dz in -1i32..2 {
@@ -358,6 +365,26 @@ pub fn World.revive(mut w: World, needed: std.Set<u64>) {
     for i in 0..w.chunks.len() {
         let k = w.chunks.keys()[i]
         if needed.contains(k) && !w.chunks.values_view()[i].one.live { w.new.push((x_of(k), z_of(k), false)) }
+    }
+}
+
+/// Whether land waits for a thread.
+pub fn World.has_line(w: World) -> bool { !w.line.is_empty() }
+
+/// Gives the threads as much land as they can make soon. What nobody needs any more, because
+/// players went on, is dropped.
+pub fn World.release(mut w: World, needed: std.Set<u64>) {
+    let list: Vec<u64> = []
+    std.mem.swap(mut list, mut w.line)
+    for k in list {
+        if !needed.contains(k) {
+            let _ = w.making.remove(k)
+        } else if w.busy < MOST_BUSY {
+            w.busy += 1
+            w.jobs.push(.Make { x: x_of(k), z: z_of(k) })
+        } else {
+            w.line.push(k)
+        }
     }
 }
 

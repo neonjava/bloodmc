@@ -990,6 +990,7 @@ pub fn Game.step(mut g: Game) {
         let now = join.clock(g.info, g.tick, g.time)
         g.tell(ids.PLAY_OUT_SET_TIME, now, -1)
     }
+    if g.world.has_line() { g.world.release(g.needed()) }
     if g.tick % FORGET_TICKS == 0 {
         g.forget()
     } else if g.tick % TIME_TICKS == 0 && g.world.has_asleep() {
