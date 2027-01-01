@@ -230,7 +230,7 @@ pub fn Kind.put(k: Kind, mut s: growth.Site, t: blocks.Table, at: wire.Block, mu
             }
             if walls == 3 && holes == 1 {
                 s.put(at, state)
-                s.c.stirs.push(at)
+                s.c.stir(at)
             }
         },
         .Room(of) => cages.build(mut s, t, of, at, mut r),

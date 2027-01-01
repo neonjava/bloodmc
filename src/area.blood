@@ -1,0 +1,197 @@
+/// The nine chunks that a chunk sees while things grow in it: itself and the ones around it.
+///
+/// Why: trees, ores and plants reach over the border of a chunk, and what they find there decides
+/// how they go on. So they are given the bare land of the neighbours. What they change there is
+/// written down and done to the real neighbour later.
+/// Done: reading and changing blocks over borders, and a store of bare land that all threads use.
+/// Sources: tests against the official server.
+namespace area
+
+/// A chunk of bare land, before anything grew on it.
+pub struct Raw {
+    pub c: chunk.Chunk
+    /// The first row above the ground of each column, by z and x.
+    pub floor: Vec<i32>
+}
+
+pub struct Area {
+    pub x: i32
+    pub z: i32
+    pub min_y: i32
+    /// Nine chunks by z and x, or only the one in the middle.
+    parts: Vec<Raw>
+    spill: Vec<growth.Spill>
+}
+
+pub fn Raw.new(move c: chunk.Chunk, t: blocks.Table) -> Raw {
+    let floor: Vec<i32> = []
+    // Empty sections at the top are left out at once.
+    let high = c.sections.len()
+    while high > 0 && c.sections[high - 1].cells.is_empty() && !t.has(c.sections[high - 1].all, blocks.SOLID) { high -= 1 }
+    for z in 0i32..16 {
+        for x in 0i32..16 {
+            let y = c.min_y + high.to_i32() * 16
+            while y > c.min_y && !t.has(c.get(x, y - 1, z), blocks.SOLID) { y -= 1 }
+            floor.push(y)
+        }
+    }
+    Raw { c: move c, floor: move floor }
+}
+
+/// `parts` are the nine chunks around the middle by z and x.
+pub fn Area.new(move parts: Vec<Raw>) -> Area {
+    let mid = parts.len() / 2
+    Area { x: parts[mid].c.x, z: parts[mid].c.z, min_y: parts[mid].c.min_y, parts: move parts, spill: [] }
+}
+
+/// Which of the parts holds a column.
+fn Area.part(a: Area, x: i32, z: i32) -> Option<u64> {
+    let dx = (x >> 4) - a.x
+    let dz = (z >> 4) - a.z
+    if a.parts.len() == 1 { return if dx == 0 && dz == 0 { .Some(0) } else { .None } }
+    if dx < -1 || dx > 1 || dz < -1 || dz > 1 { return .None }
+    .Some(((dz + 1) * 3 + dx + 1).to_u64())
+}
+
+pub fn Area.has(a: Area, x: i32, z: i32) -> bool { a.part(x, z).is_some() }
+
+pub fn Area.in_height(a: Area, y: i32) -> bool { y >= a.min_y && y < a.max_y() }
+
+pub fn Area.max_y(a: Area) -> i32 { a.parts[0].c.max_y() }
+
+/// The block at a place. What is outside counts as air.
+pub fn Area.get(a: Area, x: i32, y: i32, z: i32) -> u16 {
+    let .Some(i) = a.part(x, z) else { return blocks.AIR }
+    a.parts[i].c.get(x, y, z)
+}
+
+pub fn Area.set(mut a: Area, x: i32, y: i32, z: i32, state: u16) {
+    if !a.in_height(y) { return }
+    let .Some(i) = a.part(x, z) else {
+        a.spill.push(growth.spill_any(x, y, z, state))
+        return
+    }
+    if i != a.parts.len() / 2 {
+        let was = a.parts[i].c.get(x, y, z)
+        if was == state { return }
+        a.spill.push(growth.Spill { x, y, z, state, onto: .Was { state: was } })
+    }
+    a.parts[i].c.set(x, y, z, state)
+}
+
+/// The biome at a place. Below and above the world it is that of the nearest row.
+pub fn Area.biome(a: Area, x: i32, y: i32, z: i32) -> Option<u8> {
+    let .Some(i) = a.part(x, z) else { return .None }
+    let row = if y < a.min_y { a.min_y } else if y >= a.max_y() { a.max_y() - 1 } else { y }
+    .Some(a.parts[i].c.biomes[(((row - a.min_y) >> 2) * 16 + ((z & 15) >> 2) * 4 + ((x & 15) >> 2)).to_u64()])
+}
+
+/// The first row above the ground before anything grew.
+pub fn Area.floor(a: Area, x: i32, z: i32) -> Option<i32> {
+    let .Some(i) = a.part(x, z) else { return .None }
+    .Some(a.parts[i].floor[((z & 15) * 16 + (x & 15)).to_u64()])
+}
+
+/// All biomes of the chunk in the middle.
+pub fn Area.biomes(a: Area) -> std.Set<u8> {
+    let out: std.Set<u8> = std.Set.new()
+    for b in a.parts[a.parts.len() / 2].c.biomes { let _ = out.insert(b) }
+    out
+}
+
+/// Gives a block that was just put here what it keeps inside.
+pub fn Area.tag(mut a: Area, at: wire.Block, move tag: nbt.Tag) {
+    let .Some(i) = a.part(at.x, at.z) else { return }
+    let mid = a.parts.len() / 2
+    if i == mid {
+        a.parts[mid].c.tags.push(move tag)
+        return
+    }
+    let state = a.get(at.x, at.y, at.z)
+    a.spill.push(growth.Spill { x: at.x, y: at.y, z: at.z, state, onto: .Was { state }, tag: .Some(move tag) })
+}
+
+/// Water or lava here must begin to flow.
+pub fn Area.stir(mut a: Area, at: wire.Block) {
+    let mid = a.parts.len() / 2
+    a.parts[mid].c.stirs.push(at)
+}
+
+/// The chunk in the middle, and what was changed around it.
+pub fn Area.done(a: Area) -> (chunk.Chunk, Vec<growth.Spill>) { (a.parts[a.parts.len() / 2].c.clone(), a.spill.clone()) }
+
+/// How many chunks of bare land are kept: two rings around a player who sees far.
+const KEPT: u64 = 320
+
+/// Bare land that threads have made.
+pub struct Store {
+    held: Map<u64, Raw>
+    /// What some thread is making now.
+    making: std.Set<u64>
+    order: Vec<u64>
+    next: u64
+}
+
+pub fn Store.new() -> Store { Store { held: Map.new(), making: std.Set.new(), order: [], next: 0 } }
+
+pub fn Store.find(s: Store, x: i32, z: i32) -> Option<Raw> { s.held.lookup(world.key(x, z)) }
+
+/// The land if it is known. If nobody makes it, the one who asks has to: then the second is true.
+pub fn Store.ask(mut s: Store, x: i32, z: i32) -> (Option<Raw>, bool) {
+    let known = s.find(x, z)
+    let mine = known.is_none() && s.making.insert(world.key(x, z))
+    (known, mine)
+}
+
+pub fn Store.keep(mut s: Store, move raw: Raw) {
+    let k = world.key(raw.c.x, raw.c.z)
+    let _ = s.making.remove(k)
+    if s.held.contains(k) { return }
+    if s.order.len() < KEPT {
+        s.order.push(k)
+    } else {
+        let _ = s.held.remove(s.order[s.next])
+        s.order[s.next] = k
+        s.next = (s.next + 1) % KEPT
+    }
+    s.held.insert(k, move raw)
+}
+
+/// How often and how long a thread waits for land that another one makes, before it makes it itself.
+const WAITS: u32 = 400
+const WAIT_NS: u64 = 250_000
+
+/// Gathers the nine chunks around one. Land that is missing is made here, unless another thread is
+/// at it: that is waited for after all others, so no two threads wait for each other.
+pub fn gather(store: std.sync.Mutex<Store>, x: i32, z: i32, t: blocks.Table, make: (i32, i32) -> chunk.Chunk) -> Area needs { std.sys.Clock } {
+    let found: Vec<Option<Raw>> = []
+    for i in 0i32..9 {
+        let cx = x + i % 3 - 1
+        let cz = z + i / 3 - 1
+        let (known, mine) = store.with { mut s => s.ask(cx, cz) }
+        if !mine {
+            found.push(known)
+            continue
+        }
+        let raw = Raw.new(make(cx, cz), t)
+        store.with { mut s => s.keep(raw.clone()) }
+        found.push(.Some(move raw))
+    }
+    let parts: Vec<Raw> = []
+    for i in 0i32..9 {
+        let cx = x + i % 3 - 1
+        let cz = z + i / 3 - 1
+        let one = found[i.to_u64()].clone()
+        let tries = 0u32
+        while one.is_none() && tries < WAITS {
+            std.sys.Clock.sleep(std.time.nanos(WAIT_NS))
+            one = store.with { mut s => s.find(cx, cz) }
+            tries += 1
+        }
+        match move one {
+            .Some(raw) => parts.push(move raw),
+            .None => parts.push(Raw.new(make(cx, cz), t)),
+        }
+    }
+    Area.new(move parts)
+}

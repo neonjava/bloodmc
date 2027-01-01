@@ -34,18 +34,10 @@ pub fn stones(t: blocks.Table) -> Stones fails { registry.Problem } {
     Stones { cobble: t.need("minecraft:cobblestone")?, mossy: t.need("minecraft:mossy_cobblestone")?, chest: t.need("minecraft:chest")?, cage: t.need("minecraft:spawner")? }
 }
 
-priv fn inner(v: i32, half: i32) -> i32 {
-    let own = v & 15
-    let low = half + 1
-    let high = 14 - half
-    (v - own) + (if own < low { low } else if own > high { high } else { own })
-}
-
 /// Builds a room around a place, if a cave leads to it.
-pub fn build(mut s: growth.Site, t: blocks.Table, of: Stones, near: wire.Block, mut r: rng.Rng) {
+pub fn build(mut s: growth.Site, t: blocks.Table, of: Stones, at: wire.Block, mut r: rng.Rng) {
     let wide = r.below(2).to_i32() + 2
     let long = r.below(2).to_i32() + 2
-    let at = wire.Block { x: inner(near.x, wide), y: near.y, z: inner(near.z, long) }
     if !chunk.in_height(at.y - 1) || !chunk.in_height(at.y + 4) { return }
     let doors = 0u32
     for x in -wide - 1..wide + 2 {
@@ -87,14 +79,14 @@ pub fn build(mut s: growth.Site, t: blocks.Table, of: Stones, near: wire.Block, 
             }
             if walls != 1 { continue }
             s.pass(t, place, t.with(of.chest, "facing", front))
-            s.c.tags.push(tag_of("chest", place, [nbt.field("LootTable", .Text(ROOM)), nbt.field("LootTableSeed", .Long(r.long()))]))
+            s.c.tag(place, tag_of("chest", place, [nbt.field("LootTable", .Text(ROOM)), nbt.field("LootTableSeed", .Long(r.long()))]))
             break
         }
     }
     s.pass(t, at, of.cage)
     if s.look(at) != of.cage { return }
     let kind = MONSTERS[r.below(4).to_u64()]
-    s.c.tags.push(tag_of("mob_spawner", at, [
+    s.c.tag(at, tag_of("mob_spawner", at, [
         nbt.field("SpawnData", .Group([nbt.field("entity", .Group([nbt.field("id", .Text("minecraft:$kind"))]))])),
         nbt.field("Delay", .Short(20)),
         nbt.field("MinSpawnDelay", .Short(200)),

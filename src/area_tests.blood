@@ -1,0 +1,48 @@
+/// Tests of the land that chunks share.
+namespace area
+
+priv fn flat(x: i32, z: i32, t: blocks.Table) -> Raw {
+    let c = chunk.Chunk.empty(x, z)
+    c.fill_rows(0, 10 + x, 1)
+    Raw.new(move c, t)
+}
+
+test "a chunk sees and changes the land around it" {
+    let t = blocks.small()?
+    let parts: Vec<Raw> = []
+    for z in 4i32..7 { for x in -1i32..2 { parts.push(flat(x, z, t)) } }
+    let a = Area.new(move parts)
+    assert a.x == 0 && a.z == 5
+    assert a.floor(3, 83) == .Some(10)
+    assert a.floor(-2, 83) == .Some(9)
+    assert a.floor(40, 83) == .None
+    assert a.get(17, 10, 95) == 1
+    assert a.get(17, 11, 95) == blocks.AIR
+    a.set(17, 10, 95, 7)
+    a.set(17, 10, 95, 7)
+    a.set(1, 5, 81, 7)
+    assert a.get(17, 10, 95) == 7
+    let (mid, spill) = a.done()
+    assert mid.get(1, 5, 81) == 7
+    assert spill.len() == 1
+    assert spill[0].x == 17 && spill[0].state == 7
+}
+
+test "the store forgets the oldest land first" {
+    let t = blocks.small()?
+    let s = Store.new()
+    for x in 0i32..321 { s.keep(Raw.new(chunk.Chunk.empty(x, 0), t)) }
+    assert s.find(0, 0).is_none()
+    assert s.find(1, 0).is_some()
+    assert s.find(320, 0).is_some()
+}
+
+test "only one thread is told to make a piece of land" {
+    let t = blocks.small()?
+    let s = Store.new()
+    assert s.ask(3, 4).1
+    assert !s.ask(3, 4).1
+    s.keep(Raw.new(chunk.Chunk.empty(3, 4), t))
+    let (known, mine) = s.ask(3, 4)
+    assert known.is_some() && !mine
+}

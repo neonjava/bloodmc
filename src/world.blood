@@ -148,13 +148,18 @@ priv fn World.pour(mut w: World, x: i32, z: i32, dx: i32, dz: i32, t: blocks.Tab
     if !c.fresh || c.poured & bit != 0 { return }
     let spill: Vec<growth.Spill> = []
     for one in w.chunks.values_view()[from].spill {
-        if one.x >> 4 == x && one.z >> 4 == z { spill.push(one) }
+        if one.x >> 4 == x && one.z >> 4 == z { spill.push(one.clone()) }
+    }
+    for one in spill {
+        let .Some(tag) = one.tag else { continue }
+        if growth.fits_in(w.chunks.values_view()[to].one, one, t) && (tag.at("id") ?? .Text("")).text() == "minecraft:mob_spawner" { w.cages.push(wire.Block { x: one.x, y: one.y, z: one.z }) }
     }
     w.chunks.with_value_mut(to) { mut v =>
         v.poured = v.poured | bit
         for one in spill {
             if !growth.fits_in(v.one, one, t) { continue }
             v.one.set(one.x, one.y, one.z, one.state)
+            if one.tag is .Some(tag) { v.one.tags.push(tag.clone()) }
             v.shade.change(wire.Block { x: one.x, y: one.y, z: one.z }, t.opacity(one.state), t.glow(one.state))
         }
         // Only a chunk whose neighbours are all there is packed, so no packet is out of date.

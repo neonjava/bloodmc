@@ -131,12 +131,11 @@ pub fn Land.make(l: Land, x: i32, z: i32, t: blocks.Table, mut m: caves.Memory) 
 }
 
 /// A chunk with all that grows in it, and what reaches into the ones beside it.
-pub fn Land.grown(l: Land, x: i32, z: i32, t: blocks.Table, mut m: caves.Memory) -> (chunk.Chunk, Vec<growth.Spill>) {
-    let c = l.make(x, z, t, mut m)
-    if l.hills is .None { return (c, []) }
+pub fn Land.grown(l: Land, x: i32, z: i32, t: blocks.Table, mut m: caves.Memory, store: std.sync.Mutex<area.Store>) -> (chunk.Chunk, Vec<growth.Spill>) needs { std.sys.Clock } {
+    if l.hills is .None { return (l.make(x, z, t, mut m), []) }
     match l.growth {
-        .Some(g) => g.decorate(move c, t),
-        .None => (c, []),
+        .Some(g) => g.decorate(area.gather(store, x, z, t) { a, b => l.make(a, b, t, mut m) }, t),
+        .None => (l.make(x, z, t, mut m), []),
     }
 }
 

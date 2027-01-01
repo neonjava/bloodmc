@@ -1,24 +1,10 @@
-/// Tests of what ores hand over to the next chunk.
+/// Tests of what one chunk hands over to the next.
 namespace growth
 
-test "an ore from the next chunk replaces only its own hosts" {
+test "a block from the next chunk needs the land to be as it was" {
     let t = blocks.small()?
     let c = chunk.Chunk.empty(0, 0)
     c.fill_rows(0, 3, 1)
-    let stone = Spill { x: 4, y: 1, z: 4, state: 6, onto: .Hosts { bits: 1, buried: false } }
-    assert fits_in(c, stone, t)
-    let netherrack = Spill { x: 4, y: 1, z: 4, state: 6, onto: .Hosts { bits: 64, buried: false } }
-    assert !fits_in(c, netherrack, t)
-    let air = Spill { x: 4, y: 5, z: 4, state: 6, onto: .Hosts { bits: 1, buried: false } }
-    assert !fits_in(c, air, t)
-}
-
-test "an ore that must be buried stays away from air" {
-    let t = blocks.small()?
-    let c = chunk.Chunk.empty(0, 0)
-    c.fill_rows(0, 3, 1)
-    let deep = Spill { x: 4, y: 1, z: 4, state: 6, onto: .Hosts { bits: 1, buried: true } }
-    assert fits_in(c, deep, t)
-    let open = Spill { x: 4, y: 2, z: 4, state: 6, onto: .Hosts { bits: 1, buried: true } }
-    assert !fits_in(c, open, t)
+    assert fits_in(c, Spill { x: 4, y: 1, z: 4, state: 7, onto: .Was { state: 1 } }, t)
+    assert !fits_in(c, Spill { x: 4, y: 1, z: 4, state: 7, onto: .Was { state: 0 } }, t)
 }

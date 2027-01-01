@@ -58,8 +58,9 @@ pub struct Known {
     pub names: Vec<str>
 }
 
-/// Does jobs until there are no more to come.
-pub fn work(k: Known, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>) needs { std.sys.Fs, std.sys.Stdio } {
+/// Does jobs until there are no more to come. `over` and `under` keep bare land of the Overworld and
+/// the Nether.
+pub fn work(k: Known, over: std.sync.Mutex<area.Store>, under: std.sync.Mutex<area.Store>, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let scratch = chunk.Scratch.new(k.table.count(), k.biomes)
     let memory = caves.Memory.new()
     loop {
@@ -74,9 +75,9 @@ pub fn work(k: Known, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>)
                 } }
                 let fresh = old.is_none()
                 let (made, spill) = if dim == dims.OVERWORLD {
-                    k.land.grown(x, z, k.table, mut memory)
+                    k.land.grown(x, z, k.table, mut memory, over)
                 } else if dim == dims.NETHER {
-                    k.nether.grown(x, z, k.table)
+                    k.nether.grown(x, z, k.table, under)
                 } else {
                     k.end.grown(x, z, k.table)
                 }

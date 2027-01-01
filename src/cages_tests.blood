@@ -1,12 +1,5 @@
 namespace cages
 
-test "a room is moved into its chunk" {
-    assert inner(0, 2) == 3
-    assert inner(15, 3) == 11
-    assert inner(-1, 2) == -4
-    assert inner(8, 3) == 8
-}
-
 test "a spawner tells what it sends" {
     let tag = tag_of("mob_spawner", wire.Block { x: 1, y: 2, z: 3 }, [nbt.field("SpawnData", .Group([nbt.field("entity", .Group([nbt.field("id", .Text("minecraft:spider"))]))]))])
     assert sends(tag) == "spider"

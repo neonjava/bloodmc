@@ -302,12 +302,16 @@ pub fn run(mut s: Server, known: workers.Known, threads: u64) needs { std.sys.Po
     defer { signals.close() ?? () }
     let jobs: std.sync.Channel<workers.Job> = std.sync.Channel.unbounded()
     let done: std.sync.Channel<workers.Done> = std.sync.Channel.unbounded()
+    let over = std.sync.Mutex.new(area.Store.new())
+    let under = std.sync.Mutex.new(area.Store.new())
     defer {
+        let _ = std.sync.Mutex.into_inner(move over)
+        let _ = std.sync.Mutex.into_inner(move under)
         std.sync.Channel.release(move jobs)
         std.sync.Channel.release(move done)
     }
     scope {
-        let crew = fork { std.tasks.for_n_unordered(threads, threads) { _ => workers.work(known, jobs, done) } }
+        let crew = fork { std.tasks.for_n_unordered(threads, threads) { _ => workers.work(known, over, under, jobs, done) } }
         let end = try serve(mut s, signals, jobs, done)
         // Without more jobs the threads end.
         std.sync.Channel.close(jobs)

@@ -103,30 +103,24 @@ pub struct Growth {
     spread: noise.Stack
 }
 
-/// What ores replace in the official files. A spilled ore carries one bit for each that its rule allows
-/// at its height, because its host is not known before the next chunk is there.
-const HOSTS: [str; 9] = ["stone", "granite", "diorite", "andesite", "tuff", "deepslate", "netherrack", "basalt", "blackstone"]
-
 /// Where a spilled block may go.
 @derive(Copy)
 enum Onto {
-    Air
-    /// An ore: into those of `HOSTS` whose bit is set.
-    Hosts { bits: u16, buried: bool }
-    /// Dirt and grass.
-    Soil
-    /// All but what may never be replaced.
+    /// Where nothing changed since: this block was there in the bare land.
+    Was { state: u16 }
+    /// Anything but what features may never replace.
     Most
 }
 
 /// A block for a neighbouring chunk.
-@derive(Copy)
 pub struct Spill {
     x: i32
     y: i32
     z: i32
     state: u16
     onto: Onto
+    /// What the block keeps inside.
+    tag: Option<nbt.Tag> = .None
 }
 
 pub fn spill_any(x: i32, y: i32, z: i32, state: u16) -> Spill { Spill { x, y, z, state, onto: .Most } }
@@ -613,46 +607,21 @@ priv fn pick_part(parts: Vec<(u32, u32)>, mut r: rng.Rng) -> Option<u32> {
     .None
 }
 
-/// A chunk that is being decorated.
-pub struct Site {
-    c: chunk.Chunk
-    spill: Vec<Spill>
-    /// The first row above the ground of each column, before anything grew.
-    floor: Vec<i32>
-}
+/// A chunk that is being decorated, with those around it.
+pub struct Site { c: area.Area }
 
-fn Site.inside(s: Site, x: i32, z: i32) -> bool { x >> 4 == s.c.x && z >> 4 == s.c.z }
+fn Site.inside(s: Site, x: i32, z: i32) -> bool { s.c.has(x, z) }
 
-/// The block at a place. What is outside the chunk counts as air.
-pub fn Site.look(s: Site, at: wire.Block) -> u16 { if s.inside(at.x, at.z) { s.c.get(at.x, at.y, at.z) } else { blocks.AIR } }
+/// The block at a place. What is outside the nine chunks counts as air.
+pub fn Site.look(s: Site, at: wire.Block) -> u16 { s.c.get(at.x, at.y, at.z) }
 
 pub fn Site.in_height(s: Site, y: i32) -> bool { s.c.in_height(y) }
 
-/// Puts a block here, or hands it to the next chunk, which takes it where it has air or plants.
-pub fn Site.put(mut s: Site, at: wire.Block, state: u16) {
-    if !s.c.in_height(at.y) { return }
-    if s.inside(at.x, at.z) {
-        s.c.set(at.x, at.y, at.z, state)
-    } else if s.beside(at.x, at.z) {
-        s.spill.push(Spill { x: at.x, y: at.y, z: at.z, state, onto: .Air })
-    }
-}
+pub fn Site.put(mut s: Site, at: wire.Block, state: u16) { s.c.set(at.x, at.y, at.z, state) }
 
-/// Puts a block in place of all but what may never be replaced, here or in the next chunk.
+/// Puts a block in place of all but what may never be replaced.
 pub fn Site.pass(mut s: Site, t: blocks.Table, at: wire.Block, state: u16) {
-    if !s.c.in_height(at.y) { return }
-    if s.inside(at.x, at.z) {
-        if !t.is(s.c.get(at.x, at.y, at.z), "features_cannot_replace") { s.c.set(at.x, at.y, at.z, state) }
-    } else if s.beside(at.x, at.z) {
-        s.spill.push(Spill { x: at.x, y: at.y, z: at.z, state, onto: .Most })
-    }
-}
-
-/// Whether a place is in one of the eight chunks around.
-priv fn Site.beside(s: Site, x: i32, z: i32) -> bool {
-    let dx = (x >> 4) - s.c.x
-    let dz = (z >> 4) - s.c.z
-    dx >= -1 && dx <= 1 && dz >= -1 && dz <= 1
+    if !t.is(s.look(at), "features_cannot_replace") { s.put(at, state) }
 }
 
 /// Whether something other than leaves is above a place.
@@ -695,18 +664,11 @@ fn Site.stands(s: Site, t: blocks.Table, x: i32, y: i32, z: i32, state: u16) -> 
     if ground.is_empty() { t.has(below, blocks.SOLID) && !t.is(below, "leaves") } else { t.is(below, ground) }
 }
 
-/// Decorates a chunk. What belongs to its neighbours is returned.
-pub fn Growth.decorate(g: Growth, move c: chunk.Chunk, t: blocks.Table) -> (chunk.Chunk, Vec<Spill>) {
-    let biomes: std.Set<u8> = std.Set.new()
-    for b in c.biomes { let _ = biomes.insert(b) }
+/// Decorates the chunk in the middle. What belongs to its neighbours is returned.
+pub fn Growth.decorate(g: Growth, move c: area.Area, t: blocks.Table) -> (chunk.Chunk, Vec<Spill>) {
+    let biomes = c.biomes()
     let present = biomes.items_view().to_vec()
-    let s = Site { c: move c, spill: [], floor: [] }
-    for z in 0i32..16 {
-        for x in 0i32..16 {
-            let y = s.top(t, x, z, true)
-            s.floor.push(y)
-        }
-    }
+    let s = Site { c: move c }
     let seed = rng.growth_seed(g.seed, s.c.x * 16, s.c.z * 16)
     let start = wire.Block { x: s.c.x * 16, y: g.min_y, z: s.c.z * 16 }
     for step in 0..g.order.len() {
@@ -721,14 +683,14 @@ pub fn Growth.decorate(g: Growth, move c: chunk.Chunk, t: blocks.Table) -> (chun
             g.run(mut s, t, id, id, 0, start, mut r, step)
         }
     }
-    (s.c.clone(), s.spill.clone())
+    s.c.done()
 }
 
 /// Lets one feature grow at a place. Tells which blocks came, with what was there in this chunk.
 pub fn Growth.alone(g: Growth, move c: chunk.Chunk, t: blocks.Table, name: str, at: wire.Block, seed: u64) -> Vec<(wire.Block, Option<u16>, u16)> {
     let .Some(id) = g.alone.lookup_str(name) else { return [] }
     let before = c.clone()
-    let s = Site { c: move c, spill: [], floor: Vec.filled<i32>(256, at.y) }
+    let s = Site { c: area.Area.new([area.Raw { c: move c, floor: Vec.filled<i32>(256, at.y) }]) }
     let r = rng.of_seed(seed.cast_signed())
     g.run(mut s, t, id, id, 0, at, mut r, 0)
     let out: Vec<(wire.Block, Option<u16>, u16)> = []
@@ -743,7 +705,7 @@ pub fn Growth.alone(g: Growth, move c: chunk.Chunk, t: blocks.Table, name: str, 
         }
     }
     if out.is_empty() { return out }
-    for one in s.spill { out.push((wire.Block { x: one.x, y: one.y, z: one.z }, .None, one.state)) }
+    for one in s.c.done().1 { out.push((wire.Block { x: one.x, y: one.y, z: one.z }, .None, one.state)) }
     out
 }
 
@@ -759,7 +721,7 @@ priv fn Growth.run(g: Growth, mut s: Site, t: blocks.Table, id: u32, root: u32, 
                 for _ in 0..times { g.run(mut s, t, id, root, k + 1, at, mut r, step) }
                 return
             },
-            .Rarely(chance) => { if chance > 1 && r.below(chance) != 0 { return } },
+            .Rarely(chance) => { if r.part() >= 1.0 / chance.to_f32() { return } },
             .Square => { at = wire.Block { x: at.x + r.below(16).to_i32(), y: at.y, z: at.z + r.below(16).to_i32() } },
             .Height(n) => { at = wire.Block { x: at.x, y: draw(n, mut r), z: at.z } },
             .Top(floor) => {
@@ -767,11 +729,9 @@ priv fn Growth.run(g: Growth, mut s: Site, t: blocks.Table, id: u32, root: u32, 
                 at = wire.Block { x: at.x, y: s.top(t, at.x, at.z, floor), z: at.z }
             },
             .Biome => {
-                if !s.inside(at.x, at.z) { return }
                 // What begins below or above the world counts as in its lowest or highest row.
-                let row = if at.y < s.c.min_y { s.c.min_y } else if at.y >= s.c.max_y() { s.c.max_y() - 1 } else { at.y }
-                let cube = ((row - s.c.min_y) >> 2) * 16 + ((at.z & 15) >> 2) * 4 + ((at.x & 15) >> 2)
-                let biome = s.c.biomes[cube.to_u64()].to_u64()
+                let .Some(found) = s.c.biome(at.x, at.y, at.z) else { return }
+                let biome = found.to_u64()
                 if step >= g.of_biome[biome].len() || !g.of_biome[biome][step].contains(root) { return }
             },
             .Shallow(most) => {
@@ -782,9 +742,7 @@ priv fn Growth.run(g: Growth, mut s: Site, t: blocks.Table, id: u32, root: u32, 
                 let dx = draw(x, mut r)
                 let dy = draw(y, mut r)
                 let dz = draw(z, mut r)
-                // What would grow in the next chunk grows on the other side of this one, so that
-                // the edges have as much as the middle.
-                at = wire.Block { x: s.c.x * 16 + ((at.x + dx) & 15), y: at.y + dy, z: s.c.z * 16 + ((at.z + dz) & 15) }
+                at = wire.Block { x: at.x + dx, y: at.y + dy, z: at.z + dz }
             },
             .Asks(of) => { if !s.inside(at.x, at.z) || !of.holds(s, t, at) { return } },
             .Noisy { wide, more, count } => {
@@ -809,7 +767,7 @@ priv fn Growth.run(g: Growth, mut s: Site, t: blocks.Table, id: u32, root: u32, 
             },
             .Under { low, high } => {
                 if !s.inside(at.x, at.z) { return }
-                let ground = s.floor[((at.z & 15) * 16 + (at.x & 15)).to_u64()]
+                let ground = s.c.floor(at.x, at.z) ?? at.y
                 if at.y < ground + low || at.y > ground + high { return }
             },
             .Chance(part) => { if r.part() >= part { return } },
@@ -857,15 +815,10 @@ priv fn Growth.run(g: Growth, mut s: Site, t: blocks.Table, id: u32, root: u32, 
         },
         .Disk { state, radius, half, onto } => {
             let far = draw(radius, mut r)
-            let soil = !onto.is_empty() && t.block_name_of(onto[0]) == "minecraft:dirt"
             for dz in -far..far + 1 {
                 for dx in -far..far + 1 {
                     if dx * dx + dz * dz > far * far { continue }
                     for dy in -half..half + 1 {
-                        if !s.inside(at.x + dx, at.z + dz) {
-                            if s.beside(at.x + dx, at.z + dz) && soil { s.spill.push(Spill { x: at.x + dx, y: at.y + dy, z: at.z + dz, state, onto: .Soil }) }
-                            continue
-                        }
                         if onto.contains(t.block(s.c.get(at.x + dx, at.y + dy, at.z + dz))) { s.c.set(at.x + dx, at.y + dy, at.z + dz, state) }
                     }
                 }
@@ -909,7 +862,7 @@ priv fn Site.near_ground(s: Site, t: blocks.Table, at: wire.Block, size: u32) ->
     let low = at.y - 2 - more
     for x in at.x - half - more..at.x + half + more + 1 {
         for z in at.z - half - more..at.z + half + more + 1 {
-            if s.inside(x, z) && low <= s.floor[((z & 15) * 16 + (x & 15)).to_u64()] { return true }
+            if s.c.floor(x, z) is .Some(floor) { if low <= floor { return true } }
         }
     }
     false
@@ -922,29 +875,6 @@ priv fn bare(s: Site, t: blocks.Table, at: wire.Block) -> bool {
         if s.inside(next.x, next.z) && t.has(s.c.get(next.x, next.y, next.z), blocks.IS_AIR) { return true }
     }
     false
-}
-
-/// Hands an ore block over to the next chunk, with the hosts that each of its rules allows there.
-priv fn spill_ore(mut s: Site, t: blocks.Table, at: wire.Block, targets: Vec<Ore>, hidden: f32, mut r: rng.Rng) {
-    // The official server draws a number for each block in ground that the ore can replace, over there
-    // too. What is there is not known here, so the ground is taken to be as high as at the nearest
-    // column of this chunk.
-    let x = if at.x < s.c.x * 16 { 0 } else if at.x > s.c.x * 16 + 15 { 15 } else { at.x & 15 }
-    let z = if at.z < s.c.z * 16 { 0 } else if at.z > s.c.z * 16 + 15 { 15 } else { at.z & 15 }
-    let ground = at.y < s.floor[(z * 16 + x).to_u64()]
-    let buried = hidden >= 1.0 || hidden > 0.0 && ground && r.part() < hidden
-    let had = 0u16
-    for ore in targets {
-        let bits = 0u16
-        for i in 0..HOSTS.len {
-            let .Some(host) = t.id("minecraft:${HOSTS[i]}") else { continue }
-            if fits(ore.rule, t, host, at.y) { bits = bits | 1u16 << i.to_u16() }
-        }
-        // The first rule that fits wins.
-        bits = bits & ~had
-        had = had | bits
-        if bits != 0 { s.spill.push(Spill { x: at.x, y: at.y, z: at.z, state: ore.state, onto: .Hosts { bits, buried } }) }
-    }
 }
 
 /// A vein: a row of balls between two points, thickest in the middle.
@@ -998,16 +928,12 @@ priv fn vein(mut s: Site, t: blocks.Table, at: wire.Block, size: u32, hidden: f3
                     if dx * dx + dy * dy + dz * dz >= 1.0 { continue }
                     let place = wire.Block { x: bx, y: by, z: bz }
                     if !seen.insert(wire.pack(place)) { continue }
-                    if s.inside(bx, bz) {
-                        let there = s.c.get(bx, by, bz)
-                        for ore in targets {
-                            if !fits(ore.rule, t, there, by) { continue }
-                            if hidden > 0.0 && (hidden >= 1.0 || r.part() < hidden) && bare(s, t, place) { continue }
-                            s.c.set(bx, by, bz, ore.state)
-                            break
-                        }
-                    } else if s.beside(bx, bz) {
-                        spill_ore(mut s, t, place, targets, hidden, mut r)
+                    let there = s.c.get(bx, by, bz)
+                    for ore in targets {
+                        if !fits(ore.rule, t, there, by) { continue }
+                        if hidden > 0.0 && (hidden >= 1.0 || r.part() < hidden) && bare(s, t, place) { continue }
+                        s.c.set(bx, by, bz, ore.state)
+                        break
                     }
                 }
             }
@@ -1044,10 +970,6 @@ priv fn scattered_vein(mut s: Site, t: blocks.Table, at: wire.Block, size: u32, 
         let dz = if span == 0 { 0i32 } else { r.below(span + 1).to_i32() - r.below(span + 1).to_i32() }
         let p = wire.Block { x: at.x + dx, y: at.y + dy, z: at.z + dz }
         if !s.c.in_height(p.y) { continue }
-        if !s.inside(p.x, p.z) {
-            if s.beside(p.x, p.z) { spill_ore(mut s, t, p, targets, hidden, mut r) }
-            continue
-        }
         let there = s.c.get(p.x, p.y, p.z)
         for ore in targets {
             if !fits(ore.rule, t, there, p.y) { continue }
@@ -1062,19 +984,12 @@ priv fn scattered_vein(mut s: Site, t: blocks.Table, at: wire.Block, size: u32, 
 pub fn fits_in(c: chunk.Chunk, one: Spill, t: blocks.Table) -> bool {
     let there = c.get(one.x, one.y, one.z)
     match one.onto {
-        .Air => t.has(there, blocks.REPLACEABLE) && !t.has(there, blocks.LIQUID),
-        .Hosts { bits, buried } => {
-            if buried {
-                for side in face.ALL {
-                    let next = face.step(wire.Block { x: one.x, y: one.y, z: one.z }, side)
-                    if next.x >> 4 == c.x && next.z >> 4 == c.z && t.has(c.get(next.x, next.y, next.z), blocks.IS_AIR) { return false }
-                }
-            }
-            let name = support.short(t, there)
-            for i in 0..HOSTS.len { if bits & 1u16 << i.to_u16() != 0 && HOSTS[i] == name { return true } }
-            false
+        .Was { state } => {
+            if there == state { return true }
+            // Something else grew there. Trees take the place of plants, and trunks that of leaves.
+            if t.is(one.state, "logs") { return t.is(there, "replaceable_by_trees") }
+            t.is(one.state, "leaves") && t.is(there, "replaceable_by_trees") && !t.is(there, "leaves")
         },
-        .Soil => t.is(there, "dirt") || t.is(there, "grass_blocks"),
         .Most => !t.is(there, "features_cannot_replace"),
     }
 }
