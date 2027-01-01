@@ -59,7 +59,7 @@ pub fn build(mut s: growth.Site, t: blocks.Table, of: Stones, at: wire.Block, mu
                 let edge = x == -wide - 1 || x == wide + 1 || z == -long - 1 || z == long + 1 || y == -1
                 if there == of.chest || there == of.cage { continue }
                 if !edge || !t.has(s.look(wire.Block { x: place.x, y: place.y - 1, z: place.z }), blocks.SOLID) {
-                    s.pass(t, place, blocks.AIR)
+                    s.pass(t, place, t.id("minecraft:cave_air") ?? blocks.AIR)
                 } else if t.has(there, blocks.SOLID) {
                     s.pass(t, place, if y == -1 && r.below(4) != 0 { of.mossy } else { of.cobble })
                 }

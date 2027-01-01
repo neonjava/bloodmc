@@ -21,6 +21,8 @@ pub enum Ask {
     All { of: Vec<Ask> }
     Any { of: Vec<Ask> }
     Not { of: Vec<Ask> }
+    /// Within the height of the world.
+    Bounds(wire.Block)
 }
 
 /// A part of a column: what it is made of and how long it is.
@@ -156,6 +158,7 @@ pub fn ask(v: std.json.Value, t: blocks.Table) -> Ask {
             for i in 0..list.len() { of.push(ask(list.at(i) catch { _ => .Null }, t)) }
             if kind == "minecraft:all_of" { .All(move of) } else { .Any(move of) }
         },
+        "minecraft:inside_world_bounds" => .Bounds(by(v)),
         _ => .Any([]),
     }
 }
@@ -179,6 +182,7 @@ pub fn Ask.holds(a: Ask, s: growth.Site, t: blocks.Table, at: wire.Block) -> boo
             for one in of { if one.holds(s, t, at) { return true } }
             false
         },
+        .Bounds(by) => s.in_height(at.y + by.y),
         .Not(of) => !of[0].holds(s, t, at),
     }
 }
@@ -250,13 +254,13 @@ pub fn Kind.put(k: Kind, mut s: growth.Site, t: blocks.Table, at: wire.Block, mu
             if (at.x & 15) == 0 || (at.x & 15) == 15 || (at.z & 15) == 0 || (at.z & 15) == 15 { return [] }
             let here = s.look(at)
             if !rock.contains(t.block(s.look(at_up(at, 1)))) || !rock.contains(t.block(s.look(at_up(at, -1)))) { return [] }
-            if here != AIR && !rock.contains(t.block(here)) { return [] }
+            if !t.has(here, blocks.IS_AIR) && !rock.contains(t.block(here)) { return [] }
             let walls = 0u32
             let holes = 0u32
             for side in face.SIDES {
                 let next = s.look(face.step(at, side))
                 if rock.contains(t.block(next)) { walls += 1 }
-                if next == AIR { holes += 1 }
+                if t.has(next, blocks.IS_AIR) { holes += 1 }
             }
             if walls == 3 && holes == 1 {
                 s.put(at, state)
@@ -265,7 +269,7 @@ pub fn Kind.put(k: Kind, mut s: growth.Site, t: blocks.Table, at: wire.Block, mu
         },
         .Room(of) => cages.build(mut s, t, of, at, mut r),
         .Pool { fluid, rim } => pool(mut s, t, fluid, rim, at, mut r),
-        .Geode { shell, middle, inner, budding, buds, wide } => geode(mut s, t, at, [shell, middle, inner, budding], buds, growth.draw(wide, mut r), mut r),
+        .Geode { shell, middle, inner, budding, buds, wide } => geode(mut s, t, at, [shell, middle, inner, budding], buds, wide, mut r),
         .Magma(state) => {
             if !s.inside(at.x, at.z) || !t.has(s.look(at), blocks.HAS_WATER) { return [] }
             let y = at.y
@@ -395,7 +399,7 @@ pub fn Kind.put(k: Kind, mut s: growth.Site, t: blocks.Table, at: wire.Block, mu
             }
         },
         .Vines(state) => {
-            if !s.inside(at.x, at.z) || s.look(at) != AIR { return [] }
+            if !s.inside(at.x, at.z) || !t.has(s.look(at), blocks.IS_AIR) { return [] }
             for side in face.ALL {
                 if side == face.DOWN { continue }
                 let next = face.step(at, side)
@@ -406,7 +410,7 @@ pub fn Kind.put(k: Kind, mut s: growth.Site, t: blocks.Table, at: wire.Block, mu
             }
         },
         .Bamboo { state, podzol, chance } => {
-            if !s.inside(at.x, at.z) || s.look(at) != AIR || !s.stands(t, at.x, at.y, at.z, state) { return [] }
+            if !s.inside(at.x, at.z) || !t.has(s.look(at), blocks.IS_AIR) || !s.stands(t, at.x, at.y, at.z, state) { return [] }
             let long = r.below(12).to_i32() + 5
             if r.part() < chance {
                 let far = r.below(4).to_i32() + 1
@@ -544,6 +548,7 @@ priv fn walled(s: growth.Site, t: blocks.Table, at: wire.Block) -> bool {
 /// Some round holes that touch, filled to the middle, with a rim of rock.
 priv fn pool(mut s: growth.Site, t: blocks.Table, fluid: u16, rim: u16, from: wire.Block, mut r: rng.Rng) {
     if from.y <= chunk.MIN_Y + 5 { return }
+    let cave = t.id("minecraft:cave_air") ?? AIR
     let at = wire.Block { x: from.x - 8, y: from.y - 4, z: from.z - 8 }
     let hole = Vec.filled<bool>(16 * 16 * 8, false)
     for _ in 0..r.below(4) + 4 {
@@ -551,7 +556,7 @@ priv fn pool(mut s: growth.Site, t: blocks.Table, fluid: u16, rim: u16, from: wi
         let tall = r.real() * 4.0 + 2.0
         let deep = r.real() * 6.0 + 3.0
         let cx = r.real() * (14.0 - wide) + 1.0 + wide / 2.0
-        let cy = r.real() * (4.0 - tall / 2.0) + 2.0 + tall / 2.0 - 1.0
+        let cy = r.real() * (4.0 - tall) + 2.0 + tall / 2.0
         let cz = r.real() * (14.0 - deep) + 1.0 + deep / 2.0
         for x in 1i32..15 {
             for y in 1i32..7 {
@@ -582,7 +587,7 @@ priv fn pool(mut s: growth.Site, t: blocks.Table, fluid: u16, rim: u16, from: wi
             for z in 0i32..16 {
                 let place = wire.Block { x: at.x + x, y: at.y + y, z: at.z + z }
                 if hole[cell(x, y, z)] {
-                    s.pass(t, place, if y < 4 { fluid } else { AIR })
+                    s.pass(t, place, if y < 4 { fluid } else { cave })
                 } else if beside(hole, x, y, z) && (y < 4 || r.below(2) != 0) && t.has(s.look(place), blocks.SOLID) { s.pass(t, place, rim) }
             }
         }
@@ -595,45 +600,61 @@ priv fn beside(hole: Vec<bool>, x: i32, y: i32, z: i32) -> bool {
     x > 0 && hole[cell(x - 1, y, z)] || x < 15 && hole[cell(x + 1, y, z)] || z > 0 && hole[cell(x, y, z - 1)] || z < 15 && hole[cell(x, y, z + 1)] || y > 0 && hole[cell(x, y - 1, z)] || y < 7 && hole[cell(x, y + 1, z)]
 }
 
+/// Where the air, the amethyst, the calcite and the basalt of a geode end, in blocks from its
+/// middle: measured on official geodes.
+const WALLS: [f64; 4] = [4.8, 6.2, 7.4, 8.6]
+
 /// A hollow ball of layers, dented, most with a crack.
-priv fn geode(mut s: growth.Site, t: blocks.Table, at: wire.Block, layers: [u16], buds: Vec<u16>, wide: i32, mut r: rng.Rng) {
-    let here = s.look(at)
-    if t.has(here, blocks.IS_AIR) || t.has(here, blocks.LIQUID) || t.is(here, "geode_invalid_blocks") { return }
-    let size = wide.to_f64()
-    // The middles of the balls it is made of.
+priv fn geode(mut s: growth.Site, t: blocks.Table, at: wire.Block, layers: [u16], buds: Vec<u16>, wide: growth.Number, mut r: rng.Rng) {
+    // The middles of the balls it is made of lie a few blocks from the start on each axis.
     let middles: Vec<(f64, f64, f64)> = []
+    let bad = 0u32
     for _ in 0..r.below(2) + 3 {
-        middles.push((r.real() * 3.0 - 1.5, r.real() * 3.0 - 1.5, r.real() * 3.0 - 1.5))
+        let by = wire.Block { x: growth.draw(wide, mut r), y: growth.draw(wide, mut r), z: growth.draw(wide, mut r) }
+        let here = s.look(moved(at, by))
+        if t.has(here, blocks.IS_AIR) || t.is(here, "geode_invalid_blocks") { bad += 1 }
+        middles.push((by.x.to_f64(), by.y.to_f64(), by.z.to_f64()))
     }
+    if bad > 1 { return }
+    // Waves that make the walls uneven: a direction, a start and a size each.
+    let waves: Vec<(f64, f64, f64, f64)> = []
+    for _ in 0..4 { waves.push((r.real() * 1.4 - 0.7, r.real() * 1.4 - 0.7, r.real() * 1.4 - 0.7, r.real() * std.f64.PI * 2.0)) }
+    let core = (0.0f64, 0.0f64, 0.0f64)
+    let count = middles.len().to_f64()
+    for m in middles { core = (core.0 + m.0 / count, core.1 + m.1 / count, core.2 + m.2 / count) }
     let crack = r.part() < 0.95
     let angle = r.real() * std.f64.PI * 2.0
     let rise = r.real() - 0.5
     let way = (angle.cos(), rise, angle.sin())
     let long = (1.0 + rise * rise).sqrt()
-    let far = wide + 3
     let budding: Vec<wire.Block> = []
     let has_buds = r.part() < 0.083 || buds.len() > 0
-    for dx in -far..far + 1 {
-        for dy in -far..far + 1 {
-            for dz in -far..far + 1 {
+    for dx in -8i32..17 {
+        for dy in -8i32..17 {
+            for dz in -8i32..17 {
                 let x = dx.to_f64()
                 let y = dy.to_f64()
                 let z = dz.to_f64()
                 let near = 0.0f64
                 for m in middles { near += ((x - m.0) * (x - m.0) + (y - m.1) * (y - m.1) + (z - m.2) * (z - m.2)).sqrt() }
-                let off = near / middles.len().to_f64()
-                if off > size + 1.0 { continue }
+                let off = near / count
+                if off > 12.0 { continue }
+                for w in waves { off += 0.55 * (x * w.0 + y * w.1 + z * w.2 + w.3).sin() }
+                if off > WALLS[3] { continue }
                 let place = moved(at, wire.Block { x: dx, y: dy, z: dz })
                 // How far from the line of the crack.
-                let along = (x * way.0 + y * way.1 + z * way.2) / long
-                let split = crack && along > 0.0 && (x * x + y * y + z * z - along * along).abs().sqrt() < 1.8
-                if off < size - 2.0 || split {
+                let px = x - core.0
+                let py = y - core.1
+                let pz = z - core.2
+                let along = (px * way.0 + py * way.1 + pz * way.2) / long
+                let split = crack && along > 0.0 && (px * px + py * py + pz * pz - along * along).abs().sqrt() < 2.8
+                if off < WALLS[0] || split {
                     s.pass(t, place, AIR)
-                } else if off < size - 1.0 {
+                } else if off < WALLS[1] {
                     let buds_here = has_buds && r.part() < 0.083
                     s.pass(t, place, if buds_here { layers[3] } else { layers[2] })
                     if buds_here { budding.push(place) }
-                } else if off < size {
+                } else if off < WALLS[2] {
                     s.pass(t, place, layers[1])
                 } else {
                     s.pass(t, place, layers[0])
@@ -644,7 +665,7 @@ priv fn geode(mut s: growth.Site, t: blocks.Table, at: wire.Block, layers: [u16]
     for place in budding {
         for side in face.ALL {
             let next = face.step(place, side)
-            if r.part() >= 0.35 || !s.inside(next.x, next.z) || s.look(next) != AIR { continue }
+            if r.part() >= 0.35 || !s.inside(next.x, next.z) || !t.has(s.look(next), blocks.IS_AIR) { continue }
             s.put(next, t.with(buds[r.below(buds.len().to_u32()).to_u64()], "facing", face.name(side)))
         }
     }
