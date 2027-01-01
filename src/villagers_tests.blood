@@ -102,3 +102,36 @@ test "job_site memory is restored and out-of-bounds positions are rejected" {
     ])
     assert restore_folk(bad, PLAINS).job_site == .None
 }
+
+test "daily schedule phases match vanilla clock" {
+    assert village_life.phase_of(1_000, false, false) == .Wander
+    assert village_life.phase_of(2_000, false, false) == .Work
+    assert village_life.phase_of(8_999, false, false) == .Work
+    assert village_life.phase_of(9_000, false, false) == .Meet
+    assert village_life.phase_of(11_500, false, false) == .Wander
+    assert village_life.phase_of(12_000, false, false) == .Sleep
+    // Nitwits wake late (2000) and sleep late (14000) and never work
+    assert village_life.phase_of(1_500, true, false) == .Sleep
+    assert village_life.phase_of(6_000, true, false) == .Wander
+    assert village_life.phase_of(13_000, true, false) == .Wander
+    assert village_life.phase_of(14_000, true, false) == .Sleep
+    // Babies never work and sleep at 12000
+    assert village_life.phase_of(6_000, false, true) == .Wander
+    assert village_life.phase_of(12_000, false, true) == .Sleep
+}
+
+test "food points and gossip reputation work accurately" {
+    assert village_life.food_value("minecraft:bread") == 4
+    assert village_life.food_value("minecraft:carrot") == 1
+    assert village_life.food_value("minecraft:wheat") == 0
+    assert village_life.wants_item(FARMER, "minecraft:wheat_seeds")
+    assert !village_life.wants_item(LIBRARIAN, "minecraft:wheat_seeds")
+
+    let f = default_folk(PLAINS)
+    let uid = Vec.filled<u8>(16, 7)
+    add_gossip(mut f, uid, GOSSIP_MAJOR_POS, 20, 100)
+    add_gossip(mut f, uid, GOSSIP_MINOR_POS, 25, 200)
+    assert reputation(f, uid) == 125
+    add_gossip(mut f, uid, GOSSIP_MINOR_NEG, 25, 200)
+    assert reputation(f, uid) == 100
+}

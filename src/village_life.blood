@@ -1,0 +1,628 @@
+/// Villager daily life: schedule, beds and sleeping, bells, food pickup, farming, sharing,
+/// breeding and gossip sharing/decay.
+///
+/// Why: villagers follow a full daily cycle (work, gather, sleep), harvest crops as farmers,
+/// pick up and share food, breed when beds are free, and spread gossip.
+/// Done: daytime clock schedule, claiming and sleeping in beds with Pose=2 & sleeping_pos metadata,
+/// bell ringing and gathering, 8-slot villager inventory, food pickup & sharing, farmer harvesting
+/// & replanting & composting & bread crafting, breeding with unclaimed-bed check, gossip sharing
+/// and daily decay.
+/// TODO: villager baby playing (chasing each other / jumping on beds), cat spawning in villages.
+/// Sources: minecraft.wiki `Villager` (Schedules, Sleeping, Farming, Breeding, Gossiping), `Bell`;
+/// official 26.3 server measurements.
+namespace village_life
+
+const BED_RANGE: i32 = 48
+const FARM_RANGE: i32 = 8
+const BREED_FOOD: u32 = 12
+const MAX_INV: u64 = 8
+const GOSSIP_DECAY_TICKS: u64 = 24_000
+/// Bed height above block floor where a sleeping villager lies.
+const BED_Y: f64 = 0.5625
+
+/// Daytime schedule phase for an adult villager.
+@derive(Copy, Eq)
+pub enum Phase {
+    Wander
+    Work
+    Meet
+    Sleep
+}
+
+/// Returns the schedule phase for daytime tick `day` (0..24000).
+pub fn phase_of(day: u64, is_nitwit: bool, is_baby: bool) -> Phase {
+    if is_baby {
+        return if day >= 12_000 { .Sleep } else { .Wander }
+    }
+    if is_nitwit {
+        return if day >= 14_000 || day < 2_000 { .Sleep } else { .Wander }
+    }
+    if day >= 12_000 {
+        .Sleep
+    } else if day >= 9_000 && day < 11_000 {
+        .Meet
+    } else if day >= 2_000 && day < 9_000 {
+        .Work
+    } else {
+        .Wander
+    }
+}
+
+/// Food points of one item for villager breeding (vanilla: bread=4, carrot/potato/beetroot=1).
+pub fn food_value(name: str) -> u32 {
+    match name {
+        "minecraft:bread" => 4,
+        "minecraft:carrot" | "minecraft:potato" | "minecraft:beetroot" => 1,
+        _ => 0,
+    }
+}
+
+/// Whether a villager wants to pick up this item from the ground.
+pub fn wants_item(job: u32, name: str) -> bool {
+    if food_value(name) > 0 { return true }
+    if job == villagers.FARMER {
+        match name {
+            "minecraft:wheat" | "minecraft:wheat_seeds" | "minecraft:beetroot_seeds" | "minecraft:bone_meal" => return true,
+            _ => (),
+        }
+    }
+    false
+}
+
+/// Adds `stack` into a villager's 8-slot inventory. Returns remaining count that did not fit.
+pub fn inv_add(kinds: items.Items, mut inv: Vec<items.Stack>, stack: items.Stack) -> u8 {
+    if stack.is_empty() { return 0 }
+    let left = stack.count
+    let most = kinds.kind(stack).stack
+    for i in 0..inv.len() {
+        if left == 0 { return 0 }
+        if inv[i].fits(stack) && inv[i].count < most {
+            let room = most - inv[i].count
+            let put = if left < room { left } else { room }
+            inv[i] = inv[i].with_count(inv[i].count + put)
+            left -= put
+        }
+    }
+    while left > 0 && inv.len() < MAX_INV {
+        let put = if left < most { left } else { most }
+        inv.push(stack.with_count(put))
+        left -= put
+    }
+    left
+}
+
+/// Removes up to `want` of item `name` from villager inventory. Returns how many were removed.
+pub fn inv_take(kinds: items.Items, mut inv: Vec<items.Stack>, name: str, want: u8) -> u8 {
+    let left = want
+    let kept: Vec<items.Stack> = []
+    for s in inv {
+        if left > 0 && kinds.kind(s).name == name {
+            if s.count <= left {
+                left -= s.count
+                continue
+            }
+            kept.push(s.with_count(s.count - left))
+            left = 0
+        } else {
+            kept.push(s)
+        }
+    }
+    inv = move kept
+    want - left
+}
+
+/// Total food points available across `food_level` and inventory.
+pub fn total_food(kinds: items.Items, f: villagers.Folk) -> u32 {
+    let sum = f.food_level
+    for s in f.inv { sum += food_value(kinds.kind(s).name) * s.count.to_u32() }
+    sum
+}
+
+/// Converts inventory food into `f.food_level` until `f.food_level >= BREED_FOOD` or no food left.
+pub fn eat_for_breeding(kinds: items.Items, mut f: villagers.Folk) {
+    if f.food_level >= BREED_FOOD { return }
+    let i = 0u64
+    while i < f.inv.len() && f.food_level < BREED_FOOD {
+        let s = f.inv[i]
+        let pts = food_value(kinds.kind(s).name)
+        if pts == 0 || s.is_empty() {
+            i += 1
+            continue
+        }
+        let need = BREED_FOOD - f.food_level
+        let eat_n = (need + pts - 1) / pts
+        let take = if eat_n < s.count.to_u32() { eat_n } else { s.count.to_u32() }
+        f.food_level += take * pts
+        if take >= s.count.to_u32() {
+            let _ = f.inv.remove(i) catch { _ => items.NOTHING }
+        } else {
+            f.inv[i] = s.with_count((s.count.to_u32() - take).to_u8())
+            i += 1
+        }
+    }
+}
+
+/// Counts total items matching `name` in villager inventory.
+priv fn inv_count(kinds: items.Items, inv: [items.Stack], name: str) -> u32 {
+    let n = 0u32
+    for s in inv { if kinds.kind(s).name == name { n += s.count.to_u32() } }
+    n
+}
+
+/// Sets the occupied state of both halves of a bed at head `head`.
+pub fn set_bed_occupied(mut g: game.Game, head: wire.Block, occ: bool) {
+    let .Some(state) = g.world.block(head) else { return }
+    if !g.table.is(state, "beds") { return }
+    let flag = if occ { "true" } else { "false" }
+    let _ = g.change(head, g.table.with(state, "occupied", flag))
+    if face.named(g.table.value(state, "facing")) is .Some(dir) {
+        let other = face.step(head, if g.table.value(state, "part") == "head" { face.opposite(dir) } else { dir })
+        if g.world.block(other) is .Some(ost) {
+            if g.table.block(ost) == g.table.block(state) {
+                let _ = g.change(other, g.table.with(ost, "occupied", flag))
+            }
+        }
+    }
+}
+
+/// Wakes a sleeping villager up, freeing its bed.
+pub fn wake(mut g: game.Game, mut b: beasts.Beast, mut f: villagers.Folk) {
+    let .Some(bed) = f.sleeping else { return }
+    f.sleeping = .None
+    set_bed_occupied(mut g, bed, false)
+    // Place feet cleanly on floor beside or on bed.
+    let tall = b.tall(g).ceil().to_i32()
+    for side in face.SIDES {
+        let to = face.step(bed, side)
+        if paths.stands_with(g, to.x, to.y, to.z, tall, true) {
+            b.at = body.Place { x: to.x.to_f64() + 0.5, y: to.y.to_f64(), z: to.z.to_f64() + 0.5 }
+            return
+        }
+    }
+    b.at = body.Place { x: bed.x.to_f64() + 0.5, y: bed.y.to_f64() + 0.6, z: bed.z.to_f64() + 0.5 }
+}
+
+/// Whether another live villager has claimed `bed_head` as home.
+priv fn bed_taken(g: game.Game, me: u32, bed_head: wire.Block) -> bool {
+    for other_id in g.folk.keys() {
+        if other_id == me { continue }
+        let .Some(of) = g.folk.get_view(other_id) else { continue }
+        if of.home == .Some(bed_head) {
+            if beasts.number(g, other_id) is .Some(_) { return true }
+        }
+    }
+    false
+}
+
+/// Finds the nearest unclaimed, unoccupied bed head within `radius`.
+priv fn find_free_bed(g: game.Game, b: beasts.Beast, radius: i32) -> Option<wire.Block> {
+    let here = wire.Block { x: b.at.x.floor().to_i32(), y: b.at.y.floor().to_i32(), z: b.at.z.floor().to_i32() }
+    let table = g.table
+    let found = g.world.scan_blocks(here, radius, 16, 64) { st =>
+        table.is(st, "beds") && table.value(st, "part") == "head" && table.value(st, "occupied") != "true"
+    }
+    let best = 1.0e9f64
+    let chosen = Option<wire.Block>.None
+    for pos in found {
+        if bed_taken(g, b.id, pos) { continue }
+        let dx = pos.x.to_f64() + 0.5 - b.at.x
+        let dy = pos.y.to_f64() - b.at.y
+        let dz = pos.z.to_f64() + 0.5 - b.at.z
+        let d2 = dx * dx + dy * dy + dz * dz
+        if d2 < best {
+            best = d2
+            chosen = .Some(pos)
+        }
+    }
+    chosen
+}
+
+/// Checks if there is at least one unclaimed bed within `BED_RANGE` for a new baby.
+priv fn has_free_bed_for_baby(g: game.Game, b: beasts.Beast) -> bool {
+    let here = wire.Block { x: b.at.x.floor().to_i32(), y: b.at.y.floor().to_i32(), z: b.at.z.floor().to_i32() }
+    let table = g.table
+    let beds = g.world.scan_blocks(here, BED_RANGE, 16, 64) { st =>
+        table.is(st, "beds") && table.value(st, "part") == "head"
+    }
+    for pos in beds {
+        if !bed_taken(g, 0, pos) { return true }
+    }
+    false
+}
+
+/// Handles player right-clicking a bell. Returns true if the block was a bell and rang.
+pub fn ring_bell(mut g: game.Game, at: wire.Block, state: u16, side: u32) -> bool {
+    if support.short(g.table, state) != "bell" { return false }
+    let attach = g.table.value(state, "attachment")
+    let facing = g.table.value(state, "facing")
+    // Floor bells ring from sides; ceiling bells ring from any side; wall bells ring from sides.
+    if attach == "floor" && !face.is_side(side) { return false }
+    let dir = match facing {
+        "north" => 2u8,
+        "south" => 3u8,
+        "west" => 4u8,
+        _ => 5u8,
+    }
+    let _ = dir
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(wire.pack(at))
+    b.push_byte(1)
+    b.push_byte(side.to_u8())
+    wire.put_varint(mut b, g.table.block(state).to_u32())
+    g.tell_near(at.x >> 4, at.z >> 4, ids.PLAY_OUT_BLOCK_EVENT, b, -1)
+    let mid = body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 }
+    g.noise("minecraft:block.bell.use", mid, 4, 2.0, 1.0, -1)
+    // Alert villagers within 48 blocks to seek shelter/home.
+    for vid in g.folk.keys() {
+        let .Some(bi) = beasts.number(g, vid) else { continue }
+        let vb = g.beasts[bi]
+        if vb.dying > 0 || !villagers.is_villager(g.herd.kinds[vb.kind].name) { continue }
+        if beasts.away(vb.at, mid) <= 48.0 {
+            if g.folk.lookup(vid) is .Some(vf) {
+                vf.bell_alert = g.tick + 600
+                vf.meeting = .Some(at)
+                g.folk.insert(vid, move vf)
+            }
+        }
+    }
+    true
+}
+
+/// Checks if a lying item entity on the ground should be picked up by a nearby villager.
+/// Called from `things.tick` when `mob_griefing` is enabled. Returns true if the whole stack was taken.
+pub fn pickup_item(mut g: game.Game, item_pos: body.Place, mut stack: items.Stack) -> bool {
+    if !g.rules.on("mob_griefing") || stack.is_empty() { return false }
+    let item_name = g.items.kind(stack).name.clone()
+    for bi in 0..g.beasts.len() {
+        let b = g.beasts[bi]
+        if b.dying > 0 || !villagers.is_villager(g.herd.kinds[b.kind].name) { continue }
+        if (b.at.x - item_pos.x).abs() > 1.3 || (b.at.z - item_pos.z).abs() > 1.3 || (b.at.y - item_pos.y).abs() > 1.5 { continue }
+        let .Some(f) = g.folk.lookup(b.id) else { continue }
+        if !wants_item(f.job, item_name) { continue }
+        let left = inv_add(g.items, mut f.inv, stack)
+        if left == stack.count { continue }
+        g.folk.insert(b.id, move f)
+        stack = stack.with_count(left)
+        if left == 0 { return true }
+    }
+    false
+}
+
+/// Farmer harvesting mature crops, replanting empty farmland, crafting bread, and composting seeds.
+priv fn step_farm(mut b: beasts.Beast, mut g: game.Game, mut f: villagers.Folk) -> bool {
+    if f.job != villagers.FARMER || b.grown < 0 || !g.rules.on("mob_griefing") { return false }
+    // Craft wheat -> bread whenever carrying >= 3 wheat.
+    let wheat_n = inv_count(g.items, f.inv, "minecraft:wheat")
+    if wheat_n >= 3 {
+        let loaves = wheat_n / 3
+        let _ = inv_take(g.items, mut f.inv, "minecraft:wheat", (loaves * 3).to_u8())
+        if g.items.id("minecraft:bread") is .Some(bid) {
+            let _ = inv_add(g.items, mut f.inv, items.Stack { item: bid, count: loaves.to_u8(), damage: 0, magic: 0, work: 0 })
+        }
+    }
+    // Compost excess seeds when standing next to composter.
+    if f.job_site is .Some(site) && (b.age + b.id) % 40 == 0 {
+        let dx = (b.at.x - (site.x.to_f64() + 0.5)).abs()
+        let dz = (b.at.z - (site.z.to_f64() + 0.5)).abs()
+        if dx <= 2.2 && dz <= 2.2 {
+            if g.world.block(site) is .Some(st) {
+                if support.short(g.table, st) == "composter" {
+                    let level = std.num.parse_u32(g.table.value(st, "level")) ?? 0
+                    if level == 8 {
+                        g.change(site, g.table.with(st, "level", "0"))
+                        if g.items.id("minecraft:bone_meal") is .Some(mid) {
+                            let _ = inv_add(g.items, mut f.inv, items.Stack { item: mid, count: 1, damage: 0, magic: 0, work: 0 })
+                        }
+                    } else if level < 7 && inv_count(g.items, f.inv, "minecraft:wheat_seeds") > 10 {
+                        let _ = inv_take(g.items, mut f.inv, "minecraft:wheat_seeds", 1)
+                        if level == 0 || g.dice.below(100) < 30 {
+                            g.change(site, g.table.with(st, "level", "${level + 1}"))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (b.age + b.id) % 10 != 0 { return false }
+    let here = wire.Block { x: b.at.x.floor().to_i32(), y: b.at.y.floor().to_i32(), z: b.at.z.floor().to_i32() }
+    let has_seeds = inv_count(g.items, f.inv, "minecraft:wheat_seeds") > 0 || inv_count(g.items, f.inv, "minecraft:carrot") > 0 || inv_count(g.items, f.inv, "minecraft:potato") > 0 || inv_count(g.items, f.inv, "minecraft:beetroot_seeds") > 0
+    // Look for ripe crops or empty farmland within FARM_RANGE.
+    let best_pos = Option<wire.Block>.None
+    let best_dist = 1.0e9f64
+    let is_harvest = false
+    for dy in -1i32..2 {
+        for dz in -FARM_RANGE..FARM_RANGE + 1 {
+            for dx in -FARM_RANGE..FARM_RANGE + 1 {
+                let pos = wire.Block { x: here.x + dx, y: here.y + dy, z: here.z + dz }
+                let st = g.world.block(pos) ?? continue
+                let short = support.short(g.table, st)
+                let ripe = match short {
+                    "wheat" | "carrots" | "potatoes" => growing.age_of(g.table, st) >= 7,
+                    "beetroots" => growing.age_of(g.table, st) >= 3,
+                    _ => false,
+                }
+                let plantable = false
+                if !ripe && has_seeds && st == blocks.AIR {
+                    let under = g.world.block(face.step(pos, face.DOWN)) ?? blocks.AIR
+                    if support.short(g.table, under) == "farmland" { plantable = true }
+                }
+                if !ripe && !plantable { continue }
+                let d2 = (dx * dx + dz * dz).to_f64()
+                if d2 < best_dist {
+                    best_dist = d2
+                    best_pos = .Some(pos)
+                    is_harvest = ripe
+                }
+            }
+        }
+    }
+    let .Some(target) = best_pos else { return false }
+    if best_dist <= 2.25 {
+        if is_harvest {
+            let st = g.world.block(target) ?? return false
+            let block_name = g.table.block_name(st)
+            let full_name = g.table.name(st)
+            g.shatter(target, -1)
+            for one in g.loot.block(block_name, full_name, items.NOTHING, mut g.dice) {
+                let s = items.Stack { item: one.0, count: one.1.to_u8(), damage: 0, magic: 0, work: 0 }
+                let left = inv_add(g.items, mut f.inv, s)
+                if left > 0 { things.pop(mut g, target, s.with_count(left)) }
+            }
+            // Immediately replant if we have a seed/crop.
+            plant_at(mut g, mut f, target)
+        } else {
+            plant_at(mut g, mut f, target)
+        }
+        return true
+    }
+    if b.path.is_empty() { villagers.walk_to(mut b, g, target, villagers.WALK_HASTE) }
+    true
+}
+
+priv fn plant_at(mut g: game.Game, mut f: villagers.Folk, at: wire.Block) {
+    let pairs: [(str, str); 4] = [
+        ("minecraft:wheat_seeds", "minecraft:wheat"),
+        ("minecraft:carrot", "minecraft:carrots"),
+        ("minecraft:potato", "minecraft:potatoes"),
+        ("minecraft:beetroot_seeds", "minecraft:beetroots"),
+    ]
+    for pair in pairs {
+        if inv_count(g.items, f.inv, pair.0) > 0 {
+            if g.table.id(pair.1) is .Some(st) {
+                let _ = inv_take(g.items, mut f.inv, pair.0, 1)
+                g.change(at, st)
+                let mid = body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 }
+                g.noise("minecraft:item.crop.plant", mid, 4, 1.0, 1.0, -1)
+                return
+            }
+        }
+    }
+}
+
+/// Shares excess food with a nearby hungry villager.
+priv fn step_share_food(b: beasts.Beast, mut g: game.Game, mut f: villagers.Folk) {
+    if b.grown < 0 || (b.age + b.id) % 60 != 0 { return }
+    let share_item = ""
+    let share_amt = 0u8
+    if inv_count(g.items, f.inv, "minecraft:bread") >= 6 {
+        share_item = "minecraft:bread"
+        share_amt = 3
+    } else if inv_count(g.items, f.inv, "minecraft:carrot") >= 24 {
+        share_item = "minecraft:carrot"
+        share_amt = 12
+    } else if inv_count(g.items, f.inv, "minecraft:potato") >= 24 {
+        share_item = "minecraft:potato"
+        share_amt = 12
+    } else if inv_count(g.items, f.inv, "minecraft:beetroot") >= 24 {
+        share_item = "minecraft:beetroot"
+        share_amt = 12
+    }
+    if share_item.is_empty() { return }
+    for other in g.beasts {
+        if other.id == b.id || other.dying > 0 || other.grown < 0 || !villagers.is_villager(g.herd.kinds[other.kind].name) { continue }
+        if beasts.away(b.at, other.at) > 5.0 { continue }
+        let .Some(of) = g.folk.get_view(other.id) else { continue }
+        if total_food(g.items, of) >= BREED_FOOD { continue }
+        let took = inv_take(g.items, mut f.inv, share_item, share_amt)
+        if took == 0 { return }
+        if g.items.id(share_item) is .Some(iid) {
+            let dx = other.at.x - b.at.x
+            let dz = other.at.z - b.at.z
+            let d = (dx * dx + dz * dz).sqrt()
+            let spd = if d > 0.01 { 0.3 / d } else { 0.0 }
+            things.toss(mut g, items.Stack { item: iid, count: took, damage: 0, magic: 0, work: 0 }, body.Place { x: b.at.x, y: b.at.y + 1.3, z: b.at.z }, body.Place { x: dx * spd, y: 0.2, z: dz * spd })
+        }
+        return
+    }
+}
+
+/// Checks if two willing adult villagers can breed when an unclaimed bed is available.
+priv fn step_breed(mut b: beasts.Beast, mut g: game.Game, mut f: villagers.Folk) -> bool {
+    if b.grown < 0 || b.rests > 0 || (b.age + b.id) % 20 != 0 { return false }
+    if total_food(g.items, f) < BREED_FOOD { return false }
+    // Look for a willing partner within 6 blocks (lower entity ID spawns the baby).
+    let partner_id = 0u32
+    let partner_pos = b.at
+    let partner_biome = f.biome
+    for other in g.beasts {
+        if other.id == b.id || other.dying > 0 || other.grown < 0 || other.rests > 0 || !villagers.is_villager(g.herd.kinds[other.kind].name) { continue }
+        if beasts.away(b.at, other.at) > 6.0 { continue }
+        let .Some(of) = g.folk.get_view(other.id) else { continue }
+        if total_food(g.items, of) >= BREED_FOOD {
+            partner_id = other.id
+            partner_pos = other.at
+            partner_biome = of.biome
+            break
+        }
+    }
+    if partner_id == 0 { return false }
+    if beasts.away(b.at, partner_pos) > 2.5 {
+        let goal = wire.Block { x: partner_pos.x.floor().to_i32(), y: partner_pos.y.floor().to_i32(), z: partner_pos.z.floor().to_i32() }
+        villagers.walk_to(mut b, g, goal, villagers.WALK_HASTE)
+        return true
+    }
+    if b.id > partner_id { return false }
+    // Must have an unclaimed bed available for the baby!
+    if !has_free_bed_for_baby(g, b) {
+        b.event(mut g, villagers.EVENT_ANGRY)
+        return false
+    }
+    eat_for_breeding(g.items, mut f)
+    if f.food_level < BREED_FOOD { return false }
+    let .Some(pf) = g.folk.lookup(partner_id) else { return false }
+    eat_for_breeding(g.items, mut pf)
+    if pf.food_level < BREED_FOOD {
+        g.folk.insert(partner_id, move pf)
+        return false
+    }
+    f.food_level -= BREED_FOOD
+    pf.food_level -= BREED_FOOD
+    g.folk.insert(partner_id, move pf)
+    b.rests = 6_000
+    if beasts.number(g, partner_id) is .Some(pi) { g.beasts[pi].rests = 6_000 }
+    b.event(mut g, villagers.EVENT_HEARTS)
+    let baby_id = beasts.add(mut g, b.kind, b.at, true)
+    // Baby biome: 50% local biome, 25% parent A, 25% parent B (vanilla 26.3).
+    let roll = g.dice.below(4)
+    let baby_biome = if roll == 0 { f.biome } else if roll == 1 { partner_biome } else { villagers.biome_at(g, b.at) }
+    if g.folk.lookup(baby_id) is .Some(bf) {
+        bf.biome = baby_biome
+        g.folk.insert(baby_id, move bf)
+    }
+    true
+}
+
+/// Shares gossip between two villagers and decays old gossip once per Minecraft day.
+pub fn share_and_decay_gossip(b: beasts.Beast, mut g: game.Game, mut f: villagers.Folk, gathering: bool) {
+    // Daily gossip decay (every 24000 ticks).
+    if g.tick >= f.last_gossip_decay + GOSSIP_DECAY_TICKS {
+        f.last_gossip_decay = g.tick
+        let kept: Vec<villagers.Gossip> = []
+        for gs in f.gossips {
+            let decay = match gs.kind {
+                villagers.GOSSIP_TRADING => 2i32,
+                villagers.GOSSIP_MINOR_POS => 1i32,
+                villagers.GOSSIP_MAJOR_POS => 0i32,
+                villagers.GOSSIP_MINOR_NEG => 20i32,
+                villagers.GOSSIP_MAJOR_NEG => 10i32,
+                _ => 1i32,
+            }
+            let next = gs.value - decay
+            if next > 0 { kept.push(villagers.Gossip { target: gs.target.clone(), kind: gs.kind, value: next }) }
+        }
+        f.gossips = move kept
+    }
+    // Share gossip with nearby villager (every 60 ticks while gathering, 200 ticks otherwise).
+    let period = if gathering { 60u32 } else { 200u32 }
+    if f.gossips.is_empty() || (b.age + b.id) % period != 0 { return }
+    for other in g.beasts {
+        if other.id == b.id || other.dying > 0 || !villagers.is_villager(g.herd.kinds[other.kind].name) { continue }
+        if beasts.away(b.at, other.at) > 4.0 { continue }
+        let .Some(of) = g.folk.lookup(other.id) else { continue }
+        for gs in f.gossips {
+            let (drop, cap) = match gs.kind {
+                villagers.GOSSIP_TRADING => (20i32, 25i32),
+                villagers.GOSSIP_MINOR_POS => (5i32, 200i32),
+                villagers.GOSSIP_MAJOR_POS => (20i32, 100i32),
+                villagers.GOSSIP_MINOR_NEG => (20i32, 200i32),
+                villagers.GOSSIP_MAJOR_NEG => (10i32, 100i32),
+                _ => (20i32, 100i32),
+            }
+            let transferred = gs.value - drop
+            if transferred > 0 { villagers.add_gossip(mut of, gs.target, gs.kind, transferred, cap) }
+        }
+        g.folk.insert(other.id, move of)
+        return
+    }
+}
+
+/// Runs daily life logic (sleep, bell alert, gather, farming, food sharing, breeding, gossip).
+/// Returns true if the villager's movement/action was handled this tick.
+pub fn step_day(mut b: beasts.Beast, mut g: game.Game, mut f: villagers.Folk) -> bool {
+    let day = g.time % 24_000
+    let phase = phase_of(day, f.job == villagers.NITWIT, b.grown < 0)
+    let want_sleep = phase == .Sleep || g.tick < f.bell_alert
+    // Validate claimed home bed still exists.
+    if (b.age + b.id) % 20 == 0 {
+        if f.home is .Some(bed) {
+            if g.world.block(bed) is .Some(st) {
+                if !g.table.is(st, "beds") {
+                    if f.sleeping == .Some(bed) { wake(mut g, mut b, mut f) }
+                    f.home = .None
+                }
+            }
+        }
+    }
+    // 1. Currently sleeping: wake up at dawn or if bed broken.
+    if f.sleeping is .Some(bed) {
+        if !want_sleep || g.world.block(bed) is .Some(st) && !g.table.is(st, "beds") {
+            wake(mut g, mut b, mut f)
+            return false
+        }
+        b.path.clear()
+        b.v = body.Place { x: 0.0, y: 0.0, z: 0.0 }
+        f.last_slept = g.tick
+        return true
+    }
+    // 2. Sleep time (or bell alert): claim a bed and walk to it to sleep.
+    if want_sleep {
+        if f.home is .None && (b.age + b.id) % 20 == 0 {
+            f.home = find_free_bed(g, b, BED_RANGE)
+        }
+        if f.home is .Some(bed) {
+            let dx = (b.at.x - (bed.x.to_f64() + 0.5)).abs()
+            let dz = (b.at.z - (bed.z.to_f64() + 0.5)).abs()
+            let dy = (b.at.y - bed.y.to_f64()).abs()
+            if dx <= 2.2 && dz <= 2.2 && dy <= 2.0 {
+                if g.world.block(bed) is .Some(st) {
+                    if g.table.is(st, "beds") && g.table.value(st, "occupied") != "true" {
+                        f.sleeping = .Some(bed)
+                        f.last_slept = g.tick
+                        set_bed_occupied(mut g, bed, true)
+                        b.path.clear()
+                        b.v = body.Place { x: 0.0, y: 0.0, z: 0.0 }
+                        b.at = body.Place { x: bed.x.to_f64() + 0.5, y: bed.y.to_f64() + BED_Y, z: bed.z.to_f64() + 0.5 }
+                        return true
+                    }
+                }
+            } else if b.path.is_empty() || (b.age + b.id) % 20 == 0 {
+                villagers.walk_to(mut b, g, bed, if g.tick < f.bell_alert { villagers.FLEE_HASTE } else { villagers.WALK_HASTE })
+            }
+            return true
+        }
+    }
+    // 3. Gossip sharing & decay.
+    share_and_decay_gossip(b, mut g, mut f, phase == .Meet)
+    // 4. Breeding & food sharing.
+    step_share_food(b, mut g, mut f)
+    if step_breed(mut b, mut g, mut f) { return true }
+    // 5. Walk toward nearby food items on the ground if hungry (or farmer).
+    if g.rules.on("mob_griefing") && (b.age + b.id) % 15 == 0 && (total_food(g.items, f) < BREED_FOOD || f.job == villagers.FARMER) {
+        for lying in g.lying {
+            let pos = lying.place()
+            if beasts.away(b.at, pos) < 8.0 && wants_item(f.job, g.items.kind(lying.stack_of()).name) {
+                villagers.walk_to(mut b, g, wire.Block { x: pos.x.floor().to_i32(), y: pos.y.floor().to_i32(), z: pos.z.floor().to_i32() }, villagers.WALK_HASTE)
+                return true
+            }
+        }
+    }
+    // 6. Gather at bell during meeting time (9000..11000).
+    if phase == .Meet {
+        if f.meeting is .None && (b.age + b.id) % 40 == 0 {
+            let here = wire.Block { x: b.at.x.floor().to_i32(), y: b.at.y.floor().to_i32(), z: b.at.z.floor().to_i32() }
+            let table = g.table
+            let bells = g.world.scan_blocks(here, BED_RANGE, 16, 8) { st => support.short(table, st) == "bell" }
+            if !bells.is_empty() { f.meeting = .Some(bells[0]) }
+        }
+        if f.meeting is .Some(bell) {
+            let dist = ((b.at.x - (bell.x.to_f64() + 0.5)) * (b.at.x - (bell.x.to_f64() + 0.5)) + (b.at.z - (bell.z.to_f64() + 0.5)) * (b.at.z - (bell.z.to_f64() + 0.5))).sqrt()
+            if dist > 4.0 && (b.path.is_empty() || (b.age + b.id) % 20 == 0) {
+                villagers.walk_to(mut b, g, bell, villagers.WALK_HASTE)
+            }
+            return true
+        }
+    }
+    // 7. Farmers farm crops during work/wander daytime.
+    if (phase == .Work || phase == .Wander) && step_farm(mut b, mut g, mut f) { return true }
+    false
+}

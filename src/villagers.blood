@@ -127,6 +127,17 @@ pub struct Folk {
     pub level_up_timer: u32
     /// Reputation gossips about players.
     pub gossips: Vec<Gossip>
+    /// Claimed home bed (head block), meeting bell, and active sleeping bed head.
+    pub home: Option<wire.Block>
+    pub meeting: Option<wire.Block>
+    pub sleeping: Option<wire.Block>
+    /// Tick of last sleep, bell alert end tick, and last gossip decay tick.
+    pub last_slept: u64
+    pub bell_alert: u64
+    pub last_gossip_decay: u64
+    /// Food level for breeding (12 points required to be willing) and 8-slot inventory.
+    pub food_level: u32
+    pub inv: Vec<items.Stack>
 }
 
 pub fn default_folk(biome: u32) -> Folk {
@@ -149,6 +160,14 @@ pub fn default_folk(biome: u32) -> Folk {
         last_restock_day: 0,
         level_up_timer: 0,
         gossips: [],
+        home: .None,
+        meeting: .None,
+        sleeping: .None,
+        last_slept: 0,
+        bell_alert: 0,
+        last_gossip_decay: 0,
+        food_level: 0,
+        inv: [],
     }
 }
 
@@ -264,12 +283,22 @@ pub fn on_add(mut g: game.Game, id: u32, name: str, at: body.Place) {
 
 /// Removes villager state when an entity leaves the world.
 pub fn forget(mut g: game.Game, id: u32) {
+    if g.folk.get_view(id) is .Some(f) {
+        if f.sleeping is .Some(bed) { village_life.set_bed_occupied(mut g, bed, false) }
+    }
     windows.close_merchant(mut g, id)
     let _ = g.folk.remove(id)
 }
 
-/// Called when a villager is hurt by a player (records minor_negative gossip).
+/// Called when a villager is hurt by a player (records minor_negative gossip and wakes if sleeping).
 pub fn on_hurt(mut g: game.Game, id: u32, attacker: Option<fight.Striker>) {
+    if g.folk.lookup(id) is .Some(f) {
+        if f.sleeping is .Some(bed) {
+            f.sleeping = .None
+            village_life.set_bed_occupied(mut g, bed, false)
+            g.folk.insert(id, move f)
+        }
+    }
     let .Some(who) = attacker else { return }
     let .Some(f) = g.folk.lookup(id) else { return }
     for fd in g.players.keys() {
@@ -326,6 +355,7 @@ pub fn state(g: game.Game, id: u32) -> u32 {
     let .Some(f) = g.folk.get_view(id) else { return 0 }
     let h = f.biome | (f.job << 4) | (f.level << 9)
     if f.head_shake > 0 { h = h | (1u32 << 14) }
+    if f.sleeping is .Some(_) { h = h | (1u32 << 15) }
     h
 }
 
@@ -335,6 +365,13 @@ pub fn looks(g: game.Game, b: beasts.Beast, mut out: std.bytes.Bytes) {
     if !has_data(name) { return }
     let f = g.folk.lookup(b.id) ?? default_folk(PLAINS)
     if name == "villager" {
+        if f.sleeping is .Some(bed) {
+            // Index 6: Pose (type 20) = 2 (SLEEPING); Index 14: sleeping_pos (type 11 = Optional<BlockPos>)
+            out.push_bytes([6u8, 20u8, 2u8, 14u8, 11u8, 1u8])
+            out.push_u64_be(wire.pack(bed))
+        } else {
+            out.push_bytes([6u8, 20u8, 0u8, 14u8, 11u8, 0u8])
+        }
         // Index 18: unhappy_counter (VarInt); Index 19: VillagerData (type 18); Index 20: VillagerDataFinalized (bool)
         if f.head_shake > 0 {
             out.push_bytes([18u8, 1u8])
@@ -823,8 +860,9 @@ pub fn think(mut b: beasts.Beast, mut g: game.Game) -> bool {
     trim_path(mut b)
     // Check and handle wooden doors along path.
     check_doors(mut g, b, mut f)
-    // 1. Flee from zombies or after being hurt.
+    // 1. Flee from zombies or after being hurt (wakes from sleep if threatened).
     if nearest_threat(g, b) is .Some(threat) {
+        if f.sleeping is .Some(_) { village_life.wake(mut g, mut b, mut f) }
         if b.path.is_empty() || b.haste < FLEE_HASTE || (b.age + b.id) % 10 == 0 { flee_from(mut b, mut g, threat) }
         trim_path(mut b)
         // Immediately check door on newly planned flee path.
@@ -833,18 +871,26 @@ pub fn think(mut b: beasts.Beast, mut g: game.Game) -> bool {
         return true
     }
     if b.flees > b.age {
+        if f.sleeping is .Some(_) { village_life.wake(mut g, mut b, mut f) }
         if b.path.is_empty() { roam(mut b, mut g, 6, FLEE_HASTE) }
         g.folk.insert(b.id, move f)
         return true
     }
-    // 2. Workstations & professions.
+    // 2. Daily life: sleep at night, bell alerts, gather, farm, breed, gossip.
+    if village_life.step_day(mut b, mut g, mut f) {
+        trim_path(mut b)
+        check_doors(mut g, b, mut f)
+        g.folk.insert(b.id, move f)
+        return true
+    }
+    // 3. Workstations & professions.
     if step_job(mut b, mut g, mut f) {
         trim_path(mut b)
         check_doors(mut g, b, mut f)
         g.folk.insert(b.id, move f)
         return true
     }
-    // 3. Calm wandering & looking at nearby players.
+    // 4. Calm wandering & looking at nearby players.
     if b.path.is_empty() && g.dice.below(120) == 0 { roam(mut b, mut g, 10, WALK_HASTE) }
     let eyes = body.Place { x: b.at.x, y: b.at.y + b.tall(g) * 0.85, z: b.at.z }
     if b.looks_at is .Some(fd) {
@@ -878,8 +924,14 @@ pub fn saved(g: game.Game, b: beasts.Beast, mut out: Vec<nbt.Field>) {
     if f.no_ai { out.push(nbt.field("NoAI", .Byte(1))) }
     if name == "villager" {
         out.push(nbt.field("Xp", .Int(f.xp.to_i32())))
+        out.push(nbt.field("FoodLevel", .Byte(f.food_level.to_u8())))
         out.push(nbt.field("RestocksToday", .Int(f.restocks_today.to_i32())))
         out.push(nbt.field("LastRestock", .Long(f.last_restock)))
+        if !f.inv.is_empty() {
+            let ilist: Vec<nbt.Tag> = []
+            for s in f.inv { if !s.is_empty() { ilist.push(.Group(g.items.saved(s))) } }
+            out.push(nbt.field("Inventory", .List(move ilist)))
+        }
         if !f.offers.is_empty() { out.push(nbt.field("Offers", trades.saved(g.items, f.offers))) }
         if !f.gossips.is_empty() {
             let glist: Vec<nbt.Tag> = []
@@ -902,16 +954,26 @@ pub fn saved(g: game.Game, b: beasts.Beast, mut out: Vec<nbt.Field>) {
             }
             out.push(nbt.field("Gossips", .List(move glist)))
         }
+        let mems: Vec<nbt.Field> = []
         if f.job_site is .Some(site) {
             let pos: Vec<u32> = [site.x.cast_unsigned(), site.y.cast_unsigned(), site.z.cast_unsigned()]
-            let mem = nbt.field("minecraft:job_site", .Group([
+            mems.push(nbt.field("minecraft:job_site", .Group([
                 nbt.field("value", .Group([
                     nbt.field("dimension", .Text("minecraft:overworld")),
                     nbt.field("pos", .Ints(move pos)),
                 ])),
-            ]))
-            out.push(nbt.field("Brain", .Group([nbt.field("memories", .Group([move mem]))])))
+            ])))
         }
+        if f.home is .Some(bed) {
+            let pos: Vec<u32> = [bed.x.cast_unsigned(), bed.y.cast_unsigned(), bed.z.cast_unsigned()]
+            mems.push(nbt.field("minecraft:home", .Group([
+                nbt.field("value", .Group([
+                    nbt.field("dimension", .Text("minecraft:overworld")),
+                    nbt.field("pos", .Ints(move pos)),
+                ])),
+            ])))
+        }
+        if !mems.is_empty() { out.push(nbt.field("Brain", .Group([nbt.field("memories", .Group(move mems))]))) }
     }
 }
 
@@ -929,6 +991,10 @@ pub fn restore_folk(tag: nbt.Tag, fallback_biome: u32) -> Folk {
     if tag.at("Xp") is .Some(x) {
         let xp = x.whole() ?? 0
         f.xp = if xp < 0 { 0 } else if xp > 1_000_000 { 1_000_000 } else { xp.to_u32() }
+    }
+    if tag.at("FoodLevel") is .Some(fl) {
+        let n = fl.whole() ?? 0
+        f.food_level = if n < 0 { 0 } else if n > 100 { 100 } else { n.to_u32() }
     }
     if tag.at("RestocksToday") is .Some(rt) {
         let n = rt.whole() ?? 0
@@ -971,6 +1037,18 @@ pub fn restore_folk(tag: nbt.Tag, fallback_biome: u32) -> Folk {
                 }
             }
         }
+        if (mems.at("minecraft:home") ?? .Group([])).at("value") is .Some(val) {
+            if val.at("pos") is .Some(.Ints(coords)) {
+                if coords.len() == 3 {
+                    let x = coords[0].cast_signed()
+                    let y = coords[1].cast_signed()
+                    let z = coords[2].cast_signed()
+                    if x.abs() < 30_000_000 && z.abs() < 30_000_000 && chunk.in_height(y) {
+                        f.home = .Some(wire.Block { x, y, z })
+                    }
+                }
+            }
+        }
     }
     f
 }
@@ -981,6 +1059,13 @@ pub fn restore(mut g: game.Game, mut b: beasts.Beast, tag: nbt.Tag) {
     if !has_data(name) { return }
     let f = restore_folk(tag, biome_at(g, b.at))
     if tag.at("Offers") is .Some(off) { f.offers = trades.restored(g.items, off) }
+    if tag.at("Inventory") is .Some(il) {
+        for entry in il.list() {
+            if f.inv.len() >= 8 { break }
+            let s = g.items.restored(entry)
+            if !s.is_empty() { f.inv.push(s) }
+        }
+    }
     g.folk.insert(b.id, move f)
 }
 

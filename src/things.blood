@@ -250,6 +250,10 @@ pub fn tick(mut g: game.Game) {
         i.show(mut g)
         if i.age % TELL_EVERY == 0 { i.tell(mut g) }
         if i.delay == 0 && taken(mut g, mut i) { continue }
+        if i.delay == 0 && village_life.pickup_item(mut g, i.at, mut i.stack) {
+            for other in i.seen.items_view() { g.send(other, ids.PLAY_OUT_REMOVE_ENTITIES, gone(i.id)) }
+            continue
+        }
         kept.push(i)
     }
     // What was thrown meanwhile comes last.
@@ -329,6 +333,8 @@ pub fn place_in(tag: nbt.Tag, name: str) -> Option<body.Place> {
 }
 
 pub fn Item.place(i: Item) -> body.Place { i.at }
+
+pub fn Item.stack_of(i: Item) -> items.Stack { i.stack }
 
 pub fn Item.saved(i: Item, g: game.Game) -> nbt.Tag {
     let out = base("item", i.uuid, i.at, i.v)
