@@ -205,6 +205,24 @@ pub fn number_for(v: std.json.Value, min_y: i32, max_y: i32) -> Number {
     }
 }
 
+/// The greatest number that can be drawn.
+pub fn greatest(n: Number) -> i32 {
+    match n {
+        .Fixed { n: one } => one,
+        .Even { high, .. } | .Low { high, .. } | .Around { high, .. } | .Middle { high, .. } | .Bound { high, .. } | .Bell { high, .. } => high,
+        .Weighted { list } => {
+            let most = chunk.MIN_Y
+            for one in list { if one.0 > most { most = one.0 } }
+            most
+        },
+        .Mixed { list } => {
+            let most = chunk.MIN_Y
+            for one in list { if greatest(one.0) > most { most = greatest(one.0) } }
+            most
+        },
+    }
+}
+
 pub fn draw(n: Number, mut r: rng.Rng) -> i32 {
     match n {
         .Fixed(n) => n,
@@ -642,7 +660,7 @@ priv fn Growth.feature(mut g: Growth, v: std.json.Value, name: str, t: blocks.Ta
             for i in 0..list.len() { if state_of(list.at(i) catch { _ => .Null }, t) is .Some(bud) { buds.push(bud) } }
             let of: Vec<u16> = []
             for key in ["outer_layer_provider", "middle_layer_provider", "inner_layer_provider", "alternate_inner_layer_provider"] { of.push(state_of(density.part(made, key)?, t) ?? fail bad("$name has an unknown block")) }
-            .Hidden(.Geode { shell: of[0], middle: of[1], inner: of[2], budding: of[3], buds: move buds, wide: number(density.part(v, "outer_wall_distance")?) })
+            .Hidden(.Geode(hidden.geode_of(v, move of, move buds, g.seed)?))
         },
         "minecraft:monster_room" => .Hidden(.Room(cages.stones(t)?)),
         "minecraft:underwater_magma" => .Hidden(.Magma(t.need("minecraft:magma_block")?)),

@@ -5,7 +5,7 @@
 /// Done: all kinds that the Overworld uses but those below.
 /// Clusters, points and columns of dripstone are measured block for block on official worlds that
 /// hold nothing else.
-/// TODO: the exact shapes of geodes, icebergs, coral and pools.
+/// TODO: the exact shapes of icebergs, coral and pools.
 /// Sources: minecraft.wiki `Feature` and the pages of the blocks; the official data files.
 namespace hidden
 
@@ -80,6 +80,28 @@ pub struct Cone {
     leans: (i32, f32)
 }
 
+/// A hollow ball of layers, dented, most with a crack.
+pub struct Geode {
+    /// From outside in: basalt, calcite, amethyst, and the amethyst that buds grow on.
+    layers: Vec<u16>
+    buds: Vec<u16>
+    /// How many points it is made around, how far from the start they lie on each axis, and how much
+    /// smaller the ball around each is.
+    points: growth.Number
+    wide: growth.Number
+    off: growth.Number
+    /// Where the air, the amethyst, the calcite and the basalt end.
+    walls: (f64, f64, f64, f64)
+    crack: f32
+    split: (f64, i32)
+    budding: f32
+    with_bud: f32
+    /// How many points may lie in air, water or lava.
+    bad: u32
+    waves: noise.Stack
+    dents: f64
+}
+
 /// How far the wind moves each row of a column sideways, and the row where it does not.
 @derive(Copy)
 priv struct Lean { x: f64, z: f64, y: i32 }
@@ -89,7 +111,7 @@ pub enum Kind {
     Spring { state: u16, rock: Vec<u16>, walls: u32, holes: u32, floor: bool }
     Pool { fluid: u16, rim: u16 }
     Room(cages.Stones)
-    Geode { shell: u16, middle: u16, inner: u16, budding: u16, buds: Vec<u16>, wide: growth.Number }
+    Geode(Geode)
     Magma { state: u16 }
     /// Lichen: a thin layer on the faces of blocks.
     Faces { of: Film }
@@ -558,7 +580,7 @@ pub fn Kind.put(k: Kind, mut s: growth.Site, t: blocks.Table, at: wire.Block, mu
         },
         .Room(of) => cages.build(mut s, t, of, at, mut r),
         .Pool { fluid, rim } => pool(mut s, t, fluid, rim, at, mut r),
-        .Geode { shell, middle, inner, budding, buds, wide } => geode(mut s, t, at, [shell, middle, inner, budding], buds, wide, mut r),
+        .Geode(g) => geode(mut s, t, g, at, mut r),
         .Magma(state) => {
             if !s.inside(at.x, at.z) || !t.has(s.look(at), blocks.HAS_WATER) { return [] }
             let y = at.y
@@ -854,73 +876,124 @@ priv fn beside(hole: Vec<bool>, x: i32, y: i32, z: i32) -> bool {
     x > 0 && hole[cell(x - 1, y, z)] || x < 15 && hole[cell(x + 1, y, z)] || z > 0 && hole[cell(x, y, z - 1)] || z < 15 && hole[cell(x, y, z + 1)] || y > 0 && hole[cell(x, y - 1, z)] || y < 7 && hole[cell(x, y + 1, z)]
 }
 
-/// Where the air, the amethyst, the calcite and the basalt of a geode end, in blocks from its
-/// middle: measured on official geodes.
-const WALLS: [f64; 4] = [4.8, 6.2, 7.4, 8.6]
+/// How far a geode reaches from its start.
+const REACH: i32 = 16
 
-/// A hollow ball of layers, dented, most with a crack.
-priv fn geode(mut s: growth.Site, t: blocks.Table, at: wire.Block, layers: [u16], buds: Vec<u16>, wide: growth.Number, mut r: rng.Rng) {
-    // The middles of the balls it is made of lie a few blocks from the start on each axis.
-    let middles: Vec<(f64, f64, f64)> = []
-    let bad = 0u32
-    for _ in 0..r.below(2) + 3 {
-        let by = wire.Block { x: growth.draw(wide, mut r), y: growth.draw(wide, mut r), z: growth.draw(wide, mut r) }
-        let here = s.look(moved(at, by))
-        if t.has(here, blocks.IS_AIR) || t.is(here, "geode_invalid_blocks") { bad += 1 }
-        middles.push((by.x.to_f64(), by.y.to_f64(), by.z.to_f64()))
+/// The values of a geode, and for those the file leaves out the usual ones of the wiki.
+pub fn geode_of(v: std.json.Value, move layers: Vec<u16>, move buds: Vec<u16>, seed: i64) -> Geode fails { registry.Problem } {
+    let wall = growth.view_or(v, "layers")
+    let crack = growth.view_or(v, "crack")
+    let points = growth.Number.Even { low: 3, high: 4 }
+    let off = growth.Number.Even { low: 1, high: 2 }
+    if v.get_view("distribution_points") is .Some(n) { points = growth.number(n) }
+    if v.get_view("point_offset") is .Some(n) { off = growth.number(n) }
+    Geode {
+        layers
+        buds
+        points
+        wide: growth.number(density.part(v, "outer_wall_distance")?)
+        off
+        walls: (growth.view_or(wall, "filling").as_f64() ?? 1.7, growth.view_or(wall, "inner_layer").as_f64() ?? 2.2, growth.view_or(wall, "middle_layer").as_f64() ?? 3.2, growth.view_or(wall, "outer_layer").as_f64() ?? 4.2)
+        crack: real_or(crack, "generate_crack_chance", 1.0)
+        split: (growth.view_or(crack, "base_crack_size").as_f64() ?? 2.0, growth.whole(crack, "crack_point_offset", 2))
+        budding: real_or(v, "use_alternate_layer0_chance", 0.0)
+        with_bud: real_or(v, "use_potential_placements_chance", 0.35)
+        bad: growth.whole(v, "invalid_blocks_threshold", 1).to_u32()
+        waves: geode_waves(seed)
+        dents: growth.view_or(v, "noise_multiplier").as_f64() ?? 0.05
     }
-    if bad > 1 { return }
-    // Waves that make the walls uneven: a direction, a start and a size each.
-    let waves: Vec<(f64, f64, f64, f64)> = []
-    for _ in 0..4 { waves.push((r.real() * 1.4 - 0.7, r.real() * 1.4 - 0.7, r.real() * 1.4 - 0.7, r.real() * std.f64.PI * 2.0)) }
-    let core = (0.0f64, 0.0f64, 0.0f64)
-    let count = middles.len().to_f64()
-    for m in middles { core = (core.0 + m.0 / count, core.1 + m.1 / count, core.2 + m.2 / count) }
-    let crack = r.part() < 0.95
-    let angle = r.real() * std.f64.PI * 2.0
-    let rise = r.real() - 0.5
-    let way = (angle.cos(), rise, angle.sin())
-    let long = (1.0 + rise * rise).sqrt()
-    let budding: Vec<wire.Block> = []
-    let has_buds = r.part() < 0.083 || buds.len() > 0
-    for dx in -8i32..17 {
-        for dy in -8i32..17 {
-            for dz in -8i32..17 {
+}
+
+/// The waves that dent the walls. They belong to the world and not to one geode: one octave from the
+/// seed of the world, as strong as 250,833 blocks of official geodes with strong waves ask for (5/6).
+priv fn geode_waves(seed: i64) -> noise.Stack {
+    let r = rng.of_legacy(seed)
+    noise.normal(noise.Shape { octave: -4, count: 1, amplitude: 0.955_388_883, evens_out: false, weights: [] }, mut r)
+}
+
+/// A geode. All rules are measured on official flat worlds with geodes of one point, without a crack
+/// or waves, and so on; in each of them every block is the same.
+priv fn geode(mut s: growth.Site, t: blocks.Table, g: Geode, at: wire.Block, mut r: rng.Rng) {
+    let count = growth.draw(g.points, mut r)
+    let size = r.real() / 2.0
+    let cracks = r.part() < g.crack
+    let n = count.to_f64()
+    let more = n / growth.greatest(g.wide).to_f64()
+    let points: Vec<(f64, f64, f64, f64)> = []
+    let bad = 0u32
+    for _ in 0..count {
+        let by = wire.Block { x: growth.draw(g.wide, mut r), y: growth.draw(g.wide, mut r), z: growth.draw(g.wide, mut r) }
+        let here = s.look(moved(at, by))
+        if t.has(here, blocks.IS_AIR) || t.is(here, "geode_invalid_blocks") {
+            bad += 1
+            if bad > g.bad { return }
+        }
+        points.push((by.x.to_f64(), by.y.to_f64(), by.z.to_f64(), growth.draw(g.off, mut r).to_f64()))
+    }
+    // The crack runs to one of four corners, around three points above each other.
+    let corner: Option<(f64, f64)> = .None
+    if cracks {
+        let far = n * 2.0 + 1.0
+        let side = r.below(4)
+        corner = .Some((if side == 0 || side == 2 { far } else { 0.0 }, if side == 1 || side == 2 { far } else { 0.0 }))
+    }
+    let split = 1.0 / (g.split.0 + size + (if count > 3 { more } else { 0.0 })).sqrt()
+    let inside = 1.0 / g.walls.0.sqrt()
+    let inner = 1.0 / (g.walls.1 + more).sqrt()
+    let middle = 1.0 / (g.walls.2 + more).sqrt()
+    let outer = 1.0 / (g.walls.3 + more).sqrt()
+    let hosts: Vec<wire.Block> = []
+    for dz in -REACH..REACH + 1 {
+        for dy in -REACH..REACH + 1 {
+            for dx in -REACH..REACH + 1 {
                 let x = dx.to_f64()
                 let y = dy.to_f64()
                 let z = dz.to_f64()
                 let near = 0.0f64
-                for m in middles { near += ((x - m.0) * (x - m.0) + (y - m.1) * (y - m.1) + (z - m.2) * (z - m.2)).sqrt() }
-                let off = near / count
-                if off > 12.0 { continue }
-                for w in waves { off += 0.55 * (x * w.0 + y * w.1 + z * w.2 + w.3).sin() }
-                if off > WALLS[3] { continue }
+                for p in points { near += 1.0 / ((x - p.0) * (x - p.0) + (y - p.1) * (y - p.1) + (z - p.2) * (z - p.2) + p.3).sqrt() }
+                // The waves are never stronger than 2.
+                if near + 2.0 * g.dents * n < outer { continue }
                 let place = moved(at, wire.Block { x: dx, y: dy, z: dz })
-                // How far from the line of the crack.
-                let px = x - core.0
-                let py = y - core.1
-                let pz = z - core.2
-                let along = (px * way.0 + py * way.1 + pz * way.2) / long
-                let split = crack && along > 0.0 && (px * px + py * py + pz * pz - along * along).abs().sqrt() < 2.8
-                if off < WALLS[0] || split {
+                let wave = g.waves.at(place.x.to_f64(), place.y.to_f64(), place.z.to_f64()).to_f64() * g.dents
+                near += wave * n
+                if near < outer { continue }
+                if near >= inside {
                     s.pass(t, place, AIR)
-                } else if off < WALLS[1] {
-                    let buds_here = has_buds && r.part() < 0.083
-                    s.pass(t, place, if buds_here { layers[3] } else { layers[2] })
-                    if buds_here { budding.push(place) }
-                } else if off < WALLS[2] {
-                    s.pass(t, place, layers[1])
+                    continue
+                }
+                if corner is .Some(c) {
+                    let open = 0.0f64
+                    for row in [1.0f64, 5.0, 7.0] {
+                        let far = (x - c.0) * (x - c.0) + (y - row) * (y - row) + (z - c.1) * (z - c.1) + g.split.1.to_f64()
+                        open += 1.0 / far.sqrt() + wave
+                    }
+                    if open >= split {
+                        s.pass(t, place, AIR)
+                        continue
+                    }
+                }
+                if near >= inner {
+                    let host = r.part() < g.budding
+                    s.pass(t, place, if host { g.layers[3] } else { g.layers[2] })
+                    if host && r.part() < g.with_bud { hosts.push(place) }
+                } else if near >= middle {
+                    s.pass(t, place, g.layers[1])
                 } else {
-                    s.pass(t, place, layers[0])
+                    s.pass(t, place, g.layers[0])
                 }
             }
         }
     }
-    for place in budding {
+    if g.buds.is_empty() { return }
+    for host in hosts {
+        let bud = g.buds[r.below(g.buds.len().to_u32()).to_u64()]
         for side in face.ALL {
-            let next = face.step(place, side)
-            if r.part() >= 0.35 || !s.inside(next.x, next.z) || !t.has(s.look(next), blocks.IS_AIR) { continue }
-            s.put(next, t.with(buds[r.below(buds.len().to_u32()).to_u64()], "facing", face.name(side)))
+            let next = face.step(host, side)
+            let there = s.look(next)
+            let wet = t.block(there) == t.block(t.id("minecraft:water") ?? AIR) && t.value(there, "level") == "0"
+            if !s.inside(next.x, next.z) || !t.has(there, blocks.IS_AIR) && !wet { continue }
+            s.pass(t, next, t.with(t.with(bud, "facing", face.name(side)), "waterlogged", if wet { "true" } else { "false" }))
+            break
         }
     }
 }
