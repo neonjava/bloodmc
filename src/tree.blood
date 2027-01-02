@@ -417,7 +417,8 @@ priv fn stand(mut s: growth.Site, t: blocks.Table, legs: Roots, trunk: wire.Bloc
     for at in all {
         let there = s.look(at)
         if t.is(there, "logs") { continue }
-        let mud = t.name(there) == "minecraft:mud" || t.name(there) == "minecraft:muddy_mangrove_roots"
+        // Muddy roots have an axis, so only the short name can be compared.
+        let mud = support.short(t, there) == "mud" || support.short(t, there) == "muddy_mangrove_roots"
         s.put(at, if mud { legs.muddy } else if t.has(there, blocks.HAS_WATER) { t.with(legs.root, "waterlogged", "true") } else { legs.root })
         // Nothing lies on roots in mud, and no draw is made for them.
         if mud { continue }
@@ -449,9 +450,9 @@ priv fn sink(s: growth.Site, t: blocks.Table, legs: Roots, trunk: wire.Block, he
     true
 }
 
-/// Whether a root can go through a block.
+/// Whether a root can go through a block. Logs stop it, measured on a whole mangrove swamp.
 priv fn sinks(s: growth.Site, t: blocks.Table, at: wire.Block) -> bool {
-    passes(s, t, at) || t.is(s.look(at), "mangrove_roots_can_grow_through")
+    takes(s, t, at) || t.is(s.look(at), "mangrove_roots_can_grow_through")
 }
 
 /// The height up to which a tree has room.
