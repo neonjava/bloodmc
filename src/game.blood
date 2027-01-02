@@ -166,6 +166,8 @@ pub struct Game {
     pub trade_book: trades.Book
     pub sulfur: sulfur.Rules
     pub trial_configs: trials.Book
+    /// Which biomes a biome tag holds.
+    pub biome_tags: Map<str, Vec<bool>>
     /// The kinds of creatures, and those that live.
     pub herd: beasts.Book
     pub beasts: Vec<beasts.Beast>
@@ -399,6 +401,7 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         trade_book: trades.empty_book(),
         sulfur: sulfur.empty(),
         trial_configs: trials.empty_book(),
+        biome_tags: Map.new(),
         herd: move herd,
         beasts: [],
         folk: Map.new(),

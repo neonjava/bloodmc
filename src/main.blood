@@ -110,6 +110,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Poll
         let drops = loot.load(o.data, registries)?
         let charm_rules = charms.load(o.data, registries)?
         let trade_book = trades.load(o.data, registries)
+        let biome_tags = structures.biome_tags(o.data, registries)
         let sulfur_rules = sulfur.load(registries)
         let trial_configs = trials.load(o.data)
         saves.prepare(o.world)?
@@ -144,6 +145,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Poll
         s.g.hard = level.hard
         s.g.rules = rules.read(.Group(level.rules.clone()))
         s.g.trade_book = move trade_book
+        s.g.biome_tags = move biome_tags
         s.g.sulfur = move sulfur_rules
         s.g.trial_configs = move trial_configs
         s.g.maps = maps.load_all(o.world)

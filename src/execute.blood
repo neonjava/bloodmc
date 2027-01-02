@@ -1,0 +1,459 @@
+/// The command /execute: another command, run as, at or under conditions of something else.
+///
+/// Why: maps and data packs are built on it, and operators test with it.
+/// Done: as, at, in, positioned (place, as, over), align, anchored, rotated, facing, summon, on
+/// (vehicle, passengers, controller, owner), if and unless with block, blocks, entity, biome,
+/// dimension and loaded, and run. All parts are read before the first is carried out.
+/// TODO: store; on attacker, target, leasher and origin; if data, items, score, predicate,
+/// function, slots and stopwatch.
+/// Sources: minecraft.wiki `Commands/execute`; the command report of the official server; answers
+/// of an official server to 105 commands (what it says, when it is silent, where players end up).
+namespace execute
+
+/// Most blocks that `if blocks` compares.
+const MOST_COMPARED: i64 = 32_768
+/// Directions are told in steps of this part of a circle (measured with `^ ^ ^`).
+const STEPS: f64 = 65_536.0
+
+/// A part of the command: what it does, and its first word behind the name.
+priv struct Step {
+    does: str
+    at: u64
+    /// For `if` true, for `unless` false.
+    yes: bool
+}
+
+/// What a condition found.
+priv struct Found {
+    holds: bool
+    count: Option<u64>
+}
+
+/// The sine of an angle in degrees, in steps of a circle; `quarter` turns it into the cosine.
+fn sine(degrees: f64, quarter: bool) -> f64 {
+    let n = (degrees / 360.0 * STEPS + if quarter { STEPS / 4.0 } else { 0.0 }).trunc()
+    (n / STEPS * 2.0 * std.f64.PI).sin()
+}
+
+/// The place that is so far to the left, up and ahead of somebody who looks there.
+pub fn ahead(from: body.Place, yaw: f64, pitch: f64, left: f64, up: f64, on: f64) -> body.Place {
+    let ax = sine(yaw + 90.0, true)
+    let az = sine(yaw + 90.0, false)
+    let level = sine(-pitch, true)
+    let rise = sine(-pitch, false)
+    let back = sine(90.0 - pitch, true)
+    let top = sine(90.0 - pitch, false)
+    // To the left is what stands upright on "ahead" and "up".
+    let (fx, fy, fz) = (ax * level, rise, az * level)
+    let (ux, uy, uz) = (ax * back, top, az * back)
+    let (lx, ly, lz) = (uy * fz - uz * fy, uz * fx - ux * fz, ux * fy - uy * fx)
+    body.Place {
+        x: from.x + fx * on + ux * up + lx * left,
+        y: from.y + fy * on + uy * up + ly * left,
+        z: from.z + fz * on + uz * up + lz * left,
+    }
+}
+
+test "places ahead are where the official server puts them" {
+    let a = ahead(body.Place { x: 0.5, y: -60.0, z: 0.5 }, 90.0, 30.0, 0.0, 0.0, 2.0)
+    assert((a.x + 1.231987).abs() < 0.000002 && (a.y + 60.999945).abs() < 0.000002 && (a.z - 0.5).abs() < 0.000002)
+    let b = ahead(body.Place { x: 3.5, y: -60.0, z: 3.5 }, 90.0, 0.0, 1.0, 0.0, 2.0)
+    assert((b.x - 1.5).abs() < 0.000002 && (b.y + 60.0).abs() < 0.000002 && (b.z - 4.5).abs() < 0.000002)
+}
+
+/// Where somebody has to look to see a place.
+fn toward(from: body.Place, to: body.Place) -> (f32, f32) {
+    let dx = to.x - from.x
+    let dy = to.y - from.y
+    let dz = to.z - from.z
+    let flat = (dx * dx + dz * dz).sqrt()
+    ((dz.atan2(dx) * 180.0 / std.f64.PI - 90.0).to_f32(), (-(dy.atan2(flat)) * 180.0 / std.f64.PI).to_f32())
+}
+
+priv fn full(name: str) -> str { if name.contains(":") { name.clone() } else { "minecraft:$name" } }
+
+priv fn want_dim(name: str) -> u8 fails { talk.Wrong } {
+    let .Some(d) = dims.by_name(name) else { fail talk.wrong("argument.dimension.invalid", full(name)) }
+    d
+}
+
+priv fn anchor(name: str) -> bool fails { talk.Wrong } {
+    match name {
+        "eyes" => true,
+        "feet" => false,
+        _ => fail talk.wrong("argument.anchor.invalid", name),
+    }
+}
+
+/// Each of x, y and z at most once.
+fn axes(word: str) -> Option<(bool, bool, bool)> {
+    let out = (false, false, false)
+    for i in 0..word.len() {
+        match word.byte(i) {
+            'x' if !out.0 => { out.0 = true },
+            'y' if !out.1 => { out.1 = true },
+            'z' if !out.2 => { out.2 = true },
+            _ => return .None,
+        }
+    }
+    if word.is_empty() { .None } else { .Some(out) }
+}
+
+test "axes are named once" {
+    assert(axes("xz") == .Some((true, false, true)) && axes("xx") == .None && axes("q") == .None && axes("") == .None)
+}
+
+/// Reads all parts; the last one is `run` or a condition.
+priv fn read(g: game.Game, words: [str]) -> Vec<Step> fails { talk.Wrong } {
+    let out: Vec<Step> = []
+    let i = 1u64
+    let may_end = false
+    while i < words.len() {
+        let name = words[i]
+        let next = if i + 1 < words.len() { words[i + 1].clone() } else { "" }
+        may_end = false
+        // The name of the step, where its words begin and how many there are.
+        let does = name.clone()
+        let at = i + 1
+        let size = 1u64
+        let yes = true
+        match name {
+            "run" => {
+                talk.need(words, i + 2)?
+                if !talk.is_command(next) { fail talk.wrong("command.unknown.command", "") }
+                if next == "execute" {
+                    let inner: Vec<str> = []
+                    for k in i + 1..words.len() { inner.push(words[k].clone()) }
+                    let _ = read(g, inner)?
+                }
+                out.push(Step { does, at, yes })
+                return out
+            },
+            "in" => {
+                talk.need(words, at + 1)?
+                let _ = want_dim(next)?
+            },
+            "as" | "at" => {
+                talk.need(words, at + 1)?
+                let _ = talk.picked(g, next)?
+            },
+            "align" => {
+                talk.need(words, at + 1)?
+                if axes(next) is .None { fail talk.wrong("arguments.swizzle.invalid", "") }
+            },
+            "anchored" => {
+                talk.need(words, at + 1)?
+                let _ = anchor(next)?
+            },
+            "summon" => {
+                talk.need(words, at + 1)?
+                if !g.herd.all.contains(full(next)) && !g.herd.all.contains(next) { fail talk.Wrong { key: "argument.resource.not_found", parts: [full(next), "minecraft:entity_type"] } }
+            },
+            "on" => {
+                talk.need(words, at + 1)?
+                match next {
+                    "attacker" | "controller" | "leasher" | "origin" | "owner" | "passengers" | "target" | "vehicle" => (),
+                    _ => fail talk.wrong("command.unknown.argument", next),
+                }
+            },
+            "positioned" | "rotated" | "facing" => {
+                talk.need(words, at + 1)?
+                if next == "as" && name != "facing" || next == "entity" && name == "facing" {
+                    does = "$name as"
+                    at = i + 2
+                    if name == "facing" { size = 2 }
+                    talk.need(words, at + size)?
+                    let _ = talk.picked(g, words[at])?
+                    if name == "facing" { let _ = anchor(words[at + 1])? }
+                } else if next == "over" && name == "positioned" {
+                    does = "over"
+                    at = i + 2
+                    talk.need(words, at + 1)?
+                    match words[at] {
+                        "world_surface" | "motion_blocking" | "motion_blocking_no_leaves" | "ocean_floor" => (),
+                        _ => fail talk.wrong("argument.enum.invalid", words[at]),
+                    }
+                } else {
+                    size = if name == "rotated" { 2 } else { 3 }
+                    talk.need(words, at + size)?
+                }
+            },
+            "if" | "unless" => {
+                talk.need(words, at + 1)?
+                yes = name == "if"
+                does = "if $next"
+                at = i + 2
+                may_end = true
+                size = match next {
+                    "block" | "biome" => 4,
+                    "blocks" => 10,
+                    "loaded" => 3,
+                    "entity" | "dimension" => 1,
+                    _ => fail talk.wrong("command.unknown.argument", next),
+                }
+                talk.need(words, at + size)?
+                let last = words[at + size - 1]
+                match next {
+                    "block" => if !last.starts_with("#") { let _ = talk.state_of(g, last.split("{")[0])? },
+                    "biome" => if !last.starts_with("#") && !g.herd.biomes.contains(full(last)) { fail talk.Wrong { key: "argument.resource.not_found", parts: [full(last), "minecraft:worldgen/biome"] } },
+                    "blocks" => if last != "all" && last != "masked" { fail talk.wrong("command.unknown.argument", last) },
+                    "entity" => { let _ = talk.picked(g, last)? },
+                    "dimension" => { let _ = want_dim(last)? },
+                    _ => (),
+                }
+            },
+            _ => fail talk.wrong("command.unknown.argument", name),
+        }
+        out.push(Step { does, at, yes })
+        i = at + size
+    }
+    if !may_end { fail talk.wrong("command.unknown.command", "") }
+    out
+}
+
+/// A block of the world, or why there is none.
+priv fn look(g: game.Game, at: wire.Block) -> u16 fails { talk.Wrong } {
+    let .Some(state) = g.world.block(at) else { fail talk.wrong("argument.pos.unloaded", "") }
+    state
+}
+
+/// Whether a block is the one that a word means: a name or a tag, with properties and data.
+priv fn is_block(g: game.Game, at: wire.Block, state: u16, word: str) -> bool fails { talk.Wrong } {
+    let head = word.split("{")[0].clone()
+    let name = head.split("[")[0].clone()
+    if name.starts_with("#") {
+        let tag = name.strip_prefix("#") ?? ""
+        if !g.table.is(state, tag.strip_prefix("minecraft:") ?? tag) { return false }
+    } else if support.short(g.table, state) != (name.strip_prefix("minecraft:") ?? name) {
+        return false
+    }
+    if head.contains("[") {
+        let inside = head.split("[")[1].clone()
+        for pair in (inside.strip_suffix("]") ?? inside).split(",") {
+            let half = pair.split("=")
+            if half.len() == 2 && g.table.value(state, half[0].trim()) != half[1].trim() { return false }
+        }
+    }
+    if word.contains("{") {
+        let start = word.find("{") ?? 0
+        let want = snbt.read(word[start..word.len()].clone()) catch { _ => fail talk.wrong("argument.nbt.expected.value", "") }
+        let .Some(has) = g.world.tag(at) else { return false }
+        return targets.fits(want, has)
+    }
+    true
+}
+
+/// Compares two boxes of blocks.
+priv fn same_boxes(g: game.Game, a: wire.Block, b: wire.Block, to: wire.Block, masked: bool) -> Found fails { talk.Wrong } {
+    for at in [a, b, to] { let _ = look(g, at)? }
+    let low = wire.Block { x: std.num.min(a.x, b.x), y: std.num.min(a.y, b.y), z: std.num.min(a.z, b.z) }
+    let high = wire.Block { x: std.num.max(a.x, b.x), y: std.num.max(a.y, b.y), z: std.num.max(a.z, b.z) }
+    let size = (high.x - low.x + 1).to_i64() * (high.y - low.y + 1).to_i64() * (high.z - low.z + 1).to_i64()
+    if size > MOST_COMPARED { fail talk.Wrong { key: "commands.execute.blocks.toobig", parts: ["$MOST_COMPARED", "$size"] } }
+    // The corners tell whether all of it is there.
+    for y in [0i32, high.y - low.y] {
+        if !g.world.in_height(to.y + y) { fail talk.wrong("argument.pos.unloaded", "") }
+        for x in [0i32, high.x - low.x] { for z in [0i32, high.z - low.z] {
+            let _ = look(g, wire.Block { x: low.x + x, y: low.y + y, z: low.z + z })?
+            let _ = look(g, wire.Block { x: to.x + x, y: to.y + y, z: to.z + z })?
+        } }
+    }
+    let n = 0u64
+    for y in 0..high.y - low.y + 1 { for z in 0..high.z - low.z + 1 { for x in 0..high.x - low.x + 1 {
+        let one = wire.Block { x: low.x + x, y: low.y + y, z: low.z + z }
+        let two = wire.Block { x: to.x + x, y: to.y + y, z: to.z + z }
+        let state = look(g, one)?
+        if masked && g.table.has(state, blocks.IS_AIR) { continue }
+        if look(g, two)? != state { return Found { holds: false, count: .None } }
+        if g.world.tag(one) is .Some(has) {
+            let .Some(other) = g.world.tag(two) else { return Found { holds: false, count: .None } }
+            if !targets.fits(has, other) || !targets.fits(other, has) { return Found { holds: false, count: .None } }
+        }
+        n += 1
+    } } }
+    Found { holds: true, count: .Some(n) }
+}
+
+priv fn holds(mut g: game.Game, c: talk.Context, s: Step, words: [str]) -> Found fails { talk.Wrong } {
+    let plain = match s.does {
+        "if entity" => {
+            let n = talk.picked(g, words[s.at])?.all(mut g, c.me, c.dim, c.pos).len()
+            return Found { holds: n > 0, count: if n > 0 { .Some(n) } else { .None } }
+        },
+        "if dimension" => want_dim(words[s.at])? == c.dim,
+        "if loaded" => {
+            let p = talk.spot(c, words, s.at, false)?
+            g.world.block(wire.Block { x: p.x.floor().to_i32(), y: g.world.min_y(), z: p.z.floor().to_i32() }) is .Some(_)
+        },
+        "if blocks" => return same_boxes(g, talk.place_of(g, c, words, s.at)?, talk.place_of(g, c, words, s.at + 3)?, talk.place_of(g, c, words, s.at + 6)?, words[s.at + 9] == "masked")?,
+        "if biome" => {
+            let at = talk.place_of(g, c, words, s.at)?
+            let _ = look(g, at)?
+            let want = words[s.at + 3]
+            let is = g.world.biome(at).to_u64()
+            if want.starts_with("#") {
+                let tag = want.strip_prefix("#") ?? ""
+                match g.biome_tags.get_view(tag.strip_prefix("minecraft:") ?? tag) {
+                    .Some(all) => is < all.len() && all[is],
+                    .None => false,
+                }
+            } else {
+                is < g.herd.biomes.len() && g.herd.biomes[is] == full(want)
+            }
+        },
+        _ => {
+            let at = talk.place_of(g, c, words, s.at)?
+            is_block(g, at, look(g, at)?, words[s.at + 3])?
+        },
+    }
+    Found { holds: plain, count: .None }
+}
+
+/// The first free height above the highest block that counts.
+priv fn over(g: game.Game, pos: body.Place, kind: str) -> f64 fails { talk.Wrong } {
+    let x = pos.x.floor().to_i32()
+    let z = pos.z.floor().to_i32()
+    let _ = look(g, wire.Block { x, y: g.world.min_y(), z })?
+    let .Some((y, _)) = g.world.highest(x, z, g.table) else { return g.world.min_y().to_f64() }
+    while y >= g.world.min_y() {
+        let state = look(g, wire.Block { x, y, z })?
+        let counts = match kind {
+            "world_surface" => !g.table.has(state, blocks.IS_AIR),
+            "motion_blocking" => g.table.has(state, blocks.MOTION),
+            "motion_blocking_no_leaves" => g.table.has(state, blocks.MOTION_NO_LEAVES),
+            _ => g.table.has(state, blocks.SOLID),
+        }
+        if counts { break }
+        y -= 1
+    }
+    (y + 1).to_f64()
+}
+
+/// What a context becomes by one part: nothing, one or many.
+priv fn turn(mut g: game.Game, c: talk.Context, s: Step, words: [str]) -> Vec<talk.Context> fails { talk.Wrong } {
+    let n = c.clone()
+    match s.does {
+        "in" => { n.dim = want_dim(words[s.at])? },
+        "positioned" => {
+            n.pos = talk.spot(c, words, s.at, true)?
+            n.eyes = false
+        },
+        "over" => { n.pos = body.Place { x: c.pos.x, y: over(g, c.pos, words[s.at])?, z: c.pos.z } },
+        "align" => {
+            if axes(words[s.at]) is .Some(by) {
+                n.pos = body.Place { x: if by.0 { c.pos.x.floor() } else { c.pos.x }, y: if by.1 { c.pos.y.floor() } else { c.pos.y }, z: if by.2 { c.pos.z.floor() } else { c.pos.z } }
+            }
+        },
+        "anchored" => { n.eyes = anchor(words[s.at])? },
+        "rotated" => {
+            n.yaw = talk.along(words[s.at], c.yaw.to_f64(), false)?.to_f32()
+            n.pitch = talk.along(words[s.at + 1], c.pitch.to_f64(), false)?.to_f32()
+        },
+        "facing" => {
+            let to = toward(talk.anchored(c), talk.spot(c, words, s.at, true)?)
+            n.yaw = to.0
+            n.pitch = to.1
+        },
+        "summon" => {
+            let .Some(made) = targets.made(mut g, words[s.at], c.pos) else { fail talk.wrong("commands.summon.failed", "") }
+            n.caller_name = made.name.clone()
+            n.me = .Some(made)
+        },
+        "on" => {
+            let .Some(me) = c.me else { return [] }
+            let out: Vec<talk.Context> = []
+            for one in targets.related(mut g, me, words[s.at]) {
+                let sub = c.clone()
+                sub.caller_name = one.name.clone()
+                sub.me = .Some(one.clone())
+                out.push(sub)
+            }
+            return out
+        },
+        _ => {
+            // All others are about what a word means, each on its own.
+            let out: Vec<talk.Context> = []
+            for one in talk.picked(g, words[s.at])?.all(mut g, c.me, c.dim, c.pos) {
+                let sub = c.clone()
+                match s.does {
+                    "as" => {
+                        sub.caller_name = one.name.clone()
+                        sub.me = .Some(one.clone())
+                    },
+                    "at" => {
+                        sub.dim = one.dim
+                        sub.pos = one.at
+                        sub.yaw = one.yaw
+                        sub.pitch = one.pitch
+                    },
+                    "positioned as" => { sub.pos = one.at },
+                    "rotated as" => {
+                        sub.yaw = one.yaw
+                        sub.pitch = one.pitch
+                    },
+                    _ => {
+                        let high = if anchor(words[s.at + 1])? { one.eyes() } else { 0.0 }
+                        let to = toward(talk.anchored(c), body.Place { x: one.at.x, y: one.at.y + high, z: one.at.z })
+                        sub.yaw = to.0
+                        sub.pitch = to.1
+                    },
+                }
+                out.push(sub)
+            }
+            return out
+        },
+    }
+    [n]
+}
+
+/// Whether a part may lead to many: from then on nothing that fails is told.
+fn splits(does: str) -> bool {
+    match does {
+        "as" | "at" | "on" | "positioned as" | "rotated as" | "facing as" => true,
+        _ => does.starts_with("if "),
+    }
+}
+
+/// Carries out the whole command.
+pub fn run(mut g: game.Game, ctx: talk.Context, words: [str]) fails { talk.Wrong } {
+    let steps = read(g, words)?
+    let all: Vec<talk.Context> = [ctx.clone()]
+    let quiet = false
+    let before = g.dim
+    for i in 0..steps.len() {
+        let s = steps[i]
+        let last = i + 1 == steps.len()
+        let next: Vec<talk.Context> = []
+        for c in all {
+            g.focus(c.dim)
+            let went: Result<(), talk.Wrong> = try {
+                if s.does == "run" {
+                    let rest: Vec<str> = []
+                    for k in s.at..words.len() { rest.push(words[k].clone()) }
+                    talk.run_ctx(mut g, c, rest)?
+                } else if s.does.starts_with("if ") {
+                    let f = holds(mut g, c, s, words)?
+                    if f.holds == s.yes {
+                        if last {
+                            if f.count is .Some(n) && s.yes { talk.tell(mut g, c, "commands.execute.conditional.pass_count", ["$n"]) } else { talk.tell(mut g, c, "commands.execute.conditional.pass", []) }
+                        } else {
+                            next.push(c.clone())
+                        }
+                    } else if last {
+                        if f.count is .Some(n) { fail talk.wrong("commands.execute.conditional.fail_count", "$n") }
+                        fail talk.wrong("commands.execute.conditional.fail", "")
+                    }
+                } else {
+                    for one in turn(mut g, c, s, words)? { next.push(one.clone()) }
+                }
+            }
+            if went is .Err(why) && !quiet {
+                g.focus(before)
+                fail why
+            }
+        }
+        if splits(s.does) { quiet = true }
+        all = next
+    }
+    g.focus(before)
+}

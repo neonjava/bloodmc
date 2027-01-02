@@ -435,7 +435,7 @@ priv fn data_of(g: game.Game, t: Target) -> nbt.Tag {
 }
 
 /// Whether all that is wanted is there. A list fits if each wanted entry fits some entry.
-fn fits(want: nbt.Tag, has: nbt.Tag) -> bool {
+pub fn fits(want: nbt.Tag, has: nbt.Tag) -> bool {
     match (want, has) {
         (.Group(fields), .Group(_)) => {
             for f in fields {
@@ -662,4 +662,63 @@ test "boxes and turns" {
     assert(meets(11.0, 1.0, 12.05, 12.95) && !meets(11.0, 1.0, 13.01, 13.99))
     assert(between(170.0, Range { low: 160.0, high: -160.0 }) && !between(0.0, Range { low: 160.0, high: -160.0 }))
     assert(uuid("00000000-0000-0001-0000-00000000000f") == .Some((1u64, 15u64)))
+}
+
+/// How high the eyes are above the feet.
+pub fn Target.eyes(t: Target) -> f64 { if t.fd >= 0 { 1.62 } else { t.tall * foes.eyes(t.sort) } }
+
+/// What has this number, in the dimension in focus.
+priv fn of_number(mut g: game.Game, id: u32) -> Option<Target> {
+    for fd in g.players.keys() { if player(mut g, fd) is .Some(t) { if t.id == id { return .Some(t) } } }
+    for t in others(g) { if t.id == id { return .Some(t.clone()) } }
+    .None
+}
+
+/// A new creature or thing, for `/execute summon`.
+pub fn made(mut g: game.Game, name: str, at: body.Place) -> Option<Target> {
+    let sort = short(name)
+    let old: std.Set<u32> = std.Set.new()
+    for t in others(g) { let _ = old.insert(t.id) }
+    if beasts.known(g, sort) is .Some(kind) {
+        let id = beasts.add(mut g, kind, at, false)
+        for i in 0..g.beasts.len() {
+            if g.beasts[i].id == id {
+                g.beasts[i].yaw = 0.0
+                g.beasts[i].head = 0.0
+            }
+        }
+    } else {
+        beasts.restore(mut g, nbt.Tag.Group([]).put("id", .Text("minecraft:$sort")).put("Pos", .List([.Double(at.x), .Double(at.y), .Double(at.z)])))
+    }
+    for t in others(g) { if !old.contains(t.id) { return .Some(t.clone()) } }
+    .None
+}
+
+/// Who belongs to somebody: what it rides, who rides it, who owns it.
+pub fn related(mut g: game.Game, t: Target, how: str) -> Vec<Target> {
+    let before = g.dim
+    g.focus(t.dim)
+    let found: Vec<u32> = []
+    match how {
+        "vehicle" => {
+            if t.fd >= 0 { if riding.of(g, t.fd) is .Some(m) { found.push(m) } }
+            for c in g.carts { if c.passenger == .Some(t.id) { found.push(c.id) } }
+        },
+        "passengers" | "controller" => {
+            for fd in g.players.keys() {
+                if riding.of(g, fd) == .Some(t.id) { if g.players.get_view(fd) is .Some(p) { found.push(p.entity) } }
+            }
+            if how == "passengers" { if carts.mob_in(g, t.id) is .Some(m) { found.push(m) } } else if found.len() > 1 { found.truncate(1) }
+        },
+        "owner" => {
+            for b in g.beasts { if b.id == t.id && !b.owner.is_empty() {
+                for fd in g.players.keys() { if g.players.get_view(fd) is .Some(p) { if p.uuid == b.owner { found.push(p.entity) } } }
+            } }
+        },
+        _ => (),
+    }
+    let out: Vec<Target> = []
+    for id in found { if of_number(mut g, id) is .Some(one) { out.push(one) } }
+    g.focus(before)
+    out
 }

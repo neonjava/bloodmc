@@ -309,6 +309,23 @@ priv fn read_biome_mask(tags_root: str, spec: std.json.Value, r: registry.Regist
     mask
 }
 
+/// Which biomes each biome tag holds, by the name of the tag.
+pub fn biome_tags(data: str, r: registry.Registries) -> Map<str, Vec<bool>> needs { std.sys.Fs } {
+    let root = "$data/generated/data/minecraft/tags/worldgen/biome"
+    let count = r.names("minecraft:worldgen/biome").len()
+    let out: Map<str, Vec<bool>> = Map.new()
+    for sub in ["", "has_structure/"] {
+        let files = std.sys.Fs.list("$root/$sub") catch { _ => continue }
+        for f in files {
+            let tag = f.name.strip_suffix(".json") ?? continue
+            let mask = Vec.filled<bool>(count, false)
+            add_biome_ref(mut mask, root, "#minecraft:$sub$tag", r, count, 0)
+            out.insert("$sub$tag", move mask)
+        }
+    }
+    out
+}
+
 priv fn add_biome_ref(mut mask: Vec<bool>, tags_root: str, ref_str: str, r: registry.Registries, count: u64, depth: u32) needs { std.sys.Fs } {
     if depth > 8 { return }
     if ref_str.starts_with("#") {

@@ -2,7 +2,7 @@
 ///
 /// Why: players talk to each other, and operators steer the world.
 /// Done: chat, /me, /say, /msg, /list, /help, /seed, /gamemode, /tp, /give, /clear, /kill, /time,
-/// /setblock and /fill; the client learns the shape of all commands.
+/// /setblock, /fill and /execute (`execute`); the client learns the shape of all commands.
 /// TODO: signed chat, other commands, choosing by distance or kind, commands from the console,
 /// levels between a player and an operator.
 /// Sources: minecraft.wiki `Commands` and `Java Edition protocol/Command data`.
@@ -16,9 +16,9 @@ const MOST_GIVEN: u32 = 6_400
 const MODES: [str; 4] = ["survival", "creative", "adventure", "spectator"]
 
 /// Why a command did nothing: a text of the official game and what goes into it.
-priv struct Wrong {
-    key: str
-    parts: Vec<str>
+pub struct Wrong {
+    pub key: str
+    pub parts: Vec<str>
 }
 
 /// The line that a player or all players see.
@@ -57,16 +57,18 @@ pub fn chat(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.Mal
 }
 
 /// Execution context for a command (may be shifted by `/execute in`, `as`, `at`, `positioned`).
-priv struct Context {
-    dim: u8
-    pos: body.Place
-    yaw: f32
-    pitch: f32
+pub struct Context {
+    pub dim: u8
+    pub pos: body.Place
+    pub yaw: f32
+    pub pitch: f32
+    /// Whether `^` counts from the eyes.
+    pub eyes: bool
     /// Who the command is about if it does not say.
-    me: Option<targets.Target>
-    caller_fd: i32
-    caller_name: str
-    steers: bool
+    pub me: Option<targets.Target>
+    pub caller_fd: i32
+    pub caller_name: str
+    pub steers: bool
 }
 
 /// A command.
@@ -81,6 +83,7 @@ pub fn command(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.
         pos: body.Place { x: p.x, y: p.y, z: p.z },
         yaw: p.yaw,
         pitch: p.pitch,
+        eyes: false,
         me: targets.player(mut g, fd),
         caller_fd: fd,
         caller_name: p.name.clone(),
@@ -89,7 +92,7 @@ pub fn command(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.
     run_ctx(mut g, ctx, words) catch { Wrong { key, parts } => g.send(fd, ids.PLAY_OUT_SYSTEM_CHAT, line(key, parts, "red")) }
 }
 
-priv fn wrong(key: str, one: str) -> Wrong { Wrong { key: key.clone(), parts: [one.clone()] } }
+pub fn wrong(key: str, one: str) -> Wrong { Wrong { key: key.clone(), parts: [one.clone()] } }
 
 /// The part of a text after its first `n` words.
 priv fn after(words: [str], n: u64) -> str {
@@ -98,7 +101,7 @@ priv fn after(words: [str], n: u64) -> str {
     out
 }
 
-priv fn need(words: [str], n: u64) fails { Wrong } { if words.len() < n { fail wrong("command.unknown.command", "") } }
+pub fn need(words: [str], n: u64) fails { Wrong } { if words.len() < n { fail wrong("command.unknown.command", "") } }
 
 /// The item that a word means, with its potion and enchantments.
 priv fn item_of(mut g: game.Game, word: str) -> items.Stack fails { Wrong } {
@@ -159,7 +162,7 @@ priv fn slot_of(name: str) -> Option<u64> {
 }
 
 /// Reads whom a word means.
-priv fn picked(g: game.Game, word: str) -> targets.Pick fails { Wrong } {
+pub fn picked(g: game.Game, word: str) -> targets.Pick fails { Wrong } {
     targets.read(word, g.herd.all) catch { targets.Wrong { key, part } => fail wrong(key, part) }
 }
 
@@ -177,7 +180,7 @@ priv fn who(mut g: game.Game, ctx: Context, word: str) -> Vec<i32> fails { Wrong
 priv fn all_of(mut g: game.Game, ctx: Context, word: str) -> Vec<targets.Target> fails { Wrong } {
     let p = picked(g, word)?
     let out = p.all(mut g, ctx.me, ctx.dim, ctx.pos)
-    if out.is_empty() { fail wrong(if p.may_be_creatures() { "argument.entity.notfound.entity" } else { "argument.entity.notfound.player" }, "") }
+    if out.is_empty() { fail wrong("argument.entity.notfound.entity", "") }
     out
 }
 
@@ -194,7 +197,7 @@ priv fn my_player(ctx: Context) -> Vec<i32> fails { Wrong } {
 }
 
 /// A number of a place; `~` counts from where the player is.
-priv fn along(word: str, from: f64, middle: bool) -> f64 fails { Wrong } {
+pub fn along(word: str, from: f64, middle: bool) -> f64 fails { Wrong } {
     let n = word.clone()
     let start = 0.0f64
     if word.starts_with("~") {
@@ -207,14 +210,45 @@ priv fn along(word: str, from: f64, middle: bool) -> f64 fails { Wrong } {
     if middle && start == 0.0 && !word.starts_with("~") && !word.contains(".") { v + 0.5 } else { v + start }
 }
 
-priv fn place_of(g: game.Game, pos: body.Place, words: [str], at: u64) -> wire.Block fails { Wrong } {
-    need(words, at + 3)?
-    let y = along(words[at + 1], pos.y, false)?.floor().to_i32()
-    if !g.world.in_height(y) { fail wrong("argument.pos.outofworld", "") }
-    wire.Block { x: along(words[at], pos.x, false)?.floor().to_i32(), y, z: along(words[at + 2], pos.z, false)?.floor().to_i32() }
+/// Where `^` counts from.
+pub fn anchored(c: Context) -> body.Place {
+    let high = if c.me is .Some(t) && c.eyes { t.eyes() } else { 0.0 }
+    body.Place { x: c.pos.x, y: c.pos.y + high, z: c.pos.z }
 }
 
-priv fn state_of(g: game.Game, word: str) -> u16 fails { Wrong } {
+/// A place of three words; whole numbers mean the middle of a block if `middle`.
+pub fn spot(c: Context, words: [str], at: u64, middle: bool) -> body.Place fails { Wrong } {
+    need(words, at + 3)?
+    if words[at].starts_with("^") {
+        let by: Vec<f64> = []
+        for i in at..at + 3 {
+            if !words[i].starts_with("^") { fail wrong("argument.pos.mixed", "") }
+            let n = (words[i].strip_prefix("^") ?? "").clone()
+            by.push(if n.is_empty() { 0.0 } else { along(n, 0.0, false)? })
+        }
+        return execute.ahead(anchored(c), c.yaw.to_f64(), c.pitch.to_f64(), by[0], by[1], by[2])
+    }
+    for i in at..at + 3 { if words[i].starts_with("^") { fail wrong("argument.pos.mixed", "") } }
+    body.Place { x: along(words[at], c.pos.x, middle)?, y: along(words[at + 1], c.pos.y, false)?, z: along(words[at + 2], c.pos.z, middle)? }
+}
+
+pub fn place_of(g: game.Game, c: Context, words: [str], at: u64) -> wire.Block fails { Wrong } {
+    let p = spot(c, words, at, false)?
+    let y = p.y.floor().to_i32()
+    if !g.world.in_height(y) { fail wrong("argument.pos.outofworld", "") }
+    wire.Block { x: p.x.floor().to_i32(), y, z: p.z.floor().to_i32() }
+}
+
+/// Whether a command of this name is known.
+pub fn is_command(name: str) -> bool {
+    for c in commands() { if c.name == name { return true } }
+    false
+}
+
+/// Answers the one who gave the command.
+pub fn tell(mut g: game.Game, c: Context, key: str, parts: [str]) { g.send(c.caller_fd, ids.PLAY_OUT_SYSTEM_CHAT, line(key, parts, "")) }
+
+pub fn state_of(g: game.Game, word: str) -> u16 fails { Wrong } {
     let full = if word.contains(":") { word.clone() } else { "minecraft:$word" }
     let name = full.split("[")[0].clone()
     let .Some(state) = g.table.id(name) else { fail wrong("argument.block.id.invalid", name) }
@@ -253,66 +287,12 @@ test "places are told with six digits" {
     assert(exact(8.5) == "8.500000" && exact(-60.0) == "-60.000000" && exact(0.0000001) == "0.000000")
 }
 
-priv fn run_ctx(mut g: game.Game, ctx: Context, words: [str]) fails { Wrong } {
+pub fn run_ctx(mut g: game.Game, ctx: Context, words: [str]) fails { Wrong } {
     if words.is_empty() { return }
     let fd = ctx.caller_fd
     let name = words[0].clone()
     if !for_all(name) && !ctx.steers { fail wrong("command.unknown.command", "") }
-    if name == "execute" {
-        let cur = ctx.clone()
-        let i = 1u64
-        while i < words.len() {
-            match words[i] {
-                "in" => {
-                    need(words, i + 2)?
-                    let .Some(d) = dims.by_name(words[i + 1]) else { fail wrong("argument.dimension.invalid", words[i + 1]) }
-                    cur.dim = d
-                    i += 2
-                },
-                "as" | "at" => {
-                    need(words, i + 2)?
-                    let p = picked(g, words[i + 1])?
-                    let rest: Vec<str> = ["execute"]
-                    for k in i + 2..words.len() { rest.push(words[k].clone()) }
-                    // One that fails does not keep the others from it.
-                    let all = p.all(mut g, cur.me, cur.dim, cur.pos)
-                    let single = all.len() == 1
-                    for one in all {
-                        let sub = cur.clone()
-                        if words[i] == "as" {
-                            sub.me = .Some(one.clone())
-                            sub.caller_name = one.name.clone()
-                        } else {
-                            sub.dim = one.dim
-                            sub.pos = one.at
-                            sub.yaw = one.yaw
-                            sub.pitch = one.pitch
-                        }
-                        run_ctx(mut g, sub, rest) catch { Wrong { key, parts } => if single { fail Wrong { key, parts } } }
-                    }
-                    return
-                },
-                "positioned" => {
-                    need(words, i + 4)?
-                    cur.pos = body.Place {
-                        x: along(words[i + 1], cur.pos.x, false)?,
-                        y: along(words[i + 2], cur.pos.y, false)?,
-                        z: along(words[i + 3], cur.pos.z, false)?,
-                    }
-                    i += 4
-                },
-                "run" => {
-                    need(words, i + 2)?
-                    let sub: Vec<str> = []
-                    for k in i + 1..words.len() { sub.push(words[k].clone()) }
-                    run_ctx(mut g, cur, sub)?
-                    return
-                },
-                _ => fail wrong("command.unknown.argument", words[i]),
-            }
-        }
-        return
-    }
+    if name == "execute" { return execute.run(mut g, ctx, words)? }
     let prev_dim = g.dim
     g.focus(ctx.dim)
     let tell: Vec<(str, Vec<str>)> = []
@@ -371,7 +351,7 @@ priv fn run_ctx(mut g: game.Game, ctx: Context, words: [str]) fails { Wrong } {
                 let first = 1u64
                 let named = false
                 if words.len() == 3 || words.len() >= 5 {
-                    let looks_like_pos = words.len() >= 4 && (words[1].starts_with("~") || (try std.num.parse_f64(words[1])).is_ok())
+                    let looks_like_pos = words.len() >= 4 && (words[1].starts_with("~") || words[1].starts_with("^") || (try std.num.parse_f64(words[1])).is_ok())
                     if !looks_like_pos {
                         named = true
                         first = 2
@@ -386,7 +366,7 @@ priv fn run_ctx(mut g: game.Game, ctx: Context, words: [str]) fails { Wrong } {
                     if moves.len() == 1 { tell.push(("commands.teleport.success.entity.single", [moves[0].name.clone(), to.name.clone()])) } else { tell.push(("commands.teleport.success.entity.multiple", ["${moves.len()}", to.name.clone()])) }
                 } else {
                     need(words, first + 3)?
-                    let to = body.Place { x: along(words[first], ctx.pos.x, true)?, y: along(words[first + 1], ctx.pos.y, false)?, z: along(words[first + 2], ctx.pos.z, true)? }
+                    let to = spot(ctx, words, first, true)?
                     let turn = Option<(f32, f32)>.None
                     if words.len() >= first + 5 { turn = .Some((along(words[first + 3], ctx.yaw.to_f64(), false)?.to_f32(), along(words[first + 4], ctx.pitch.to_f64(), false)?.to_f32())) }
                     for one in moves {
@@ -556,7 +536,7 @@ priv fn run_ctx(mut g: game.Game, ctx: Context, words: [str]) fails { Wrong } {
                 }
                 if g.items.kinds[s.item.to_u64()].name == "minecraft:air" { s = items.NOTHING }
                 if in_block {
-                    let place = place_of(g, ctx.pos, words, 3)?
+                    let place = place_of(g, ctx, words, 3)?
                     let size = hoppers.size(support.short(g.table, g.world.block(place) ?? blocks.AIR))
                     let n = std.num.parse_u64(words[6].strip_prefix("container.") ?? "") catch { _ => fail wrong("slot.unknown", words[6]) }
                     if size == 0 || n >= size { fail wrong("commands.item.target.not_a_container", "") }
@@ -642,7 +622,7 @@ priv fn run_ctx(mut g: game.Game, ctx: Context, words: [str]) fails { Wrong } {
                 if kind == g.herd.kinds.len() && !bolt && !is_item && !plain { fail wrong("commands.summon.failed", "") }
                 let at = ctx.pos
                 if words.len() > 4 {
-                    at = body.Place { x: along(words[2], ctx.pos.x, true)?, y: along(words[3], ctx.pos.y, false)?, z: along(words[4], ctx.pos.z, true)? }
+                    at = spot(ctx, words, 2, true)?
                     if !g.world.in_height(at.y.floor().to_i32()) || at.x.abs() > 3.0e7 || at.z.abs() > 3.0e7 { fail wrong("commands.summon.invalidPosition", "") }
                 }
                 if bolt {
@@ -680,7 +660,7 @@ priv fn run_ctx(mut g: game.Game, ctx: Context, words: [str]) fails { Wrong } {
             },
             "setblock" => {
                 need(words, 5)?
-                let at = place_of(g, ctx.pos, words, 1)?
+                let at = place_of(g, ctx, words, 1)?
                 let raw = if words[4].contains("{") { after(words, 4) } else { words[4].clone() }
                 let nbt_pos = try { Option<u64>.Some(raw.find("{")?) } catch { _ => Option<u64>.None }
                 let head = match nbt_pos {
@@ -710,8 +690,8 @@ priv fn run_ctx(mut g: game.Game, ctx: Context, words: [str]) fails { Wrong } {
             },
             "fill" => {
                 need(words, 8)?
-                let a = place_of(g, ctx.pos, words, 1)?
-                let b = place_of(g, ctx.pos, words, 4)?
+                let a = place_of(g, ctx, words, 1)?
+                let b = place_of(g, ctx, words, 4)?
                 let state = state_of(g, words[7])?
                 let (x0, x1) = if a.x < b.x { (a.x, b.x) } else { (b.x, a.x) }
                 let (y0, y1) = if a.y < b.y { (a.y, b.y) } else { (b.y, a.y) }
@@ -799,6 +779,9 @@ priv enum Shape {
     Effect
     Mode
     Text
+    /// A kind of argument without settings, by its number.
+    Plain { id: u32 }
+    Biome
 }
 
 /// A word of a command, and what may follow it.
@@ -808,16 +791,66 @@ priv struct Node {
     /// Whether the command may end here.
     ends: bool
     next: Vec<Node>
+    /// Where the client reads on.
+    then: Then
 }
 
-priv fn word(name: str, move next: Vec<Node>) -> Node { Node { name: name.clone(), shape: .Exact, ends: next.is_empty(), next: move next } }
+@derive(Copy)
+priv enum Then { Here, Execute, Top }
 
-priv fn part(name: str, move shape: Shape, move next: Vec<Node>) -> Node { Node { name: name.clone(), shape: move shape, ends: next.is_empty(), next: move next } }
+priv fn word(name: str, move next: Vec<Node>) -> Node { Node { name: name.clone(), shape: .Exact, ends: next.is_empty(), next: move next, then: .Here } }
+
+priv fn part(name: str, move shape: Shape, move next: Vec<Node>) -> Node { Node { name: name.clone(), shape: move shape, ends: next.is_empty(), next: move next, then: .Here } }
 
 priv fn Node.or_end(move n: Node) -> Node {
     let out = move n
     out.ends = true
     out
+}
+
+/// After this the client reads the parts of /execute again.
+priv fn Node.again(move n: Node) -> Node {
+    n.ends = false
+    n.then = .Execute
+    n
+}
+
+/// The same for a condition, which may also be the end.
+priv fn Node.may_end(move n: Node) -> Node {
+    n.then = .Execute
+    n
+}
+
+/// The parts of /execute.
+priv fn executes() -> Node {
+    let out: Vec<Node> = []
+    let run = word("run", [])
+    run.ends = false
+    run.then = .Top
+    out.push(run)
+    for name in ["if", "unless"] {
+        let ways: Vec<Node> = [word("all", []).may_end(), word("masked", []).may_end()]
+        out.push(word(name, [
+            word("biome", [part("pos", .Plain { id: 8 }, [part("biome", .Biome, []).may_end()])]),
+            word("block", [part("pos", .Plain { id: 8 }, [part("block", .Plain { id: 13 }, []).may_end()])]),
+            word("blocks", [part("start", .Plain { id: 8 }, [part("end", .Plain { id: 8 }, [part("destination", .Plain { id: 8 }, move ways)])])]),
+            word("dimension", [part("dimension", .Plain { id: 41 }, []).may_end()]),
+            word("entity", [part("entities", .Entities, []).may_end()]),
+            word("loaded", [part("pos", .Plain { id: 8 }, []).may_end()]),
+        ]))
+    }
+    for name in ["as", "at"] { out.push(word(name, [part("targets", .Entities, []).again()])) }
+    out.push(word("in", [part("dimension", .Plain { id: 41 }, []).again()]))
+    out.push(word("align", [part("axes", .Plain { id: 32 }, []).again()]))
+    out.push(word("anchored", [part("anchor", .Plain { id: 38 }, []).again()]))
+    out.push(word("positioned", [part("pos", .Place, []).again(), word("as", [part("targets", .Entities, []).again()]), word("over", [part("heightmap", .Plain { id: 51 }, []).again()])]))
+    out.push(word("rotated", [part("rot", .Plain { id: 29 }, []).again(), word("as", [part("targets", .Entities, []).again()])]))
+    out.push(word("facing", [part("pos", .Place, []).again(), word("entity", [part("targets", .Entities, [part("anchor", .Plain { id: 38 }, []).again()])])]))
+    out.push(word("summon", [part("entity", .Beast, []).again()]))
+    let kin: Vec<Node> = []
+    for name in ["attacker", "controller", "leasher", "origin", "owner", "passengers", "target", "vehicle"] { kin.push(word(name, []).again()) }
+    out.push(word("on", move kin))
+    word("execute", move out)
 }
 
 priv fn commands() -> Vec<Node> {
@@ -859,19 +892,25 @@ priv fn commands() -> Vec<Node> {
         out.push(word(name, move much))
     }
     out.push(word("tag", [part("targets", .Entities, [word("list", []), word("add", [part("name", .Text, [])]), word("remove", [part("name", .Text, [])])])]))
-    out.push(word("execute", [word("in", [part("dimension", .Text, [word("run", [part("command", .Rest, [])])])])]))
+    out.push(executes())
     out.push(word("locate", [word("structure", [part("structure", .Text, [])])]))
     out
 }
 
 /// Writes a node after all that follow it, and returns its number.
-priv fn Node.put(n: Node, mut out: std.bytes.Bytes, mut count: u32) -> u32 {
+/// Writes a word and all after it; `execute` and `top` are the numbers of the places to go on at.
+priv fn Node.put(n: Node, mut out: std.bytes.Bytes, mut count: u32, execute: u32, top: u32) -> u32 {
     let next: Vec<u32> = []
-    for one in n.next { next.push(one.put(mut out, mut count)) }
+    for one in n.next { next.push(one.put(mut out, mut count, execute, top)) }
     let kind = if n.shape is .Exact { 1u8 } else { 2u8 }
-    out.push_byte(kind | (if n.ends { 4u8 } else { 0u8 }))
+    out.push_byte(kind | (if n.ends { 4u8 } else { 0u8 }) | (if n.then is .Here { 0u8 } else { 8u8 }))
     wire.put_varint(mut out, next.len().to_u32())
     for one in next { wire.put_varint(mut out, one) }
+    match n.then {
+        .Here => (),
+        .Execute => wire.put_varint(mut out, execute),
+        .Top => wire.put_varint(mut out, top),
+    }
     wire.put_text(mut out, n.name)
     match n.shape {
         .Exact => (),
@@ -908,6 +947,11 @@ priv fn Node.put(n: Node, mut out: std.bytes.Bytes, mut count: u32) -> u32 {
             wire.put_text(mut out, "minecraft:mob_effect")
         },
         .Mode => wire.put_varint(mut out, 42),
+        .Plain { id } => wire.put_varint(mut out, id),
+        .Biome => {
+            wire.put_varint(mut out, 44)
+            wire.put_text(mut out, "minecraft:worldgen/biome")
+        },
         .Text => {
             wire.put_varint(mut out, 5)
             out.push_byte(0)
@@ -923,7 +967,14 @@ pub fn show(mut g: game.Game, fd: i32) {
     let nodes = std.bytes.Bytes.new()
     let count = 0u32
     let roots: Vec<u32> = []
-    for c in commands() { if p.steers || for_all(c.name) { roots.push(c.put(mut nodes, mut count)) } }
+    let all = commands()
+    // The numbers are only known once all is written: the first round finds them.
+    let execute = 0u32
+    for c in all { if p.steers || for_all(c.name) { let n = c.put(mut nodes, mut count, 0, 0); if c.name == "execute" { execute = n } } }
+    let top = count
+    nodes = std.bytes.Bytes.new()
+    count = 0
+    for c in all { if p.steers || for_all(c.name) { roots.push(c.put(mut nodes, mut count, execute, top)) } }
     let b = std.bytes.Bytes.new()
     wire.put_varint(mut b, count + 1)
     b.push_bytes(nodes)
