@@ -409,7 +409,7 @@ priv fn stand(mut s: growth.Site, t: blocks.Table, legs: Roots, trunk: wire.Bloc
     for side in 0..4u64 {
         let first = over(trunk, SIDE_X[side], 0, SIDE_Z[side])
         let one: Vec<wire.Block> = []
-        if !sinks(s, t, first) || !sink(s, t, legs, trunk, first, side, mut one, mut r) { return false }
+        if !sinks(s, t, first) || !sink(s, t, legs, trunk, first, side, 0, mut one, mut r) { return false }
         // Its first block comes last. A block that two turns reach is there twice and draws twice.
         for at in one { all.push(at) }
         all.push(first)
@@ -428,8 +428,9 @@ priv fn stand(mut s: growth.Site, t: blocks.Table, legs: Roots, trunk: wire.Bloc
 }
 
 /// Follows one root on from a block: down, out, or both at once when it is skewed far from the trunk.
-priv fn sink(s: growth.Site, t: blocks.Table, legs: Roots, trunk: wire.Block, here: wire.Block, side: u64, mut one: Vec<wire.Block>, mut r: rng.Rng) -> bool {
-    if one.len().to_i32() > legs.long { return false }
+/// `deep` turns lie behind it. Too many turns in a row, or too many blocks on one side, and no tree grows.
+priv fn sink(s: growth.Site, t: blocks.Table, legs: Roots, trunk: wire.Block, here: wire.Block, side: u64, deep: i32, mut one: Vec<wire.Block>, mut r: rng.Rng) -> bool {
+    if deep >= legs.long || one.len().to_i32() > legs.long { return false }
     let down = over(here, 0, -1, 0)
     let out = over(here, SIDE_X[side], 0, SIDE_Z[side])
     let gone = far(here, trunk)
@@ -443,7 +444,7 @@ priv fn sink(s: growth.Site, t: blocks.Table, legs: Roots, trunk: wire.Block, he
     for at in next {
         if !sinks(s, t, at) { continue }
         one.push(at)
-        if !sink(s, t, legs, trunk, at, side, mut one, mut r) { return false }
+        if !sink(s, t, legs, trunk, at, side, deep + 1, mut one, mut r) { return false }
     }
     true
 }
