@@ -225,6 +225,8 @@ pub struct Game {
     pub files: Vec<(Vec<u8>, nbt.Tag)>
     /// Portal cooldown expiry tick per non-player entity ID.
     pub portal_cd: Map<u32, u64>
+    /// Names, tags and more of single entities, by number.
+    pub marks: Map<u32, marks.Mark>
     /// Flying Eyes of Ender in the active dimension, their entity type, and world seed.
     pub eyes: Vec<end_portal.Eye>
     pub eye_type: u32
@@ -240,7 +242,7 @@ const WORN: [(u64, str); 5] = [(5, "head"), (6, "chest"), (7, "legs"), (8, "feet
 priv fn in_file(slot: u64) -> u64 { if slot >= BAR { slot - BAR } else { slot } }
 
 /// What a player's file holds.
-priv fn Game.file_of(g: Game, p: Player) -> nbt.Tag {
+pub fn Game.file_of(g: Game, p: Player) -> nbt.Tag {
     let carried: Vec<nbt.Tag> = []
     for slot in 9..45u64 {
         if p.slots[slot].is_empty() { continue }
@@ -252,7 +254,7 @@ priv fn Game.file_of(g: Game, p: Player) -> nbt.Tag {
     for pair in WORN {
         if !p.slots[pair.0].is_empty() { worn.push(nbt.field(pair.1, .Group(g.items.saved(p.slots[pair.0])))) }
     }
-    let t = p.health.write(p.file.clone())
+    let t = marks.write(g, p.entity, p.health.write(p.file.without("Tags")))
     t = t.put("Pos", .List([.Double(p.x), .Double(p.y), .Double(p.z)]))
     t = t.put("Rotation", .List([.Float(p.yaw), .Float(p.pitch)]))
     t = t.put("Dimension", .Text(dims.name(g.dim)))
@@ -401,6 +403,7 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         items: move kinds,
         files: [],
         portal_cd: Map.new(),
+        marks: Map.new(),
         eyes: [],
         eye_type: 51,
         seed,
@@ -643,6 +646,7 @@ pub fn Game.join(mut g: Game, fd: i32, move file: Option<nbt.Tag>) {
     }
     g.player_dim.insert(fd, join_dim)
     g.roster.insert(fd, (p_name.clone(), move p_uuid, p_mode))
+    marks.set(mut g, entity, marks.read(nbt.Tag.Group([nbt.field("Tags", p.file.at("Tags") ?? .List([]))])))
     g.players.insert(fd, move p)
     g.meet(fd)
     talk.show(mut g, fd)
@@ -749,6 +753,7 @@ pub fn Game.leave(mut g: Game, fd: i32) {
     g.tell_all(ids.PLAY_OUT_SYSTEM_CHAT, talk.line("multiplayer.player.left", [p.name.clone()], "yellow"), fd)
     let file = g.file_of(p)
     g.files.push((p.uuid.clone(), move file))
+    marks.forget(mut g, p.entity)
     let gone = std.bytes.Bytes.new()
     wire.put_varint(mut gone, 1)
     wire.put_varint(mut gone, p.entity)

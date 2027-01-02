@@ -173,6 +173,7 @@ priv fn Boat.show(mut b: Boat, mut g: game.Game) {
             wire.put_varint(mut out, 0)
             g.send(fd, ids.PLAY_OUT_ADD_ENTITY, out)
             g.send(fd, ids.PLAY_OUT_SET_ENTITY_DATA, b.looks())
+            marks.show(mut g, fd, b.id)
             if riding.count(g, b.id) > 0 { g.send(fd, ids.PLAY_OUT_SET_PASSENGERS, riding.seats(g, b.id)) }
         } else if !sees && b.seen.remove(fd) {
             g.send(fd, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(b.id))

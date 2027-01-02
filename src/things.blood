@@ -182,6 +182,7 @@ priv fn Item.show(mut i: Item, mut g: game.Game) {
         if sees && i.seen.insert(fd) {
             g.send(fd, ids.PLAY_OUT_ADD_ENTITY, i.appearance(g.item_type))
             g.send(fd, ids.PLAY_OUT_SET_ENTITY_DATA, i.looks())
+            marks.show(mut g, fd, i.id)
         } else if !sees && i.seen.remove(fd) {
             g.send(fd, ids.PLAY_OUT_REMOVE_ENTITIES, gone(i.id))
         }

@@ -315,13 +315,12 @@ pub fn remove_at(mut g: game.Game, idx: u64) {
     g.carts = move kept
 }
 
-/// Removes all carts matching `kind_name` (or all if empty). Returns how many were removed.
-pub fn kill_by_type(mut g: game.Game, kind_name: str) -> u32 {
+/// Takes this cart away and leaves what was in it. False if it is not a cart.
+pub fn kill(mut g: game.Game, id: u32) -> bool {
     let kept: Vec<Cart> = []
     let dead = 0u32
     for c in g.carts.clone() {
-        let name = g.herd.carts[c.kind].0.clone()
-        if kind_name.is_empty() || name == kind_name {
+        if c.id == id {
             windows.shut_cart(mut g, c.id)
             riding.eject(mut g, c.id)
             for s in c.items { if !s.is_empty() { things.scatter(mut g, c.at, s) } }
@@ -332,7 +331,7 @@ pub fn kill_by_type(mut g: game.Game, kind_name: str) -> u32 {
         }
     }
     g.carts = move kept
-    dead
+    dead > 0
 }
 
 /// A blow at a minecart. False if `id` is not a cart.
@@ -791,6 +790,7 @@ priv fn Cart.show(mut c: Cart, mut g: game.Game) {
             wire.put_varint(mut out, 0)
             g.send(fd, ids.PLAY_OUT_ADD_ENTITY, out)
             g.send(fd, ids.PLAY_OUT_SET_ENTITY_DATA, c.looks())
+            marks.show(mut g, fd, c.id)
             if riding.count(g, c.id) > 0 { g.send(fd, ids.PLAY_OUT_SET_PASSENGERS, riding.seats(g, c.id)) }
         } else if !sees && c.seen.remove(fd) {
             g.send(fd, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(c.id))

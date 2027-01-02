@@ -1,0 +1,114 @@
+/// What a command or a file says about a single entity beside its kind: name, tags, whether it thinks.
+///
+/// Why: creatures, carts, boats, items and players all have these, and hardly any of them uses them.
+/// Done: names above heads, tags, `NoAI` and `Silent`, kept in files and told to clients.
+/// TODO: `Invulnerable`, `Glowing`, `NoGravity`, names that are more than plain text.
+/// Sources: minecraft.wiki `Entity format`, `Java Edition protocol/Entity metadata`.
+namespace marks
+
+/// Tags that one entity has at most.
+pub const MOST: u64 = 1_024
+
+pub struct Mark {
+    pub name: str
+    pub shown: bool
+    pub tags: Vec<str>
+    /// It does nothing on its own, or makes no sound.
+    pub still: bool
+    pub quiet: bool
+}
+
+fn none() -> Mark { Mark { name: "", shown: false, tags: [], still: false, quiet: false } }
+
+fn Mark.says_nothing(m: Mark) -> bool { m.name.is_empty() && m.tags.is_empty() && !m.still && !m.quiet && !m.shown }
+
+pub fn of(g: game.Game, id: u32) -> Mark { g.marks.lookup(id) ?? none() }
+
+pub fn is_still(g: game.Game, id: u32) -> bool {
+    let .Some(m) = g.marks.get_view(id) else { return false }
+    m.still
+}
+
+pub fn is_quiet(g: game.Game, id: u32) -> bool {
+    let .Some(m) = g.marks.get_view(id) else { return false }
+    m.quiet
+}
+
+pub fn has_name(g: game.Game, id: u32) -> bool {
+    let .Some(m) = g.marks.get_view(id) else { return false }
+    !m.name.is_empty()
+}
+
+/// Gives a tag, or takes it. False if nothing changed.
+pub fn tag(mut g: game.Game, id: u32, name: str, gives: bool) -> bool {
+    let m = of(g, id)
+    let had = m.tags.contains(name)
+    if had == gives || gives && m.tags.len() >= MOST { return false }
+    if gives { m.tags.push(name.clone()) } else { m.tags.retain { t => t != name } }
+    set(mut g, id, move m)
+    true
+}
+
+pub fn set(mut g: game.Game, id: u32, move m: Mark) { if m.says_nothing() { forget(mut g, id) } else { g.marks.insert(id, move m) } }
+
+pub fn forget(mut g: game.Game, id: u32) { if g.marks.contains(id) { let _ = g.marks.remove(id) } }
+
+/// A name as files hold it: plain text, or a group with it.
+fn plain(t: nbt.Tag) -> str { if t is .Group(_) { (t.at("text") ?? .Text("")).text() } else { t.text() } }
+
+priv fn yes(t: nbt.Tag, name: str) -> bool { ((t.at(name) ?? .Byte(0)).whole() ?? 0) != 0 }
+
+/// Reads the marks of an entity from a file or a command.
+pub fn read(t: nbt.Tag) -> Mark {
+    let m = Mark { name: plain(t.at("CustomName") ?? .Text("")), shown: yes(t, "CustomNameVisible"), tags: [], still: yes(t, "NoAI"), quiet: yes(t, "Silent") }
+    for one in (t.at("Tags") ?? .List([])).list() {
+        let word = one.text()
+        if !word.is_empty() && m.tags.len() < MOST && !m.tags.contains(word) { m.tags.push(word) }
+    }
+    m
+}
+
+/// Adds them to what a file holds of an entity.
+pub fn write(g: game.Game, id: u32, move t: nbt.Tag) -> nbt.Tag {
+    let .Some(m) = g.marks.lookup(id) else { return t }
+    let out = move t
+    if !m.name.is_empty() { out = out.put("CustomName", .Text(m.name.clone())) }
+    if m.shown { out = out.put("CustomNameVisible", .Byte(1)) }
+    if m.still { out = out.put("NoAI", .Byte(1)) }
+    if m.quiet { out = out.put("Silent", .Byte(1)) }
+    if !m.tags.is_empty() {
+        let all: Vec<nbt.Tag> = []
+        for one in m.tags { all.push(.Text(one.clone())) }
+        out = out.put("Tags", .List(move all))
+    }
+    out
+}
+
+/// What clients are told of them.
+pub fn looks(g: game.Game, id: u32, mut out: std.bytes.Bytes) {
+    let .Some(m) = g.marks.get_view(id) else { return }
+    if !m.name.is_empty() {
+        out.push_bytes([2u8, 6u8, 1u8])
+        wire.put_component(mut out, m.name)
+    }
+    if m.shown { out.push_bytes([3u8, 8u8, 1u8]) }
+    if m.quiet { out.push_bytes([4u8, 8u8, 1u8]) }
+}
+
+/// Tells one client, for entities that hardly ever have any.
+pub fn show(mut g: game.Game, fd: i32, id: u32) {
+    if !g.marks.contains(id) { return }
+    let out = std.bytes.Bytes.new()
+    wire.put_varint(mut out, id)
+    looks(g, id, mut out)
+    out.push_byte(255)
+    g.send(fd, ids.PLAY_OUT_SET_ENTITY_DATA, out)
+}
+
+test "marks are read from data" {
+    let t = snbt.read("{CustomName:\"Bo\",Tags:[a,b,a],NoAI:1b}") catch { _ => nbt.Tag.Group([]) }
+    let m = read(t)
+    assert(m.name == "Bo" && m.still && !m.quiet && !m.shown)
+    assert(m.tags.len() == 2)
+    assert(read(.Group([])).says_nothing())
+}

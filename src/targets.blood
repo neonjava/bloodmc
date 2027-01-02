@@ -1,0 +1,649 @@
+/// Whom a command means: a name, a UUID or a selector such as `@e[type=cow,distance=..5,limit=1]`.
+///
+/// Why: every command that does something to somebody has to read this the same way.
+/// Done: `@p @a @r @s @e @n` with type and its tags, name, tag, gamemode, level, distance, place and
+/// box, rotations, data, sort and limit; all kinds of entities that have a place here.
+/// TODO: scores, teams, advancements and predicates, which do not exist here yet: nobody has any.
+/// Sources: 90 selectors and their errors on the official 26.3 server; minecraft.wiki `Target selectors`.
+namespace targets
+
+/// One whom a command means. `fd` is -1 if it is no player.
+pub struct Target {
+    pub id: u32
+    pub fd: i32
+    pub sort: str
+    /// What chat lines call it.
+    pub name: str
+    pub dim: u8
+    pub at: body.Place
+    pub yaw: f32
+    pub pitch: f32
+    half: f64
+    tall: f64
+    uuid: (u64, u64)
+}
+
+/// Why a selector means nothing: the key of the text and what goes in.
+pub struct Wrong {
+    pub key: str
+    pub part: str
+}
+
+enum Order {
+    Any
+    Nearest
+    Furthest
+    Random
+}
+
+struct Range {
+    low: f64
+    high: f64
+}
+
+enum Test {
+    Kind { name: str, not: bool }
+    Kin { name: str, not: bool }
+    Name { name: str, not: bool }
+    Tag { name: str, not: bool }
+    Mode { mode: u8, not: bool }
+    Level { range: Range }
+    Pitch { range: Range }
+    Yaw { range: Range }
+    Data { data: nbt.Tag, not: bool }
+    /// Something that nobody has here.
+    Never
+}
+
+pub struct Pick {
+    /// Who asks, only players, or one with this name or UUID.
+    myself: bool
+    only_players: bool
+    called: str
+    order: Order
+    limit: u64
+    /// Whether it means a place, and so only what is in the same dimension.
+    near: bool
+    from: (Option<f64>, Option<f64>, Option<f64>)
+    size: (Option<f64>, Option<f64>, Option<f64>)
+    far: Option<Range>
+    tests: Vec<Test>
+}
+
+const MODES: [str; 4] = ["survival", "creative", "adventure", "spectator"]
+const KEYS: [str; 24] = ["name", "distance", "level", "x", "y", "z", "dx", "dy", "dz", "x_rotation", "y_rotation", "limit", "sort", "gamemode", "team", "type", "tag", "nbt", "scores", "advancements", "predicate", "", "", ""]
+
+priv fn wrong(key: str, part: str) -> Wrong { Wrong { key: key.clone(), part: part.clone() } }
+
+struct Cursor {
+    text: str
+    at: u64
+}
+
+priv fn Cursor.now(c: Cursor) -> u8 { if c.at < c.text.len() { c.text.byte(c.at) } else { 0 } }
+
+priv fn Cursor.gap(mut c: Cursor) { while c.now() == ' ' { c.at += 1 } }
+
+/// The letters up to one that ends a word here.
+priv fn Cursor.word(mut c: Cursor) -> str {
+    let from = c.at
+    while c.at < c.text.len() && c.now() != ' ' && c.now() != '=' && c.now() != ',' && c.now() != ']' { c.at += 1 }
+    c.text[from..c.at].clone()
+}
+
+/// A word, which may stand in quotes.
+priv fn Cursor.said(mut c: Cursor) -> str fails { Wrong } {
+    let quote = c.now()
+    if quote != '"' && quote != '\'' { return c.word() }
+    c.at += 1
+    let from = c.at
+    while c.now() != quote {
+        if c.at >= c.text.len() { fail wrong("parsing.quote.expected.end", "") }
+        c.at += 1
+    }
+    c.at += 1
+    c.text[from..c.at - 1].clone()
+}
+
+/// Everything from one bracket to the one that closes it.
+priv fn Cursor.group(mut c: Cursor) -> str {
+    let from = c.at
+    let deep = 0u32
+    let quote = 0u8
+    while c.at < c.text.len() {
+        let l = c.now()
+        c.at += 1
+        if quote != 0 {
+            if l == '\\' { c.at += 1 } else if l == quote { quote = 0 }
+        } else if l == '"' || l == '\'' { quote = l } else if l == '{' || l == '[' { deep += 1 } else if l == '}' || l == ']' {
+            deep = deep.saturating_sub(1)
+            if deep == 0 { break }
+        }
+    }
+    let end = if c.at > c.text.len() { c.text.len() } else { c.at }
+    c.text[from..end].clone()
+}
+
+priv fn Cursor.not(mut c: Cursor) -> bool {
+    if c.now() != '!' { return false }
+    c.at += 1
+    c.gap()
+    true
+}
+
+priv fn number(word: str) -> f64 fails { Wrong } {
+    let n = std.num.parse_f64(word) catch { _ => fail wrong("parsing.double.invalid", word) }
+    if !(n.abs() < 1.0e9) { fail wrong("parsing.double.invalid", word) }
+    n
+}
+
+/// `3`, `3..`, `..5` or `3..5`.
+priv fn range(word: str) -> Range fails { Wrong } {
+    if !word.contains("..") {
+        if word.is_empty() { fail wrong("argument.range.empty", "") }
+        let n = number(word)?
+        return Range { low: n, high: n }
+    }
+    let ends = word.split("..")
+    if ends.len() != 2 || ends[0].is_empty() && ends[1].is_empty() { fail wrong("argument.range.empty", "") }
+    Range { low: if ends[0].is_empty() { -1.0e9 } else { number(ends[0])? }, high: if ends[1].is_empty() { 1.0e9 } else { number(ends[1])? } }
+}
+
+/// The first part of a name may be left out.
+priv fn short(word: str) -> str { (word.strip_prefix("minecraft:") ?? word).clone() }
+
+/// Cuts a command into words. What stands in the brackets of a selector stays one word.
+pub fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let c = Cursor { text: text.clone(), at: 0 }
+    loop {
+        c.gap()
+        if c.at >= c.text.len() { return out }
+        let from = c.at
+        let picks = c.now() == '@'
+        while c.at < c.text.len() && c.now() != ' ' {
+            if picks && c.now() == '[' { let _ = c.group() } else { c.at += 1 }
+        }
+        if c.at > c.text.len() { c.at = c.text.len() }
+        out.push(c.text[from..c.at].clone())
+    }
+}
+
+/// Reads a word of a command. `kinds` are the names of all entities.
+pub fn read(word: str, kinds: std.Set<str>) -> Pick fails { Wrong } {
+    let p = Pick { myself: false, only_players: true, called: "", order: .Any, limit: std.u64.MAX, near: false, from: (.None, .None, .None), size: (.None, .None, .None), far: .None, tests: [] }
+    if !word.starts_with("@") {
+        p.called = word.clone()
+        // A UUID may be anybody's.
+        p.only_players = uuid(word) is .None
+        return p
+    }
+    let c = Cursor { text: word.clone(), at: 2 }
+    if word.len() < 2 { fail wrong("argument.entity.selector.missing", "") }
+    match word.byte(1) {
+        'p' => {
+            p.order = .Nearest
+            p.limit = 1
+        },
+        'a' => (),
+        'r' => {
+            p.order = .Random
+            p.limit = 1
+        },
+        's' => {
+            p.myself = true
+            p.only_players = false
+            p.limit = 1
+        },
+        'e' => p.only_players = false,
+        'n' => {
+            p.only_players = false
+            p.order = .Nearest
+            p.limit = 1
+        },
+        _ => fail wrong("argument.entity.selector.unknown", "${word[0..2]}"),
+    }
+    if c.now() == '[' {
+        c.at += 1
+        p.inside(mut c, kinds)?
+    }
+    if c.at < c.text.len() { fail wrong("command.expected.separator", "") }
+    p
+}
+
+priv fn Pick.inside(mut p: Pick, mut c: Cursor, kinds: std.Set<str>) fails { Wrong } {
+    let had: std.Set<str> = std.Set.new()
+    loop {
+        c.gap()
+        if c.now() == ']' {
+            c.at += 1
+            return
+        }
+        if c.at >= c.text.len() { fail wrong("argument.entity.options.unterminated", "") }
+        let key = c.said()?
+        let known = false
+        for one in KEYS { if !one.is_empty() && one == key { known = true } }
+        if !known { fail wrong("argument.entity.options.unknown", key) }
+        // Some may stand only once; `!` leaves room for more.
+        if had.contains(key) || p.myself && (key == "limit" || key == "sort") { fail wrong("argument.entity.options.inapplicable", key) }
+        c.gap()
+        if c.now() != '=' { fail wrong("argument.entity.options.valueless", key) }
+        c.at += 1
+        c.gap()
+        let once = p.option(mut c, key, kinds)?
+        if once { let _ = had.insert(key.clone()) }
+        c.gap()
+        if c.now() == ',' { c.at += 1 } else if c.now() != ']' { fail wrong("argument.entity.options.unterminated", "") }
+    }
+}
+
+/// One option. True if it may not come again.
+priv fn Pick.option(mut p: Pick, mut c: Cursor, key: str, kinds: std.Set<str>) -> bool fails { Wrong } {
+    match key {
+        "type" => {
+            let not = c.not()
+            if c.now() == '#' {
+                c.at += 1
+                p.tests.push(.Kin { name: short(c.word()), not })
+                return false
+            }
+            let word = c.word()
+            let name = short(word)
+            if !kinds.contains(name) { fail wrong("argument.entity.options.type.invalid", "minecraft:$name") }
+            if name == "player" && !not { p.only_players = true }
+            p.tests.push(.Kind { name, not })
+            return !not
+        },
+        "name" => {
+            let not = c.not()
+            p.tests.push(.Name { name: c.said()?, not })
+            return !not
+        },
+        "tag" => {
+            let not = c.not()
+            p.tests.push(.Tag { name: c.word(), not })
+            return false
+        },
+        "gamemode" => {
+            let not = c.not()
+            let word = c.word()
+            let mode = 4u8
+            for i in 0..4u64 { if MODES[i] == word { mode = i.to_u8() } }
+            if mode > 3 { fail wrong("argument.entity.options.mode.invalid", word) }
+            p.only_players = true
+            p.tests.push(.Mode { mode, not })
+            return !not
+        },
+        "team" => {
+            let not = c.not()
+            // Nobody is in a team.
+            if c.word().is_empty() == not { p.tests.push(.Never) }
+            return !not
+        },
+        "nbt" => {
+            let not = c.not()
+            let text = if c.now() == '{' { c.group() } else { c.word() }
+            let data = snbt.read(text) catch { _ => fail wrong("argument.nbt.expected.value", "") }
+            p.tests.push(.Data { data, not })
+            return false
+        },
+        "distance" => {
+            let r = range(c.word())?
+            if r.low < 0.0 && r.low > -1.0e9 || r.high < 0.0 { fail wrong("argument.entity.options.distance.negative", "") }
+            if r.low > r.high { fail wrong("argument.range.swapped", "") }
+            p.far = .Some(r)
+            p.near = true
+        },
+        "level" => {
+            let r = range(c.word())?
+            if r.low < 0.0 && r.low > -1.0e9 || r.high < 0.0 { fail wrong("argument.entity.options.level.negative", "") }
+            if r.low > r.high { fail wrong("argument.range.swapped", "") }
+            p.only_players = true
+            p.tests.push(.Level { range: r })
+        },
+        "x_rotation" => p.tests.push(.Pitch { range: range(c.word())? }),
+        "y_rotation" => p.tests.push(.Yaw { range: range(c.word())? }),
+        "limit" => {
+            let word = c.word()
+            let n = std.num.parse_i64(word) catch { _ => fail wrong("parsing.int.invalid", word) }
+            if n < 1 { fail wrong("argument.entity.options.limit.toosmall", "") }
+            p.limit = n.to_u64()
+        },
+        "sort" => {
+            let word = c.word()
+            p.order = match word {
+                "nearest" => .Nearest,
+                "furthest" => .Furthest,
+                "random" => .Random,
+                "arbitrary" => .Any,
+                _ => fail wrong("argument.entity.options.sort.irreversible", word),
+            }
+        },
+        "scores" | "advancements" => {
+            let text = c.group()
+            // No conditions at all are met by everybody.
+            if text.replace(" ", "") != "{}" { p.tests.push(.Never) }
+        },
+        "predicate" => {
+            let not = c.not()
+            let _ = c.word()
+            if !not { p.tests.push(.Never) }
+            return false
+        },
+        _ => {
+            let n = number(c.word())?
+            p.near = true
+            match key {
+                "x" => p.from.0 = .Some(n),
+                "y" => p.from.1 = .Some(n),
+                "z" => p.from.2 = .Some(n),
+                "dx" => p.size.0 = .Some(n),
+                "dy" => p.size.1 = .Some(n),
+                _ => p.size.2 = .Some(n),
+            }
+        },
+    }
+    true
+}
+
+/// A UUID as text, in its two halves.
+fn uuid(word: str) -> Option<(u64, u64)> {
+    if word.len() != 36 { return .None }
+    let halves: [u64; 2] = [0, 0]
+    let n = 0u64
+    for i in 0..36u64 {
+        let l = word.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if l != '-' { return .None }
+            continue
+        }
+        let v = if l >= '0' && l <= '9' { l - '0' } else if l >= 'a' && l <= 'f' { l - 'a' + 10 } else if l >= 'A' && l <= 'F' { l - 'A' + 10 } else { return .None }
+        halves[n / 16] = halves[n / 16] << 4 | v.to_u64()
+        n += 1
+    }
+    .Some((halves[0], halves[1]))
+}
+
+priv fn halves_of(b: [u8]) -> (u64, u64) {
+    let out: [u64; 2] = [0, 0]
+    for i in 0..b.len() { if i < 16 { out[i / 8] = out[i / 8] << 8 | b[i].to_u64() } }
+    (out[0], out[1])
+}
+
+/// Whether it may mean others than players.
+pub fn Pick.may_be_creatures(p: Pick) -> bool { !p.only_players && !p.myself }
+
+/// Whether it never means more than one.
+pub fn Pick.is_single(p: Pick) -> bool { p.limit == 1 || !p.called.is_empty() }
+
+/// A player as a target.
+pub fn player(mut g: game.Game, fd: i32) -> Option<Target> {
+    let .Some(dim) = g.player_dim.lookup(fd) else { return .None }
+    let before = g.dim
+    g.focus(dim)
+    let out = if g.players.get_view(fd) is .Some(p) { Option<Target>.Some(Target { id: p.entity, fd, sort: "player", name: p.name.clone(), dim, at: body.Place { x: p.x, y: p.y, z: p.z }, yaw: p.yaw, pitch: p.pitch, half: 0.3, tall: 1.8, uuid: halves_of(p.uuid) }) } else { Option<Target>.None }
+    g.focus(before)
+    out
+}
+
+/// One that is not a player.
+priv fn other(g: game.Game, id: u32, sort: str, at: body.Place, turn: (f32, f32), size: (f64, f64), uuid: (u64, u64)) -> Target {
+    let own = marks.of(g, id).name
+    Target { id, fd: -1, sort: sort.clone(), name: if own.is_empty() { "entity.minecraft.$sort" } else { own }, dim: g.dim, at, yaw: turn.0, pitch: turn.1, half: size.0, tall: size.1, uuid }
+}
+
+/// All entities of the dimension in focus that are not players.
+priv fn others(g: game.Game) -> Vec<Target> {
+    let out: Vec<Target> = []
+    for b in g.beasts { if b.id != 0 && !b.is_dying() { out.push(other(g, b.id, g.herd.kinds[b.kind].name, b.at, (b.yaw, b.pitch), (b.half(g), b.tall(g)), b.uuid)) } }
+    for c in g.carts { out.push(other(g, c.id, g.herd.carts[c.kind].0, c.at, (c.yaw, c.pitch), (0.49, 0.7), c.uuid)) }
+    for b in g.boats { out.push(other(g, b.id, g.herd.boats[b.kind].0, b.at, (b.yaw, 0.0), (0.6875, 0.5625), b.uuid)) }
+    for i in g.lying { out.push(other(g, i.id, "item", i.at, (0.0, 0.0), (0.125, 0.25), i.uuid)) }
+    for o in g.orbs { out.push(other(g, o.id, "experience_orb", o.at, (0.0, 0.0), (0.25, 0.5), o.uuid)) }
+    for a in g.arrows { out.push(other(g, a.id, "arrow", a.at, (a.yaw, a.pitch), (0.25, 0.5), a.uuid)) }
+    for c in g.charges { out.push(other(g, c.id, "tnt", c.at, (0.0, 0.0), (0.49, 0.98), c.uuid)) }
+    for f in g.fallers { out.push(other(g, f.id, "falling_block", body.Place { x: f.from.x.to_f64() + 0.5, y: f.y, z: f.from.z.to_f64() + 0.5 }, (0.0, 0.0), (0.49, 0.98), f.uuid)) }
+    out
+}
+
+/// What a file would hold of a target.
+priv fn data_of(g: game.Game, t: Target) -> nbt.Tag {
+    let out = nbt.Tag.Group([])
+    if t.fd >= 0 {
+        if g.players.get_view(t.fd) is .Some(p) { out = g.file_of(p) }
+    } else {
+        for b in g.beasts { if b.id == t.id { out = b.saved(g) } }
+        for c in g.carts { if c.id == t.id { out = c.saved(g) } }
+        for b in g.boats { if b.id == t.id { out = b.saved(g) } }
+        for i in g.lying { if i.id == t.id { out = i.saved(g) } }
+    }
+    marks.write(g, t.id, move out)
+}
+
+/// Whether all that is wanted is there. A list fits if each wanted entry fits some entry.
+fn fits(want: nbt.Tag, has: nbt.Tag) -> bool {
+    match (want, has) {
+        (.Group(fields), .Group(_)) => {
+            for f in fields {
+                let .Some(there) = has.at(f.name) else { return false }
+                if !fits(f.tag, there) { return false }
+            }
+            true
+        },
+        (.List(a), .List(b)) => {
+            if a.is_empty() { return b.is_empty() }
+            for one in a { 
+                let found = false
+                for two in b { if fits(one, two) { found = true } }
+                if !found { return false }
+            }
+            true
+        },
+        (.Text(a), .Text(b)) => a == b,
+        (.Byte(a), .Byte(b)) => a == b,
+        (.Short(a), .Short(b)) => a == b,
+        (.Int(a), .Int(b)) => a == b,
+        (.Long(a), .Long(b)) => a == b,
+        (.Float(a), .Float(b)) => a == b,
+        (.Double(a), .Double(b)) => a == b,
+        (.Ints(a), .Ints(b)) => a == b,
+        (.Longs(a), .Longs(b)) => a == b,
+        (.Bytes(a), .Bytes(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// A turn between -180 and 180.
+fn turned(n: f64) -> f64 { n - ((n + 180.0) / 360.0).floor() * 360.0 }
+
+/// Whether a turn is between two others; the way may lead over the back.
+fn between(n: f64, r: Range) -> bool {
+    let low = if r.low <= -1.0e9 { -180.0 } else { turned(r.low) }
+    let high = if r.high >= 1.0e9 { 179.999 } else { turned(r.high) }
+    let at = turned(n)
+    if low > high { at >= low || at <= high } else { at >= low && at <= high }
+}
+
+priv fn Pick.takes(p: Pick, g: game.Game, t: Target, pos: body.Place) -> bool {
+    let from = body.Place { x: p.from.0 ?? pos.x, y: p.from.1 ?? pos.y, z: p.from.2 ?? pos.z }
+    if p.far is .Some(r) {
+        let d = away(t.at, from)
+        if d < r.low || d > r.high { return false }
+    }
+    if p.size.0 is .Some(_) || p.size.1 is .Some(_) || p.size.2 is .Some(_) {
+        let (dx, dy, dz) = (p.size.0 ?? 0.0, p.size.1 ?? 0.0, p.size.2 ?? 0.0)
+        if !meets(from.x, dx, t.at.x - t.half, t.at.x + t.half) || !meets(from.y, dy, t.at.y, t.at.y + t.tall) || !meets(from.z, dz, t.at.z - t.half, t.at.z + t.half) { return false }
+    }
+    for one in p.tests {
+        let yes = match one {
+            .Kind { name, not } => (t.sort == name) != not,
+            .Kin { name, not } => (if g.herd.kin.get_view_str(name) is .Some(all) { all.contains(t.sort) } else { false }) != not,
+            .Name { name, not } => {
+                let own = if t.name.starts_with("entity.minecraft.") { plain_name(t.sort) } else { t.name.clone() }
+                (own == name) != not
+            },
+            .Tag { name, not } => {
+                let has = marks.of(g, t.id).tags
+                (if name.is_empty() { has.is_empty() } else { has.contains(name) }) != not
+            },
+            .Mode { mode, not } => if g.players.get_view(t.fd) is .Some(q) { (q.mode == mode) != not } else { false },
+            .Level { range } => if g.players.get_view(t.fd) is .Some(q) { q.xp.level.to_f64() >= range.low && q.xp.level.to_f64() <= range.high } else { false },
+            .Pitch { range } => between(t.pitch.to_f64(), range),
+            .Yaw { range } => between(t.yaw.to_f64(), range),
+            .Data { data, not } => fits(data, data_of(g, t)) != not,
+            .Never => false,
+        }
+        if !yes { return false }
+    }
+    true
+}
+
+/// The name of a kind in English, as the server itself writes it: `Chest Minecart`.
+priv fn plain_name(sort: str) -> str {
+    let out = ""
+    for part in sort.split("_") {
+        if part.is_empty() { continue }
+        let word = "${part[0..1].upper()}${part[1..]}"
+        out = if out.is_empty() { word } else { "$out $word" }
+    }
+    out
+}
+
+/// Whether a side of the box, which is one block longer than it is said to be, touches one of a body.
+fn meets(from: f64, by: f64, low: f64, high: f64) -> bool {
+    let a = if by < 0.0 { from + by } else { from }
+    let b = if by < 0.0 { from + 1.0 } else { from + by + 1.0 }
+    low < b && high > a
+}
+
+priv fn away(a: body.Place, b: body.Place) -> f64 { ((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z)).sqrt() }
+
+/// All whom it means, seen from a place of a dimension. The focus stays where it was.
+pub fn Pick.all(p: Pick, mut g: game.Game, me: Option<Target>, dim: u8, pos: body.Place) -> Vec<Target> {
+    let before = g.dim
+    let out: Vec<Target> = []
+    if p.myself {
+        if me is .Some(t) {
+            g.focus(t.dim)
+            if (!p.near || t.dim == dim) && p.takes(g, t, pos) { out.push(t.clone()) }
+            g.focus(before)
+        }
+        return out
+    }
+    let id = uuid(p.called)
+    for d in 0..dims.COUNT {
+        if p.near && d != dim.to_u64() { continue }
+        g.focus(d.to_u8())
+        let list = if p.only_players { Vec<Target>.new() } else { others(g) }
+        for fd in g.players.keys() {
+            // `@e` does not mean the dead.
+            if !p.only_players && !(if g.players.get_view(fd) is .Some(q) { q.alive() } else { false }) { continue }
+            if player(mut g, fd) is .Some(t) { list.push(t) }
+        }
+        for t in list {
+            if !p.called.is_empty() && !(if id is .Some(u) { t.uuid == u } else { std.text.eq_ignore_ascii_case(t.name, p.called) }) { continue }
+            if p.takes(g, t, pos) { out.push(t.clone()) }
+        }
+    }
+    g.focus(before)
+    let from = body.Place { x: p.from.0 ?? pos.x, y: p.from.1 ?? pos.y, z: p.from.2 ?? pos.z }
+    out.sort_by_key { t => t.id }
+    match p.order {
+        .Any => (),
+        .Nearest => out.sort_by_key { t => (away(t.at, from) * 4_096.0).to_u64() },
+        .Furthest => out.sort_by_key { t => std.u64.MAX - (away(t.at, from) * 4_096.0).to_u64() },
+        .Random => {
+            for i in 1..out.len() {
+                let k = g.dice.below((i + 1).to_u32()).to_u64()
+                out.swap(i, k)
+            }
+        },
+    }
+    if out.len() > p.limit { out.truncate(p.limit) }
+    out
+}
+
+/// Brings it somewhere, also into another dimension if it is a player.
+pub fn move_to(mut g: game.Game, t: Target, dim: u8, to: body.Place, yaw: f32, pitch: f32) {
+    if t.fd >= 0 {
+        g.transfer(t.fd, dim, to.x, to.y, to.z, yaw, pitch)
+        return
+    }
+    g.focus(t.dim)
+    // TODO: creatures that go into another dimension.
+    if t.dim != dim { return }
+    for i in 0..g.beasts.len() {
+        if g.beasts[i].id != t.id { continue }
+        g.beasts[i].at = to
+        g.beasts[i].peak = to.y
+        g.beasts[i].yaw = yaw
+        g.beasts[i].pitch = pitch
+        g.beasts[i].path = []
+    }
+    for i in 0..g.carts.len() { if g.carts[i].id == t.id { g.carts[i].at = to } }
+    for i in 0..g.boats.len() { if g.boats[i].id == t.id { g.boats[i].at = to } }
+    for i in 0..g.lying.len() {
+        if g.lying[i].id != t.id { continue }
+        g.lying[i].at = to
+        g.lying[i].lies = false
+    }
+}
+
+/// Ends whatever it is. False if it could not.
+pub fn end(mut g: game.Game, t: Target) -> bool {
+    g.focus(t.dim)
+    if t.fd >= 0 { return health.hurt(mut g, t.fd, 1.0e9, "generic_kill", "death.attack.genericKill") }
+    for i in 0..g.beasts.len() {
+        if g.beasts[i].id == t.id {
+            let _ = beasts.hurt(mut g, i, 1.0e9, "generic_kill", .None)
+            return true
+        }
+    }
+    if carts.kill(mut g, t.id) { return true }
+    g.tell_near(t.at.x.floor().to_i32() >> 4, t.at.z.floor().to_i32() >> 4, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(t.id), -1)
+    riding.eject(mut g, t.id)
+    g.boats.retain { b => b.id != t.id }
+    g.lying.retain { i => i.id != t.id }
+    g.orbs.retain { o => o.id != t.id }
+    g.arrows.retain { a => a.id != t.id }
+    g.charges.retain { c => c.id != t.id }
+    g.fallers.retain { f => f.id != t.id }
+    marks.forget(mut g, t.id)
+    true
+}
+
+/// The limit that was read, or what is wrong.
+priv fn answer(word: str) -> str {
+    let kinds: std.Set<str> = std.Set.new()
+    for one in ["cow", "pig", "player"] { let _ = kinds.insert(one.clone()) }
+    let p = read(word, kinds) catch { Wrong { key, part: _ } => return key }
+    "${p.limit}"
+}
+
+test "selectors are read" {
+    assert(answer("@e[type=cow,limit=3]") == "3")
+    assert(answer("@p") == "1")
+    assert(answer("@e[type=cow,type=pig]") == "argument.entity.options.inapplicable")
+    assert(answer("@e[type=!cow,type=!pig,limit=2,]") == "2")
+    assert(answer("@s[limit=1]") == "argument.entity.options.inapplicable")
+    assert(answer("@e[foo=1]") == "argument.entity.options.unknown")
+    assert(answer("@e[type=foo]") == "argument.entity.options.type.invalid")
+    assert(answer("@e[type]") == "argument.entity.options.valueless")
+    assert(answer("@e[limit=0]") == "argument.entity.options.limit.toosmall")
+    assert(answer("@e[distance=5..2]") == "argument.range.swapped")
+    assert(answer("@e[distance=-1]") == "argument.entity.options.distance.negative")
+    assert(answer("@e[type=cow") == "argument.entity.options.unterminated")
+    assert(answer("@e[type=cow]x") == "command.expected.separator")
+    assert(answer("@x") == "argument.entity.selector.unknown")
+}
+
+test "brackets keep words together" {
+    assert(words("kill  @e[type=cow, name=\"a ] b\"] now") == ["kill", "@e[type=cow, name=\"a ] b\"]", "now"])
+    assert(words("say [a b]") == ["say", "[a", "b]"])
+}
+
+test "boxes and turns" {
+    assert(meets(11.0, 1.0, 12.05, 12.95) && !meets(11.0, 1.0, 13.01, 13.99))
+    assert(between(170.0, Range { low: 160.0, high: -160.0 }) && !between(0.0, Range { low: 160.0, high: -160.0 }))
+    assert(uuid("00000000-0000-0001-0000-00000000000f") == .Some((1u64, 15u64)))
+}
