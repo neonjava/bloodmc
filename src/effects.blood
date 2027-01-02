@@ -17,6 +17,8 @@ pub struct Effect {
     pub strength: u8
     /// Ticks that are left.
     pub left: u32
+    /// True for beacon/conduit ambient effects (sets bit 0 in update_mob_effect flags).
+    pub ambient: bool = false
 }
 
 /// All effects in the order of the official registry, with the colours of their swirls.
@@ -118,8 +120,9 @@ priv fn tell(mut g: game.Game, fd: i32, e: Effect, new: bool) {
     wire.put_varint(mut b, e.kind)
     wire.put_varint(mut b, e.strength.to_u32())
     wire.put_varint(mut b, e.left)
-    // Swirls, an icon, and a soft beginning.
-    b.push_byte(if new { 14 } else { 6 })
+    // Swirls, an icon, soft beginning, and ambient flag.
+    let flags = (if new { 14u8 } else { 6u8 }) | (if e.ambient { 1u8 } else { 0u8 })
+    b.push_byte(flags)
     g.send(fd, ids.PLAY_OUT_UPDATE_MOB_EFFECT, b)
 }
 

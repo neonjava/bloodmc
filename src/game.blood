@@ -81,6 +81,8 @@ pub struct Player {
     pub open: windows.Open
     pub window: u32
     pub selected_trade: u32
+    /// Selected pattern index in an open loom, or -1.
+    pub loom_pick: i32
     /// The name that they write in an anvil, and the number of what its item carries with it.
     pub written: Option<str>
     pub label: u32
@@ -204,6 +206,7 @@ pub struct Game {
     ops: Vec<str>
     /// The places of furnaces that have something to do.
     pub ovens: std.Set<u64>
+    pub beacons: std.Set<u64>
     pub cages: Map<u64, cages.Cage>
     /// Where hives are.
     pub hives: std.Set<u64>
@@ -245,6 +248,8 @@ pub struct Game {
     pub structs: structures.Atlas
     /// Structure-specific natural mob spawn overrides (`worldgen/structure/*.json`).
     pub struct_spawns: struct_spawns.Rules
+    /// Filled maps in the world.
+    pub maps: maps.Atlas
 }
 
 /// The armor in a player's window and in their file.
@@ -410,6 +415,7 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         lines: move lines,
         ops: move ops,
         ovens: std.Set.new(),
+        beacons: std.Set.new(),
         cages: Map.new(),
         hives: std.Set.new(),
         hoppers: Map.new(),
@@ -436,6 +442,7 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         spawn_costs: dim_spawns.Costs.empty(),
         structs: structures.empty(),
         struct_spawns: struct_spawns.Rules.empty(),
+        maps: maps.empty(),
     }
 }
 
@@ -467,6 +474,7 @@ priv fn Game.swap_slot(mut g: Game, slot: u64) {
     std.mem.swap(mut g.living, mut s.living)
     std.mem.swap(mut g.waits, mut s.waits)
     std.mem.swap(mut g.ovens, mut s.ovens)
+    std.mem.swap(mut g.beacons, mut s.beacons)
     std.mem.swap(mut g.cages, mut s.cages)
     std.mem.swap(mut g.hives, mut s.hives)
     std.mem.swap(mut g.hoppers, mut s.hoppers)
@@ -628,6 +636,7 @@ pub fn Game.join(mut g: Game, fd: i32, move file: Option<nbt.Tag>) {
         open: .Own,
         window: 0,
         selected_trade: 0,
+        loom_pick: -1,
         written: .None,
         label: 0,
         cursor: items.NOTHING,
@@ -699,6 +708,7 @@ pub fn Game.transfer(mut g: Game, fd: i32, to_dim: u8, x: f64, y: f64, z: f64, y
     g.focus(from_dim)
     if from_dim == to_dim {
         windows.leave(mut g, fd)
+    maps.forget_player(mut g, fd)
         let .Some(i) = g.players.index_of_opt(fd) else { return }
         g.players.with_value_mut(i) { mut p =>
             p.x = x
@@ -714,6 +724,7 @@ pub fn Game.transfer(mut g: Game, fd: i32, to_dim: u8, x: f64, y: f64, z: f64, y
         return
     }
     windows.leave(mut g, fd)
+    maps.forget_player(mut g, fd)
     sleep.wake(mut g, fd)
     riding.off(mut g, fd)
     let .Some(p) = g.players.remove(fd) else { return }
@@ -777,6 +788,7 @@ pub fn Game.leave(mut g: Game, fd: i32) {
     if g.player_dim.remove(fd) is .Some(d) { g.focus(d) }
     let _ = g.roster.remove(fd)
     windows.leave(mut g, fd)
+    maps.forget_player(mut g, fd)
     sleep.wake(mut g, fd)
     riding.off(mut g, fd)
     let .Some(p) = g.players.remove(fd) else {
@@ -840,9 +852,11 @@ pub fn Game.packet(mut g: Game, fd: i32, packet: framing.Packet) fails { wire.Ma
             g.recentre(fd)
         },
         ids.PLAY_IN_PLAYER_ACTION => hands.action(mut g, fd, mut r)?,
-        ids.PLAY_IN_CONTAINER_BUTTON_CLICK => charms.press(mut g, fd, mut r)?,
+        ids.PLAY_IN_CONTAINER_BUTTON_CLICK => windows.button(mut g, fd, mut r)?,
         ids.PLAY_IN_CONTAINER_CLICK => windows.click(mut g, fd, mut r)?,
+        ids.PLAY_IN_CONTAINER_SLOT_STATE_CHANGED => crafter.slot_state(mut g, fd, mut r)?,
         ids.PLAY_IN_RENAME_ITEM => anvil.write(mut g, fd, mut r)?,
+        ids.PLAY_IN_SET_BEACON => beacon.set(mut g, fd, mut r)?,
         ids.PLAY_IN_CONTAINER_CLOSE => windows.closed(mut g, fd, mut r)?,
         ids.PLAY_IN_SELECT_TRADE => trades.select(mut g, fd, mut r)?,
         ids.PLAY_IN_SIGN_UPDATE => signs.written(mut g, fd, mut r)?,
@@ -953,9 +967,16 @@ priv fn Game.walk(mut g: Game, fd: i32, id: u32, mut r: std.bytes.Reader) fails 
     p.yaw = yaw
     p.pitch = if pitch > 90.0 { 90.0 } else if pitch < -90.0 { -90.0 } else { pitch }
     p.ground = flags & 1 != 0
+    let on_ore = !rides && !p.sneaks && p.ground && far > 0.0 && p.mode != join.SPECTATOR
     let by = p.entity
     let crossed = chunk_of(x) != p.cx || chunk_of(z) != p.cz
     g.players.insert(fd, move p)
+    if on_ore {
+        let under_at = wire.Block { x: x.floor().to_i32(), y: (y - 0.2).floor().to_i32(), z: z.floor().to_i32() }
+        let under = g.world.block(under_at) ?? blocks.AIR
+        let uname = support.short(g.table, under)
+        if uname == "redstone_ore" || uname == "deepslate_redstone_ore" { interact.light_redstone_ore(mut g, under_at, under) }
+    }
     if steps {
         let under = g.world.block(wire.Block { x: x.floor().to_i32(), y: (y - 0.2).floor().to_i32(), z: z.floor().to_i32() }) ?? blocks.AIR
         treads.under_foot(mut g, under, body.Place { x, y, z }, PLAYERS, fd)
@@ -1035,10 +1056,14 @@ pub fn Game.change(mut g: Game, at: wire.Block, state: u16) -> bool {
     let old = g.world.block(at) ?? blocks.AIR
     if old == state { return true }
     if !g.world.set(at, state, g.table) { return false }
+    if support.short(g.table, old) == "beacon" && support.short(g.table, state) != "beacon" { beacon.removed(mut g, at) }
+    let same_copper_chest = support.short(g.table, old).ends_with("copper_chest") && support.short(g.table, state).ends_with("copper_chest")
+    if g.table.block(old) != g.table.block(state) && !same_copper_chest { g.world.drop_tag(at) }
     news.note(mut g, at)
     flow.wake(mut g, at)
     spark.stir(mut g, at, old, state)
     if support.short(g.table, state) == "hopper" { hoppers.know(mut g, at) }
+    if support.short(g.table, state) == "beacon" { beacon.know(mut g, at) }
     if hives.is_one(support.short(g.table, state)) { hives.know(mut g, at) }
     portals.on_block_changed(mut g, at, old, state)
     end_portal.on_block_changed(mut g, at, old, state)
@@ -1046,6 +1071,7 @@ pub fn Game.change(mut g: Game, at: wire.Block, state: u16) -> bool {
     coppers.check_built(mut g, at, state)
     bubbles.stir(mut g, at, state)
     withers.check_built(mut g, at, state)
+    interact.schedule_fragile(mut g, at, state)
     true
 }
 
@@ -1167,7 +1193,8 @@ pub fn Game.harvest(mut g: Game, at: wire.Block, except: i32, tool: items.Stack)
     let extra = boxes.packed(mut g, at)
     g.shatter(at, except)
     if !g.rules.on("block_drops") { return }
-    for one in g.loot.block(block, name, tool, mut g.dice) { things.pop(mut g, at, items.Stack { item: one.0, count: one.1.to_u8(), damage: 0, magic: 0, work: 0, extra: if g.items.kinds[one.0.to_u64()].name == block { extra } else { 0 } }) }
+    let drop_block = block.replace("_wall_banner", "_banner")
+    for one in g.loot.block(block, name, tool, mut g.dice) { things.pop(mut g, at, items.Stack { item: one.0, count: one.1.to_u8(), damage: 0, magic: 0, work: 0, extra: if g.items.kinds[one.0.to_u64()].name == drop_block { extra } else { 0 } }) }
 }
 
 /// Breaks a block, with what others see and hear of it. `except` breaks it themself and knows.
@@ -1325,6 +1352,9 @@ priv fn Game.step_dim(mut g: Game) {
         g.stream(fd)
     }
     windows.tick(mut g)
+    beacon.tick(mut g)
+    interact.tick_vaults(mut g)
+    maps.tick(mut g)
     things.tick(mut g)
     beasts.tick(mut g)
     boats.tick(mut g)

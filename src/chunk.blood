@@ -269,7 +269,9 @@ pub fn Chunk.packet(c: Chunk, t: blocks.Table, lit: light.Light, mut scratch: Sc
         for tag in c.tags {
             let x = ((tag.at("x") ?? .Int(0)).whole() ?? 0).to_i32()
             let z = ((tag.at("z") ?? .Int(0)).whole() ?? 0).to_i32()
-            if tag.at("SpawnData") is .None && tag.at("front_text") is .None || (tag.at("y") ?? .Int(0)).whole() != .Some(y.to_i64()) || ((x & 15) << 4 | z & 15) != at.to_i32() { continue }
+            let tid = (tag.at("id") ?? .Text("")).text()
+            let show_tag = tag.at("SpawnData") is .Some(_) || tag.at("front_text") is .Some(_) || tag.at("patterns") is .Some(_) || tag.at("Levels") is .Some(_) || tid == "minecraft:campfire" || tid == "minecraft:soul_campfire"
+            if !show_tag || (tag.at("y") ?? .Int(0)).whole() != .Some(y.to_i64()) || ((x & 15) << 4 | z & 15) != at.to_i32() { continue }
             let raw = nbt.write(tag)
             // Without the empty name that files have.
             out.push_byte(raw.byte(0))
@@ -281,6 +283,28 @@ pub fn Chunk.packet(c: Chunk, t: blocks.Table, lit: light.Light, mut scratch: Sc
     }
     lit.put(mut out)
     out
+}
+
+/// Highest non-air block in column `(x, z)` of this chunk.
+pub fn Chunk.top_at(c: Chunk, x: i32, z: i32, t: blocks.Table) -> Option<(i32, u16)> {
+    let lx = (x & 15).to_u64()
+    let lz = (z & 15).to_u64()
+    let s = c.sections.len()
+    while s > 0 {
+        s -= 1
+        if c.sections[s].cells.is_empty() {
+            let st = c.sections[s].all
+            if !t.has(st, blocks.IS_AIR) { return .Some((c.min_y + (s * 16 + 15).to_i32(), st)) }
+            continue
+        }
+        let ly = 16u64
+        while ly > 0 {
+            ly -= 1
+            let st = c.sections[s].cells[(ly << 8) | (lz << 4) | lx]
+            if !t.has(st, blocks.IS_AIR) { return .Some((c.min_y + (s * 16 + ly).to_i32(), st)) }
+        }
+    }
+    .None
 }
 
 /// For each column the number of rows up to its highest block that is not air.

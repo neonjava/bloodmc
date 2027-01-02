@@ -1,0 +1,439 @@
+/// Filled maps and the cartography table: creating, drawing, sending, zooming, copying and locking maps.
+///
+/// Why: players explore the world on 128x128 maps and edit them in the cartography table.
+/// Done (the colours of blocks are guessed by their names and not measured yet): empty map activation, aligned centers for scales 0..4, terrain sampling and shading,
+/// `map_item_data` (packet 52) with player markers, cartography table (menu 23) preview and
+/// zoom/copy/lock with `map_id` and `map_post_processing` through `extras`.
+/// TODO: persisting map files to `data/map_*.dat`, item frame markers, banner markers.
+/// Sources: minecraft.wiki `Map`, `Map item format`, `Cartography Table`; official 26.3 server
+/// measurements (`map_item_data` packet 52, components 48 and 50, menu 23).
+namespace maps
+
+const SIZE: u64 = 128
+const PIXELS: u64 = 16_384
+const MAX_SCALE: u8 = 4
+/// Map post-processing modes sent in preview slots (`minecraft:map_post_processing`, component 50).
+pub const POST_LOCK: u8 = 0
+pub const POST_SCALE: u8 = 1
+
+pub struct MapData {
+    pub id: i32
+    pub dim: u8
+    pub scale: u8
+    pub locked: bool
+    pub cx: i32
+    pub cz: i32
+    pub colors: Vec<u8>
+    pub dirty: bool
+    pub min_x: u8
+    pub max_x: u8
+    pub min_z: u8
+    pub max_z: u8
+}
+
+pub struct Atlas {
+    pub list: Vec<MapData>
+    /// Map IDs already sent in full to each player fd.
+    pub sent: Map<i32, std.Set<i32>>
+}
+
+pub fn empty() -> Atlas { Atlas { list: [], sent: Map.new() } }
+
+/// Aligns a world coordinate to the official map grid center for `scale` (0..4).
+pub fn align_center(coord: f64, scale: u8) -> i32 {
+    let step = 128 * (1i32 << scale.to_i32())
+    let cell = ((coord + 64.0) / step.to_f64()).floor().to_i32()
+    cell * step + step / 2 - 64
+}
+
+/// Base map color ID (1..61) for a block's short name, or 0 if transparent to maps.
+priv fn base_color(name: str) -> u8 {
+    if name.is_empty() || name == "air" || name == "cave_air" || name == "void_air" || name.ends_with("glass") || name.ends_with("glass_pane") || name.ends_with("torch") || name.ends_with("button") || name.ends_with("rail") || name == "redstone_wire" || name == "barrier" || name == "light" { return 0 }
+    match name {
+        "grass_block" | "slime_block" => 1,
+        "sand" | "sandstone" | "smooth_sandstone" | "chiseled_sandstone" | "cut_sandstone" | "bone_block" | "glowstone" | "end_stone" | "end_stone_bricks" | "scaffolding" => 2,
+        "cobweb" | "mushroom_stem" => 3,
+        "tnt" | "lava" | "fire" | "redstone_block" => 4,
+        "ice" | "packed_ice" | "blue_ice" | "frosted_ice" => 5,
+        "iron_block" | "iron_bars" | "iron_door" | "iron_trapdoor" | "anvil" | "chipped_anvil" | "damaged_anvil" | "grindstone" | "brewing_stand" | "heavy_weighted_pressure_plate" | "lodestone" => 6,
+        "short_grass" | "tall_grass" | "fern" | "large_fern" | "cactus" | "sugar_cane" | "vine" | "bamboo" | "wheat" | "carrots" | "potatoes" | "beetroots" | "sweet_berry_bush" | "lily_pad" | "moss_block" | "moss_carpet" | "azalea" | "flowering_azalea" => 7,
+        "snow" | "snow_block" | "powder_snow" => 8,
+        "clay" => 9,
+        "dirt" | "coarse_dirt" | "rooted_dirt" | "farmland" | "dirt_path" | "granite" | "polished_granite" | "jukebox" | "brown_mushroom_block" | "packed_mud" => 10,
+        "stone" | "cobblestone" | "mossy_cobblestone" | "stone_bricks" | "andesite" | "polished_andesite" | "gravel" | "bedrock" | "furnace" | "blast_furnace" | "smoker" | "dispenser" | "dropper" | "observer" | "piston" | "sticky_piston" | "hopper" | "cauldron" | "stonecutter" | "crafter" => 11,
+        "water" | "kelp" | "kelp_plant" | "seagrass" | "tall_seagrass" | "bubble_column" => 12,
+        "crafting_table" | "chest" | "trapped_chest" | "bookshelf" | "chiseled_bookshelf" | "loom" | "barrel" | "lectern" | "composter" | "beehive" | "bee_nest" | "note_block" | "cartography_table" | "fletching_table" | "smithing_table" => 13,
+        "diorite" | "polished_diorite" | "quartz_block" | "smooth_quartz" | "sea_lantern" | "calcite" => 14,
+        "red_sand" | "red_sandstone" | "pumpkin" | "carved_pumpkin" | "jack_o_lantern" | "copper_block" | "honey_block" | "honeycomb_block" => 15,
+        "gold_block" | "raw_gold_block" | "bell" | "light_weighted_pressure_plate" => 30,
+        "diamond_block" | "beacon" | "prismarine_bricks" | "dark_prismarine" => 31,
+        "lapis_block" => 32,
+        "emerald_block" => 33,
+        "podzol" | "soul_sand" | "soul_soil" | "campfire" | "soul_campfire" => 34,
+        "netherrack" | "nether_bricks" | "red_nether_bricks" | "magma_block" | "nether_quartz_ore" | "nether_gold_ore" => 35,
+        "obsidian" | "crying_obsidian" | "coal_block" | "blackstone" | "basalt" | "polished_basalt" | "ancient_debris" | "netherite_block" => 29,
+        "mycelium" | "purpur_block" | "purpur_pillar" => 24,
+        "prismarine" => 23,
+        "hay_block" | "sponge" | "wet_sponge" => 18,
+        "melon" => 19,
+        "bricks" | "red_mushroom_block" | "nether_wart_block" => 28,
+        _ => {
+            if name.ends_with("_leaves") || name.ends_with("_sapling") { return 7 }
+            if name.starts_with("deepslate") || name.starts_with("cobbled_deepslate") || name.starts_with("tuff") { return 59 }
+            if name.starts_with("birch_") { return 2 }
+            if name.starts_with("spruce_") { return 34 }
+            if name.starts_with("dark_oak_") { return 26 }
+            if name.starts_with("jungle_") { return 10 }
+            if name.starts_with("acacia_") { return 15 }
+            if name.starts_with("oak_") { return 13 }
+            if name.starts_with("cherry_") { return 20 }
+            if name.starts_with("mangrove_") { return 28 }
+            if name.starts_with("crimson_") { return 53 }
+            if name.starts_with("warped_") { return 56 }
+            if name.starts_with("white_") { return 8 }
+            if name.starts_with("orange_") { return 15 }
+            if name.starts_with("magenta_") { return 16 }
+            if name.starts_with("light_blue_") { return 17 }
+            if name.starts_with("yellow_") { return 18 }
+            if name.starts_with("lime_") { return 19 }
+            if name.starts_with("pink_") { return 20 }
+            if name.starts_with("gray_") { return 21 }
+            if name.starts_with("light_gray_") { return 22 }
+            if name.starts_with("cyan_") { return 23 }
+            if name.starts_with("purple_") { return 24 }
+            if name.starts_with("blue_") { return 25 }
+            if name.starts_with("brown_") { return 26 }
+            if name.starts_with("green_") { return 27 }
+            if name.starts_with("red_") { return 28 }
+            if name.starts_with("black_") { return 29 }
+            if name.ends_with("_ore") { return 11 }
+            11
+        },
+    }
+}
+
+/// Samples one map pixel at world column `(wx, wz)`. Returns `(color_id, top_y, water_depth)`.
+priv fn sample(g: game.Game, wx: i32, wz: i32) -> (u8, i32, i32) {
+    let .Some((top_y, state)) = g.world.highest(wx, wz, g.table) else { return (0, 0, 0) }
+    let y = top_y
+    let min_y = g.world.min_y()
+    let col = base_color(support.short(g.table, state))
+    while col == 0 && y > min_y {
+        y -= 1
+        let st = g.world.block(wire.Block { x: wx, y, z: wz }) ?? break
+        col = base_color(support.short(g.table, st))
+    }
+    if col == 0 { return (0, y, 0) }
+    let depth = 0i32
+    if col == 12 {
+        let wy = y - 1
+        while wy >= min_y && depth < 16 {
+            let st = g.world.block(wire.Block { x: wx, y: wy, z: wz }) ?? break
+            if !g.table.has(st, blocks.HAS_WATER) { break }
+            depth += 1
+            wy -= 1
+        }
+    }
+    (col, y, depth)
+}
+
+/// Draws terrain around `(px, pz)` onto map `m`, marking dirty bounds.
+priv fn draw_around(mut m: MapData, g: game.Game, px: f64, pz: f64) {
+    if m.locked || m.dim != g.dim { return }
+    let step = 1i32 << m.scale.to_i32()
+    let radius = (128 / step)
+    let pcx = (px.floor().to_i32() - m.cx) / step + 64
+    let pcz = (pz.floor().to_i32() - m.cz) / step + 64
+    let x0 = if pcx - radius < 0 { 0i32 } else { pcx - radius }
+    let x1 = if pcx + radius > 127 { 127i32 } else { pcx + radius }
+    let z0 = if pcz - radius < 0 { 0i32 } else { pcz - radius }
+    let z1 = if pcz + radius > 127 { 127i32 } else { pcz + radius }
+    let r2 = radius * radius
+    for mx in x0..x1 + 1 {
+        let dx = mx - pcx
+        let prev_y = -1000i32
+        for mz in z0..z1 + 1 {
+            let dz = mz - pcz
+            if dx * dx + dz * dz >= r2 {
+                prev_y = -1000
+                continue
+            }
+            let wx = m.cx + (mx - 64) * step
+            let wz = m.cz + (mz - 64) * step
+            let (col, y, depth) = sample(g, wx, wz)
+            if col == 0 {
+                prev_y = -1000
+                continue
+            }
+            let shade = 1u8
+            if col == 12 {
+                // Deeper water is darker. TODO: the steps of the official server are not measured yet.
+                shade = if depth < 4 { 2u8 } else if depth > 8 { 0u8 } else { 1u8 }
+            } else if prev_y != -1000 {
+                let diff = y - prev_y
+                shade = if diff > 0 { 2u8 } else if diff < 0 { 0u8 } else { 1u8 }
+            }
+            prev_y = y
+            let val = col * 4 + shade
+            let idx = (mz * 128 + mx).to_u64()
+            if m.colors[idx] != val {
+                m.colors[idx] = val
+                let ux = mx.to_u8()
+                let uz = mz.to_u8()
+                if !m.dirty {
+                    m.dirty = true
+                    m.min_x = ux
+                    m.max_x = ux
+                    m.min_z = uz
+                    m.max_z = uz
+                } else {
+                    if ux < m.min_x { m.min_x = ux }
+                    if ux > m.max_x { m.max_x = ux }
+                    if uz < m.min_z { m.min_z = uz }
+                    if uz > m.max_z { m.max_z = uz }
+                }
+            }
+        }
+    }
+}
+
+/// Computes the 0..15 map marker rotation for a player yaw in degrees.
+pub fn icon_rot(yaw: f32) -> u8 {
+    let y = yaw.to_f64() % 360.0
+    if y < 0.0 { y += 360.0 }
+    ((y / 360.0 * 16.0).round().to_i32() & 15).to_u8()
+}
+
+test "map center alignment and icon rotation" {
+    assert(align_center(8.5, 0) == 0)
+    assert(align_center(8.5, 1) == 64)
+    assert(align_center(8.5, 2) == 192)
+    assert(icon_rot(-90.0) == 12)
+    assert(icon_rot(0.0) == 0)
+    assert(icon_rot(90.0) == 4)
+    assert(icon_rot(180.0) == 8)
+}
+
+/// Sends `map_item_data` (packet 52) to `fd` for map `m`.
+pub fn send_map(mut g: game.Game, fd: i32, m: MapData, full: bool) {
+    let .Some(p) = g.players.get_view(fd) else { return }
+    let b = std.bytes.Bytes.new()
+    wire.put_varint(mut b, m.id.cast_unsigned())
+    b.push_byte(m.scale)
+    wire.put_bool(mut b, m.locked)
+    if !m.locked && m.dim == g.dim {
+        wire.put_bool(mut b, true)
+        wire.put_varint(mut b, 1)
+        let scale_f = (1i32 << m.scale.to_i32()).to_f64()
+        let fx = (p.x - m.cx.to_f64()) * 2.0 / scale_f
+        let fz = (p.z - m.cz.to_f64()) * 2.0 / scale_f
+        let inside = fx >= -128.0 && fx <= 127.0 && fz >= -128.0 && fz <= 127.0
+        wire.put_varint(mut b, if inside { 0u32 } else { 6u32 })
+        let bx = fx.floor().clamp(-128.0, 127.0).to_i32()
+        let bz = fz.floor().clamp(-128.0, 127.0).to_i32()
+        b.push_byte((bx & 255).to_u8())
+        b.push_byte((bz & 255).to_u8())
+        let rot = if inside { icon_rot(p.yaw) } else { 0u8 }
+        b.push_byte(rot)
+        wire.put_bool(mut b, false)
+    } else {
+        wire.put_bool(mut b, false)
+    }
+    if full {
+        b.push_byte(128)
+        b.push_byte(128)
+        b.push_byte(0)
+        b.push_byte(0)
+        wire.put_varint(mut b, PIXELS.to_u32())
+        b.push_bytes(m.colors)
+    } else if m.dirty {
+        let cols = (m.max_x - m.min_x + 1).to_u32()
+        let rows = (m.max_z - m.min_z + 1).to_u32()
+        b.push_byte(cols.to_u8())
+        b.push_byte(rows.to_u8())
+        b.push_byte(m.min_x)
+        b.push_byte(m.min_z)
+        wire.put_varint(mut b, cols * rows)
+        for z in m.min_z.to_u64()..m.max_z.to_u64() + 1 {
+            for x in m.min_x.to_u64()..m.max_x.to_u64() + 1 {
+                b.push_byte(m.colors[z * SIZE + x])
+            }
+        }
+    } else {
+        b.push_byte(0)
+    }
+    g.send(fd, ids.PLAY_OUT_MAP_ITEM_DATA, b)
+}
+
+priv fn mark_sent(mut g: game.Game, fd: i32, id: i32) {
+    if g.maps.sent.index_of_opt(fd) is .Some(i) {
+        g.maps.sent.with_value_mut(i) { mut s => let _ = s.insert(id) }
+    } else {
+        let s: std.Set<i32> = std.Set.new()
+        let _ = s.insert(id)
+        g.maps.sent.insert(fd, move s)
+    }
+}
+
+priv fn was_sent(g: game.Game, fd: i32, id: i32) -> bool {
+    match g.maps.sent.get_view(fd) {
+        .Some(s) => s.contains(id),
+        .None => false,
+    }
+}
+
+/// Creates a new map in the atlas and returns its ID.
+priv fn create(mut g: game.Game, dim: u8, scale: u8, cx: i32, cz: i32, locked: bool, move colors: Vec<u8>) -> i32 {
+    let id = g.maps.list.len().to_i32()
+    g.maps.list.push(MapData { id, dim, scale, locked, cx, cz, colors: move colors, dirty: false, min_x: 0, max_x: 0, min_z: 0, max_z: 0 })
+    id
+}
+
+/// Right-clicking an empty `minecraft:map` turns one into a new `minecraft:filled_map`.
+pub fn use_empty(mut g: game.Game, fd: i32, slot: u64) -> bool {
+    let .Some(p) = g.players.lookup(fd) else { return false }
+    let s = p.slots[slot]
+    if s.is_empty() || g.items.kind(s).name != "minecraft:map" { return false }
+    let .Some(filled_id) = g.items.id("minecraft:filled_map") else { return false }
+    let cx = align_center(p.x, 0)
+    let cz = align_center(p.z, 0)
+    let id = create(mut g, g.dim, 0, cx, cz, false, move Vec.filled<u8>(PIXELS, 0))
+    let m = g.maps.list[id.to_u64()].clone()
+    draw_around(mut m, g, p.x, p.z)
+    m.dirty = false
+    g.maps.list[id.to_u64()] = m.clone()
+    let filled = extras.with_map(mut g.items, items.Stack { item: filled_id, count: 1, damage: 0, magic: 0, work: 0, dye: 0, extra: 0 }, id, .None)
+    if p.mode != join.CREATIVE {
+        let .Some(i) = g.players.index_of_opt(fd) else { return true }
+        if s.count == 1 {
+            g.players.with_value_mut(i) { mut q => q.slots[slot] = filled }
+            g.show_slot(fd, slot)
+        } else {
+            g.players.with_value_mut(i) { mut q => q.slots[slot] = s.with_count(s.count - 1) }
+            g.show_slot(fd, slot)
+            let left = g.give(fd, filled)
+            if left > 0 { things.throw(mut g, fd, filled.with_count(left)) }
+        }
+    } else {
+        let left = g.give(fd, filled)
+        if left > 0 { things.throw(mut g, fd, filled.with_count(left)) }
+    }
+    g.noise("minecraft:ui.cartography_table.take_result", body.Place { x: p.x, y: p.y, z: p.z }, game.PLAYERS, 1.0, 1.0, -1)
+    send_map(mut g, fd, m, true)
+    mark_sent(mut g, fd, id)
+    true
+}
+
+/// Periodically updates maps held by players and sends `map_item_data`.
+pub fn tick(mut g: game.Game) {
+    if g.maps.list.is_empty() || g.tick % 4 != 0 { return }
+    for fd in g.players.keys() {
+        let .Some(p) = g.players.lookup(fd) else { continue }
+        let seen: std.Set<i32> = std.Set.new()
+        let held_ids: std.Set<i32> = std.Set.new()
+        for slot in [game.BAR + p.held, game.SLOTS - 1] {
+            let s = p.slots[slot]
+            if !s.is_empty() && g.items.kind(s).name == "minecraft:filled_map" {
+                if extras.of(g.items, s).map_id is .Some(id) { let _ = held_ids.insert(id) }
+            }
+        }
+        for slot in 9..game.SLOTS {
+            let s = p.slots[slot]
+            if s.is_empty() || g.items.kind(s).name != "minecraft:filled_map" { continue }
+            let .Some(id) = extras.of(g.items, s).map_id else { continue }
+            if id < 0 || id.to_u64() >= g.maps.list.len() || !seen.insert(id) { continue }
+            let m = g.maps.list[id.to_u64()].clone()
+            let need_full = !was_sent(g, fd, id)
+            if held_ids.contains(id) && !m.locked {
+                draw_around(mut m, g, p.x, p.z)
+            }
+            if need_full || m.dirty || held_ids.contains(id) && !m.locked {
+                send_map(mut g, fd, m, need_full)
+                mark_sent(mut g, fd, id)
+            }
+            m.dirty = false
+            g.maps.list[id.to_u64()] = move m
+        }
+    }
+}
+
+/// Drops per-player sent tracking when a player leaves.
+pub fn forget_player(mut g: game.Game, fd: i32) {
+    let _ = g.maps.sent.remove(fd)
+}
+
+// --- Cartography Table (menu 23) ---
+
+pub fn is_filled_map(t: items.Items, s: items.Stack) -> bool { !s.is_empty() && t.kind(s).name == "minecraft:filled_map" }
+
+pub fn is_material(t: items.Items, s: items.Stack) -> bool {
+    if s.is_empty() { return false }
+    let n = t.kind(s).name
+    n == "minecraft:paper" || n == "minecraft:map" || n == "minecraft:glass_pane"
+}
+
+/// Preview stack for cartography table slot 2 (carries `map_post_processing` for scale/lock).
+pub fn preview_stack(mut g: game.Game, a: items.Stack, b: items.Stack) -> items.Stack {
+    if !is_filled_map(g.items, a) || b.is_empty() { return items.NOTHING }
+    let .Some(id) = extras.of(g.items, a).map_id else { return items.NOTHING }
+    if id < 0 || id.to_u64() >= g.maps.list.len() { return items.NOTHING }
+    let m = g.maps.list[id.to_u64()]
+    match g.items.kind(b).name {
+        "minecraft:paper" => {
+            if m.locked || m.scale >= MAX_SCALE { return items.NOTHING }
+            extras.with_map(mut g.items, a.with_count(1), id, .Some(POST_SCALE))
+        },
+        "minecraft:map" => a.with_count(2),
+        "minecraft:glass_pane" => {
+            if m.locked { return items.NOTHING }
+            extras.with_map(mut g.items, a.with_count(1), id, .Some(POST_LOCK))
+        },
+        _ => items.NOTHING,
+    }
+}
+
+/// Updates the preview in `p.bench[0]` and syncs the cartography table window.
+pub fn update_cartography(mut g: game.Game, fd: i32) {
+    let .Some(i) = g.players.index_of_opt(fd) else { return }
+    let p = g.players.values_view()[i].clone()
+    if !(p.open is .Cartography { .. }) { return }
+    let out = preview_stack(mut g, p.bench[1], p.bench[2])
+    g.players.with_value_mut(i) { mut q => q.bench[0] = out }
+    windows.show(mut g, fd)
+}
+
+/// Finalizes a cartography table craft when output is actually taken: creates new map IDs for zoom/lock.
+pub fn craft_final(mut g: game.Game, fd: i32, a: items.Stack, b: items.Stack) -> items.Stack {
+    if !is_filled_map(g.items, a) || b.is_empty() { return items.NOTHING }
+    let .Some(id) = extras.of(g.items, a).map_id else { return items.NOTHING }
+    if id < 0 || id.to_u64() >= g.maps.list.len() { return items.NOTHING }
+    let m = g.maps.list[id.to_u64()].clone()
+    match g.items.kind(b).name {
+        "minecraft:paper" => {
+            if m.locked || m.scale >= MAX_SCALE { return items.NOTHING }
+            let next_scale = m.scale + 1
+            let ncx = align_center(m.cx.to_f64(), next_scale)
+            let ncz = align_center(m.cz.to_f64(), next_scale)
+            let nid = create(mut g, m.dim, next_scale, ncx, ncz, false, move Vec.filled<u8>(PIXELS, 0))
+            let nm = g.maps.list[nid.to_u64()].clone()
+            send_map(mut g, fd, nm, true)
+            mark_sent(mut g, fd, nid)
+            extras.with_map(mut g.items, a.with_count(1), nid, .None)
+        },
+        "minecraft:map" => a.with_count(2),
+        "minecraft:glass_pane" => {
+            if m.locked { return items.NOTHING }
+            let nid = create(mut g, m.dim, m.scale, m.cx, m.cz, true, move m.colors.clone())
+            let nm = g.maps.list[nid.to_u64()].clone()
+            send_map(mut g, fd, nm, true)
+            mark_sent(mut g, fd, nid)
+            extras.with_map(mut g.items, a.with_count(1), nid, .None)
+        },
+        _ => items.NOTHING,
+    }
+}
+
+pub fn took(mut g: game.Game, at: wire.Block) {
+    let mid = body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 }
+    g.noise("minecraft:ui.cartography_table.take_result", mid, game.BLOCKS, 1.0, 1.0, -1)
+}

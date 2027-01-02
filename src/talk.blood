@@ -119,13 +119,22 @@ priv fn item_of(mut g: game.Game, word: str) -> items.Stack fails { Wrong } {
     }
     let .Some(id) = g.items.id(item) else { fail wrong("argument.item.id.invalid", item) }
     let parts = nbt.Tag.Group([])
-    for key in ["custom_name", "container"] {
+    for key in ["custom_name", "container", "banner_patterns", "map_id"] {
         let .Some(text) = targets.value_of(word, key) else { continue }
         let inner = snbt.read("{x:$text}") catch { _ => fail wrong("arguments.item.malformed", text) }
         parts = parts.put("minecraft:$key", inner.at("x") ?? .Int(0))
     }
     let extra = extras.marked(g.items, extras.learn(mut g.items, parts))
-    items.Stack { item: id, count: 1, damage: brew, magic: charm, work: 0, extra }
+    let dmg = brew
+    if dmg == 0 {
+        if targets.value_of(word, "damage") is .Some(d) {
+            let n = std.num.parse_u32(d) ?? 0
+            if n < effects.BREW.to_u32() { dmg = n.to_u16() }
+        }
+    }
+    let work = 0u8
+    if targets.value_of(word, "repair_cost") is .Some(rc) { work = items.worked(std.num.parse_u32(rc) ?? 0) }
+    items.Stack { item: id, count: 1, damage: dmg, magic: charm, work, extra }
 }
 
 /// The place of a slot by its name, such as `armor.head` or `container.3`.
@@ -423,7 +432,7 @@ priv fn run_ctx(mut g: game.Game, ctx: Context, words: [str]) fails { Wrong } {
                     while left > 0 {
                         let n = if left > most { most } else { left }
                         left -= n
-                        let s = items.Stack { item: id, count: n.to_u8(), damage: one_item.damage, magic: one_item.magic, work: 0, extra: one_item.extra }
+                        let s = one_item.with_count(n.to_u8())
                         let over = g.give(one, s)
                         if over > 0 { things.throw(mut g, one, items.Stack { item: id, count: over, damage: one_item.damage, magic: one_item.magic, work: 0, extra: one_item.extra }) }
                     }

@@ -19,15 +19,25 @@ pub fn opens(g: game.Game, at: wire.Block, state: u16) -> bool {
 
 /// The number of the name of this block and of what is in it if it is a box, for the item that it becomes.
 pub fn packed(mut g: game.Game, at: wire.Block) -> u32 {
-    let box = is_box(g.table.block_name(g.world.block(at) ?? blocks.AIR))
+    let bname = g.table.block_name(g.world.block(at) ?? blocks.AIR)
+    if loom.is_banner(bname) { return loom.pack_banner(mut g, at) }
+    let box = is_box(bname)
     let .Some(tag) = g.world.tag(at) else { return 0 }
     let name = marks.plain(tag.at("CustomName") ?? .Text(""))
-    if !box { return if name.is_empty() { 0 } else { extras.number(mut g.items, extras.Extra { name, inside: [] }) } }
+    if !box {
+        if name.is_empty() { return 0 }
+        let e = extras.nothing()
+        e.name = name
+        return extras.number(mut g.items, move e)
+    }
     cages.fill(mut g, at, SLOTS)
     let inside = windows.stored(g, at, SLOTS)
     let any = false
     for s in inside { if !s.is_empty() { any = true } }
-    extras.number(mut g.items, extras.Extra { name, inside: if any { inside } else { [] } })
+    let e = extras.nothing()
+    e.name = name
+    e.inside = if any { inside } else { [] }
+    extras.number(mut g.items, move e)
 }
 
 /// In creative mode a full box is not lost, and an empty one leaves nothing.
@@ -43,6 +53,10 @@ pub fn saved(mut g: game.Game, at: wire.Block) {
 pub fn filled(mut g: game.Game, at: wire.Block, s: items.Stack) {
     if s.extra == 0 { return }
     let name = g.table.block_name(g.world.block(at) ?? blocks.AIR)
+    if loom.is_banner(name) {
+        loom.place_banner(mut g, at, s)
+        return
+    }
     let short = name.strip_prefix("minecraft:") ?? name
     if hoppers.size(short) == 0 && short != "ender_chest" { return }
     let e = extras.of(g.items, s)

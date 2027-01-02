@@ -20,6 +20,12 @@ pub enum Open {
     /// An enchanting table.
     Magic { at: wire.Block }
     Anvil { at: wire.Block }
+    Grind { at: wire.Block }
+    Loom { at: wire.Block }
+    Cartography { at: wire.Block }
+    Crafter { at: wire.Block }
+    Beacon { at: wire.Block }
+    Lectern { at: wire.Block }
     Cart { id: u32, size: u64 }
     /// The chest that is another one for each player.
     Ender { at: wire.Block }
@@ -46,6 +52,8 @@ priv struct Pane {
     creative: bool
     /// Whether it is a shulker box, which takes no others.
     picky: bool
+    /// Disabled grid slots for an open crafter.
+    disabled: u16
 }
 
 const BOX: u64 = 27
@@ -66,7 +74,7 @@ const MOST_PARTS: u32 = 256
 priv fn some(s: items.Stack, count: u8) -> items.Stack { s.with_count(count) }
 
 priv fn Pane.most(p: Pane, t: items.Items, slot: u64, s: items.Stack) -> u8 {
-    if p.open is .Magic { .. } && slot == 0 { return 1 }
+    if (p.open is .Magic { .. } || p.open is .Beacon { .. }) && slot == 0 { return 1 }
     if p.open is .Own && slot >= 5 && slot < 9 || p.open is .Stand { .. } && slot < brewing.REAGENT { return 1 }
     t.kind(s).stack
 }
@@ -74,8 +82,10 @@ priv fn Pane.most(p: Pane, t: items.Items, slot: u64, s: items.Stack) -> u8 {
 priv fn Pane.is_output(p: Pane, slot: u64) -> bool {
     match p.open {
         .Own | .Bench { .. } => slot == 0,
-        .Oven { .. } | .Anvil { .. } | .Merchant { .. } => slot == 2,
-        .Box { .. } | .Stand { .. } | .Magic { .. } | .Cart { .. } | .Ender { .. } => false,
+        .Oven { .. } | .Anvil { .. } | .Grind { .. } | .Cartography { .. } | .Merchant { .. } => slot == 2,
+        .Loom { .. } => slot == 3,
+        .Crafter { .. } => slot == 45,
+        .Box { .. } | .Stand { .. } | .Magic { .. } | .Beacon { .. } | .Lectern { .. } | .Cart { .. } | .Ender { .. } => false,
     }
 }
 
@@ -83,6 +93,16 @@ priv fn Pane.takes(p: Pane, t: items.Items, slot: u64, s: items.Stack) -> bool {
     if p.is_output(slot) || p.picky && slot < p.front && boxes.is_box(t.kind(s).name) { return false }
     if p.open is .Own && slot >= 5 && slot < 9 { return t.kind(s).worn.to_u64() == slot }
     if p.open is .Magic { .. } && slot == 1 { return t.kind(s).name == "minecraft:lapis_lazuli" }
+    if p.open is .Grind { .. } && slot < 2 { return grind.accepts(t, s) }
+    if p.open is .Cartography { .. } && slot < 2 { return if slot == 0 { maps.is_filled_map(t, s) } else { maps.is_material(t, s) } }
+    if p.open is .Crafter { .. } && slot < crafter.SLOTS { return (p.disabled & (1u16 << slot.to_u16())) == 0 }
+    if p.open is .Beacon { .. } && slot == 0 { return beacon.is_payment(t.kind(s).name) }
+    if p.open is .Loom { .. } && slot < 3 {
+        let name = t.kind(s).name
+        if slot == 0 { return loom.is_banner(name) }
+        if slot == 1 { return loom.dye_color(name) is .Some(_) }
+        return loom.is_pattern_item(name)
+    }
     if p.open is .Stand { .. } && slot < brewing.REAGENT { return brewing.is_bottle(t.kind(s).name) }
     if p.open is .Stand { .. } && slot == brewing.FUEL { return t.kind(s).name == "minecraft:blaze_powder" }
     if p.open is .Oven { .. } && slot == 1 { return t.kind(s).burn > 0 || t.kind(s).name == "minecraft:bucket" }
@@ -147,7 +167,7 @@ priv fn Pane.route(p: Pane, g: game.Game, slot: u64, s: items.Stack) -> (u64, u6
     let end = start + CARRIED
     let next = if slot < bar { (bar, end, false) } else { (start, bar, false) }
     match p.open {
-        .Box { .. } | .Cart { .. } | .Ender { .. } => if slot < start { (start, end, true) } else { (0, start, false) },
+        .Box { .. } | .Cart { .. } | .Ender { .. } | .Crafter { .. } => if slot < start { (start, end, true) } else { (0, start, false) },
         .Oven { at } => {
             if slot == 2 { return (start, end, true) }
             if slot < start { return (start, end, false) }
@@ -156,10 +176,32 @@ priv fn Pane.route(p: Pane, g: game.Game, slot: u64, s: items.Stack) -> (u64, u6
             next
         },
         .Anvil { .. } | .Merchant { .. } => if slot == 2 { (start, end, true) } else if slot < start { (start, end, false) } else { (0, 2, false) },
+        .Grind { .. } => if slot == 2 { (start, end, true) } else if slot < start { (start, end, false) } else if grind.accepts(g.items, s) { (0, 2, false) } else { next },
+        .Cartography { .. } => {
+            if slot == 2 { return (start, end, true) }
+            if slot < start { return (start, end, false) }
+            if maps.is_filled_map(g.items, s) { return (0, 1, false) }
+            if maps.is_material(g.items, s) { return (1, 2, false) }
+            next
+        },
+        .Loom { .. } => {
+            if slot == 3 { return (start, end, true) }
+            if slot < start { return (start, end, false) }
+            let name = g.items.kind(s).name
+            if loom.is_banner(name) { return (0, 1, false) }
+            if loom.dye_color(name) is .Some(_) { return (1, 2, false) }
+            if loom.is_pattern_item(name) { return (2, 3, false) }
+            next
+        },
         .Magic { .. } => {
             if slot < start { return (start, end, true) }
             if g.items.kind(s).name == "minecraft:lapis_lazuli" { return (1, 2, false) }
             if p.slots[0].is_empty() { return (0, 1, false) }
+            next
+        },
+        .Beacon { .. } => {
+            if slot == 0 { return (start, end, true) }
+            if beacon.is_payment(g.items.kind(s).name) && p.slots[0].is_empty() { return (0, 1, false) }
             next
         },
         .Stand { .. } => {
@@ -183,6 +225,7 @@ priv fn Pane.route(p: Pane, g: game.Game, slot: u64, s: items.Stack) -> (u64, u6
             if worn != 0 && worn != slot && p.slots[worn].is_empty() { return (worn, worn + 1, false) }
             if slot == OFF_HAND { (start, end, false) } else { next }
         },
+        .Lectern { .. } => (0, 0, false),
     }
 }
 
@@ -369,6 +412,8 @@ priv fn Pane.click(mut p: Pane, g: game.Game, mut d: Drag, at: u16, button: u8, 
         p.cursor = some(p.cursor, p.cursor.count - count)
     } else if !inside {
         return
+    } else if p.open is .Crafter { .. } && slot == 45 || p.open is .Lectern { .. } {
+        return
     } else if slot == 0 && p.grid() > 0 {
         p.take_made(g, button, mode)
     } else {
@@ -430,7 +475,7 @@ pub fn blank(g: game.Game, at: wire.Block) -> nbt.Tag {
 
 /// The window of a player as it is now.
 priv fn pane(g: game.Game, p: game.Player) -> Pane {
-    let out = Pane { open: p.open, slots: [], front: 0, cursor: p.cursor, thrown: [], creative: p.mode == join.CREATIVE, picky: false }
+    let out = Pane { open: p.open, slots: [], front: 0, cursor: p.cursor, thrown: [], creative: p.mode == join.CREATIVE, picky: false, disabled: 0 }
     match p.open {
         .Own => {
             out.slots = p.slots.clone()
@@ -439,7 +484,20 @@ priv fn pane(g: game.Game, p: game.Player) -> Pane {
         },
         .Bench { .. } => { out.slots = p.bench.clone() },
         .Magic { .. } => { out.slots = p.bench[1..3].to_vec() },
+        .Beacon { .. } => { out.slots = [p.bench[1]] },
+        .Lectern { at } => {
+            out.slots = [interact.lectern_book(g, at)]
+            out.front = 1
+            return out
+        },
         .Anvil { .. } => { out.slots = [p.bench[1], p.bench[2], anvil.planned(g, p).made] },
+        .Grind { .. } => { out.slots = [p.bench[1], p.bench[2], grind.make(g, p.bench[1], p.bench[2])] },
+        .Cartography { .. } => { out.slots = [p.bench[1], p.bench[2], p.bench[0]] },
+        .Crafter { at } => {
+            out.slots = stored(g, at, crafter.SLOTS)
+            out.disabled = crafter.disabled_mask(g, at)
+        },
+        .Loom { .. } => { out.slots = [p.bench[1], p.bench[2], p.bench[3], p.bench[0]] },
         .Merchant { entity } => { out.slots = [p.bench[1], p.bench[2], trades.preview(g, p, entity, p.bench[1], p.bench[2]).0] },
         .Oven { at } => { out.slots = stored(g, at, OVEN) },
         .Stand { at } => { out.slots = stored(g, at, brewing.SLOTS) },
@@ -453,6 +511,7 @@ priv fn pane(g: game.Game, p: game.Player) -> Pane {
     }
     out.front = out.slots.len()
     for i in 9..game.SLOTS - 1 { out.slots.push(p.slots[i]) }
+    if p.open is .Crafter { .. } { out.slots.push(g.book.make(out.slots[0..crafter.SLOTS], 3)) }
     out
 }
 
@@ -463,10 +522,16 @@ priv fn put_back(mut g: game.Game, fd: i32, p: Pane) {
         q.cursor = p.cursor
         if p.open is .Own {
             q.slots = p.slots.clone()
-        } else {
+        } else if !(p.open is .Lectern { .. }) {
             for k in 0..CARRIED { q.slots[9 + k] = p.slots[p.front + k] }
         }
-        if p.open is .Magic { .. } || p.open is .Anvil { .. } || p.open is .Merchant { .. } { for k in 0..2u64 { q.bench[k + 1] = p.slots[k] } }
+        if p.open is .Magic { .. } || p.open is .Anvil { .. } || p.open is .Grind { .. } || p.open is .Cartography { .. } || p.open is .Merchant { .. } { for k in 0..2u64 { q.bench[k + 1] = p.slots[k] } }
+        if p.open is .Beacon { .. } { q.bench[1] = p.slots[0] }
+        if p.open is .Cartography { .. } { q.bench[0] = p.slots[2] }
+        if p.open is .Loom { .. } {
+            for k in 0..3u64 { q.bench[k + 1] = p.slots[k] }
+            q.bench[0] = p.slots[3]
+        }
         if p.open is .Ender { .. } { q.ender = p.slots[0..BOX].to_vec() }
         if p.open is .Bench { .. } { q.bench = p.slots[0..BENCH].to_vec() }
     }
@@ -498,6 +563,14 @@ priv fn put_back(mut g: game.Game, fd: i32, p: Pane) {
             show(mut g, fd)
             anvil.tell(mut g, fd)
         },
+        .Grind { .. } => show(mut g, fd),
+        .Cartography { .. } => maps.update_cartography(mut g, fd),
+        .Crafter { at } => {
+            keep(mut g, at, p.slots[0..crafter.SLOTS])
+            show(mut g, fd)
+            show_others(mut g, fd, p.open)
+        },
+        .Loom { .. } => loom.update(mut g, fd, false),
         .Merchant { .. } => show(mut g, fd),
         _ => (),
     }
@@ -514,9 +587,10 @@ pub fn refresh(mut g: game.Game, at: wire.Block) {
     for fd in g.players.keys() {
         let looks = match g.players.get_view(fd) {
             .Some(p) => match p.open {
-                .Own | .Bench { .. } | .Magic { .. } | .Anvil { .. } | .Cart { .. } | .Merchant { .. } | .Ender { .. } => false,
+                .Own | .Bench { .. } | .Magic { .. } | .Anvil { .. } | .Grind { .. } | .Loom { .. } | .Cartography { .. } | .Beacon { .. } | .Lectern { .. } | .Cart { .. } | .Merchant { .. } | .Ender { .. } => false,
                 .Oven { at: there } => there == at,
                 .Stand { at: there } => there == at,
+                .Crafter { at: there } => there == at,
                 .Box { at: there, other } => there == at || other == .Some(at),
             },
             .None => false,
@@ -665,6 +739,48 @@ pub fn click(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.Ma
         return
     }
     let work = anvil.planned(g, p)
+    if p.open is .Cartography { at: place } && at == 2 {
+        let preview = maps.preview_stack(mut g, w.slots[0], w.slots[1])
+        if preview.is_empty() {
+            show(mut g, fd)
+            return
+        }
+        let most = g.items.kind(preview).stack
+        let can_take = match mode {
+            0 => w.cursor.is_empty() || w.cursor.fits(preview) && w.cursor.count.to_u32() + preview.count.to_u32() <= most.to_u32(),
+            1 => {
+                let save = w.slots.clone()
+                let left = w.fill(g.items, preview, w.front, w.front + CARRIED, true)
+                w.slots = save
+                left.is_empty()
+            },
+            2 => button < 9 && w.slots[w.front + CARRIED - 9 + button.to_u64()].is_empty(),
+            4 => w.cursor.is_empty(),
+            _ => false,
+        }
+        if !can_take {
+            show(mut g, fd)
+            return
+        }
+        let made = maps.craft_final(mut g, fd, w.slots[0], w.slots[1])
+        if made.is_empty() {
+            show(mut g, fd)
+            return
+        }
+        match mode {
+            0 => { w.cursor = some(made, w.cursor.count + made.count) },
+            1 => { let _ = w.fill(g.items, made, w.front, w.front + CARRIED, true) },
+            2 => { w.slots[w.front + CARRIED - 9 + button.to_u64()] = made },
+            4 => { w.thrown.push(made) },
+            _ => (),
+        }
+        w.slots[0] = some(w.slots[0], w.slots[0].count - 1)
+        w.slots[1] = some(w.slots[1], w.slots[1].count - 1)
+        maps.took(mut g, place)
+        put_back(mut g, fd, w)
+        for s in w.thrown { things.throw(mut g, fd, s) }
+        return
+    }
     if p.open is .Anvil { .. } && at == 2 && p.mode != join.CREATIVE && p.xp.level < work.cost {
         show(mut g, fd)
         return
@@ -690,7 +806,22 @@ pub fn click(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.Ma
         w.slots[1] = some(before[1], before[1].count - work.uses)
         anvil.pay(mut g, fd, place, work.cost)
     }
+    if p.open is .Grind { at: place } && !before[2].is_empty() && w.slots[2].is_empty() {
+        w.slots[0] = items.NOTHING
+        w.slots[1] = items.NOTHING
+        grind.pay(mut g, place, before[0], before[1])
+    }
+    let loom_reset = false
+    if p.open is .Loom { at: place } {
+        if !before[3].is_empty() && w.slots[3].is_empty() {
+            w.slots[0] = some(before[0], before[0].count - 1)
+            w.slots[1] = some(before[1], before[1].count - 1)
+            loom.took(mut g, place)
+        }
+        loom_reset = w.slots[0] != before[0] || w.slots[2] != before[2]
+    }
     put_back(mut g, fd, w)
+    if loom_reset { loom.update(mut g, fd, true) }
     if !right { show(mut g, fd) }
     for s in w.thrown { things.throw(mut g, fd, s) }
 }
@@ -732,6 +863,7 @@ pub fn leave(mut g: game.Game, fd: i32) {
         q.bench = Vec.filled<items.Stack>(BENCH, items.NOTHING)
         q.open = .Own
         q.written = .None
+        q.loom_pick = -1
     }
     let any = false
     for s in back {
@@ -760,6 +892,8 @@ pub fn close_merchant(mut g: game.Game, entity: u32) {
 }
 
 /// Closes a window that has to close, as when its block is gone.
+pub fn shut_fd(mut g: game.Game, fd: i32) { shut(mut g, fd) }
+
 priv fn shut(mut g: game.Game, fd: i32) {
     let .Some(p) = g.players.lookup(fd) else { return }
     let b = std.bytes.Bytes.new()
@@ -852,6 +986,15 @@ pub fn open(mut g: game.Game, fd: i32, at: wire.Block, state: u16) -> bool {
         "brewing_stand" => (.Stand { at }, 11, "container.brewing"),
         "enchanting_table" => (.Magic { at }, 13, "container.enchant"),
         "anvil" | "chipped_anvil" | "damaged_anvil" => (.Anvil { at }, 8, "container.repair"),
+        "grindstone" => (.Grind { at }, 15, "container.grindstone_title"),
+        "loom" => (.Loom { at }, 18, "container.loom"),
+        "cartography_table" => (.Cartography { at }, 23, "container.cartography_table"),
+        "crafter" => (.Crafter { at }, 7, "container.crafter"),
+        "beacon" => (.Beacon { at }, 9, "container.beacon"),
+        "lectern" => {
+            if g.table.value(state, "has_book") != "true" { return false }
+            (.Lectern { at }, 17, "container.lectern")
+        },
         "hopper" => (.Box { at, other: .None }, 16, "container.hopper"),
         "dispenser" => (.Box { at, other: .None }, 6, "container.dispenser"),
         "dropper" => (.Box { at, other: .None }, 6, "container.dropper"),
@@ -904,10 +1047,17 @@ pub fn open(mut g: game.Game, fd: i32, at: wire.Block, state: u16) -> bool {
             tell_oven(mut g, fd, read_oven(g, at))
         },
         .Magic { .. } => charms.tell(mut g, fd, at),
+        .Loom { .. } => {
+            if g.players.index_of_opt(fd) is .Some(k) { g.players.with_value_mut(k) { mut q => q.loom_pick = 0 } }
+            loom.tell(mut g, fd)
+        },
         .Stand { .. } => {
             let _ = g.ovens.insert(wire.pack(at))
             tell_stand(mut g, fd, brewing.clocks(g.world.tag(at)))
         },
+        .Crafter { .. } => crafter.tell(mut g, fd, at),
+        .Beacon { .. } => beacon.tell(mut g, fd, at),
+        .Lectern { .. } => interact.tell_lectern(mut g, fd, at),
         _ => (),
     }
     true
@@ -1021,6 +1171,7 @@ priv fn burn(mut g: game.Game, at: wire.Block) -> bool {
     let state = g.world.block(at) ?? return false
     let name = support.short(g.table, state)
     if name == "brewing_stand" { return brew(mut g, at) }
+    if name == "campfire" || name == "soul_campfire" { return interact.tick_campfire(mut g, at) }
     if name != "furnace" && name != "smoker" && name != "blast_furnace" { return false }
     let before = read_oven(g, at)
     let o = before
@@ -1074,7 +1225,9 @@ priv fn burn(mut g: game.Game, at: wire.Block) -> bool {
 
 /// Lets furnaces burn, and closes the windows of those who went away.
 pub fn tick(mut g: game.Game) {
-    for at in g.world.wake() { let _ = g.ovens.insert(wire.pack(at)) }
+    for at in g.world.wake() {
+        if support.short(g.table, g.world.block(at) ?? blocks.AIR) == "beacon" { beacon.know(mut g, at) } else { let _ = g.ovens.insert(wire.pack(at)) }
+    }
     for packed in g.ovens.items_view().to_vec() {
         if !burn(mut g, wire.unpack(packed)) { let _ = g.ovens.remove(packed) }
     }
@@ -1116,6 +1269,12 @@ pub fn tick(mut g: game.Game) {
             .Stand { at } => at,
             .Magic { at } => at,
             .Anvil { at } => at,
+            .Grind { at } => at,
+            .Loom { at } => at,
+            .Cartography { at } => at,
+            .Crafter { at } => at,
+            .Beacon { at } => at,
+            .Lectern { at } => at,
             .Ender { at } => at,
         }
         let dx = p.x - place.x.to_f64() - 0.5
@@ -1128,18 +1287,34 @@ pub fn tick(mut g: game.Game) {
 
 priv fn has_window(name: str) -> bool {
     match name {
-        "crafting_table" | "furnace" | "blast_furnace" | "smoker" | "barrel" | "chest" | "trapped_chest" | "brewing_stand" | "hopper" | "dispenser" | "dropper" | "enchanting_table" | "anvil" | "chipped_anvil" | "damaged_anvil" => true,
+        "crafting_table" | "furnace" | "blast_furnace" | "smoker" | "barrel" | "chest" | "trapped_chest" | "brewing_stand" | "hopper" | "dispenser" | "dropper" | "enchanting_table" | "anvil" | "chipped_anvil" | "damaged_anvil" | "grindstone" | "loom" | "cartography_table" | "crafter" | "beacon" | "lectern" => true,
         "ender_chest" => true,
         _ => name.ends_with("copper_chest") || name.ends_with("shulker_box"),
+    }
+}
+
+/// A click on a button in a window (enchanting table or loom).
+pub fn button(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.Malformed } {
+    let window = wire.varint(mut r)?
+    let which = wire.varint(mut r)?
+    wire.finish(r)?
+    let .Some(p) = g.players.lookup(fd) else { return }
+    match p.open {
+        .Magic { .. } => charms.press_at(mut g, fd, window, which),
+        .Loom { .. } => loom.press(mut g, fd, window, which),
+        .Lectern { .. } => interact.lectern_press(mut g, fd, window, which),
+        _ => (),
     }
 }
 
 /// The items that fall out of a block that breaks.
 pub fn spill(mut g: game.Game, at: wire.Block) {
     if g.world.tag(at) is .None { return }
+    let state = g.world.block(at) ?? blocks.AIR
+    interact.spill_extra(mut g, at, state)
     cages.fill(mut g, at, BOX)
     // What is in a shulker box stays there.
-    let whole = boxes.is_box(g.table.block_name(g.world.block(at) ?? blocks.AIR))
+    let whole = boxes.is_box(g.table.block_name(state))
     for s in stored(g, at, BOX) { if !whole && !s.is_empty() { things.pop(mut g, at, s) } }
     g.world.drop_tag(at)
 }

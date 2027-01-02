@@ -1,0 +1,258 @@
+/// The beacon: pyramid levels, sky beam through glass, effect selection and area buffs.
+///
+/// Why: players build mineral pyramids under a beacon, pay an ingot or gem, and gain status effects.
+/// Done: menu 9 (`container.beacon`), payment validation, `set_beacon` (packet 53), pyramid levels
+/// 0..4, beam pass-through for glass and bedrock, effect reach `(10 + levels * 10)`, duration
+/// `(9 + levels * 2) * 20` ticks, ambient flag 15, activate/ambient/power_select/deactivate sounds.
+/// TODO: colored beam segments NBT for chunk sync (clients compute beam color from glass blocks).
+/// Sources: minecraft.wiki `Beacon`; official 26.3 server measurements (menu 9, data slots 0..2,
+/// effect duration 220 at level 1, flags 15, sounds, `beacon_base_blocks.json`).
+namespace beacon
+
+/// Ticks between beacon effect pulses and ambient hums.
+const PULSE_TICKS: u64 = 80
+
+/// Effect registry IDs allowed on a beacon (matching `effects.KINDS`).
+const SPEED: u32 = 0
+const HASTE: u32 = 2
+const STRENGTH: u32 = 4
+const JUMP_BOOST: u32 = 7
+const REGENERATION: u32 = 9
+const RESISTANCE: u32 = 10
+
+/// Whether an item may be placed in the beacon's payment slot (`#minecraft:beacon_payment_items`).
+pub fn is_payment(name: str) -> bool {
+    match name {
+        "minecraft:iron_ingot" | "minecraft:gold_ingot" | "minecraft:diamond" | "minecraft:emerald" | "minecraft:netherite_ingot" => true,
+        _ => false,
+    }
+}
+
+/// Whether `effect` is allowed as the primary power at pyramid `levels`.
+pub fn allows_primary(levels: u32, effect: u32) -> bool {
+    if levels >= 1 && (effect == SPEED || effect == HASTE) { return true }
+    if levels >= 2 && (effect == RESISTANCE || effect == JUMP_BOOST) { return true }
+    if levels >= 3 && effect == STRENGTH { return true }
+    false
+}
+
+/// Whether `effect` is allowed as the secondary power at pyramid `levels` with `primary`.
+pub fn allows_secondary(levels: u32, primary: Option<u32>, effect: u32) -> bool {
+    if levels < 4 { return false }
+    if effect == REGENERATION { return true }
+    primary == .Some(effect)
+}
+
+/// Counts complete pyramid layers (0..4) of `#minecraft:beacon_base_blocks` below `at`.
+pub fn pyramid_levels(g: game.Game, at: wire.Block) -> u32 {
+    let levels = 0u32
+    for layer in 1i32..5 {
+        let y = at.y - layer
+        if !g.world.in_height(y) { break }
+        let ok = true
+        for dx in -layer..layer + 1 {
+            for dz in -layer..layer + 1 {
+                let st = g.world.block(wire.Block { x: at.x + dx, y, z: at.z + dz }) ?? blocks.AIR
+                if !g.table.is(st, "beacon_base_blocks") {
+                    ok = false
+                    break
+                }
+            }
+            if !ok { break }
+        }
+        if !ok { break }
+        levels = layer.to_u32()
+    }
+    levels
+}
+
+/// Whether the vertical beam above `at` has an unobstructed path to the sky (glass, stained glass,
+/// transparent blocks and bedrock let the beam pass; opaque blocks and tinted glass stop it).
+pub fn beam_clear(g: game.Game, at: wire.Block) -> bool {
+    let top = g.world.max_y()
+    for y in at.y + 1..top {
+        let st = g.world.block(wire.Block { x: at.x, y, z: at.z }) ?? blocks.AIR
+        if st == blocks.AIR { continue }
+        let short = support.short(g.table, st)
+        if short == "bedrock" { continue }
+        if short == "tinted_glass" || g.table.opacity(st) >= blocks.FULL_LIGHT { return false }
+    }
+    true
+}
+
+priv fn read_effect(tag: nbt.Tag, key: str) -> Option<u32> {
+    let name = (tag.at(key) ?? .Text("")).text()
+    if name.is_empty() { return .None }
+    effects.number(name)
+}
+
+priv fn read_state(g: game.Game, at: wire.Block) -> (u32, Option<u32>, Option<u32>, bool) {
+    let .Some(tag) = g.world.tag(at) else { return (0, .None, .None, false) }
+    let raw_lv = (tag.at("Levels") ?? .Int(0)).whole() ?? 0
+    let lv = if raw_lv < 0 { 0u32 } else if raw_lv > 4 { 4u32 } else { raw_lv.to_u32() }
+    let p = read_effect(tag, "primary_effect")
+    let s = read_effect(tag, "secondary_effect")
+    let active = ((tag.at("bloodmc:active") ?? .Byte(0)).whole() ?? 0) != 0
+    (lv, p, s, active)
+}
+
+priv fn save_state(mut g: game.Game, at: wire.Block, lv: u32, primary: Option<u32>, secondary: Option<u32>, active: bool) {
+    let tag = windows.blank(g, at)
+        .put("id", .Text("minecraft:beacon"))
+        .put("Levels", .Int(lv.to_i32()))
+        .put("bloodmc:active", .Byte(if active { 1u8 } else { 0u8 }))
+    tag = match primary {
+        .Some(id) => tag.put("primary_effect", .Text("minecraft:${effects.KINDS[id.to_u64()].0}")),
+        .None => tag.without("primary_effect"),
+    }
+    tag = match secondary {
+        .Some(id) => tag.put("secondary_effect", .Text("minecraft:${effects.KINDS[id.to_u64()].0}")),
+        .None => tag.without("secondary_effect"),
+    }
+    g.world.put_tag(at, tag)
+}
+
+priv fn broadcast_be(mut g: game.Game, at: wire.Block, lv: u32, primary: Option<u32>, secondary: Option<u32>) {
+    let state = g.world.block(at) ?? return
+    let .Some(kind) = g.table.entity(state) else { return }
+    let fields: Vec<nbt.Field> = [nbt.field("Levels", .Int(lv.to_i32()))]
+    if primary is .Some(id) { fields.push(nbt.field("primary_effect", .Text("minecraft:${effects.KINDS[id.to_u64()].0}"))) }
+    if secondary is .Some(id) { fields.push(nbt.field("secondary_effect", .Text("minecraft:${effects.KINDS[id.to_u64()].0}"))) }
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(wire.pack(at))
+    wire.put_varint(mut b, kind)
+    let raw = nbt.write(.Group(move fields))
+    b.push_byte(raw.byte(0))
+    for i in 3..raw.len() { b.push_byte(raw.byte(i)) }
+    g.tell_near(at.x >> 4, at.z >> 4, ids.PLAY_OUT_BLOCK_ENTITY_DATA, b, -1)
+}
+
+priv fn send_data(mut g: game.Game, fd: i32, window: u32, prop: u16, val: u16) {
+    let b = std.bytes.Bytes.new()
+    wire.put_varint(mut b, window)
+    b.push_u16_be(prop)
+    b.push_u16_be(val)
+    g.send(fd, ids.PLAY_OUT_CONTAINER_SET_DATA, b)
+}
+
+/// Sends data slots 0 (levels), 1 (primary effect id+1 or 0), 2 (secondary effect id+1 or 0).
+pub fn tell(mut g: game.Game, fd: i32, at: wire.Block) {
+    let .Some(p) = g.players.lookup(fd) else { return }
+    let (_, primary, secondary, active) = read_state(g, at)
+    let lv = if beam_clear(g, at) { pyramid_levels(g, at) } else { 0u32 }
+    save_state(mut g, at, lv, primary, secondary, active)
+    send_data(mut g, fd, p.window, 0, lv.to_u16())
+    send_data(mut g, fd, p.window, 1, match primary { .Some(id) => (id + 1).to_u16(), .None => 0u16 })
+    send_data(mut g, fd, p.window, 2, match secondary { .Some(id) => (id + 1).to_u16(), .None => 0u16 })
+}
+
+/// Remembers a placed beacon and sends initial block entity data.
+pub fn know(mut g: game.Game, at: wire.Block) {
+    let _ = g.beacons.insert(wire.pack(at))
+    if g.world.tag(at) is .None {
+        save_state(mut g, at, 0, .None, .None, false)
+        broadcast_be(mut g, at, 0, .None, .None)
+    }
+}
+
+/// Plays deactivate sound when an active beacon block is removed.
+pub fn removed(mut g: game.Game, at: wire.Block) {
+    let (_, _, _, active) = read_state(g, at)
+    let _ = g.beacons.remove(wire.pack(at))
+    if active {
+        let mid = body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 }
+        g.noise("minecraft:block.beacon.deactivate", mid, game.BLOCKS, 1.0, 1.0, -1)
+    }
+}
+
+/// Applies the beacon's effects to all alive non-spectator players in range.
+priv fn apply_effects(mut g: game.Game, at: wire.Block, lv: u32, primary: Option<u32>, secondary: Option<u32>) {
+    let .Some(prim) = primary else { return }
+    if lv == 0 || !allows_primary(lv, prim) { return }
+    let reach = (10 + lv * 10).to_f64()
+    let dur = (9 + lv * 2) * 20
+    let amp = if lv >= 4 && secondary == .Some(prim) { 1u8 } else { 0u8 }
+    let has_sec = lv >= 4 && secondary is .Some(sec) && sec != prim && sec == REGENERATION
+    let bx = at.x.to_f64()
+    let by = at.y.to_f64()
+    let bz = at.z.to_f64()
+    for fd in g.players.keys() {
+        let inside = match g.players.get_view(fd) {
+            .Some(p) => p.alive() && p.mode != join.SPECTATOR
+                && p.x >= bx - reach && p.x <= bx + 1.0 + reach
+                && p.z >= bz - reach && p.z <= bz + 1.0 + reach
+                && p.y >= by - reach,
+            .None => false,
+        }
+        if !inside { continue }
+        let _ = effects.give(mut g, fd, effects.Effect { kind: prim, strength: amp, left: dur, ambient: true })
+        if has_sec {
+            let _ = effects.give(mut g, fd, effects.Effect { kind: REGENERATION, strength: 0, left: dur, ambient: true })
+        }
+    }
+}
+
+/// Handles `PLAY_IN_SET_BEACON` (packet 53): validates payment and chosen effects.
+pub fn set(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.Malformed } {
+    let has_p = wire.byte(mut r)? != 0
+    let p_id: Option<u32> = if has_p { .Some(wire.varint(mut r)?) } else { .None }
+    let has_s = wire.byte(mut r)? != 0
+    let s_id: Option<u32> = if has_s { .Some(wire.varint(mut r)?) } else { .None }
+    wire.finish(r)?
+    let .Some(i) = g.players.index_of_opt(fd) else { return }
+    let p = g.players.values_view()[i].clone()
+    let .Beacon { at } = p.open else { return }
+    if !p.alive() || p.mode == join.SPECTATOR { return }
+    let pay = p.bench[1]
+    if pay.is_empty() || !is_payment(g.items.kind(pay).name) { return }
+    let lv = if beam_clear(g, at) { pyramid_levels(g, at) } else { 0u32 }
+    if lv == 0 { return }
+    let primary: Option<u32> = match p_id {
+        .Some(id) => if allows_primary(lv, id) { .Some(id) } else { .None },
+        .None => .None,
+    }
+    let secondary: Option<u32> = match s_id {
+        .Some(id) => if allows_secondary(lv, primary, id) { .Some(id) } else { .None },
+        .None => .None,
+    }
+    let (_, _, _, was_active) = read_state(g, at)
+    save_state(mut g, at, lv, primary, secondary, was_active || lv > 0)
+    g.players.with_value_mut(i) { mut q =>
+        q.bench[1] = if pay.count <= 1 { items.NOTHING } else { pay.with_count(pay.count - 1) }
+    }
+    windows.show(mut g, fd)
+    tell(mut g, fd, at)
+    let mid = body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 }
+    g.noise("minecraft:block.beacon.power_select", mid, game.BLOCKS, 1.0, 1.0, -1)
+}
+
+/// Checks active beacons every 80 ticks: updates levels/beam, plays sounds, and grants effects.
+pub fn tick(mut g: game.Game) {
+    if g.beacons.is_empty() || g.tick % PULSE_TICKS != 0 { return }
+    for packed in g.beacons.items_view().to_vec() {
+        let at = wire.unpack(packed)
+        let state = g.world.block(at) ?? blocks.AIR
+        if support.short(g.table, state) != "beacon" {
+            let _ = g.beacons.remove(packed)
+            continue
+        }
+        let (old_lv, primary, secondary, was_active) = read_state(g, at)
+        let clear = beam_clear(g, at)
+        let lv = if clear { pyramid_levels(g, at) } else { 0u32 }
+        let now_active = clear && lv > 0
+        let mid = body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 }
+        if !was_active && now_active {
+            g.noise("minecraft:block.beacon.activate", mid, game.BLOCKS, 1.0, 1.0, -1)
+        } else if was_active && !now_active {
+            g.noise("minecraft:block.beacon.deactivate", mid, game.BLOCKS, 1.0, 1.0, -1)
+        }
+        if lv != old_lv || now_active != was_active {
+            save_state(mut g, at, lv, primary, secondary, now_active)
+            broadcast_be(mut g, at, lv, primary, secondary)
+        }
+        if now_active {
+            g.noise("minecraft:block.beacon.ambient", mid, game.BLOCKS, 1.0, 1.0, -1)
+            apply_effects(mut g, at, lv, primary, secondary)
+        }
+    }
+}

@@ -298,7 +298,12 @@ pub fn parse(text: [u8], r: registry.Registries) -> Table fails { registry.Probl
         let name = t.block_names[i].strip_prefix("minecraft:") ?? ""
         t.hardness.push(hardness.of(name))
         let kind = entity_type(name)
-        t.entities.push(if kind.is_empty() { 0u16 } else { (r.number("minecraft:block_entity_type", "minecraft:$kind") ?? 0).to_u16() })
+        t.entities.push(if kind.is_empty() { 0u16 } else {
+            match r.number("minecraft:block_entity_type", "minecraft:$kind") {
+                .Some(id) => (id + 1).to_u16(),
+                .None => 0u16,
+            }
+        })
     }
     if t.flags[AIR.to_u64()] & IS_AIR == 0 { fail registry.Problem { what: "blocks.json: block 0 is not air" } }
     t

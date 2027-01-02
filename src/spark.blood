@@ -31,7 +31,7 @@ fn is_button(name: str) -> bool { name.ends_with("_button") }
 /// Whether anything here has to do with power.
 fn is_part(name: str) -> bool {
     match name {
-        "redstone_wire" | "redstone_torch" | "redstone_wall_torch" | "repeater" | "comparator" | "redstone_lamp" | "tnt" | "hopper" | "dropper" | "dispenser" | "piston" | "sticky_piston" | "piston_head" | "note_block" | "rail" | "powered_rail" | "activator_rail" | "detector_rail" => true,
+        "redstone_wire" | "redstone_torch" | "redstone_wall_torch" | "repeater" | "comparator" | "redstone_lamp" | "tnt" | "hopper" | "dropper" | "dispenser" | "crafter" | "piston" | "sticky_piston" | "piston_head" | "note_block" | "rail" | "powered_rail" | "activator_rail" | "detector_rail" => true,
         _ => name.ends_with("copper_bulb") || name.ends_with("_door") || name.ends_with("_trapdoor") || name.ends_with("_fence_gate"),
     }
 }
@@ -179,6 +179,8 @@ priv fn fullness(g: game.Game, at: wire.Block) -> Option<u8> {
     if name.ends_with("copper_bulb") { return .Some(if g.table.value(state, "lit") == "true" { FULL } else { 0u8 }) }
     if name == "cake" { return .Some((14 - 2 * (std.num.parse_u32(g.table.value(state, "bites")) ?? 0)).to_u8()) }
     if name == "detector_rail" { return .Some(rails.detector_signal(g, at)) }
+    if name == "crafter" { return .Some(crafter.fullness(g, at)) }
+    if interact.fullness(g, at, name, state) is .Some(n) { return .Some(n) }
     let size = hoppers.size(name)
     if size == 0 { return .None }
     let part = 0.0f64
@@ -278,7 +280,7 @@ priv fn is_alert(name: str) -> bool {
 /// Lets a block that a player put down look for power.
 pub fn put_down(mut g: game.Game, at: wire.Block) {
     match name_at(g, at).0 {
-        "note_block" | "dropper" | "dispenser" => (),
+        "note_block" | "dropper" | "dispenser" | "crafter" => (),
         _ => react(mut g, at),
     }
 }
@@ -377,6 +379,7 @@ priv fn react(mut g: game.Game, at: wire.Block) {
                 if on { later(mut g, at, 4) }
             }
         },
+        "crafter" => crafter.react(mut g, at, state),
         "piston" | "sticky_piston" | "piston_head" => {
             if piston.torn(mut g, at, name, state) || name == "piston_head" { return }
             piston.want(mut g, at, state, pushed(g, at, state))
@@ -437,27 +440,27 @@ priv fn swing(mut g: game.Game, at: wire.Block, name: str, state: u16) {
 
 priv fn middle(at: wire.Block) -> body.Place { body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 } }
 
-priv fn click(mut g: game.Game, at: wire.Block, on: bool, name: str) {
+priv fn click(mut g: game.Game, at: wire.Block, on: bool, name: str, except: i32) {
     let what = if name == "lever" { "lever.click" } else if is_plate(name) {
         if name.starts_with("stone") || name.starts_with("polished") { "stone_pressure_plate.click" } else if name.contains("weighted") { "metal_pressure_plate.click" } else { "${voice(name)}_pressure_plate.click" }
     } else if name.starts_with("stone") || name.starts_with("polished") { "stone_button.click" } else { "${voice(name)}_button.click" }
     let end = if name == "lever" { "" } else if on { "_on" } else { "_off" }
-    g.noise("minecraft:block.$what$end", middle(at), 4, 0.3, if on { 0.6 } else { 0.5 }, -1)
+    g.noise("minecraft:block.$what$end", middle(at), 4, 0.3, if on { 0.6 } else { 0.5 }, except)
 }
 
 /// A hand on a lever, a button, a repeater. False if it is none of them.
-pub fn touch(mut g: game.Game, at: wire.Block, state: u16) -> bool {
+pub fn touch(mut g: game.Game, fd: i32, at: wire.Block, state: u16) -> bool {
     let name = support.short(g.table, state).clone()
     if name == "lever" {
         let on = g.table.value(state, "powered") != "true"
         let _ = g.change(at, g.table.with(state, "powered", if on { "true" } else { "false" }))
-        click(mut g, at, on, name)
+        click(mut g, at, on, name, -1)
         return true
     }
     if is_button(name) {
         if g.table.value(state, "powered") == "true" { return true }
         let _ = g.change(at, g.table.with(state, "powered", "true"))
-        click(mut g, at, true, name)
+        click(mut g, at, true, name, fd)
         later(mut g, at, if name.starts_with("stone") || name.starts_with("polished") { 20 } else { 30 })
         return true
     }
@@ -468,7 +471,7 @@ pub fn touch(mut g: game.Game, at: wire.Block, state: u16) -> bool {
     if name == "comparator" {
         let less = g.table.value(state, "mode") == "compare"
         let _ = g.change(at, g.table.with(state, "mode", if less { "subtract" } else { "compare" }))
-        g.noise("minecraft:block.comparator.click", middle(at), 4, 0.3, if less { 0.55 } else { 0.5 }, -1)
+        g.noise("minecraft:block.comparator.click", middle(at), 4, 0.3, if less { 0.55 } else { 0.5 }, fd)
         return true
     }
     if name == "repeater" {
@@ -482,6 +485,7 @@ pub fn touch(mut g: game.Game, at: wire.Block, state: u16) -> bool {
 /// What a block does that waited.
 priv fn act(mut g: game.Game, at: wire.Block) {
     if bubbles.settle(mut g, at, support.short(g.table, g.world.block(at) ?? blocks.AIR)) { return }
+    if interact.delayed_check(mut g, at) { return }
     let (name, state) = name_at(g, at)
     match name {
         "redstone_torch" | "redstone_wall_torch" => {
@@ -525,6 +529,7 @@ priv fn act(mut g: game.Game, at: wire.Block) {
         },
         "redstone_lamp" => { if comes(g, at, true) == 0 { let _ = g.change(at, g.table.with(state, "lit", "false")) } },
         "dropper" | "dispenser" => throw(mut g, at, state, name),
+        "crafter" => crafter.act(mut g, at, state),
         "observer" => {
             let was = g.table.value(state, "powered") == "true"
             let _ = g.change(at, g.table.with(state, "powered", if was { "false" } else { "true" }))
@@ -534,7 +539,7 @@ priv fn act(mut g: game.Game, at: wire.Block) {
         _ => {
             if is_button(name) && g.table.value(state, "powered") == "true" {
                 let _ = g.change(at, g.table.with(state, "powered", "false"))
-                click(mut g, at, false, name)
+                click(mut g, at, false, name, -1)
             } else if is_plate(name) { press(mut g, at, name, state) }
         },
     }
@@ -651,7 +656,7 @@ priv fn press(mut g: game.Game, at: wire.Block, name: str, state: u16) {
     } else { next = g.table.with(state, "powered", if weighs > 0 { "true" } else { "false" }) }
     if next != state {
         let _ = g.change(at, next)
-        if weighs == 0 || g.table.value(state, "powered") == "false" || g.table.value(state, "power") == "0" { click(mut g, at, weighs > 0, name) }
+        if weighs == 0 || g.table.value(state, "powered") == "false" || g.table.value(state, "power") == "0" { click(mut g, at, weighs > 0, name, -1) }
     }
     if weighs > 0 { later(mut g, at, if name.contains("weighted") { 10 } else { 20 }) }
 }

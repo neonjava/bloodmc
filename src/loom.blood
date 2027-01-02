@@ -1,0 +1,220 @@
+/// The loom: adds dyed patterns to banners, and keeps them on banner blocks.
+///
+/// Why: banners carry up to six pattern layers through `extras`, both as items and as placed blocks.
+/// Done: menu 18, banner/dye/pattern slots, 32 base patterns in official order, 10 pattern items,
+/// auto-selecting single patterns, preview, sound, block entity NBT on placement and drop.
+/// TODO: shield dyeing with banners.
+/// Sources: minecraft.wiki `Loom` and `Banner`; official 26.3 server measurements; official
+/// `registries.toml` (`minecraft:banner_pattern` and tags) and item component reports.
+namespace loom
+
+/// Maximum pattern layers a loom can add to a banner.
+const MAX_LAYERS: u64 = 6
+
+/// All 43 banner patterns in the order of the official 26.3 registry.
+pub const PATTERNS: [str; 43] = [
+    "base", "border", "bricks", "circle", "creeper", "cross", "curly_border",
+    "diagonal_left", "diagonal_right", "diagonal_up_left", "diagonal_up_right",
+    "flow", "flower", "globe", "gradient", "gradient_up", "guster",
+    "half_horizontal", "half_horizontal_bottom", "half_vertical", "half_vertical_right",
+    "mojang", "piglin", "rhombus", "skull", "small_stripes",
+    "square_bottom_left", "square_bottom_right", "square_top_left", "square_top_right",
+    "straight_cross", "stripe_bottom", "stripe_center", "stripe_downleft",
+    "stripe_downright", "stripe_left", "stripe_middle", "stripe_right", "stripe_top",
+    "triangle_bottom", "triangle_top", "triangles_bottom", "triangles_top",
+]
+
+/// The 32 patterns available without a pattern item, in the exact order of the official 26.3 server.
+pub const BASE_ORDER: [u8; 32] = [
+    26, 27, 28, 29, 31, 38, 35, 37, 32, 36, 34, 33, 25, 5, 30, 39,
+    40, 41, 42, 7, 10, 9, 8, 3, 23, 19, 17, 20, 18, 1, 14, 15,
+]
+
+/// The 16 dye colours in the order of their numbers in packets.
+pub const COLORS: [str; 16] = [
+    "white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray",
+    "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black",
+]
+
+pub fn pattern_id(name: str) -> Option<u8> {
+    let short = name.strip_prefix("minecraft:") ?? name
+    for i in 0..PATTERNS.len { if PATTERNS[i] == short { return .Some(i.to_u8()) } }
+    .None
+}
+
+pub fn pattern_name(id: u8) -> str {
+    if id.to_u64() < PATTERNS.len { "minecraft:${PATTERNS[id.to_u64()]}" } else { "minecraft:base" }
+}
+
+pub fn color_id(name: str) -> Option<u8> {
+    let short = name.strip_prefix("minecraft:") ?? name
+    for i in 0..COLORS.len { if COLORS[i] == short { return .Some(i.to_u8()) } }
+    .None
+}
+
+pub fn color_name(id: u8) -> str {
+    if id.to_u64() < COLORS.len { COLORS[id.to_u64()].clone() } else { "white" }
+}
+
+pub fn is_banner(name: str) -> bool { name.ends_with("_banner") }
+
+pub fn dye_color(name: str) -> Option<u8> {
+    let short = (name.strip_prefix("minecraft:") ?? name).strip_suffix("_dye") ?? return .None
+    color_id(short)
+}
+
+/// Patterns provided by a banner pattern item, or empty if it is not one.
+pub fn provided(name: str) -> Vec<u8> {
+    let short = name.strip_prefix("minecraft:") ?? name
+    match short {
+        "bordure_indented_banner_pattern" => [6u8],
+        "creeper_banner_pattern" => [4u8],
+        "field_masoned_banner_pattern" => [2u8],
+        "flow_banner_pattern" => [11u8],
+        "flower_banner_pattern" => [12u8],
+        "globe_banner_pattern" => [13u8],
+        "guster_banner_pattern" => [16u8],
+        "mojang_banner_pattern" => [21u8],
+        "piglin_banner_pattern" => [22u8],
+        "skull_banner_pattern" => [24u8],
+        _ => [],
+    }
+}
+
+pub fn is_pattern_item(name: str) -> bool { !provided(name).is_empty() }
+
+/// Selectable pattern IDs for the current banner, dye and pattern slots.
+pub fn selectable(g: game.Game, banner: items.Stack, dye: items.Stack, pat: items.Stack) -> Vec<u8> {
+    if banner.is_empty() || dye.is_empty() { return [] }
+    if extras.of(g.items, banner).patterns.len() >= MAX_LAYERS { return [] }
+    if !pat.is_empty() { return provided(g.items.kind(pat).name) }
+    let out: Vec<u8> = []
+    for id in BASE_ORDER { out.push(id) }
+    out
+}
+
+/// Recomputes the selection and output preview (stored in `p.bench[0]`), and notifies the client.
+pub fn update(mut g: game.Game, fd: i32, reset_pick: bool) {
+    let .Some(i) = g.players.index_of_opt(fd) else { return }
+    let p = g.players.values_view()[i].clone()
+    if !(p.open is .Loom { .. }) { return }
+    let banner = p.bench[1]
+    let dye = p.bench[2]
+    let pat = p.bench[3]
+    let list = selectable(g, banner, dye, pat)
+    let pick = if reset_pick { -1i32 } else { p.loom_pick }
+    if list.is_empty() {
+        pick = -1
+    } else if list.len() == 1 {
+        pick = 0
+    } else if pick < 0 || pick.to_u64() >= list.len() {
+        pick = -1
+    }
+    let out = items.NOTHING
+    if pick >= 0 && pick.to_u64() < list.len() {
+        if dye_color(g.items.kind(dye).name) is .Some(col) {
+            out = extras.with_pattern(mut g.items, banner.with_count(1), list[pick.to_u64()], col)
+        }
+    }
+    let changed = pick != p.loom_pick
+    g.players.with_value_mut(i) { mut q =>
+        q.loom_pick = pick
+        q.bench[0] = out
+    }
+    windows.show(mut g, fd)
+    if changed { tell(mut g, fd) }
+}
+
+/// Sends property 0 (selected pattern index) to the client.
+pub fn tell(mut g: game.Game, fd: i32) {
+    let .Some(p) = g.players.lookup(fd) else { return }
+    let b = std.bytes.Bytes.new()
+    wire.put_varint(mut b, p.window)
+    b.push_u16_be(0)
+    b.push_u16_be((p.loom_pick & 65_535).to_u16())
+    g.send(fd, ids.PLAY_OUT_CONTAINER_SET_DATA, b)
+}
+
+/// Handles `container_button_click` for a loom.
+pub fn press(mut g: game.Game, fd: i32, window: u32, btn: u32) {
+    let .Some(i) = g.players.index_of_opt(fd) else { return }
+    let p = g.players.values_view()[i].clone()
+    if !(p.open is .Loom { .. }) || window != p.window || !p.alive() || p.mode == join.SPECTATOR { return }
+    let list = selectable(g, p.bench[1], p.bench[2], p.bench[3])
+    if btn.to_u64() >= list.len() { return }
+    g.players.with_value_mut(i) { mut q => q.loom_pick = btn.to_i32() }
+    update(mut g, fd, false)
+    tell(mut g, fd)
+}
+
+/// Plays the sound when a patterned banner is taken from the loom.
+pub fn took(mut g: game.Game, at: wire.Block) {
+    let mid = body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 }
+    g.noise("minecraft:ui.loom.take_result", mid, game.BLOCKS, 1.0, 1.0, -1)
+}
+
+/// Encodes a pattern list as NBT.
+pub fn patterns_tag(list: [(u8, u8)]) -> nbt.Tag {
+    let out: Vec<nbt.Tag> = []
+    for p in list {
+        out.push(.Group([
+            nbt.field("color", .Text(color_name(p.1))),
+            nbt.field("pattern", .Text(pattern_name(p.0))),
+        ]))
+    }
+    .List(move out)
+}
+
+/// Reads a pattern list from NBT.
+pub fn read_patterns(tag: nbt.Tag) -> Vec<(u8, u8)> {
+    let out: Vec<(u8, u8)> = []
+    for one in tag.list() {
+        let pat_str = (one.at("pattern") ?? .Text("")).text()
+        let col_str = (one.at("color") ?? .Text("")).text()
+        if pattern_id(pat_str) is .Some(pid) && color_id(col_str) is .Some(cid) {
+            out.push((pid, cid))
+        }
+    }
+    out
+}
+
+/// Stores a banner's patterns and name on the placed block and broadcasts `block_entity_data`.
+pub fn place_banner(mut g: game.Game, at: wire.Block, s: items.Stack) {
+    if s.extra == 0 { return }
+    let e = extras.of(g.items, s)
+    if e.patterns.is_empty() && e.name.is_empty() { return }
+    let tag = windows.blank(g, at).put("id", .Text("minecraft:banner")).put("components", .Group([]))
+    let view_fields: Vec<nbt.Field> = [nbt.field("components", .Group([]))]
+    if !e.patterns.is_empty() {
+        let ptag = patterns_tag(e.patterns)
+        tag = tag.put("patterns", ptag.clone())
+        view_fields.push(nbt.field("patterns", move ptag))
+    }
+    if !e.name.is_empty() {
+        tag = tag.put("CustomName", .Text(e.name.clone()))
+        view_fields.push(nbt.field("CustomName", .Text(e.name.clone())))
+    }
+    g.world.put_tag(at, tag)
+    let state = g.world.block(at) ?? return
+    let .Some(kind) = g.table.entity(state) else { return }
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(wire.pack(at))
+    wire.put_varint(mut b, kind)
+    let raw = nbt.write(.Group(move view_fields))
+    b.push_byte(raw.byte(0))
+    for i in 3..raw.len() { b.push_byte(raw.byte(i)) }
+    news.now(mut g, at)
+    g.tell_near(at.x >> 4, at.z >> 4, ids.PLAY_OUT_BLOCK_ENTITY_DATA, b, -1)
+}
+
+/// Reads a banner block's patterns and custom name back into an `extras` index for its drop.
+pub fn pack_banner(mut g: game.Game, at: wire.Block) -> u32 {
+    let .Some(tag) = g.world.tag(at) else { return 0 }
+    let name = marks.plain(tag.at("CustomName") ?? .Text(""))
+    let patterns = read_patterns(tag.at("patterns") ?? .List([]))
+    if name.is_empty() && patterns.is_empty() { return 0 }
+    let e = extras.nothing()
+    e.name = name
+    e.patterns = move patterns
+    extras.number(mut g.items, move e)
+}

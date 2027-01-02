@@ -214,6 +214,13 @@ pub fn action(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.M
         if !digs || !reaches(p, at) || g.table.has(state, blocks.IS_AIR | blocks.LIQUID) {
             show(mut g, fd, at)
         } else if what == START {
+            let short_name = support.short(g.table, state)
+            if short_name == "redstone_ore" || short_name == "deepslate_redstone_ore" { interact.light_redstone_ore(mut g, at, state) }
+            if short_name == "dragon_egg" && p.mode != join.CREATIVE {
+                interact.teleport_egg(mut g, at, state)
+                ack(mut g, fd, sequence)
+                return
+            }
             let share = work(g, p, state)
             if p.mode == join.CREATIVE || share >= 1.0 {
                 finish(mut g, fd, at)
@@ -318,7 +325,7 @@ pub fn use_on(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.M
     for c in [cx, cy, cz] { near = near && c >= -CLICK_ROOM && c <= 1.0 + CLICK_ROOM }
     if near && reaches(p, at) && p.mode != join.SPECTATOR {
         let state = g.world.block(at) ?? blocks.AIR
-        let used = !(p.sneaks && !p.hand().is_empty()) && (end_portal.use_frame(mut g, fd, p, hand, at, state) || sleep.use_anchor(mut g, fd, p, hand, at, state) || hand == 0 && (open(mut g, fd, at, state) || village_life.ring_bell(mut g, at, state, side, cy) || signs.touch(mut g, fd, p, at, state) || spark.touch(mut g, at, state) || tools.by_hand(mut g, fd, p, at, state) || sleep.use_bed(mut g, fd, at) || windows.open(mut g, fd, at, state)))
+        let used = !(p.sneaks && !p.hand().is_empty()) && (end_portal.use_frame(mut g, fd, p, hand, at, state) || sleep.use_anchor(mut g, fd, p, hand, at, state) || interact.use_on(mut g, fd, p, hand, at, state, side, cx, cy, cz) || hand == 0 && (open(mut g, fd, at, state) || village_life.ring_bell(mut g, at, state, side, cy) || signs.touch(mut g, fd, p, at, state) || spark.touch(mut g, fd, at, state) || tools.by_hand(mut g, fd, p, at, state) || sleep.use_bed(mut g, fd, at) || windows.open(mut g, fd, at, state)))
         if !used { used = tools.use_on(mut g, fd, p, hand, at, side) }
         if !used { used = carts.place(mut g, fd, p, hand, at) }
         if !used { put_down(mut g, fd, p, hand, place.Click { at, side, cx, cy, cz, yaw: p.yaw, pitch: p.pitch, sneaks: p.sneaks }) }
@@ -337,7 +344,8 @@ priv fn put_down(mut g: game.Game, fd: i32, p: game.Player, hand: u32, c: place.
     let edits = place.plan(g.table, g.world, block, c)
     if edits.is_empty() { return }
     for e in edits {
-        if g.table.has(e.state, blocks.SOLID) && in_the_way(g, e.at) { return }
+        let prev = g.world.block(e.at) ?? blocks.AIR
+        if !g.table.has(prev, blocks.SOLID) && g.table.has(e.state, blocks.SOLID) && in_the_way(g, e.at) { return }
     }
     let changed: Vec<wire.Block> = []
     for e in edits {

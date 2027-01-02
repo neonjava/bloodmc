@@ -10,11 +10,12 @@ namespace charms
 pub struct Rule {
     pub most: u32
     weight: u32
-    low: (u32, u32)
+    pub low: (u32, u32)
     high: (u32, u32)
     /// Items that get it at a table.
     fits: std.Set<u32>
     offered: bool
+    pub curse: bool
     /// Those it does not go with.
     pub apart: std.Set<u32>
     /// All that can have it, and what it costs in an anvil.
@@ -39,6 +40,7 @@ priv fn cost(v: std.json.Value) -> (u32, u32) { (whole(part(v, "base")), whole(p
 pub fn load(root: str, r: registry.Registries) -> Rules needs { std.sys.Fs } fails { registry.Problem } {
     let out: Vec<Rule> = []
     let table = r.tag("minecraft:enchantment", "minecraft:in_enchanting_table")?
+    let curses = r.tag("minecraft:enchantment", "minecraft:curse")?
     for i in 0..magic.NAMES.len {
         let name = magic.NAMES[i]
         // Clients know them by number, so the order has to be the same.
@@ -56,7 +58,7 @@ pub fn load(root: str, r: registry.Registries) -> Rules needs { std.sys.Fs } fai
         let wide = part(v, "supported_items").as_str() ?? ""
         let broad = wide.replace("#", "")
         if wide.starts_with("#") { for id in r.tag("minecraft:item", broad)? { all.insert(id) } }
-        out.push(Rule { all: move all, price: whole(part(v, "anvil_cost")), most: whole(part(v, "max_level")), weight: whole(part(v, "weight")), low: cost(part(v, "min_cost")), high: cost(part(v, "max_cost")), fits: move fits, offered: table.contains(i.to_u32()), apart: move apart })
+        out.push(Rule { all: move all, price: whole(part(v, "anvil_cost")), most: whole(part(v, "max_level")), weight: whole(part(v, "weight")), low: cost(part(v, "min_cost")), high: cost(part(v, "max_cost")), fits: move fits, offered: table.contains(i.to_u32()), curse: curses.contains(i.to_u32()), apart: move apart })
     }
     Rules { list: move out }
 }
@@ -229,6 +231,10 @@ pub fn tell(mut g: game.Game, fd: i32, at: wire.Block) {
 pub fn press(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.Malformed } {
     let window = wire.varint(mut r)?
     let i = wire.varint(mut r)?
+    press_at(mut g, fd, window, i)
+}
+
+pub fn press_at(mut g: game.Game, fd: i32, window: u32, i: u32) {
     let .Some(p) = g.players.lookup(fd) else { return }
     let .Magic(at) = p.open else { return }
     if window != p.window || i > 2 || !p.alive() || p.mode == join.SPECTATOR { return }

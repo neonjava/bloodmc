@@ -1,0 +1,754 @@
+/// Right-click block interactions: lecterns, jukeboxes, chiseled bookshelves, decorated pots,
+/// campfires, cauldrons, flower pots, cake and candles.
+///
+/// Why: many blocks respond directly to items in the player's hand without opening a generic container.
+/// Done: lectern book placing/opening/buttons, jukebox discs and level events 1010/1011, chiseled
+/// bookshelf 6-slot face hit and sounds, decorated pot storage and wobble, campfire 4-slot cooking
+/// and block entity data, cauldrons (water/lava/powder snow/bottles/washing), all 39 flower pots,
+/// cake eating and candle cakes, candle extinguishing.
+/// TODO: lectern redstone pulse on page turn, cauldron rain/dripstone filling.
+/// Sources: minecraft.wiki `Lectern`, `Jukebox`, `Chiseled Bookshelf`, `Decorated Pot`,
+/// `Campfire`, `Cauldron`, `Flower Pot`, `Cake`, `Candle`; official 26.3 server measurements
+/// and `registries.toml` (`minecraft:jukebox_song`).
+namespace interact
+
+const JUKEBOX_PLAY: u32 = 1_010
+const JUKEBOX_STOP: u32 = 1_011
+const CAMPFIRE_COOK_TICKS: i32 = 600
+
+/// All 22 jukebox songs in the exact order of `minecraft:jukebox_song` in 26.3.
+const SONGS: [str; 22] = [
+    "11", "13", "5", "blocks", "bounce", "cat", "chirp", "creator", "creator_music_box",
+    "far", "lava_chicken", "mall", "mellohi", "otherside", "pigstep", "precipice", "relic",
+    "stal", "strad", "tears", "wait", "ward",
+]
+
+priv fn song_id(item_short: str) -> Option<u32> {
+    let song = item_short.strip_prefix("music_disc_") ?? return .None
+    for i in 0..SONGS.len { if SONGS[i] == song { return .Some(i.to_u32()) } }
+    .None
+}
+
+priv fn middle(at: wire.Block) -> body.Place { body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 } }
+
+pub fn level_event(mut g: game.Game, at: wire.Block, event: u32, data: u32) {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(event)
+    b.push_u64_be(wire.pack(at))
+    b.push_u32_be(data)
+    b.push_byte(0)
+    g.tell_near(at.x >> 4, at.z >> 4, ids.PLAY_OUT_LEVEL_EVENT, b, -1)
+}
+
+priv fn block_event(mut g: game.Game, at: wire.Block, state: u16, action: u8, param: u8) {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(wire.pack(at))
+    b.push_byte(action)
+    b.push_byte(param)
+    wire.put_varint(mut b, g.table.block(state).to_u32())
+    g.tell_near(at.x >> 4, at.z >> 4, ids.PLAY_OUT_BLOCK_EVENT, b, -1)
+}
+
+/// Broadcasts a campfire's `Items` list in `block_entity_data` (type 32).
+pub fn show_campfire(mut g: game.Game, at: wire.Block) {
+    let state = g.world.block(at) ?? return
+    let .Some(kind) = g.table.entity(state) else { return }
+    let slots = windows.stored(g, at, 4)
+    let list: Vec<nbt.Tag> = []
+    for i in 0..4u64 {
+        if slots[i].is_empty() { continue }
+        let fields = g.items.saved(slots[i])
+        fields.push(nbt.field("Slot", .Byte(i.to_u8())))
+        list.push(.Group(move fields))
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(wire.pack(at))
+    wire.put_varint(mut b, kind)
+    let raw = nbt.write(.Group([nbt.field("Items", .List(move list))]))
+    b.push_byte(raw.byte(0))
+    for i in 3..raw.len() { b.push_byte(raw.byte(i)) }
+    g.tell_near(at.x >> 4, at.z >> 4, ids.PLAY_OUT_BLOCK_ENTITY_DATA, b, -1)
+}
+
+priv fn campfire_cooked(g: game.Game, item: u16) -> Option<items.Stack> {
+    for c in g.book.smoking {
+        if c.from.contains(item) { return .Some(c.result) }
+    }
+    .None
+}
+
+/// One tick of a campfire cooking up to 4 raw food items. False when empty.
+pub fn tick_campfire(mut g: game.Game, at: wire.Block) -> bool {
+    let state = g.world.block(at) ?? return false
+    if !g.table.is(state, "campfires") { return false }
+    let slots = windows.stored(g, at, 4)
+    let any = false
+    for s in slots { if !s.is_empty() { any = true } }
+    if !any { return false }
+    if g.table.value(state, "lit") != "true" { return true }
+    let times: Vec<u32> = [0, 0, 0, 0]
+    if g.world.tag(at) is .Some(tag) {
+        if tag.at("CookingTimes") is .Some(v) {
+            if v is .Ints(arr) {
+                for i in 0..4u64 { if i < arr.len() { times[i] = arr[i] } }
+            }
+        }
+    }
+    let changed = false
+    for i in 0..4u64 {
+        if slots[i].is_empty() {
+            times[i] = 0
+            continue
+        }
+        let next = times[i].cast_signed() + 1
+        if next >= CAMPFIRE_COOK_TICKS {
+            if campfire_cooked(g, slots[i].item) is .Some(done) {
+                things.pop(mut g, at, done.with_count(1))
+            }
+            slots[i] = items.NOTHING
+            times[i] = 0
+            changed = true
+        } else {
+            times[i] = next.cast_unsigned()
+        }
+    }
+    if changed {
+        windows.keep(mut g, at, slots)
+        show_campfire(mut g, at)
+    }
+    let tag = windows.blank(g, at).put("CookingTimes", .Ints(move times))
+    g.world.put_tag(at, tag)
+    let still = false
+    for s in slots { if !s.is_empty() { still = true } }
+    still
+}
+
+priv fn is_shelf_book(short: str) -> bool {
+    match short {
+        "book" | "enchanted_book" | "writable_book" | "written_book" | "knowledge_book" => true,
+        _ => false,
+    }
+}
+
+/// Slot 0..5 hit on the front face of a chiseled bookshelf.
+priv fn shelf_slot(facing: str, cx: f32, cy: f32, cz: f32) -> u64 {
+    let u = match facing {
+        "north" => 1.0 - cx,
+        "south" => cx,
+        "west" => cz,
+        _ => 1.0 - cz,
+    }
+    let col = if u < 0.375 { 0u64 } else if u < 0.6875 { 1u64 } else { 2u64 }
+    let row = if cy >= 0.5 { 0u64 } else { 3u64 }
+    row + col
+}
+
+/// The `potted_*` block name for a pottable plant item, or empty if not pottable.
+priv fn potted_block(g: game.Game, item_short: str) -> Option<u16> {
+    let target = match item_short {
+        "azalea" => "minecraft:potted_azalea_bush",
+        "flowering_azalea" => "minecraft:potted_flowering_azalea_bush",
+        _ => "minecraft:potted_$item_short",
+    }
+    g.table.id(target)
+}
+
+/// Sets a cauldron's water level (0 becomes empty `cauldron`).
+priv fn set_water_level(mut g: game.Game, at: wire.Block, lv: u32) {
+    if lv == 0 {
+        if g.table.id("minecraft:cauldron") is .Some(st) { let _ = g.change(at, st) }
+    } else {
+        if g.table.id("minecraft:water_cauldron") is .Some(st) { let _ = g.change(at, g.table.with(st, "level", "$lv")) }
+    }
+}
+
+/// Handles cauldron interactions (buckets, water bottles, washing leather/banners/shulker boxes).
+priv fn use_cauldron(mut g: game.Game, fd: i32, p: game.Player, slot: u64, at: wire.Block, state: u16, name: str, held: items.Stack, item: str) -> bool {
+    let mid = middle(at)
+    // Filling any cauldron with a full bucket
+    if item == "water_bucket" {
+        set_water_level(mut g, at, 3)
+        g.noise("minecraft:item.bucket.empty", mid, game.BLOCKS, 1.0, 1.0, -1)
+        if g.items.id("minecraft:bucket") is .Some(bid) { hands.use_up(mut g, fd, slot, items.Stack { item: bid, count: 1, damage: 0, magic: 0, work: 0 }) }
+        return true
+    }
+    if item == "lava_bucket" {
+        if g.table.id("minecraft:lava_cauldron") is .Some(st) { let _ = g.change(at, st) }
+        g.noise("minecraft:item.bucket.empty_lava", mid, game.BLOCKS, 1.0, 1.0, -1)
+        if g.items.id("minecraft:bucket") is .Some(bid) { hands.use_up(mut g, fd, slot, items.Stack { item: bid, count: 1, damage: 0, magic: 0, work: 0 }) }
+        return true
+    }
+    if item == "powder_snow_bucket" {
+        if g.table.id("minecraft:powder_snow_cauldron") is .Some(st) { let _ = g.change(at, g.table.with(st, "level", "3")) }
+        g.noise("minecraft:item.bucket.empty_powder_snow", mid, game.BLOCKS, 1.0, 1.0, -1)
+        if g.items.id("minecraft:bucket") is .Some(bid) { hands.use_up(mut g, fd, slot, items.Stack { item: bid, count: 1, damage: 0, magic: 0, work: 0 }) }
+        return true
+    }
+    let lv = std.num.parse_u32(g.table.value(state, "level")) ?? 0
+    // Emptying a full cauldron with an empty bucket
+    if item == "bucket" {
+        if name == "water_cauldron" && lv == 3 {
+            set_water_level(mut g, at, 0)
+            g.noise("minecraft:item.bucket.fill", mid, game.BLOCKS, 1.0, 1.0, -1)
+            if g.items.id("minecraft:water_bucket") is .Some(bid) { hands.use_up(mut g, fd, slot, items.Stack { item: bid, count: 1, damage: 0, magic: 0, work: 0 }) }
+            return true
+        }
+        if name == "lava_cauldron" {
+            set_water_level(mut g, at, 0)
+            g.noise("minecraft:item.bucket.fill_lava", mid, game.BLOCKS, 1.0, 1.0, -1)
+            if g.items.id("minecraft:lava_bucket") is .Some(bid) { hands.use_up(mut g, fd, slot, items.Stack { item: bid, count: 1, damage: 0, magic: 0, work: 0 }) }
+            return true
+        }
+        if name == "powder_snow_cauldron" && lv == 3 {
+            set_water_level(mut g, at, 0)
+            g.noise("minecraft:item.bucket.fill_powder_snow", mid, game.BLOCKS, 1.0, 1.0, -1)
+            if g.items.id("minecraft:powder_snow_bucket") is .Some(bid) { hands.use_up(mut g, fd, slot, items.Stack { item: bid, count: 1, damage: 0, magic: 0, work: 0 }) }
+            return true
+        }
+    }
+    // Water bottle -> fill cauldron (+1 level)
+    if item == "potion" && effects.potion_of(held) == .Some(0) {
+        if name == "cauldron" || name == "water_cauldron" && lv < 3 {
+            let next_lv = if name == "cauldron" { 1u32 } else { lv + 1 }
+            set_water_level(mut g, at, next_lv)
+            g.noise("minecraft:item.bottle.empty", mid, game.BLOCKS, 1.0, 1.0, -1)
+            if g.items.id("minecraft:glass_bottle") is .Some(gid) { hands.use_up(mut g, fd, slot, items.Stack { item: gid, count: 1, damage: 0, magic: 0, work: 0 }) }
+            return true
+        }
+    }
+    // Glass bottle <- take water from water_cauldron (-1 level)
+    if item == "glass_bottle" && name == "water_cauldron" && lv > 0 {
+        set_water_level(mut g, at, lv - 1)
+        g.noise("minecraft:item.bottle.fill", mid, game.BLOCKS, 1.0, 1.0, -1)
+        if g.items.id("minecraft:potion") is .Some(pid) { hands.use_up(mut g, fd, slot, items.Stack { item: pid, count: 1, damage: effects.BREW, magic: 0, work: 0 }) }
+        return true
+    }
+    // Washing in water_cauldron
+    if name == "water_cauldron" && lv > 0 {
+        // Dyed leather armor
+        if held.dye != 0 {
+            let clean = held
+            clean.dye = 0
+            if g.players.index_of_opt(fd) is .Some(i) {
+                g.players.with_value_mut(i) { mut q => q.slots[slot] = clean }
+                g.show_slot(fd, slot)
+            }
+            set_water_level(mut g, at, lv - 1)
+            return true
+        }
+        // Patterned banner: removes topmost pattern layer
+        if loom.is_banner("minecraft:$item") && !extras.of(g.items, held).patterns.is_empty() {
+            let clean = extras.pop_pattern(mut g.items, held.with_count(1))
+            set_water_level(mut g, at, lv - 1)
+            hands.use_up(mut g, fd, slot, clean)
+            return true
+        }
+        // Colored shulker box -> plain shulker_box
+        if item.ends_with("_shulker_box") {
+            if g.items.id("minecraft:shulker_box") is .Some(sid) {
+                let clean = items.Stack { item: sid, count: 1, damage: 0, magic: 0, work: 0, dye: 0, extra: held.extra }
+                set_water_level(mut g, at, lv - 1)
+                hands.use_up(mut g, fd, slot, clean)
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Main right-click block handler called from `hands.use_on` (when not sneaking with an item).
+pub fn use_on(mut g: game.Game, fd: i32, p: game.Player, hand: u32, at: wire.Block, state: u16, side: u32, cx: f32, cy: f32, cz: f32) -> bool {
+    let slot = if hand == 0 { game.BAR + p.held } else { game.SLOTS - 1 }
+    let held = p.slots[slot]
+    let item = if held.is_empty() { "" } else { (g.items.kind(held).name.strip_prefix("minecraft:") ?? "").clone() }
+    let name = support.short(g.table, state).clone()
+    let mid = middle(at)
+
+    // 1. Lectern: place writable/written book when empty
+    if name == "lectern" && g.table.value(state, "has_book") == "false" {
+        if item == "writable_book" || item == "written_book" {
+            let tag = windows.blank(g, at)
+                .put("id", .Text("minecraft:lectern"))
+                .put("Book", .Group(g.items.saved(held.with_count(1))))
+                .put("Page", .Int(0))
+            g.world.put_tag(at, tag)
+            let _ = g.change(at, g.table.with(state, "has_book", "true"))
+            g.noise("minecraft:item.book.put", mid, game.BLOCKS, 1.0, 1.0, -1)
+            hands.use_up(mut g, fd, slot, items.NOTHING)
+            spark.count(mut g, at)
+            return true
+        }
+        return false
+    }
+
+    // 2. Jukebox: insert or eject music disc
+    if name == "jukebox" {
+        if g.table.value(state, "has_record") == "true" {
+            if hand != 0 { return false }
+            let .Some(tag) = g.world.tag(at) else {
+                let _ = g.change(at, g.table.with(state, "has_record", "false"))
+                level_event(mut g, at, JUKEBOX_STOP, 0)
+                return true
+            }
+            if tag.at("RecordItem") is .Some(rec) {
+                let disc = g.items.restored(rec)
+                if !disc.is_empty() { things.pop(mut g, face.step(at, face.UP), disc) }
+            }
+            g.world.put_tag(at, tag.without("RecordItem"))
+            let _ = g.change(at, g.table.with(state, "has_record", "false"))
+            level_event(mut g, at, JUKEBOX_STOP, 0)
+            spark.count(mut g, at)
+            return true
+        }
+        if song_id(item) is .Some(sid) {
+            let tag = windows.blank(g, at)
+                .put("id", .Text("minecraft:jukebox"))
+                .put("RecordItem", .Group(g.items.saved(held.with_count(1))))
+            g.world.put_tag(at, tag)
+            let _ = g.change(at, g.table.with(state, "has_record", "true"))
+            level_event(mut g, at, JUKEBOX_PLAY, sid)
+            hands.use_up(mut g, fd, slot, items.NOTHING)
+            spark.count(mut g, at)
+            return true
+        }
+        return false
+    }
+
+    // 3. Chiseled bookshelf: insert/remove books on the front face
+    if name == "chiseled_bookshelf" {
+        let facing = g.table.value(state, "facing")
+        if face.name(side) != facing { return false }
+        let idx = shelf_slot(facing, cx, cy, cz)
+        let prop = "slot_${idx}_occupied"
+        let occupied = g.table.value(state, prop) == "true"
+        let slots = windows.stored(g, at, 6)
+        if !occupied {
+            if !is_shelf_book(item) { return false }
+            slots[idx] = held.with_count(1)
+            windows.keep(mut g, at, slots)
+            let tag = windows.blank(g, at).put("last_interacted_slot", .Int(idx.to_i32()))
+            g.world.put_tag(at, tag)
+            let _ = g.change(at, g.table.with(state, prop, "true"))
+            let snd = if item == "enchanted_book" { "minecraft:block.chiseled_bookshelf.insert.enchanted" } else { "minecraft:block.chiseled_bookshelf.insert" }
+            g.noise(snd, mid, game.BLOCKS, 1.0, 1.0, -1)
+            hands.use_up(mut g, fd, slot, items.NOTHING)
+            spark.count(mut g, at)
+            return true
+        }
+        if hand != 0 { return false }
+        let taken = slots[idx]
+        let ench = !taken.is_empty() && taken.item == items.BOOK
+        if !taken.is_empty() {
+            slots[idx] = items.NOTHING
+            windows.keep(mut g, at, slots)
+            let _ = g.change(at, g.table.with(state, prop, "false"))
+            let left = g.give(fd, taken)
+            if left > 0 { things.throw(mut g, fd, taken.with_count(left)) }
+        }
+        let tag = windows.blank(g, at).put("last_interacted_slot", .Int(idx.to_i32()))
+        g.world.put_tag(at, tag)
+        let snd = if ench { "minecraft:block.chiseled_bookshelf.pickup.enchanted" } else { "minecraft:block.chiseled_bookshelf.pickup" }
+        g.noise(snd, mid, game.BLOCKS, 1.0, 1.0, -1)
+        spark.count(mut g, at)
+        return true
+    }
+
+    // 4. Decorated pot: insert 1 item or wobble fail
+    if name == "decorated_pot" {
+        if hand != 0 { return false }
+        let slots = windows.stored(g, at, 1)
+        let cur = slots[0]
+        if !held.is_empty() && (cur.is_empty() || cur.fits(held) && cur.count < g.items.kind(held).stack) {
+            let next_count = cur.count + 1
+            slots[0] = held.with_count(next_count)
+            windows.keep(mut g, at, slots)
+            let most = g.items.kind(held).stack.to_f32()
+            let pitch = 0.7f32 + 0.5f32 * (next_count.to_f32() / most)
+            g.noise("minecraft:block.decorated_pot.insert", mid, game.BLOCKS, 1.0, pitch, -1)
+            block_event(mut g, at, state, 1, 0)
+            hands.use_up(mut g, fd, slot, items.NOTHING)
+            return true
+        }
+        g.noise("minecraft:block.decorated_pot.insert_fail", mid, game.BLOCKS, 1.0, 1.0, -1)
+        block_event(mut g, at, state, 1, 1)
+        return true
+    }
+
+    // 5. Campfire / soul_campfire: put raw food on lit campfire
+    if (name == "campfire" || name == "soul_campfire") && g.table.value(state, "lit") == "true" {
+        if !held.is_empty() && campfire_cooked(g, held.item) is .Some(_) {
+            let slots = windows.stored(g, at, 4)
+            let put_at = 4u64
+            for i in 0..4u64 {
+                if slots[i].is_empty() {
+                    put_at = i
+                    break
+                }
+            }
+            if put_at < 4 {
+                slots[put_at] = held.with_count(1)
+                windows.keep(mut g, at, slots)
+                show_campfire(mut g, at)
+                let _ = g.ovens.insert(wire.pack(at))
+                hands.use_up(mut g, fd, slot, items.NOTHING)
+                return true
+            }
+        }
+        return false
+    }
+
+    // 6. Cauldrons
+    if name == "cauldron" || name == "water_cauldron" || name == "lava_cauldron" || name == "powder_snow_cauldron" {
+        return use_cauldron(mut g, fd, p, slot, at, state, name, held, item)
+    }
+
+    // 6b. Water bottle on dirt / coarse_dirt / rooted_dirt -> mud
+    if (name == "dirt" || name == "coarse_dirt" || name == "rooted_dirt") && item == "potion" && effects.potion_of(held) == .Some(0) && side != face.DOWN {
+        if g.table.id("minecraft:mud") is .Some(mud) {
+            let _ = g.change(at, mud)
+            g.noise("minecraft:entity.generic.splash", mid, game.BLOCKS, 1.0, 1.0, -1)
+            g.noise("minecraft:item.bottle.empty", mid, game.BLOCKS, 1.0, 1.0, -1)
+            if g.items.id("minecraft:glass_bottle") is .Some(gid) { hands.use_up(mut g, fd, slot, items.Stack { item: gid, count: 1, damage: 0, magic: 0, work: 0 }) }
+            return true
+        }
+    }
+
+    // 7. Flower pot: plant pottable items, or take back plant from a potted flower pot
+    if name == "flower_pot" && !held.is_empty() {
+        if potted_block(g, item) is .Some(potted) {
+            let _ = g.change(at, potted)
+            hands.use_up(mut g, fd, slot, items.NOTHING)
+            return true
+        }
+        return false
+    }
+    if name.starts_with("potted_") && hand == 0 {
+        let plant_raw = name.strip_prefix("potted_") ?? ""
+        let plant = match plant_raw {
+            "azalea_bush" => "azalea",
+            "flowering_azalea_bush" => "flowering_azalea",
+            _ => plant_raw,
+        }
+        if g.table.id("minecraft:flower_pot") is .Some(empty_pot) { let _ = g.change(at, empty_pot) }
+        if g.items.id("minecraft:$plant") is .Some(pid) {
+            let s = items.Stack { item: pid, count: 1, damage: 0, magic: 0, work: 0 }
+            let left = g.give(fd, s)
+            if left > 0 { things.throw(mut g, fd, s.with_count(left)) }
+        }
+        return true
+    }
+
+    // 7b. Daylight detector: invert mode
+    if name == "daylight_detector" && hand == 0 {
+        let inv = g.table.value(state, "inverted") != "true"
+        let pwr = daylight_power(g, at, inv)
+        let next = g.table.with(g.table.with(state, "inverted", if inv { "true" } else { "false" }), "power", "$pwr")
+        let _ = g.change(at, next)
+        return true
+    }
+
+    // 7c. Dragon egg: teleport on right-click
+    if name == "dragon_egg" && hand == 0 {
+        teleport_egg(mut g, at, state)
+        return true
+    }
+
+    // 7d. Redstone ore: light up when touched (returns false so blocks can still be placed on it)
+    if (name == "redstone_ore" || name == "deepslate_redstone_ore") && g.table.value(state, "lit") == "false" {
+        light_redstone_ore(mut g, at, state)
+        return false
+    }
+
+    // 7e. Copper golem statue: cycle pose on empty-hand right-click
+    if name.ends_with("copper_golem_statue") && hand == 0 && held.is_empty() {
+        let next_pose = match g.table.value(state, "copper_golem_pose") {
+            "standing" => "sitting",
+            "sitting" => "running",
+            "running" => "star",
+            _ => "standing",
+        }
+        let _ = g.change(at, g.table.with(state, "copper_golem_pose", next_pose))
+        g.noise("minecraft:entity.copper_golem_become_statue", mid, game.BLOCKS, 1.0, 1.0, -1)
+        spark.count(mut g, at)
+        return true
+    }
+
+    // 8. Cake: add candle when uneaten, or eat a slice
+    if name == "cake" {
+        if g.table.value(state, "bites") == "0" && (item == "candle" || item.ends_with("_candle")) {
+            let target = "minecraft:${item}_cake"
+            if g.table.id(target) is .Some(cc) {
+                let _ = g.change(at, g.table.with(cc, "lit", "false"))
+                g.noise("minecraft:block.cake.add_candle", mid, game.BLOCKS, 1.0, 1.0, -1)
+                hands.use_up(mut g, fd, slot, items.NOTHING)
+                return true
+            }
+        }
+        if hand == 0 && (p.mode == join.CREATIVE || p.health.food < 20) {
+            let bites = std.num.parse_u32(g.table.value(state, "bites")) ?? 0
+            if bites >= 6 {
+                let _ = g.change(at, blocks.AIR)
+            } else {
+                let _ = g.change(at, g.table.with(state, "bites", "${bites + 1}"))
+            }
+            if p.mode != join.CREATIVE {
+                if g.players.index_of_opt(fd) is .Some(i) {
+                    g.players.with_value_mut(i) { mut q =>
+                        q.health.food = if q.health.food + 2 > 20 { 20 } else { q.health.food + 2 }
+                        let sat = q.health.saturation + 0.4
+                        q.health.saturation = if sat > q.health.food.to_f32() { q.health.food.to_f32() } else { sat }
+                    }
+                    health.tell(mut g, fd)
+                }
+            }
+            return true
+        }
+        return false
+    }
+
+    // 9. Candles and candle cakes: extinguish lit candle with empty hand
+    if g.table.is(state, "candles") && g.table.value(state, "lit") == "true" && held.is_empty() && hand == 0 {
+        let _ = g.change(at, g.table.with(state, "lit", "false"))
+        g.noise("minecraft:block.candle.extinguish", mid, game.BLOCKS, 1.0, 1.0, -1)
+        return true
+    }
+    if g.table.is(state, "candle_cakes") && g.table.value(state, "lit") == "true" && held.is_empty() && hand == 0 && cy > 0.5 {
+        let _ = g.change(at, g.table.with(state, "lit", "false"))
+        g.noise("minecraft:block.candle.extinguish", mid, game.BLOCKS, 1.0, 1.0, -1)
+        return true
+    }
+
+    false
+}
+
+/// Lectern helpers (screen 17, page buttons, take book).
+pub fn lectern_book(g: game.Game, at: wire.Block) -> items.Stack {
+    let .Some(tag) = g.world.tag(at) else { return items.NOTHING }
+    let .Some(book) = tag.at("Book") else { return items.NOTHING }
+    g.items.restored(book)
+}
+
+pub fn lectern_page(g: game.Game, at: wire.Block) -> i32 {
+    let .Some(tag) = g.world.tag(at) else { return 0 }
+    ((tag.at("Page") ?? .Int(0)).whole() ?? 0).to_i32()
+}
+
+/// How many pages the book on a lectern has.
+priv fn lectern_pages(g: game.Game, at: wire.Block) -> i32 {
+    let .Some(tag) = g.world.tag(at) else { return 0 }
+    let .Some(parts) = (tag.at("Book") ?? .Group([])).at("components") else { return 0 }
+    for name in ["minecraft:written_book_content", "minecraft:writable_book_content"] {
+        if parts.at(name) is .Some(one) { return (one.at("pages") ?? .List([])).list().len().to_i32() }
+    }
+    0
+}
+
+/// Opens another page, if the book has it. The number comes from a client and can be anything.
+priv fn turn_to(mut g: game.Game, fd: i32, at: wire.Block, page: i32) {
+    if page < 0 || page >= lectern_pages(g, at) { return }
+    g.world.put_tag(at, windows.blank(g, at).put("Page", .Int(page)))
+    tell_lectern(mut g, fd, at)
+}
+
+pub fn tell_lectern(mut g: game.Game, fd: i32, at: wire.Block) {
+    let .Some(p) = g.players.lookup(fd) else { return }
+    let b = std.bytes.Bytes.new()
+    wire.put_varint(mut b, p.window)
+    b.push_u16_be(0)
+    b.push_u16_be((lectern_page(g, at) & 32_767).to_u16())
+    g.send(fd, ids.PLAY_OUT_CONTAINER_SET_DATA, b)
+}
+
+/// Handles `container_button_click` for a lectern (1=prev, 2=next, 3=take book, >=100=page).
+pub fn lectern_press(mut g: game.Game, fd: i32, window: u32, btn: u32) {
+    let .Some(p) = g.players.lookup(fd) else { return }
+    let .Lectern { at } = p.open else { return }
+    if window != p.window || !p.alive() || p.mode == join.SPECTATOR { return }
+    let page = lectern_page(g, at)
+    if btn == 1 {
+        turn_to(mut g, fd, at, page.wrapping_sub(1))
+    } else if btn == 2 {
+        turn_to(mut g, fd, at, page.wrapping_add(1))
+    } else if btn == 3 {
+        let book = lectern_book(g, at)
+        if !book.is_empty() {
+            let left = g.give(fd, book)
+            if left > 0 { things.throw(mut g, fd, book.with_count(left)) }
+        }
+        if g.world.tag(at) is .Some(tag) { g.world.put_tag(at, tag.without("Book").put("Page", .Int(0))) }
+        if g.world.block(at) is .Some(st) { let _ = g.change(at, g.table.with(st, "has_book", "false")) }
+        spark.count(mut g, at)
+        windows.shut_fd(mut g, fd)
+    } else if btn >= 100 {
+        turn_to(mut g, fd, at, (btn - 100 & 65_535).to_i32())
+    }
+}
+
+/// Drops non-Items stored contents (lectern Book, jukebox RecordItem) when a block breaks.
+pub fn spill_extra(mut g: game.Game, at: wire.Block, state: u16) {
+    let name = support.short(g.table, state)
+    let .Some(tag) = g.world.tag(at) else { return }
+    if name == "lectern" {
+        if tag.at("Book") is .Some(book) {
+            let s = g.items.restored(book)
+            if !s.is_empty() { things.pop(mut g, at, s) }
+        }
+    } else if name == "jukebox" {
+        if tag.at("RecordItem") is .Some(rec) {
+            let s = g.items.restored(rec)
+            if !s.is_empty() { things.pop(mut g, at, s) }
+        }
+        if g.table.value(state, "has_record") == "true" { level_event(mut g, at, JUKEBOX_STOP, 0) }
+    }
+}
+
+/// Comparator signal for cauldrons, jukebox, chiseled bookshelf, decorated pot, lectern.
+pub fn fullness(g: game.Game, at: wire.Block, name: str, state: u16) -> Option<u8> {
+    match name {
+        "water_cauldron" | "powder_snow_cauldron" => .Some((std.num.parse_u32(g.table.value(state, "level")) ?? 0).to_u8()),
+        "lava_cauldron" => .Some(3),
+        "cauldron" => .Some(0),
+        "jukebox" => .Some(if g.table.value(state, "has_record") == "true" { 1 } else { 0 }),
+        "chiseled_bookshelf" => {
+            let tag = g.world.tag(at) ?? return .Some(0)
+            let last = (tag.at("last_interacted_slot") ?? .Int(-1)).whole() ?? -1
+            .Some(if last >= 0 && last < 6 { (last + 1).to_u8() } else { 0 })
+        },
+        "decorated_pot" => {
+            let slots = windows.stored(g, at, 1)
+            let s = slots[0]
+            if s.is_empty() { return .Some(0) }
+            let most = g.items.kind(s).stack.to_f64()
+            .Some((1.0 + (s.count.to_f64() / most) * 14.0).floor().to_u8())
+        },
+        "lectern" => .Some(if g.table.value(state, "has_book") == "true" { 1 } else { 0 }),
+        _ => {
+            if name.ends_with("copper_golem_statue") {
+                return .Some(match g.table.value(state, "copper_golem_pose") {
+                    "standing" => 1u8,
+                    "sitting" => 2u8,
+                    "running" => 3u8,
+                    "star" => 4u8,
+                    _ => 1u8,
+                })
+            }
+            .None
+        },
+    }
+}
+
+/// Computes daylight detector redstone power (0..15) for current time of day.
+pub fn daylight_power(g: game.Game, at: wire.Block, inverted: bool) -> u32 {
+    let day = (g.time % 24_000).to_f64()
+    let angle = ((day / 24_000.0) - 0.25) * std.f64.PI * 2.0
+    let sun = angle.cos()
+    let raw = if sun > 0.0 { (sun * 15.0).round().to_i32() } else { 0i32 }
+    let sky = if raw < 0 { 0i32 } else if raw > 15 { 15i32 } else { raw }
+    let pwr = if inverted { 15 - sky } else { sky }
+    if pwr < 0 { 0u32 } else if pwr > 15 { 15u32 } else { pwr.to_u32() }
+}
+
+/// Lights up an unlit redstone ore block.
+pub fn light_redstone_ore(mut g: game.Game, at: wire.Block, state: u16) {
+    if g.table.value(state, "lit") == "false" {
+        let _ = g.change(at, g.table.with(state, "lit", "true"))
+    }
+}
+
+/// Teleports a dragon egg to a random nearby air block (up to 1000 attempts in +-15 X/Z, +-7 Y).
+pub fn teleport_egg(mut g: game.Game, at: wire.Block, state: u16) {
+    for _ in 0..1_000 {
+        let nx = at.x + g.dice.below(31).to_i32() - 15
+        let ny = at.y + g.dice.below(15).to_i32() - 7
+        let nz = at.z + g.dice.below(31).to_i32() - 15
+        if !g.world.in_height(ny) { continue }
+        let dest = wire.Block { x: nx, y: ny, z: nz }
+        let there = g.world.block(dest) ?? continue
+        if !g.table.has(there, blocks.IS_AIR) { continue }
+        let _ = g.change(at, blocks.AIR)
+        let _ = g.change(dest, state)
+        return
+    }
+}
+
+/// Activates nearby inactive vaults when a player is within 4.5 blocks, and deactivates when alone.
+pub fn tick_vaults(mut g: game.Game) {
+    if g.tick % 10 != 0 || g.players.is_empty() { return }
+    let checked: std.Set<u64> = std.Set.new()
+    for fd in g.players.keys() {
+        let .Some(p) = g.players.get_view(fd) else { continue }
+        if !p.alive() || p.mode == join.SPECTATOR { continue }
+        let center = wire.Block { x: p.x.floor().to_i32(), y: p.y.floor().to_i32(), z: p.z.floor().to_i32() }
+        let found = g.world.scan_blocks(center, 6, 4, 32) { st => support.short(g.table, st) == "vault" }
+        for at in found {
+            if !checked.insert(wire.pack(at)) { continue }
+            let state = g.world.block(at) ?? continue
+            let vstate = g.table.value(state, "vault_state")
+            if vstate != "inactive" && vstate != "active" { continue }
+            let near = false
+            for fd2 in g.players.keys() {
+                let .Some(q) = g.players.get_view(fd2) else { continue }
+                if !q.alive() || q.mode == join.SPECTATOR { continue }
+                let dx = q.x - (at.x.to_f64() + 0.5)
+                let dy = q.y - (at.y.to_f64() + 0.5)
+                let dz = q.z - (at.z.to_f64() + 0.5)
+                let lim = if vstate == "inactive" { 4.0 } else { 4.5 }
+                if dx * dx + dy * dy + dz * dz <= lim * lim {
+                    near = true
+                    break
+                }
+            }
+            if vstate == "inactive" && near {
+                let _ = g.change(at, g.table.with(state, "vault_state", "active"))
+            } else if vstate == "active" && !near {
+                let _ = g.change(at, g.table.with(state, "vault_state", "inactive"))
+            }
+        }
+    }
+}
+
+/// Blocks that vanish 1 tick later when set without support, or plant bodies that become tips.
+pub fn schedule_fragile(mut g: game.Game, at: wire.Block, state: u16) {
+    let name = support.short(g.table, state)
+    let fragile = match name {
+        "cactus" | "sugar_cane" | "chorus_plant" | "chorus_flower" | "weeping_vines" | "weeping_vines_plant" | "cave_vines" | "cave_vines_plant" | "pale_hanging_moss" | "big_dripleaf_stem" => true,
+        _ => false,
+    }
+    if fragile && !support.stays(g.table, g.world, at, state) {
+        spark.delay(mut g, at, 1)
+        return
+    }
+    if name == "kelp_plant" || name == "twisting_vines_plant" {
+        let above = support.short(g.table, g.world.block(face.step(at, face.UP)) ?? blocks.AIR)
+        let ok = if name == "kelp_plant" { above == "kelp" || above == "kelp_plant" } else { above == "twisting_vines" || above == "twisting_vines_plant" }
+        if !ok { spark.delay(mut g, at, 1) }
+    }
+}
+
+/// Executes the 1-tick delayed support / tip check scheduled by `schedule_fragile`.
+pub fn delayed_check(mut g: game.Game, at: wire.Block) -> bool {
+    let state = g.world.block(at) ?? return false
+    let name = support.short(g.table, state)
+    if name == "kelp_plant" || name == "twisting_vines_plant" {
+        let above = support.short(g.table, g.world.block(face.step(at, face.UP)) ?? blocks.AIR)
+        let ok = if name == "kelp_plant" { above == "kelp" || above == "kelp_plant" } else { above == "twisting_vines" || above == "twisting_vines_plant" }
+        if !ok {
+            let tip_name = if name == "kelp_plant" { "minecraft:kelp" } else { "minecraft:twisting_vines" }
+            if g.table.id(tip_name) is .Some(tip) {
+                let age = g.dice.below(25)
+                let _ = g.change(at, g.table.with(tip, "age", "$age"))
+            }
+            return true
+        }
+    }
+    let fragile = match name {
+        "cactus" | "sugar_cane" | "chorus_plant" | "chorus_flower" | "weeping_vines" | "weeping_vines_plant" | "cave_vines" | "cave_vines_plant" | "pale_hanging_moss" | "big_dripleaf_stem" => true,
+        _ => false,
+    }
+    if fragile && !support.stays(g.table, g.world, at, state) {
+        g.harvest(at, -1, items.NOTHING)
+        g.settle([at])
+        return true
+    }
+    false
+}

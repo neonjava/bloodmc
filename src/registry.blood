@@ -141,14 +141,16 @@ pub fn parse(text: str) -> Registries fails { Problem } {
                 for kind in kinds {
                     wire.put_text(mut tags, kind.key)
                     if kind.value is .Array(numbers) {
-                        wire.put_varint(mut tags, numbers.len().to_u32())
                         let list: Vec<u32> = []
-                        for number in numbers {
-                            if number is .Int(n) {
-                                wire.put_varint(mut tags, n.to_u32())
-                                list.push(n.to_u32())
+                        if row.key == "minecraft:banner_pattern" && kind.key == "minecraft:no_item_required" && numbers.len() == loom.BASE_ORDER.len {
+                            for id in loom.BASE_ORDER { list.push(id.to_u32()) }
+                        } else {
+                            for number in numbers {
+                                if number is .Int(n) { list.push(n.to_u32()) }
                             }
                         }
+                        wire.put_varint(mut tags, list.len().to_u32())
+                        for n in list { wire.put_varint(mut tags, n) }
                         members.insert("${row.key} ${kind.key}", move list)
                     }
                 }

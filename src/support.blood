@@ -269,6 +269,42 @@ pub fn stays(t: blocks.Table, w: world.World, at: wire.Block, state: u16) -> boo
         }
         return true
     }
+    if name == "pale_hanging_moss" {
+        let .Some(above) = w.block(face.step(at, face.UP)) else { return true }
+        let aname = short(t, above)
+        return aname == "pale_hanging_moss" || aname == "pale_oak_leaves" || aname == "pale_oak_log" || aname == "pale_oak_wood" || aname == "stripped_pale_oak_log" || aname == "stripped_pale_oak_wood" || holds(t, above, face.DOWN, .Whole)
+    }
+    if name == "big_dripleaf_stem" {
+        let .Some(above) = w.block(face.step(at, face.UP)) else { return true }
+        let aname = short(t, above)
+        if aname != "big_dripleaf" && aname != "big_dripleaf_stem" { return false }
+        let bname = short(t, below)
+        return bname == "big_dripleaf_stem" || t.is(below, "big_dripleaf_placeable")
+    }
+    if name == "chorus_flower" {
+        let bname = short(t, below)
+        if bname == "end_stone" || bname == "chorus_plant" { return true }
+        if !t.has(below, blocks.IS_AIR) { return false }
+        let adj = 0u32
+        for side in face.SIDES {
+            let .Some(next) = w.block(face.step(at, side)) else { continue }
+            if short(t, next) == "chorus_plant" { adj += 1 }
+        }
+        return adj == 1
+    }
+    if name == "chorus_plant" {
+        let bname = short(t, below)
+        if bname == "end_stone" || bname == "chorus_plant" { return true }
+        for side in face.SIDES {
+            let side_pos = face.step(at, side)
+            let .Some(next) = w.block(side_pos) else { continue }
+            if short(t, next) != "chorus_plant" { continue }
+            let .Some(under) = w.block(face.step(side_pos, face.DOWN)) else { return true }
+            let uname = short(t, under)
+            if uname == "end_stone" || uname == "chorus_plant" { return true }
+        }
+        return false
+    }
     if t.value(state, "half") == "upper" && !t.is(state, "stairs") { return t.block(below) == t.block(state) }
     let ground = ground_of(t, state, name)
     if ground.is_empty() { true } else { t.is(below, ground) }

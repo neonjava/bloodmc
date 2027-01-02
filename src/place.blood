@@ -184,6 +184,63 @@ priv fn hinge(t: blocks.Table, w: world.World, at: wire.Block, facing: u32, c: C
     if aside > 0.0 { "right" } else { "left" }
 }
 
+/// Whether this block is a chest that can join into a double chest.
+priv fn is_join_chest(name: str) -> bool {
+    name == "chest" || name == "trapped_chest" || name.ends_with("copper_chest")
+}
+
+priv fn copper_stage(name: str) -> u32 {
+    if name.contains("exposed_") { 1 } else if name.contains("weathered_") { 2 } else if name.contains("oxidized_") { 3 } else { 0 }
+}
+
+/// The unified block state for two joining chests, or None if they cannot join.
+priv fn chest_pair(t: blocks.Table, a: u16, b: u16) -> Option<u16> {
+    let na = support.short(t, a)
+    let nb = support.short(t, b)
+    if na == "chest" && nb == "chest" { return .Some(t.default_of(a)) }
+    if na == "trapped_chest" && nb == "trapped_chest" { return .Some(t.default_of(a)) }
+    if na.ends_with("copper_chest") && nb.ends_with("copper_chest") {
+        let waxed = na.starts_with("waxed_") && nb.starts_with("waxed_")
+        let sa = copper_stage(na)
+        let sb = copper_stage(nb)
+        let s = if sa < sb { sa } else { sb }
+        let stage = match s { 1 => "exposed_", 2 => "weathered_", 3 => "oxidized_", _ => "" }
+        return t.id("minecraft:${if waxed { "waxed_" } else { "" }}${stage}copper_chest")
+    }
+    .None
+}
+
+/// Plans joining a newly placed chest with an adjacent single chest if allowed.
+priv fn join_chest(t: blocks.Table, w: world.World, at: wire.Block, state: u16, c: Click) -> Vec<Edit> {
+    let facing = face.named(t.value(state, "facing")) ?? face.NORTH
+    let water = t.value(state, "waterlogged")
+    if c.sneaks {
+        if !face.is_side(c.side) { return [Edit { at, state }] }
+        let .Some(clicked) = w.block(c.at) else { return [Edit { at, state }] }
+        if t.value(clicked, "type") != "single" { return [Edit { at, state }] }
+        let .Some(unified) = chest_pair(t, state, clicked) else { return [Edit { at, state }] }
+        let .Some(cf) = face.named(t.value(clicked, "facing")) else { return [Edit { at, state }] }
+        if c.side != face.left(cf) && c.side != face.right(cf) { return [Edit { at, state }] }
+        let new_type = if c.side == face.left(cf) { "left" } else { "right" }
+        let old_type = if c.side == face.left(cf) { "right" } else { "left" }
+        let fname = face.name(cf)
+        let s_new = t.with(t.with(t.with(unified, "facing", fname), "type", new_type), "waterlogged", water)
+        let s_old = t.with(t.with(t.with(unified, "facing", fname), "type", old_type), "waterlogged", t.value(clicked, "waterlogged"))
+        return [Edit { at, state: s_new }, Edit { at: c.at, state: s_old }]
+    }
+    let fname = face.name(facing)
+    for pair in [(face.right(facing), "left", "right"), (face.left(facing), "right", "left")] {
+        let other_at = face.step(at, pair.0)
+        let .Some(other) = w.block(other_at) else { continue }
+        if t.value(other, "type") != "single" || t.value(other, "facing") != fname { continue }
+        let .Some(unified) = chest_pair(t, state, other) else { continue }
+        let s_new = t.with(t.with(t.with(unified, "facing", fname), "type", pair.1), "waterlogged", water)
+        let s_old = t.with(t.with(t.with(unified, "facing", fname), "type", pair.2), "waterlogged", t.value(other, "waterlogged"))
+        return [Edit { at, state: s_new }, Edit { at: other_at, state: s_old }]
+    }
+    [Edit { at, state }]
+}
+
 /// What placing a block changes; nothing if it cannot be placed.
 pub fn plan(t: blocks.Table, w: world.World, block: u16, c: Click) -> Vec<Edit> {
     let .Some(clicked) = w.block(c.at) else { return [] }
@@ -250,5 +307,6 @@ pub fn plan(t: blocks.Table, w: world.World, block: u16, c: Click) -> Vec<Edit> 
     if dims.water_evaporates(w.dim) && support.short(t, state) == "wet_sponge" {
         if t.id("minecraft:sponge") is .Some(dry) { state = dry }
     }
+    if is_join_chest(support.short(t, state)) { return join_chest(t, w, at, state, c) }
     [Edit { at, state: shape.fit(t, w, at, state) }]
 }

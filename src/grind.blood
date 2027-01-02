@@ -1,0 +1,88 @@
+/// The grindstone: takes enchantments off items for experience, and joins two damaged ones.
+///
+/// Why: players mend tools without spending levels and clear unwanted enchantments.
+/// Done: disenchanting, keeping curses and custom names, joining two tools with a 5% bonus,
+/// experience orbs and the grindstone level event.
+/// TODO: none.
+/// Sources: minecraft.wiki `Grindstone`; official 26.3 server measurements; official data files
+/// `tags/enchantment/curse.json` and `enchantment/*.json`.
+namespace grind
+
+/// Level event for using a grindstone (plays block.grindstone.use on clients).
+const SOUND_EVENT: u32 = 1_042
+
+/// Whether an item may be placed in one of the grindstone's input slots.
+pub fn accepts(t: items.Items, s: items.Stack) -> bool {
+    t.kind(s).max_damage > 0 || s.magic > 0 || s.item == items.BOOK
+}
+
+/// Collects only the curses from two enchantment masks, and counts them.
+priv fn curses_of(g: game.Game, a: u64, b: u64) -> (u64, u8) {
+    let out = 0u64
+    for mask in [a, b] {
+        for one in magic.all(mask) {
+            if one.0.to_u64() >= g.charms.list.len() { continue }
+            if !g.charms.list[one.0.to_u64()].curse { continue }
+            let has = 0u32
+            for cur in magic.all(out) { if cur.0 == one.0 { has = cur.1 } }
+            let lv = if one.1 > has { one.1 } else { has }
+            out = magic.with(out, one.0, lv)
+        }
+    }
+    (out, magic.all(out).len().to_u8())
+}
+
+/// What comes out of a grindstone for the two input slots.
+pub fn make(g: game.Game, one: items.Stack, two: items.Stack) -> items.Stack {
+    if one.is_empty() && two.is_empty() { return items.NOTHING }
+    if one.is_empty() || two.is_empty() {
+        let s = if one.is_empty() { two } else { one }
+        if s.magic == 0 { return items.NOTHING }
+        let (kept, count) = curses_of(g, s.magic, 0)
+        if s.item == items.BOOK && kept == 0 {
+            let .Some(book) = g.items.id("minecraft:book") else { return items.NOTHING }
+            return items.Stack { item: book, count: s.count, damage: 0, magic: 0, work: 0, dye: 0, extra: s.extra }
+        }
+        return items.Stack { item: s.item, count: s.count, damage: s.damage, magic: kept, work: count, dye: s.dye, extra: s.extra }
+    }
+    if one.item != two.item || one.count != 1 || two.count != 1 { return items.NOTHING }
+    let most = g.items.kind(one).max_damage
+    if most == 0 { return items.NOTHING }
+    let rem1 = if one.damage >= most { 0u32 } else { (most - one.damage).to_u32() }
+    let rem2 = if two.damage >= most { 0u32 } else { (most - two.damage).to_u32() }
+    let left = rem1 + rem2 + most.to_u32() * 5 / 100
+    let damage = if left >= most.to_u32() { 0u16 } else { (most.to_u32() - left).to_u16() }
+    let (kept, count) = curses_of(g, one.magic, two.magic)
+    items.Stack { item: one.item, count: 1, damage, magic: kept, work: count, dye: one.dye, extra: one.extra }
+}
+
+/// Sum of minimum enchantment costs of all non-curse enchantments on the inputs.
+pub fn xp_sum(g: game.Game, one: items.Stack, two: items.Stack) -> u32 {
+    let sum = 0u32
+    for s in [one, two] {
+        if s.is_empty() || s.magic == 0 { continue }
+        for e in magic.all(s.magic) {
+            if e.0.to_u64() >= g.charms.list.len() { continue }
+            let r = g.charms.list[e.0.to_u64()]
+            if !r.curse { sum += r.low.0 + r.low.1 * (if e.1 > 0 { e.1 - 1 } else { 0 }) }
+        }
+    }
+    sum
+}
+
+/// Drops experience orbs for removed non-curse enchantments and triggers the grindstone sound event.
+pub fn pay(mut g: game.Game, at: wire.Block, one: items.Stack, two: items.Stack) {
+    let sum = xp_sum(g, one, two)
+    if sum > 0 {
+        let half = (sum + 1) / 2
+        let points = half + g.dice.below(sum - half + 1)
+        let mid = body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 }
+        orbs.spill(mut g, mid, points)
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(SOUND_EVENT)
+    b.push_u64_be(wire.pack(at))
+    b.push_u32_be(0)
+    b.push_byte(0)
+    g.tell_near(at.x >> 4, at.z >> 4, ids.PLAY_OUT_LEVEL_EVENT, b, -1)
+}

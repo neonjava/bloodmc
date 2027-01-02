@@ -1,0 +1,200 @@
+/// The crafter: automated 3x3 crafting table driven by redstone pulses.
+///
+/// Why: players toggle slots off, feed ingredients, and craft on redstone edges into containers or air.
+/// Done: menu 7, disabled slots (`container_slot_state_changed`), data slots 0..9, comparator output
+/// (filled + disabled slots), 4-tick craft delay, 6-tick crafting state, dispensing into containers
+/// or air, level events 1049/1050/2010.
+/// TODO: recipe remainders into adjacent container when grid slot is still occupied.
+/// Sources: minecraft.wiki `Crafter`; official 26.3 server measurements (menu 7, data slots 0..9,
+/// tick timings 4 and 6, level events 1049, 1050, 2010, comparator signal).
+namespace crafter
+
+pub const SLOTS: u64 = 9
+const CRAFT_EVENT: u32 = 1_049
+const FAIL_EVENT: u32 = 1_050
+const SMOKE_EVENT: u32 = 2_010
+const CRAFT_DELAY: u64 = 4
+const ANIM_TICKS: u64 = 6
+
+/// Bitmask of disabled slots (bits 0..8) stored on a crafter block entity.
+pub fn disabled_mask(g: game.Game, at: wire.Block) -> u16 {
+    let .Some(tag) = g.world.tag(at) else { return 0 }
+    let mask = 0u16
+    if tag.at("disabled_slots") is .Some(v) {
+        if v is .Ints(list) {
+            for one in list {
+                let s = one.cast_signed()
+                if s >= 0 && s < 9 { mask = mask | (1u16 << s.to_u16()) }
+            }
+        }
+    }
+    mask
+}
+
+pub fn is_disabled(g: game.Game, at: wire.Block, slot: u64) -> bool {
+    slot < SLOTS && (disabled_mask(g, at) & (1u16 << slot.to_u16())) != 0
+}
+
+priv fn save_mask(mut g: game.Game, at: wire.Block, mask: u16) {
+    let list: Vec<u32> = []
+    for i in 0..SLOTS {
+        if (mask & (1u16 << i.to_u16())) != 0 { list.push(i.to_u32()) }
+    }
+    let tag = windows.blank(g, at).put("disabled_slots", .Ints(move list))
+    g.world.put_tag(at, tag)
+    spark.count(mut g, at)
+}
+
+/// Sends all 10 data slots (0..8 disabled flags, 9 triggered flag) to `fd`.
+pub fn tell(mut g: game.Game, fd: i32, at: wire.Block) {
+    let .Some(p) = g.players.lookup(fd) else { return }
+    let mask = disabled_mask(g, at)
+    let state = g.world.block(at) ?? blocks.AIR
+    let trig = if g.table.value(state, "triggered") == "true" { 1u16 } else { 0u16 }
+    for i in 0..SLOTS {
+        send_data(mut g, fd, p.window, i.to_u16(), if (mask & (1u16 << i.to_u16())) != 0 { 1u16 } else { 0u16 })
+    }
+    send_data(mut g, fd, p.window, 9, trig)
+}
+
+priv fn send_data(mut g: game.Game, fd: i32, window: u32, prop: u16, val: u16) {
+    let b = std.bytes.Bytes.new()
+    wire.put_varint(mut b, window)
+    b.push_u16_be(prop)
+    b.push_u16_be(val)
+    g.send(fd, ids.PLAY_OUT_CONTAINER_SET_DATA, b)
+}
+
+/// Sends one data property update to every player currently viewing the crafter at `at`.
+pub fn tell_viewers(mut g: game.Game, at: wire.Block, prop: u16, val: u16) {
+    for fd in g.players.keys() {
+        let win: Option<u32> = match g.players.get_view(fd) {
+            .Some(p) => if p.open == (windows.Open.Crafter { at }) { .Some(p.window) } else { .None },
+            .None => .None,
+        }
+        if win is .Some(w) { send_data(mut g, fd, w, prop, val) }
+    }
+}
+
+/// Handles `PLAY_IN_CONTAINER_SLOT_STATE_CHANGED` (packet 20).
+pub fn slot_state(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.Malformed } {
+    let slot = wire.varint(mut r)?
+    let window = wire.varint(mut r)?
+    let enabled = wire.byte(mut r)? != 0
+    wire.finish(r)?
+    let .Some(p) = g.players.lookup(fd) else { return }
+    let .Crafter { at } = p.open else { return }
+    if window != p.window || !p.alive() || p.mode == join.SPECTATOR || slot >= 9 { return }
+    let slots = windows.stored(g, at, SLOTS)
+    if !enabled && !slots[slot.to_u64()].is_empty() { return }
+    let bit = 1u16 << slot.to_u16()
+    let old = disabled_mask(g, at)
+    let next = if enabled { old & (~bit) } else { old | bit }
+    if next != old {
+        save_mask(mut g, at, next)
+        tell_viewers(mut g, at, slot.to_u16(), if enabled { 0u16 } else { 1u16 })
+    }
+}
+
+/// Comparator signal: number of non-empty slots plus number of disabled slots (0..9).
+pub fn fullness(g: game.Game, at: wire.Block) -> u8 {
+    let mask = disabled_mask(g, at)
+    let slots = windows.stored(g, at, SLOTS)
+    let n = 0u8
+    for i in 0..SLOTS {
+        if !slots[i].is_empty() || (mask & (1u16 << i.to_u16())) != 0 { n += 1 }
+    }
+    n
+}
+
+/// Front output direction from a crafter's `orientation` property (e.g. `east_up` -> EAST).
+pub fn front_face(g: game.Game, state: u16) -> u32 {
+    let orient = g.table.value(state, "orientation")
+    let first = orient.split("_")[0]
+    face.named(first) ?? face.NORTH
+}
+
+/// Reacts to redstone changes at a crafter block.
+pub fn react(mut g: game.Game, at: wire.Block, state: u16) {
+    let on = spark.powered(g, at)
+    let was = g.table.value(state, "triggered") == "true"
+    if on != was {
+        let _ = g.change(at, g.table.with(state, "triggered", if on { "true" } else { "false" }))
+        tell_viewers(mut g, at, 9, if on { 1u16 } else { 0u16 })
+        if on { spark.delay(mut g, at, CRAFT_DELAY) }
+    }
+}
+
+priv fn level_event(mut g: game.Game, at: wire.Block, event: u32, data: u32) {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(event)
+    b.push_u64_be(wire.pack(at))
+    b.push_u32_be(data)
+    b.push_byte(0)
+    g.tell_near(at.x >> 4, at.z >> 4, ids.PLAY_OUT_LEVEL_EVENT, b, -1)
+}
+
+/// Dispenses `stack` out the front of `at` along `side`, into a container if present or into air.
+/// Returns true if any item was ejected into air.
+priv fn dispense_stack(mut g: game.Game, at: wire.Block, side: u32, stack: items.Stack) -> bool {
+    if stack.is_empty() { return false }
+    let to = face.step(at, side)
+    let left = stack.count
+    while left > 0 {
+        let one = stack.with_count(1)
+        if hoppers.pass(mut g, to, side, one) == .Some(true) {
+            left -= 1
+        } else {
+            break
+        }
+    }
+    if left == 0 { return false }
+    let out = face.step(wire.Block { x: 0, y: 0, z: 0 }, side)
+    let mx = at.x.to_f64() + 0.5 + out.x.to_f64() * 0.7
+    let my = at.y.to_f64() + 0.5 + out.y.to_f64() * 0.7 - (if out.y == 0 { 0.156 } else { 0.125 })
+    let mz = at.z.to_f64() + 0.5 + out.z.to_f64() * 0.7
+    let pace = g.dice.real() * 0.1 + 0.2
+    things.toss(mut g, stack.with_count(left), body.Place { x: mx, y: my, z: mz }, body.Place { x: out.x.to_f64() * pace, y: 0.2, z: out.z.to_f64() * pace })
+    true
+}
+
+/// Delayed tick action for a crafter: either crafts on pulse or finishes its crafting state.
+pub fn act(mut g: game.Game, at: wire.Block, state: u16) {
+    if g.table.value(state, "crafting") == "true" {
+        let _ = g.change(at, g.table.with(state, "crafting", "false"))
+        return
+    }
+    let slots = windows.stored(g, at, SLOTS)
+    let made = g.book.make(slots, 3)
+    if made.is_empty() {
+        level_event(mut g, at, FAIL_EVENT, 0)
+        return
+    }
+    let _ = g.change(at, g.table.with(state, "crafting", "true"))
+    spark.delay(mut g, at, ANIM_TICKS)
+    let extra_drops: Vec<items.Stack> = []
+    for i in 0..SLOTS {
+        let there = slots[i]
+        if there.is_empty() { continue }
+        slots[i] = there.with_count(there.count - 1)
+        if recipes.remains(g.items, there.item) is .Some(rest) {
+            let rem = items.Stack { item: rest, count: 1, damage: 0, magic: 0, work: 0, dye: 0, extra: 0 }
+            if slots[i].is_empty() {
+                slots[i] = rem
+            } else {
+                extra_drops.push(rem)
+            }
+        }
+    }
+    windows.keep(mut g, at, slots)
+    windows.refresh(mut g, at)
+    let side = front_face(g, state)
+    let ejected = dispense_stack(mut g, at, side, made)
+    for rem in extra_drops {
+        if dispense_stack(mut g, at, side, rem) { ejected = true }
+    }
+    if ejected {
+        level_event(mut g, at, CRAFT_EVENT, 0)
+        level_event(mut g, at, SMOKE_EVENT, side)
+    }
+}

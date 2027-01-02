@@ -125,6 +125,48 @@ pub fn fit(t: blocks.Table, w: world.World, at: wire.Block, state: u16) -> u16 {
         let above = support.short(t, w.block(face.step(at, face.UP)) ?? blocks.AIR)
         return t.with(state, "instrument", notes.instrument(above, support.short(t, w.block(face.step(at, face.DOWN)) ?? blocks.AIR)))
     }
+    if name == "scaffolding" {
+        let below = w.block(face.step(at, face.DOWN)) ?? blocks.AIR
+        let bname = support.short(t, below)
+        let on_ground = bname != "scaffolding" && support.holds(t, below, face.UP, .Whole)
+        let dist = 7u32
+        if on_ground {
+            dist = 0
+        } else if bname == "scaffolding" {
+            dist = std.num.parse_u32(t.value(below, "distance")) ?? 7
+        } else {
+            for side in face.SIDES {
+                let next = w.block(face.step(at, side)) ?? blocks.AIR
+                if support.short(t, next) != "scaffolding" { continue }
+                let d = std.num.parse_u32(t.value(next, "distance")) ?? 7
+                if d + 1 < dist { dist = d + 1 }
+            }
+        }
+        let bottom = dist > 0 && !on_ground && bname != "scaffolding"
+        return t.with(t.with(state, "distance", "$dist"), "bottom", if bottom { "true" } else { "false" })
+    }
+    if name == "kelp_plant" || name == "twisting_vines_plant" {
+        let above = support.short(t, w.block(face.step(at, face.UP)) ?? blocks.AIR)
+        let ok = if name == "kelp_plant" { above == "kelp" || above == "kelp_plant" } else { above == "twisting_vines" || above == "twisting_vines_plant" }
+        if !ok {
+            let tip = if name == "kelp_plant" { "minecraft:kelp" } else { "minecraft:twisting_vines" }
+            if t.id(tip) is .Some(id) { return id }
+        }
+        return state
+    }
+    if name == "chest" || name == "trapped_chest" || name.ends_with("copper_chest") {
+        let kind = t.value(state, "type")
+        if kind == "left" || kind == "right" {
+            let facing = face.named(t.value(state, "facing")) ?? face.NORTH
+            let side = if kind == "left" { face.right(facing) } else { face.left(facing) }
+            let other = w.block(face.step(at, side)) ?? blocks.AIR
+            let want = if kind == "left" { "right" } else { "left" }
+            if t.block(other) != t.block(state) || t.value(other, "type") != want || t.value(other, "facing") != t.value(state, "facing") {
+                return t.with(state, "type", "single")
+            }
+        }
+        return state
+    }
     if name.starts_with("attached_") {
         let side = face.named(t.value(state, "facing")) ?? return state
         let next = w.block(face.step(at, side)) ?? return state

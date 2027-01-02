@@ -17,7 +17,7 @@ pub fn size(name: str) -> u64 {
     match name {
         "chest" | "trapped_chest" | "barrel" | "copper_chest" | "exposed_copper_chest" | "weathered_copper_chest" | "oxidized_copper_chest" | "waxed_copper_chest" | "waxed_exposed_copper_chest" | "waxed_weathered_copper_chest" | "waxed_oxidized_copper_chest" => 27,
         _ if name.ends_with("shulker_box") => 27,
-        "dispenser" | "dropper" => 9,
+        "dispenser" | "dropper" | "crafter" => 9,
         "hopper" => SIZE,
         "furnace" | "smoker" | "blast_furnace" => 3,
         "brewing_stand" => brewing.SLOTS,
@@ -140,7 +140,7 @@ priv fn hand_on(mut g: game.Game, at: wire.Block, state: u16, mut own: Vec<items
             let s = own[i]
             if s.is_empty() { continue }
             for k in from..end {
-                if !takes(g, name, k, s) { continue }
+                if !takes(g, name, k, s) || name == "crafter" && crafter.is_disabled(g, place, k) { continue }
                 if !drop_in(mut slots, k, k + 1, s, g.items.kind(s).stack, name == "brewing_stand" && k < 3) { continue }
                 own[i] = one_less(s)
                 put(mut g, place, name, slots)
@@ -160,7 +160,7 @@ pub fn pass(mut g: game.Game, to: wire.Block, side: u32, s: items.Stack) -> Opti
         cages.fill(mut g, place, size(name))
         let slots = windows.stored(g, place, size(name))
         for k in from..end {
-            if !takes(g, name, k, s) || !drop_in(mut slots, k, k + 1, s, g.items.kind(s).stack, name == "brewing_stand" && k < 3) { continue }
+            if !takes(g, name, k, s) || name == "crafter" && crafter.is_disabled(g, place, k) || !drop_in(mut slots, k, k + 1, s, g.items.kind(s).stack, name == "brewing_stand" && k < 3) { continue }
             put(mut g, place, name, slots)
             return .Some(true)
         }

@@ -107,7 +107,9 @@ pub fn World.take(mut w: World, move done: workers.Done, t: blocks.Table) {
             let k = key(x, z)
             for tag in one.tags {
                 if (tag.at("id") ?? .Text("")).text() == "minecraft:mob_spawner" || (tag.at("id") ?? .Text("")).text() == "minecraft:hopper" || (tag.at("id") ?? .Text("")).text() == "minecraft:beehive" { w.cages.push(wire.Block { x: ((tag.at("x") ?? .Int(0)).whole() ?? 0).to_i32(), y: ((tag.at("y") ?? .Int(0)).whole() ?? 0).to_i32(), z: ((tag.at("z") ?? .Int(0)).whole() ?? 0).to_i32() }) }
-                if ((tag.at("lit_time_remaining") ?? .Int(0)).whole() ?? 0) + ((tag.at("BrewTime") ?? .Int(0)).whole() ?? 0) == 0 { continue }
+                let what = (tag.at("id") ?? .Text("")).text()
+                let works = what == "minecraft:beacon" || what.ends_with("campfire")
+                if !works && ((tag.at("lit_time_remaining") ?? .Int(0)).whole() ?? 0) + ((tag.at("BrewTime") ?? .Int(0)).whole() ?? 0) == 0 { continue }
                 w.burning.push(wire.Block { x: ((tag.at("x") ?? .Int(0)).whole() ?? 0).to_i32(), y: ((tag.at("y") ?? .Int(0)).whole() ?? 0).to_i32(), z: ((tag.at("z") ?? .Int(0)).whole() ?? 0).to_i32() })
             }
             let _ = w.making.remove(k)
@@ -215,6 +217,12 @@ pub fn World.pick(w: World, place: u64, ways: [growing.Way], speed: u32, mut r: 
 pub fn World.block(w: World, at: wire.Block) -> Option<u16> {
     let .Some(c) = w.chunks.get_view(key(at.x >> 4, at.z >> 4)) else { return .None }
     .Some(c.one.get(at.x, at.y, at.z))
+}
+
+/// Highest non-air block in column `(x, z)` if the chunk is loaded.
+pub fn World.highest(w: World, x: i32, z: i32, t: blocks.Table) -> Option<(i32, u16)> {
+    let .Some(c) = w.chunks.get_view(key(x >> 4, z >> 4)) else { return .None }
+    c.one.top_at(x, z, t)
 }
 
 /// Structure `spawn_overrides` zones overlapping the chunk at `at` (empty without allocating for most chunks).
@@ -450,7 +458,7 @@ pub fn World.found(mut w: World) -> Vec<wire.Block> {
     out
 }
 
-/// The furnaces that burned when their chunk was saved, once after it was read.
+/// The furnaces that burned when their chunk was saved, campfires and beacons, once after it was read.
 pub fn World.wake(mut w: World) -> Vec<wire.Block> {
     let out = w.burning.clone()
     w.burning.clear()

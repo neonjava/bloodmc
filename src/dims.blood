@@ -134,6 +134,7 @@ pub struct State {
     pub living: Vec<u64>
     pub waits: flow.Waiting
     pub ovens: std.Set<u64>
+    pub beacons: std.Set<u64>
     pub cages: Map<u64, cages.Cage>
     pub hives: std.Set<u64>
     pub hoppers: Map<u64, u64>
@@ -174,6 +175,7 @@ pub fn State.empty(dim: u8) -> State {
         living: [],
         waits: flow.none(),
         ovens: std.Set.new(),
+        beacons: std.Set.new(),
         cages: Map.new(),
         hives: std.Set.new(),
         hoppers: Map.new(),

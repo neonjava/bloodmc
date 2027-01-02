@@ -19,9 +19,15 @@ pub fn use_on(mut g: game.Game, fd: i32, p: game.Player, hand: u32, at: wire.Blo
     let to = face.step(at, side)
     let middle = body.Place { x: to.x.to_f64() + 0.5, y: to.y.to_f64(), z: to.z.to_f64() + 0.5 }
     if name == "flint_and_steel" || name == "fire_charge" {
+        let before_st = g.world.block(at) ?? blocks.AIR
+        let before_short = support.short(g.table, before_st)
         let me = fight.Striker { entity: p.entity, name: p.name.clone(), at: body.Place { x: p.x, y: p.y, z: p.z } }
         if !fire.strike(mut g, at, side, me) { return false }
-        g.noise(if name == "fire_charge" { "minecraft:item.firecharge.use" } else { "minecraft:item.flintandsteel.use" }, middle, 4, 1.0, g.dice.part() * 0.4 + 0.8, -1)
+        if before_short != "tnt" {
+            let skip = if g.table.is(before_st, "campfires") || g.table.is(before_st, "candles") || g.table.is(before_st, "candle_cakes") { fd } else { -1 }
+            g.noise(if name == "fire_charge" { "minecraft:item.firecharge.use" } else { "minecraft:item.flintandsteel.use" }, middle, 4, 1.0, g.dice.part() * 0.4 + 0.8, skip)
+            if g.table.is(before_st, "campfires") { interact.show_campfire(mut g, at) }
+        }
         if name == "fire_charge" { hands.use_up(mut g, fd, slot, items.NOTHING) } else if hand == 0 { hands.wear(mut g, fd, stack, 1) }
         return true
     }
@@ -44,7 +50,7 @@ pub fn use_on(mut g: game.Game, fd: i32, p: game.Player, hand: u32, at: wire.Blo
     }
     if name == "honeycomb" {
         let .Some(next) = coppers.waxed(g.table, state) else { return false }
-        g.noise("minecraft:item.honeycomb.wax_on", middle, game.BLOCKS, 1.0, 1.0, -1)
+        g.noise("minecraft:item.honeycomb.wax_on", middle, game.BLOCKS, 1.0, 1.0, fd)
         growing.put(mut g, at, next)
         hands.use_up(mut g, fd, slot, items.NOTHING)
         return true
@@ -60,11 +66,18 @@ pub fn use_on(mut g: game.Game, fd: i32, p: game.Player, hand: u32, at: wire.Blo
         .None => return false,
     }
     let here = body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 }
-    g.noise(next.1, here, 4, 1.0, 1.0, fd)
     let was = support.short(g.table, state)
+    let is_camp = g.table.is(state, "campfires")
+    if is_camp {
+        interact.level_event(mut g, at, 1_009, 0)
+    } else if !next.1.is_empty() {
+        let skip = if name == "shears" && was == "pumpkin" { -1 } else { fd }
+        g.noise(next.1, here, 4, 1.0, 1.0, skip)
+    }
     growing.put(mut g, at, next.0)
+    if is_camp { interact.show_campfire(mut g, at) }
     if was == "rooted_dirt" { drop(mut g, to, "hanging_roots", 1) }
-    if name == "shears" { drop(mut g, to, "pumpkin_seeds", 4) }
+    if name == "shears" && was == "pumpkin" { drop(mut g, to, "pumpkin_seeds", 4) }
     if hand == 0 { hands.wear(mut g, fd, stack, 1) }
     true
 }
@@ -103,6 +116,9 @@ priv fn worked(g: game.Game, tool: str, at: wire.Block, state: u16, side: u32) -
     }
     if tool == "shears" && name == "pumpkin" && face.is_side(side) {
         return .Some((t.with(t.id("minecraft:carved_pumpkin") ?? return .None, "facing", face.name(side)), "minecraft:block.pumpkin.carve"))
+    }
+    if tool == "shears" && (name == "kelp" || name == "weeping_vines" || name == "twisting_vines" || name == "cave_vines") && (std.num.parse_u32(t.value(state, "age")) ?? 25) < 25 {
+        return .Some((t.with(state, "age", "25"), ""))
     }
     .None
 }
@@ -281,7 +297,7 @@ pub fn by_hand(mut g: game.Game, fd: i32, p: game.Player, at: wire.Block, state:
     let chance = rots(item.strip_prefix("minecraft:") ?? "")
     if chance == 0 || level == 7 { return false }
     let fills = level == 0 || g.dice.below(100) < chance
-    g.noise(if fills { "minecraft:block.composter.fill_success" } else { "minecraft:block.composter.fill" }, here, 4, 1.0, 1.0, -1)
+    interact.level_event(mut g, at, 1_500, if fills { 1 } else { 0 })
     if fills {
         g.change(at, g.table.with(state, "level", "${level + 1}"))
         if level == 6 {
