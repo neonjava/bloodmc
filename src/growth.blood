@@ -651,8 +651,8 @@ priv fn Growth.feature(mut g: Growth, v: std.json.Value, name: str, t: blocks.Ta
         "minecraft:speleothem" | "minecraft:speleothem_cluster" | "minecraft:large_dripstone" => {
             let .Some(of) = hidden.stone(v, t) else { return .Nothing }
             if kind == "minecraft:speleothem" { return .Hidden(.Spike(move of)) }
-            if kind == "minecraft:large_dripstone" { return .Hidden(.Cone { of: move of, radius: number(density.part(v, "column_radius")?), scale: hidden.range(v, "height_scale", 1.0), share: density.real(v, "max_column_radius_to_cave_height_ratio")?.to_f32() }) }
-            .Hidden(.Cluster { of: move of, radius: number(density.part(v, "radius")?), high: number(density.part(v, "height")?), thick: number(density.part(v, "speleothem_block_layer_thickness")?), dense: hidden.range(v, "density", 0.5) })
+            if kind == "minecraft:large_dripstone" { return .Hidden(.Cone(hidden.cone_of(v, move of)?)) }
+            .Hidden(.Cluster(hidden.bunch_of(v, move of)?))
         },
         "minecraft:block_blob" => match state_of(density.part(v, "state")?, t) {
             .Some(state) => .Hidden(.Boulder { state, onto: hidden.ask(density.part(v, "can_place_on")?, t) }),

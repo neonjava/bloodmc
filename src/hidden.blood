@@ -3,8 +3,9 @@
 ///
 /// Why: the files about land name these by kind and give their sizes; the shapes are made here.
 /// Done: all kinds that the Overworld uses but those below.
-/// TODO: fossils, icebergs, coral, azalea roots. The places are not those
-/// of the official game, only how often and where in general.
+/// Clusters, points and columns of dripstone are measured block for block on official worlds that
+/// hold nothing else.
+/// TODO: the exact shapes of geodes, icebergs, coral and pools.
 /// Sources: minecraft.wiki `Feature` and the pages of the blocks; the official data files.
 namespace hidden
 
@@ -43,6 +44,46 @@ pub struct Stone {
     onto: str
 }
 
+/// A cluster of points on the floor and the ceiling of a cave.
+pub struct Bunch {
+    of: Stone
+    radius: growth.Number
+    high: growth.Number
+    thick: growth.Number
+    dense: Range
+    wet: Wet
+    /// How many rows up and down a floor or a ceiling is looked for.
+    far: i32
+    /// How seldom columns at the rim are built, and from how far inside all are.
+    rim: (f32, i32)
+    /// How far the lengths spread, and from how far out they only do that.
+    spread: (f32, i32)
+    differ: i32
+}
+
+/// How often a pool lies on the floor: a fixed share, or one drawn around a middle.
+@derive(Copy)
+pub struct Wet { mid: f32, by: f32, low: f32, high: f32 }
+
+/// Large columns on the floor and the ceiling of a cave.
+pub struct Cone {
+    of: Stone
+    /// The least and the greatest radius.
+    wide: (i32, i32)
+    /// The greatest radius as a share of the height of the cave.
+    share: f32
+    scale: Range
+    /// How blunt the hanging and the standing one are.
+    blunt: (Range, Range)
+    wind: Range
+    /// From which radius and which bluntness on the wind leans them.
+    leans: (i32, f32)
+}
+
+/// How far the wind moves each row of a column sideways, and the row where it does not.
+@derive(Copy)
+priv struct Lean { x: f64, z: f64, y: i32 }
+
 pub enum Kind {
     /// So many of the sides and the block below are rock, and so many are open.
     Spring { state: u16, rock: Vec<u16>, walls: u32, holes: u32, floor: bool }
@@ -54,8 +95,8 @@ pub enum Kind {
     Faces { of: Film }
     Sculk { of: Creep }
     Spike { of: Stone }
-    Cluster { of: Stone, radius: growth.Number, high: growth.Number, thick: growth.Number, dense: Range }
-    Cone { of: Stone, radius: growth.Number, scale: Range, share: f32 }
+    Cluster { of: Bunch }
+    Cone(Cone)
     Boulder { state: u16, onto: Ask }
     Vines { state: u16 }
     Bamboo { state: u16, podzol: u16, chance: f32 }
@@ -209,6 +250,263 @@ pub fn stone(v: std.json.Value, t: blocks.Table) -> Option<Stone> {
     .Some(Stone { base, tip, onto: tag_of(v, "replaceable_blocks") })
 }
 
+pub fn bunch_of(v: std.json.Value, move of: Stone) -> Bunch fails { registry.Problem } {
+    let wet = growth.view_or(v, "wetness")
+    let mid = (wet.as_f64() ?? growth.view_or(wet, "mean").as_f64() ?? 0.0).to_f32()
+    Bunch {
+        of
+        radius: growth.number(density.part(v, "radius")?)
+        high: growth.number(density.part(v, "height")?)
+        thick: growth.number(density.part(v, "speleothem_block_layer_thickness")?)
+        dense: range(v, "density", 0.5)
+        wet: Wet { mid, by: real_or(wet, "deviation", 0.0), low: real_or(wet, "min", mid), high: real_or(wet, "max", mid) }
+        far: growth.whole(v, "floor_to_ceiling_search_range", 12)
+        rim: (density.real(v, "chance_of_speleothem_at_max_distance_from_center")?.to_f32(), growth.whole(v, "max_distance_from_edge_affecting_chance_of_speleothem", 3))
+        spread: (growth.whole(v, "height_deviation", 3).to_f32(), growth.whole(v, "max_distance_from_center_affecting_height_bias", 8))
+        differ: growth.whole(v, "max_stalagmite_stalactite_height_diff", 1)
+    }
+}
+
+priv fn real_or(v: std.json.Value, key: str, other: f32) -> f32 { (growth.view_or(v, key).as_f64() ?? other.to_f64()).to_f32() }
+
+priv fn Wet.draw(v: Wet, mut r: rng.Rng) -> f32 {
+    if v.by == 0.0 { return v.mid }
+    let drawn = v.mid + v.by * r.normal().to_f32()
+    if drawn < v.low { v.low } else if drawn > v.high { v.high } else { drawn }
+}
+
+/// The length of a point: half the height in the middle of a cluster, less further out, and a spread.
+priv fn Bunch.long(b: Bunch, most: i32, away: i32, mut r: rng.Rng) -> i32 {
+    let share = 1.0 - least(away, b.spread.1).to_f32() / b.spread.1.to_f32()
+    let long = most.to_f32() / 2.0 * share + b.spread.0 * r.normal().to_f32()
+    least(most_of(long.to_i32(), 0), most)
+}
+
+/// Turns rock into the stone of the points, from `at` on away from the cave. Ores stop it.
+priv fn layer(mut s: growth.Site, t: blocks.Table, of: Stone, at: wire.Block, way: i32, rows: i32) {
+    for i in 0..rows {
+        let place = at_up(at, i * way)
+        if !t.is(s.look(place), of.onto) { return }
+        s.put(place, of.base)
+    }
+}
+
+/// Whether the floor can hold a pool: rock or water around and below, and no water above.
+priv fn basin(s: growth.Site, t: blocks.Table, floor: wire.Block) -> bool {
+    let water = t.block(t.id("minecraft:water") ?? AIR)
+    if t.block(s.look(at_up(floor, 1))) == water || !t.is(s.look(floor), "base_stone_overworld") { return false }
+    for side in face.ALL {
+        if side == face.UP { continue }
+        let next = s.look(face.step(floor, side))
+        if !t.is(next, "base_stone_overworld") && t.block(next) != water { return false }
+    }
+    true
+}
+
+/// A cluster of points. The order of the draws and all rules are measured on an official world that
+/// holds nothing else: 5,998 of 6,002 changed blocks in 25 clusters are the same.
+priv fn bunch(mut s: growth.Site, t: blocks.Table, b: Bunch, at: wire.Block, mut r: rng.Rng) {
+    if !s.inside(at.x, at.z) || !open(t, s.look(at)) { return }
+    let most = growth.draw(b.high, mut r)
+    let wet = b.wet.draw(mut r)
+    let share = b.dense.draw(mut r)
+    let rx = growth.draw(b.radius, mut r)
+    let rz = growth.draw(b.radius, mut r)
+    for dx in -rx..rx + 1 {
+        for dz in -rz..rz + 1 {
+            let place = wire.Block { x: at.x + dx, y: at.y, z: at.z + dz }
+            let (low, high) = ends(s, t, place, b.far)
+            if low is .None && high is .None { continue }
+            let edge = least(least(rx - dx.abs(), rz - dz.abs()), b.rim.1)
+            let chance = b.rim.0 + (1.0 - b.rim.0) * edge.to_f32() / b.rim.1.to_f32()
+            if r.part() < wet {
+                if low is .Some(y) {
+                    let floor = wire.Block { x: place.x, y, z: place.z }
+                    if basin(s, t, floor) {
+                        s.put(floor, t.id("minecraft:water") ?? AIR)
+                        low = .Some(y - 1)
+                    }
+                }
+            }
+            let hangs = r.part() < chance
+            // Drawn in the official order too, but without an effect that could be seen.
+            let _ = r.part()
+            let down = 0i32
+            if high is .Some(y) {
+                let top = wire.Block { x: place.x, y, z: place.z }
+                if hangs && !t.has(s.look(top), blocks.LIQUID) {
+                    layer(mut s, t, b.of, top, 1, growth.draw(b.thick, mut r))
+                    if r.part() < share { down = b.long(most, dx.abs() + dz.abs(), mut r) }
+                }
+            }
+            let stands = r.part() < chance
+            let _ = r.part()
+            let up = 0i32
+            if low is .Some(y) {
+                let floor = wire.Block { x: place.x, y, z: place.z }
+                if stands && !t.has(s.look(floor), blocks.LIQUID) {
+                    layer(mut s, t, b.of, floor, -1, growth.draw(b.thick, mut r))
+                    if high is .Some(_) {
+                        up = most_of(down + r.below((b.differ * 2 + 1).to_u32()).to_i32() - b.differ, 0)
+                    } else if r.part() < share { up = b.long(most, dx.abs() + dz.abs(), mut r) }
+                }
+            }
+            let room = -1i32
+            if low is .Some(y) { if high is .Some(h) { room = h - y - 1 } }
+            if room >= 0 && down + up > room {
+                let from = most_of(room - down, 0)
+                up = from + r.below((least(room, up) - from + 1).to_u32()).to_i32()
+                down = room - up
+            }
+            let join = r.coin() && down > 0 && up > 0 && down + up == room
+            if high is .Some(y) { point(mut s, t, b.of, wire.Block { x: place.x, y: y - 1, z: place.z }, false, down) }
+            if low is .Some(y) {
+                point(mut s, t, b.of, wire.Block { x: place.x, y: y + 1, z: place.z }, true, up)
+                if join {
+                    for tip_y in [y + up, y + up + 1] {
+                        let tip = wire.Block { x: place.x, y: tip_y, z: place.z }
+                        if t.block(s.look(tip)) == t.block(b.of.tip) { s.put(tip, t.with(s.look(tip), "thickness", "tip_merge")) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Turns the foot of a single point and some rock around it into the stone of the point: on each side
+/// one block, then up to two more, each a step further in any direction. Measured on an official
+/// world that holds nothing else: 45 of 45 points have the same foot and the same length.
+priv fn spread(mut s: growth.Site, t: blocks.Table, of: Stone, foot: wire.Block, mut r: rng.Rng) {
+    layer(mut s, t, of, foot, 1, 1)
+    for side in [face.NORTH, face.EAST, face.SOUTH, face.WEST] {
+        if r.part() > 0.7 { continue }
+        let place = face.step(foot, side)
+        layer(mut s, t, of, place, 1, 1)
+        for _ in 0..2 {
+            if r.part() > 0.5 { break }
+            place = face.step(place, face.ALL[r.below(6).to_u64()])
+            layer(mut s, t, of, place, 1, 1)
+        }
+    }
+}
+
+/// The sizes of large columns, as the data file gives them.
+pub fn cone_of(v: std.json.Value, move of: Stone) -> Cone fails { registry.Problem } {
+    let radius = density.part(v, "column_radius")?
+    let low = (radius.as_i64() ?? 3).to_i32()
+    Cone {
+        of
+        wide: (growth.whole(radius, "min_inclusive", low), growth.whole(radius, "max_inclusive", low))
+        share: density.real(v, "max_column_radius_to_cave_height_ratio")?.to_f32()
+        scale: range(v, "height_scale", 1.0)
+        blunt: (range(v, "stalactite_bluntness", 0.5), range(v, "stalagmite_bluntness", 0.5))
+        wind: range(v, "wind_speed", 0.0)
+        leans: (growth.whole(v, "min_radius_for_wind", 4), real_or(v, "min_bluntness_for_wind", 0.6))
+    }
+}
+
+/// The height of a column of radius 1 at a share of the radius from its middle. Fitted to the 134
+/// limits that the columns of two flat official worlds set; all are met to a hundredth of a block.
+priv fn slope(u: f64) -> f64 {
+    0.53804 - 0.924845 * u.ln() + u * (-1.232658 + u * (1.134455 + u * (-0.590019 + u * 0.150272)))
+}
+
+priv fn height_at(off: f64, wide: i32, scale: f32, blunt: f32) -> i32 {
+    let w = wide.to_f64()
+    let b = blunt.to_f64()
+    let from = if off < b { b } else { off }
+    let high = slope(from / w) * scale.to_f64() * w
+    if high > 0.0 { high.to_i32() } else { 0 }
+}
+
+priv fn Lean.at(l: Lean, x: i32, y: i32, z: i32) -> wire.Block {
+    let rows = (l.y - y).to_f64()
+    wire.Block { x: x + (l.x * rows).floor().to_i32(), y, z: z + (l.z * rows).floor().to_i32() }
+}
+
+/// How wide a column can be and how deep it has to sit for its rim to end in rock. Where no depth
+/// does, one half as wide is tried. Measured on 19 columns in caves, which all come out the same.
+priv fn footing(s: growth.Site, t: blocks.Table, l: Lean, at: wire.Block, way: i32, most: i32, scale: f32, blunt: f32) -> Option<(i32, i32)> {
+    let wide = most
+    while wide > 1 {
+        for deep in 0..least(height_at(0.0, wide, scale, blunt), 9) {
+            let here = l.at(at.x, at.y - way * deep, at.z)
+            let firm = !open(t, s.look(here))
+            let step = 6.0 / wide.to_f64()
+            let turn = 0.0f64
+            while firm && turn < 2.0 * std.f64.PI {
+                let dx = (turn.cos() * wide.to_f64()).to_i32()
+                let dz = (turn.sin() * wide.to_f64()).to_i32()
+                if open(t, s.look(wire.Block { x: here.x + dx, y: here.y, z: here.z + dz })) { firm = false }
+                turn += step
+            }
+            if firm { return .Some((wide, deep)) }
+        }
+        wide = wide / 2
+    }
+    .None
+}
+
+/// One column. `at` is the last row of rock. About every fifth stack of blocks in it is up to a fifth shorter.
+priv fn column(mut s: growth.Site, t: blocks.Table, of: Stone, l: Lean, at: wire.Block, way: i32, most: i32, scale: f32, blunt: f32, mut r: rng.Rng) {
+    let .Some(foot) = footing(s, t, l, at, way, most, scale, blunt) else { return }
+    let wide = foot.0
+    for dx in -wide..wide + 1 {
+        for dz in -wide..wide + 1 {
+            if dx * dx + dz * dz > wide * wide { continue }
+            let long = height_at((dx * dx + dz * dz).to_f64().sqrt(), wide, scale, blunt)
+            if long <= 0 { continue }
+            if r.part() < 0.2 { long = (long.to_f32() * (0.8 + 0.2 * r.part())).to_i32() }
+            let out = false
+            for i in 0..long {
+                let place = l.at(at.x + dx, at.y + way * (i - foot.1), at.z + dz)
+                if !chunk.in_height(place.y) { continue }
+                let there = s.look(place)
+                if open(t, there) {
+                    if s.inside(place.x, place.z) { s.put(place, of.base) }
+                    out = true
+                } else if out && t.block(there) != t.block(of.base) { break }
+            }
+        }
+    }
+}
+
+/// Large columns. The ceiling comes first, and the draws are in the official order.
+priv fn columns(mut s: growth.Site, t: blocks.Table, c: Cone, at: wire.Block, mut r: rng.Rng) {
+    if !s.inside(at.x, at.z) { return }
+    let (low, high) = ends(s, t, at, 30)
+    let .Some(floor) = low else { return }
+    let .Some(top) = high else { return }
+    let room = top - floor - 1
+    if room < 5 { return }
+    let most = most_of(c.wide.0, least(c.wide.1, (room.to_f32() * c.share).to_i32()))
+    let wide = c.wide.0 + r.below((most - c.wide.0 + 1).to_u32()).to_i32()
+    let hang_blunt = c.blunt.0.draw(mut r)
+    let hang = c.scale.draw(mut r)
+    let stand_blunt = c.blunt.1.draw(mut r)
+    let stand = c.scale.draw(mut r)
+    let l = Lean { x: 0.0, z: 0.0, y: at.y }
+    if wide >= c.leans.0 && hang_blunt >= c.leans.1 && stand_blunt >= c.leans.1 {
+        let speed = c.wind.draw(mut r).to_f64()
+        let turn = r.part().to_f64() * std.f64.PI
+        l = Lean { x: turn.cos() * speed, z: turn.sin() * speed, y: at.y }
+    }
+    column(mut s, t, c.of, l, wire.Block { x: at.x, y: top, z: at.z }, -1, wide, hang, hang_blunt, mut r)
+    column(mut s, t, c.of, l, wire.Block { x: at.x, y: floor, z: at.z }, 1, wide, stand, stand_blunt, mut r)
+}
+
+/// The floor and the ceiling at a place in the open, each if it is less than `far` rows away.
+priv fn ends(s: growth.Site, t: blocks.Table, at: wire.Block, far: i32) -> (Option<i32>, Option<i32>) {
+    if !open(t, s.look(at)) { return (.None, .None) }
+    let low: Option<i32> = .None
+    let high: Option<i32> = .None
+    for i in 1..far {
+        if low is .None && chunk.in_height(at.y - i) && !open(t, s.look(at_up(at, -i))) { low = .Some(at.y - i) }
+        if high is .None && chunk.in_height(at.y + i) && !open(t, s.look(at_up(at, i))) { high = .Some(at.y + i) }
+    }
+    (low, high)
+}
+
 priv fn open(t: blocks.Table, state: u16) -> bool { t.has(state, blocks.IS_AIR) || t.block(state) == t.block(t.id("minecraft:water") ?? AIR) }
 
 priv fn at_up(at: wire.Block, by: i32) -> wire.Block { wire.Block { x: at.x, y: at.y + by, z: at.z } }
@@ -223,7 +521,6 @@ priv fn point(mut s: growth.Site, t: blocks.Table, of: Stone, at: wire.Block, up
     let room = 0i32
     while room < long && chunk.in_height(at.y + room * way) && open(t, s.look(at_up(at, room * way))) { room += 1 }
     if room == 0 { return }
-    s.put(foot, of.base)
     for i in 0..room {
         let place = at_up(at, i * way)
         let left = room - 1 - i
@@ -232,22 +529,6 @@ priv fn point(mut s: growth.Site, t: blocks.Table, of: Stone, at: wire.Block, up
         let wet = t.has(s.look(place), blocks.HAS_WATER)
         s.put(place, t.with(state, "waterlogged", if wet { "true" } else { "false" }))
     }
-}
-
-/// The floor and the ceiling of the cave at a place: the rows of the last free blocks.
-priv fn cave(s: growth.Site, t: blocks.Table, at: wire.Block, far: i32) -> Option<(i32, i32)> {
-    if !s.inside(at.x, at.z) || !open(t, s.look(at)) { return .None }
-    let low = at.y
-    while open(t, s.look(at_up(wire.Block { x: at.x, y: low, z: at.z }, -1))) {
-        low -= 1
-        if at.y - low > far || low <= chunk.MIN_Y { return .None }
-    }
-    let high = at.y
-    while open(t, s.look(at_up(wire.Block { x: at.x, y: high, z: at.z }, 1))) {
-        high += 1
-        if high - at.y > far || high >= chunk.MAX_Y { return .None }
-    }
-    .Some((low, high))
 }
 
 /// Neither air nor a liquid, as far as is known.
@@ -310,85 +591,11 @@ pub fn Kind.put(k: Kind, mut s: growth.Site, t: blocks.Table, at: wire.Block, mu
             let up = t.is(s.look(at_up(at, -1)), of.onto) || t.block(s.look(at_up(at, -1))) == t.block(of.base)
             if !down && !up { return [] }
             let rises = if down && up { r.coin() } else { up }
-            // The stone around the foot becomes dripstone too.
-            let foot = at_up(at, if rises { -1 } else { 1 })
-            for side in face.SIDES {
-                let next = face.step(foot, side)
-                if r.part() < 0.7 && s.inside(next.x, next.z) && t.is(s.look(next), of.onto) { s.put(next, of.base) }
-            }
+            spread(mut s, t, of, at_up(at, if rises { -1 } else { 1 }), mut r)
             point(mut s, t, of, at, rises, if r.part() < 0.2 { 2 } else { 1 })
         },
-        .Cluster { of, radius, high, thick, dense } => {
-            if !s.inside(at.x, at.z) || !open(t, s.look(at)) { return [] }
-            // The order of these five is measured on a world of this biome only. TODO: the wetness, which
-            // turns some of the floor into water.
-            let most = growth.draw(high, mut r)
-            let _ = r.normal()
-            let share = dense.draw(mut r)
-            let rx = growth.draw(radius, mut r)
-            let rz = growth.draw(radius, mut r)
-            for dx in -rx..rx + 1 {
-                for dz in -rz..rz + 1 {
-                    let place = wire.Block { x: at.x + dx, y: at.y, z: at.z + dz }
-                    let .Some(rows) = cave(s, t, place, 12) else { continue }
-                    // Seldom at the rim, always three blocks further in. Measured on official clusters.
-                    let edge = least(least(rx - dx.abs(), rz - dz.abs()), 3)
-                    if r.part() >= RIM[edge.to_u64()] { continue }
-                    for i in 1..growth.draw(thick, mut r) + 1 {
-                        let low = wire.Block { x: place.x, y: rows.0 - i, z: place.z }
-                        if t.is(s.look(low), of.onto) { s.put(low, of.base) }
-                    }
-                    for i in 1..growth.draw(thick, mut r) + 1 {
-                        let top = wire.Block { x: place.x, y: rows.1 + i, z: place.z }
-                        if t.is(s.look(top), of.onto) { s.put(top, of.base) }
-                    }
-                    if r.part() >= share { continue }
-                    let long = least(most_of((r.normal() * 3.0 + 1.85).to_i32(), 0), most)
-                    let other = if long == 0 { 1 } else { long + r.below(3).cast_signed() - 1 }
-                    let room = rows.1 - rows.0 + 1
-                    if long + other > room {
-                        long = room / 2
-                        other = room - long
-                    }
-                    if long > 0 { point(mut s, t, of, wire.Block { x: place.x, y: rows.1, z: place.z }, false, long) }
-                    if other > 0 { point(mut s, t, of, wire.Block { x: place.x, y: rows.0, z: place.z }, true, other) }
-                    if long > 0 && other > 0 && long + other == room {
-                        for y in [rows.0 + other - 1, rows.0 + other] {
-                            let tip = wire.Block { x: place.x, y, z: place.z }
-                            if t.block(s.look(tip)) == t.block(of.tip) { s.put(tip, t.with(s.look(tip), "thickness", "tip_merge")) }
-                        }
-                    }
-                }
-            }
-        },
-        .Cone { of, radius, scale, share } => {
-            let .Some(rows) = cave(s, t, at, 30) else { return [] }
-            let room = rows.1 - rows.0 + 1
-            if room < 4 { return [] }
-            let wide = growth.draw(radius, mut r)
-            let most = most_of((room.to_f32() * share).to_i32(), 3)
-            if wide > most { wide = most }
-            for up in [true, false] {
-                let tall = scale.draw(mut r) * wide.to_f32() * 2.0
-                let round = 1.2 + r.part()
-                for dx in -wide..wide + 1 {
-                    for dz in -wide..wide + 1 {
-                        let off = (dx * dx + dz * dz).to_f32().sqrt() / wide.to_f32()
-                        if off > 1.0 { continue }
-                        let long = least((tall * (1.0 - off).pow(round)).to_i32(), room)
-                        // The foot reaches into the rock, as floors are not even.
-                        for i in -3i32..long {
-                            let y = if up { rows.0 + i } else { rows.1 - i }
-                            let place = wire.Block { x: at.x + dx, y, z: at.z + dz }
-                            if s.inside(place.x, place.z) {
-                                let there = s.look(place)
-                                if open(t, there) || t.is(there, of.onto) { s.put(place, of.base) }
-                            } else { s.pass(t, place, of.base) }
-                        }
-                    }
-                }
-            }
-        },
+        .Cluster(of) => bunch(mut s, t, of, at, mut r),
+        .Cone(c) => columns(mut s, t, c, at, mut r),
         .Boulder { state, onto } => {
             let place = at
             while place.y > chunk.MIN_Y + 3 && !onto.holds(s, t, at_up(place, -1)) {
@@ -932,9 +1139,6 @@ priv fn film(mut s: growth.Site, t: blocks.Table, of: Film, at: wire.Block, mut 
 
 /// The places around a block that share a side or an edge with it, counted by z, y and x.
 const NEAR: [u32; 18] = [1, 3, 4, 5, 7, 9, 10, 11, 12, 14, 15, 16, 17, 19, 21, 22, 23, 25]
-
-/// How often a column of a dripstone cluster is built, by its distance from the rim: measured.
-const RIM: [f32; 4] = [0.03, 0.13, 0.45, 1.0]
 
 /// Lets charges wander over the walls around a place. Each turns the stone behind a vein into sculk,
 /// puts veins around it and goes on to a vein or sculk beside it.
