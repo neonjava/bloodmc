@@ -22,6 +22,8 @@ pub enum Open {
     Anvil { at: wire.Block }
     Grind { at: wire.Block }
     Loom { at: wire.Block }
+    Smith { at: wire.Block }
+    Cutter { at: wire.Block }
     Cartography { at: wire.Block }
     Crafter { at: wire.Block }
     Beacon { at: wire.Block }
@@ -82,14 +84,16 @@ priv fn Pane.most(p: Pane, t: items.Items, slot: u64, s: items.Stack) -> u8 {
 priv fn Pane.is_output(p: Pane, slot: u64) -> bool {
     match p.open {
         .Own | .Bench { .. } => slot == 0,
+        .Cutter { .. } => slot == 1,
         .Oven { .. } | .Anvil { .. } | .Grind { .. } | .Cartography { .. } | .Merchant { .. } => slot == 2,
-        .Loom { .. } => slot == 3,
+        .Loom { .. } | .Smith { .. } => slot == 3,
         .Crafter { .. } => slot == 45,
         .Box { .. } | .Stand { .. } | .Magic { .. } | .Beacon { .. } | .Lectern { .. } | .Cart { .. } | .Ender { .. } => false,
     }
 }
 
-priv fn Pane.takes(p: Pane, t: items.Items, slot: u64, s: items.Stack) -> bool {
+priv fn Pane.takes(p: Pane, g: game.Game, slot: u64, s: items.Stack) -> bool {
+    let t = g.items
     if p.is_output(slot) || p.picky && slot < p.front && boxes.is_box(t.kind(s).name) { return false }
     if p.open is .Own && slot >= 5 && slot < 9 { return t.kind(s).worn.to_u64() == slot }
     if p.open is .Magic { .. } && slot == 1 { return t.kind(s).name == "minecraft:lapis_lazuli" }
@@ -97,6 +101,11 @@ priv fn Pane.takes(p: Pane, t: items.Items, slot: u64, s: items.Stack) -> bool {
     if p.open is .Cartography { .. } && slot < 2 { return if slot == 0 { maps.is_filled_map(t, s) } else { maps.is_material(t, s) } }
     if p.open is .Crafter { .. } && slot < crafter.SLOTS { return (p.disabled & (1u16 << slot.to_u16())) == 0 }
     if p.open is .Beacon { .. } && slot == 0 { return beacon.is_payment(t.kind(s).name) }
+    if p.open is .Smith { .. } && slot < 3 {
+        if slot == 0 { return smith.is_template(g.book, s.item) }
+        if slot == 1 { return smith.is_base(g.book, s.item) }
+        return smith.is_addition(g.book, s.item)
+    }
     if p.open is .Loom { .. } && slot < 3 {
         let name = t.kind(s).name
         if slot == 0 { return loom.is_banner(name) }
@@ -122,22 +131,23 @@ priv fn Pane.put(mut p: Pane, t: items.Items, slot: u64, s: items.Stack, count: 
 }
 
 /// Spreads a stack over slots: first onto equal ones, then into free ones.
-priv fn Pane.fill(mut p: Pane, t: items.Items, s: items.Stack, from: u64, to: u64, backwards: bool) -> items.Stack {
+priv fn Pane.fill(mut p: Pane, g: game.Game, s: items.Stack, from: u64, to: u64, backwards: bool) -> items.Stack {
     let left = s
     for free in [false, true] {
         for i in from..to {
             if left.is_empty() { return left }
             let slot = if backwards { to - 1 - (i - from) } else { i }
             let there = p.slots[slot]
-            let fits = if there.is_empty() { free && p.takes(t, slot, left) } else { !free && there.fits(left) && !p.is_output(slot) }
-            if fits { left = p.put(t, slot, left, left.count) }
+            let fits = if there.is_empty() { free && p.takes(g, slot, left) } else { !free && there.fits(left) && !p.is_output(slot) }
+            if fits { left = p.put(g.items, slot, left, left.count) }
         }
     }
     left
 }
 
 /// A plain click: takes, puts or swaps.
-priv fn Pane.pick(mut p: Pane, t: items.Items, slot: u64, single: bool) {
+priv fn Pane.pick(mut p: Pane, g: game.Game, slot: u64, single: bool) {
+    let t = g.items
     let there = p.slots[slot]
     let held = p.cursor
     if held.is_empty() {
@@ -146,7 +156,7 @@ priv fn Pane.pick(mut p: Pane, t: items.Items, slot: u64, single: bool) {
         p.slots[slot] = some(there, there.count - count)
         return
     }
-    let ok = p.takes(t, slot, held)
+    let ok = p.takes(g, slot, held)
     if ok && (there.is_empty() || there.fits(held)) {
         p.cursor = p.put(t, slot, held, if single { 1 } else { held.count })
     } else if there.is_empty() {
@@ -193,6 +203,20 @@ priv fn Pane.route(p: Pane, g: game.Game, slot: u64, s: items.Stack) -> (u64, u6
             if loom.is_pattern_item(name) { return (2, 3, false) }
             next
         },
+        .Smith { .. } => {
+            if slot == 3 { return (start, end, true) }
+            if slot < start { return (start, end, false) }
+            if smith.is_template(g.book, s.item) { return (0, 1, false) }
+            if smith.is_base(g.book, s.item) { return (1, 2, false) }
+            if smith.is_addition(g.book, s.item) { return (2, 3, false) }
+            next
+        },
+        .Cutter { .. } => {
+            if slot == 1 { return (start, end, true) }
+            if slot < start { return (start, end, false) }
+            if smith.has_cuts(g.book, s.item) { return (0, 1, false) }
+            next
+        },
         .Magic { .. } => {
             if slot < start { return (start, end, true) }
             if g.items.kind(s).name == "minecraft:lapis_lazuli" { return (1, 2, false) }
@@ -235,14 +259,15 @@ priv fn Pane.shift(mut p: Pane, g: game.Game, slot: u64) {
         if s.is_empty() { return }
         p.slots[slot] = items.NOTHING
         let (from, to, backwards) = p.route(g, slot, s)
-        let left = p.fill(g.items, s, from, to, backwards)
+        let left = p.fill(g, s, from, to, backwards)
         p.slots[slot] = left
         if left.count == s.count { return }
     }
 }
 
 /// Swaps a slot with one of the bar or the other hand.
-priv fn Pane.swap(mut p: Pane, t: items.Items, slot: u64, with: u64) {
+priv fn Pane.swap(mut p: Pane, g: game.Game, slot: u64, with: u64) {
+    let t = g.items
     if slot == with { return }
     let there = p.slots[slot]
     let coming = p.slots[with]
@@ -251,7 +276,7 @@ priv fn Pane.swap(mut p: Pane, t: items.Items, slot: u64, with: u64) {
         p.slots[slot] = items.NOTHING
         return
     }
-    if !p.takes(t, slot, coming) { return }
+    if !p.takes(g, slot, coming) { return }
     let most = p.most(t, slot, coming)
     if coming.count <= most {
         p.slots[slot] = coming
@@ -260,7 +285,7 @@ priv fn Pane.swap(mut p: Pane, t: items.Items, slot: u64, with: u64) {
     }
     p.slots[slot] = some(coming, most)
     p.slots[with] = some(coming, coming.count - most)
-    let left = p.fill(t, there, p.front, p.front + CARRIED, false)
+    let left = p.fill(g, there, p.front, p.front + CARRIED, false)
     if !left.is_empty() { p.thrown.push(left) }
 }
 
@@ -282,11 +307,12 @@ priv fn Pane.collect(mut p: Pane, t: items.Items, slot: u64, backwards: bool) {
     }
 }
 
-priv fn Pane.can_drag(p: Pane, t: items.Items, slot: u64) -> bool {
-    p.takes(t, slot, p.cursor) && (p.slots[slot].is_empty() || p.slots[slot].fits(p.cursor))
+priv fn Pane.can_drag(p: Pane, g: game.Game, slot: u64) -> bool {
+    p.takes(g, slot, p.cursor) && (p.slots[slot].is_empty() || p.slots[slot].fits(p.cursor))
 }
 
-priv fn Pane.drag(mut p: Pane, t: items.Items, mut d: Drag, at: u64, button: u8) {
+priv fn Pane.drag(mut p: Pane, g: game.Game, mut d: Drag, at: u64, button: u8) {
+    let t = g.items
     let kind = button / 4
     let going = d.kind == .Some(kind)
     match button % 4 {
@@ -301,21 +327,21 @@ priv fn Pane.drag(mut p: Pane, t: items.Items, mut d: Drag, at: u64, button: u8)
                 return
             }
             if at >= p.slots.len() || d.slots.contains(at) || p.cursor.is_empty() { return }
-            if (kind == 2 || p.cursor.count.to_u64() > d.slots.len()) && p.can_drag(t, at) { d.slots.push(at) }
+            if (kind == 2 || p.cursor.count.to_u64() > d.slots.len()) && p.can_drag(g, at) { d.slots.push(at) }
         },
         2 => {
             let slots = d.slots.clone()
             d = no_drag()
             if !going || slots.is_empty() || p.cursor.is_empty() { return }
             if slots.len() == 1 && kind != 2 {
-                p.pick(t, slots[0], kind == 1)
+                p.pick(g, slots[0], kind == 1)
                 return
             }
             let all = p.cursor
             let share = if kind == 0 { (all.count.to_u64() / slots.len()).to_u8() } else if kind == 1 { 1 } else { t.kind(all).stack }
             for slot in slots {
                 if p.cursor.is_empty() { return }
-                if !p.can_drag(t, slot) { continue }
+                if !p.can_drag(g, slot) { continue }
                 let left = p.put(t, slot, if kind == 2 { some(all, share) } else { p.cursor }, share)
                 if kind != 2 { p.cursor = left }
             }
@@ -351,7 +377,7 @@ priv fn Pane.use_up(mut p: Pane, g: game.Game) {
             if p.slots[i].is_empty() {
                 p.slots[i] = left
             } else {
-                let over = p.fill(g.items, left, p.front, p.front + CARRIED, false)
+                let over = p.fill(g, left, p.front, p.front + CARRIED, false)
                 if !over.is_empty() { p.thrown.push(over) }
             }
         }
@@ -375,7 +401,7 @@ priv fn Pane.take_made(mut p: Pane, g: game.Game, button: u8, mode: u32) {
             for _ in 0..99 {
                 if p.slots[0] != made { return }
                 let before = p.slots.clone()
-                let left = p.fill(g.items, made, p.front, p.front + CARRIED, true)
+                let left = p.fill(g, made, p.front, p.front + CARRIED, true)
                 if !left.is_empty() {
                     p.slots = before
                     return
@@ -402,7 +428,7 @@ priv fn Pane.click(mut p: Pane, g: game.Game, mut d: Drag, at: u16, button: u8, 
     let slot = at.to_u64()
     let inside = slot < p.slots.len()
     if mode == 5 {
-        p.drag(g.items, mut d, slot, button)
+        p.drag(g, mut d, slot, button)
     } else if d.kind is .Some(_) {
         d = no_drag()
     } else if mode < 2 && at == OUTSIDE {
@@ -418,13 +444,13 @@ priv fn Pane.click(mut p: Pane, g: game.Game, mut d: Drag, at: u16, button: u8, 
         p.take_made(g, button, mode)
     } else {
         match mode {
-            0 => p.pick(g.items, slot, button == 1),
+            0 => p.pick(g, slot, button == 1),
             1 => p.shift(g, slot),
             2 => {
                 if button < 9 {
-                    p.swap(g.items, slot, p.front + CARRIED - 9 + button.to_u64())
+                    p.swap(g, slot, p.front + CARRIED - 9 + button.to_u64())
                 } else if button == OFF_HAND_BUTTON && p.open is .Own {
-                    p.swap(g.items, slot, OFF_HAND)
+                    p.swap(g, slot, OFF_HAND)
                 }
             },
             3 => { if p.creative && p.cursor.is_empty() && !p.slots[slot].is_empty() { p.cursor = some(p.slots[slot], g.items.kind(p.slots[slot]).stack) } },
@@ -498,6 +524,8 @@ priv fn pane(g: game.Game, p: game.Player) -> Pane {
             out.disabled = crafter.disabled_mask(g, at)
         },
         .Loom { .. } => { out.slots = [p.bench[1], p.bench[2], p.bench[3], p.bench[0]] },
+        .Smith { .. } => { out.slots = [p.bench[1], p.bench[2], p.bench[3], p.bench[0]] },
+        .Cutter { .. } => { out.slots = [p.bench[1], p.bench[0]] },
         .Merchant { entity } => { out.slots = [p.bench[1], p.bench[2], trades.preview(g, p, entity, p.bench[1], p.bench[2]).0] },
         .Oven { at } => { out.slots = stored(g, at, OVEN) },
         .Stand { at } => { out.slots = stored(g, at, brewing.SLOTS) },
@@ -528,9 +556,13 @@ priv fn put_back(mut g: game.Game, fd: i32, p: Pane) {
         if p.open is .Magic { .. } || p.open is .Anvil { .. } || p.open is .Grind { .. } || p.open is .Cartography { .. } || p.open is .Merchant { .. } { for k in 0..2u64 { q.bench[k + 1] = p.slots[k] } }
         if p.open is .Beacon { .. } { q.bench[1] = p.slots[0] }
         if p.open is .Cartography { .. } { q.bench[0] = p.slots[2] }
-        if p.open is .Loom { .. } {
+        if p.open is .Loom { .. } || p.open is .Smith { .. } {
             for k in 0..3u64 { q.bench[k + 1] = p.slots[k] }
             q.bench[0] = p.slots[3]
+        }
+        if p.open is .Cutter { .. } {
+            q.bench[1] = p.slots[0]
+            q.bench[0] = p.slots[1]
         }
         if p.open is .Ender { .. } { q.ender = p.slots[0..BOX].to_vec() }
         if p.open is .Bench { .. } { q.bench = p.slots[0..BENCH].to_vec() }
@@ -571,6 +603,8 @@ priv fn put_back(mut g: game.Game, fd: i32, p: Pane) {
             show_others(mut g, fd, p.open)
         },
         .Loom { .. } => loom.update(mut g, fd, false),
+        .Smith { .. } => smith.update_smith(mut g, fd),
+        .Cutter { .. } => smith.update_cutter(mut g, fd, false),
         .Merchant { .. } => show(mut g, fd),
         _ => (),
     }
@@ -587,7 +621,7 @@ pub fn refresh(mut g: game.Game, at: wire.Block) {
     for fd in g.players.keys() {
         let looks = match g.players.get_view(fd) {
             .Some(p) => match p.open {
-                .Own | .Bench { .. } | .Magic { .. } | .Anvil { .. } | .Grind { .. } | .Loom { .. } | .Cartography { .. } | .Beacon { .. } | .Lectern { .. } | .Cart { .. } | .Merchant { .. } | .Ender { .. } => false,
+                .Own | .Bench { .. } | .Magic { .. } | .Anvil { .. } | .Grind { .. } | .Loom { .. } | .Smith { .. } | .Cutter { .. } | .Cartography { .. } | .Beacon { .. } | .Lectern { .. } | .Cart { .. } | .Merchant { .. } | .Ender { .. } => false,
                 .Oven { at: there } => there == at,
                 .Stand { at: there } => there == at,
                 .Crafter { at: there } => there == at,
@@ -700,7 +734,7 @@ pub fn click(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.Ma
                 },
                 1 => {
                     let save_slots = w.slots.clone()
-                    let left = w.fill(g.items, made, w.front, w.front + CARRIED, true)
+                    let left = w.fill(g, made, w.front, w.front + CARRIED, true)
                     if left.is_empty() {
                         took = true
                     } else {
@@ -750,7 +784,7 @@ pub fn click(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.Ma
             0 => w.cursor.is_empty() || w.cursor.fits(preview) && w.cursor.count.to_u32() + preview.count.to_u32() <= most.to_u32(),
             1 => {
                 let save = w.slots.clone()
-                let left = w.fill(g.items, preview, w.front, w.front + CARRIED, true)
+                let left = w.fill(g, preview, w.front, w.front + CARRIED, true)
                 w.slots = save
                 left.is_empty()
             },
@@ -769,7 +803,7 @@ pub fn click(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.Ma
         }
         match mode {
             0 => { w.cursor = some(made, w.cursor.count + made.count) },
-            1 => { let _ = w.fill(g.items, made, w.front, w.front + CARRIED, true) },
+            1 => { let _ = w.fill(g, made, w.front, w.front + CARRIED, true) },
             2 => { w.slots[w.front + CARRIED - 9 + button.to_u64()] = made },
             4 => { w.thrown.push(made) },
             _ => (),
@@ -779,6 +813,120 @@ pub fn click(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.Ma
         maps.took(mut g, place)
         put_back(mut g, fd, w)
         for s in w.thrown { things.throw(mut g, fd, s) }
+        return
+    }
+    if p.open is .Cutter { at: place } && at == 1 {
+        let acted = false
+        let limit = if mode == 1 { 64u32 } else { 1u32 }
+        for _ in 0..limit {
+            if w.slots[0].is_empty() { break }
+            let cuts = smith.cuts_for(g.book, w.slots[0].item)
+            if p.loom_pick < 0 || p.loom_pick.to_u64() >= cuts.len() { break }
+            let made = cuts[p.loom_pick.to_u64()]
+            let most = g.items.kind(made).stack
+            let took = false
+            match mode {
+                0 => {
+                    if w.cursor.is_empty() || w.cursor.fits(made) && w.cursor.count.to_u32() + made.count.to_u32() <= most.to_u32() {
+                        w.cursor = some(made, w.cursor.count + made.count)
+                        took = true
+                    }
+                },
+                1 => {
+                    let save_slots = w.slots.clone()
+                    let left = w.fill(g, made, w.front, w.front + CARRIED, true)
+                    if left.is_empty() {
+                        took = true
+                    } else {
+                        w.slots = save_slots
+                    }
+                },
+                2 => {
+                    if button < 9 {
+                        let to = w.front + CARRIED - 9 + button.to_u64()
+                        if w.slots[to].is_empty() {
+                            w.slots[to] = made
+                            took = true
+                        }
+                    }
+                },
+                4 => {
+                    if w.cursor.is_empty() {
+                        w.thrown.push(made)
+                        took = true
+                    }
+                },
+                _ => (),
+            }
+            if !took { break }
+            w.slots[0] = some(w.slots[0], w.slots[0].count - 1)
+            acted = true
+        }
+        if acted {
+            smith.took_cutter(mut g, place)
+            let empty_in = w.slots[0].is_empty()
+            put_back(mut g, fd, w)
+            if empty_in { smith.update_cutter(mut g, fd, true) }
+            for s in w.thrown { things.throw(mut g, fd, s) }
+        } else {
+            show(mut g, fd)
+        }
+        return
+    }
+    if p.open is .Smith { at: place } && at == 3 {
+        let acted = false
+        let limit = if mode == 1 { 64u32 } else { 1u32 }
+        for _ in 0..limit {
+            let made = smith.preview(mut g, w.slots[0], w.slots[1], w.slots[2])
+            if made.is_empty() { break }
+            let most = g.items.kind(made).stack
+            let took = false
+            match mode {
+                0 => {
+                    if w.cursor.is_empty() || w.cursor.fits(made) && w.cursor.count.to_u32() + made.count.to_u32() <= most.to_u32() {
+                        w.cursor = some(made, w.cursor.count + made.count)
+                        took = true
+                    }
+                },
+                1 => {
+                    let save_slots = w.slots.clone()
+                    let left = w.fill(g, made, w.front, w.front + CARRIED, true)
+                    if left.is_empty() {
+                        took = true
+                    } else {
+                        w.slots = save_slots
+                    }
+                },
+                2 => {
+                    if button < 9 {
+                        let to = w.front + CARRIED - 9 + button.to_u64()
+                        if w.slots[to].is_empty() {
+                            w.slots[to] = made
+                            took = true
+                        }
+                    }
+                },
+                4 => {
+                    if w.cursor.is_empty() {
+                        w.thrown.push(made)
+                        took = true
+                    }
+                },
+                _ => (),
+            }
+            if !took { break }
+            w.slots[0] = some(w.slots[0], w.slots[0].count - 1)
+            w.slots[1] = some(w.slots[1], w.slots[1].count - 1)
+            w.slots[2] = some(w.slots[2], w.slots[2].count - 1)
+            acted = true
+        }
+        if acted {
+            smith.took_smith(mut g, place)
+            put_back(mut g, fd, w)
+            for s in w.thrown { things.throw(mut g, fd, s) }
+        } else {
+            show(mut g, fd)
+        }
         return
     }
     if p.open is .Anvil { .. } && at == 2 && p.mode != join.CREATIVE && p.xp.level < work.cost {
@@ -812,6 +960,7 @@ pub fn click(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.Ma
         grind.pay(mut g, place, before[0], before[1])
     }
     let loom_reset = false
+    let cutter_reset = false
     if p.open is .Loom { at: place } {
         if !before[3].is_empty() && w.slots[3].is_empty() {
             w.slots[0] = some(before[0], before[0].count - 1)
@@ -820,8 +969,12 @@ pub fn click(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.Ma
         }
         loom_reset = w.slots[0] != before[0] || w.slots[2] != before[2]
     }
+    if p.open is .Cutter { .. } {
+        cutter_reset = w.slots[0].is_empty() != before[0].is_empty() || w.slots[0].item != before[0].item
+    }
     put_back(mut g, fd, w)
     if loom_reset { loom.update(mut g, fd, true) }
+    if cutter_reset { smith.update_cutter(mut g, fd, true) }
     if !right { show(mut g, fd) }
     for s in w.thrown { things.throw(mut g, fd, s) }
 }
@@ -927,6 +1080,7 @@ priv fn lid(mut g: game.Game, at: wire.Block, other: Option<wire.Block>, opened:
     if opened && count == 1 || !opened && count == 0 {
         let kind = if g.table.block_name(state) == "minecraft:barrel" { "barrel" } else if boxes.is_box(g.table.block_name(state)) { "shulker_box" } else if g.table.block_name(state) == "minecraft:ender_chest" { "ender_chest" } else { coppers.lid_of(support.short(g.table, state)) }
         g.sound("minecraft:block.$kind.${if opened { "open" } else { "close" }}", at, 0.5, 0.9 + g.dice.part() * 0.1)
+        wardens.vibrate(mut g, body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 }, 0, if opened { wardens.FREQ_OPEN } else { wardens.FREQ_CLOSE })
     }
 }
 
@@ -988,6 +1142,8 @@ pub fn open(mut g: game.Game, fd: i32, at: wire.Block, state: u16) -> bool {
         "anvil" | "chipped_anvil" | "damaged_anvil" => (.Anvil { at }, 8, "container.repair"),
         "grindstone" => (.Grind { at }, 15, "container.grindstone_title"),
         "loom" => (.Loom { at }, 18, "container.loom"),
+        "smithing_table" => (.Smith { at }, 21, "container.upgrade"),
+        "stonecutter" => (.Cutter { at }, 24, "container.stonecutter"),
         "cartography_table" => (.Cartography { at }, 23, "container.cartography_table"),
         "crafter" => (.Crafter { at }, 7, "container.crafter"),
         "beacon" => (.Beacon { at }, 9, "container.beacon"),
@@ -1050,6 +1206,14 @@ pub fn open(mut g: game.Game, fd: i32, at: wire.Block, state: u16) -> bool {
         .Loom { .. } => {
             if g.players.index_of_opt(fd) is .Some(k) { g.players.with_value_mut(k) { mut q => q.loom_pick = 0 } }
             loom.tell(mut g, fd)
+        },
+        .Smith { .. } => {
+            if g.players.index_of_opt(fd) is .Some(k) { g.players.with_value_mut(k) { mut q => q.loom_pick = 0 } }
+            smith.tell_smith(mut g, fd, false)
+        },
+        .Cutter { .. } => {
+            if g.players.index_of_opt(fd) is .Some(k) { g.players.with_value_mut(k) { mut q => q.loom_pick = 0 } }
+            smith.tell_cutter(mut g, fd)
         },
         .Stand { .. } => {
             let _ = g.ovens.insert(wire.pack(at))
@@ -1226,7 +1390,22 @@ priv fn burn(mut g: game.Game, at: wire.Block) -> bool {
 /// Lets furnaces burn, and closes the windows of those who went away.
 pub fn tick(mut g: game.Game) {
     for at in g.world.wake() {
-        if support.short(g.table, g.world.block(at) ?? blocks.AIR) == "beacon" { beacon.know(mut g, at) } else { let _ = g.ovens.insert(wire.pack(at)) }
+        let wname = support.short(g.table, g.world.block(at) ?? blocks.AIR)
+        if wname == "beacon" {
+            beacon.know(mut g, at)
+        } else if wname == "daylight_detector" {
+            interact.know_daylight(mut g, at)
+        } else if wname == "vault" {
+            trials.know_vault(mut g, at)
+        } else if wname == "trial_spawner" {
+            trials.know_spawner(mut g, at)
+        } else if sculk.is_sculk_block(wname) {
+            sculk.know(mut g, at)
+        } else if wname == "creaking_heart" {
+            hearts.know(mut g, at)
+        } else {
+            let _ = g.ovens.insert(wire.pack(at))
+        }
     }
     for packed in g.ovens.items_view().to_vec() {
         if !burn(mut g, wire.unpack(packed)) { let _ = g.ovens.remove(packed) }
@@ -1271,6 +1450,8 @@ pub fn tick(mut g: game.Game) {
             .Anvil { at } => at,
             .Grind { at } => at,
             .Loom { at } => at,
+            .Smith { at } => at,
+            .Cutter { at } => at,
             .Cartography { at } => at,
             .Crafter { at } => at,
             .Beacon { at } => at,
@@ -1287,7 +1468,7 @@ pub fn tick(mut g: game.Game) {
 
 priv fn has_window(name: str) -> bool {
     match name {
-        "crafting_table" | "furnace" | "blast_furnace" | "smoker" | "barrel" | "chest" | "trapped_chest" | "brewing_stand" | "hopper" | "dispenser" | "dropper" | "enchanting_table" | "anvil" | "chipped_anvil" | "damaged_anvil" | "grindstone" | "loom" | "cartography_table" | "crafter" | "beacon" | "lectern" => true,
+        "crafting_table" | "furnace" | "blast_furnace" | "smoker" | "barrel" | "chest" | "trapped_chest" | "brewing_stand" | "hopper" | "dispenser" | "dropper" | "enchanting_table" | "anvil" | "chipped_anvil" | "damaged_anvil" | "grindstone" | "loom" | "smithing_table" | "stonecutter" | "cartography_table" | "crafter" | "beacon" | "lectern" => true,
         "ender_chest" => true,
         _ => name.ends_with("copper_chest") || name.ends_with("shulker_box"),
     }
@@ -1302,6 +1483,7 @@ pub fn button(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.M
     match p.open {
         .Magic { .. } => charms.press_at(mut g, fd, window, which),
         .Loom { .. } => loom.press(mut g, fd, window, which),
+        .Cutter { .. } => smith.press_cutter(mut g, fd, window, which),
         .Lectern { .. } => interact.lectern_press(mut g, fd, window, which),
         _ => (),
     }

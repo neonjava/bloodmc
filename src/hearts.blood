@@ -1,0 +1,333 @@
+/// Creaking hearts: states (`uprooted`, `dormant`, `awake`), bound creakings, resin clumps
+/// and distance-based comparator output.
+///
+/// Why: pale oaks grow creaking hearts that wake at night when sandwiched between aligned pale
+/// oak logs, spawn a single invulnerable creaking within 32 blocks, exude resin when that
+/// creaking is struck, and tear it down at dawn or when broken.
+/// Done: axis-aligned `#pale_oak_logs` check, night/storm awake window (`12600..23500`), spawning
+/// bound creaking within 16 blocks when a player is within 32 blocks, invulnerability + sway +
+/// resin clump growth (2..3 clumps per hit, 100t cooldown), dawn/uprooted/break teardown,
+/// comparator signal `15 - floor(dist * 15 / 32)` (0 when >= 32 or unbound), chunk-reload wake.
+/// TODO: trail particles between hit creaking and its heart.
+/// Sources: minecraft.wiki `Creaking Heart`, `Creaking`, `Resin Clump`; official 26.3 server
+/// measurements (awake at 12600, dormant at 23500, comparator 15..1 across 0..31 blocks and 0 at
+/// 32, 2..3 resin clumps on pale oak logs with `block.resin.place`, `entity.creaking.sway`,
+/// `block.creaking_heart.hurt`).
+namespace hearts
+
+const AWAKE_START: u64 = 12_600
+const AWAKE_END: u64 = 23_500
+const PLAYER_RANGE: f64 = 32.0
+const MAX_CREAKING_DIST: f64 = 32.0
+const DESPAWN_DIST: f64 = 34.0
+const RESIN_COOLDOWN: u32 = 100
+const SPAWN_COOLDOWN: u32 = 40
+
+@derive(Copy)
+pub struct Heart {
+    pub creaking: Option<u32>
+    pub resin_cd: u32
+    pub spawn_cd: u32
+    pub last_comp: u8
+}
+
+/// Whether both blocks along `axis` (`x`, `y`, `z`) of `at` are `#pale_oak_logs` with the same axis.
+pub fn is_supported(g: game.Game, at: wire.Block, state: u16) -> bool {
+    let axis = g.table.value(state, "axis")
+    let (a, b) = match axis {
+        "x" => (face.step(at, face.WEST), face.step(at, face.EAST)),
+        "z" => (face.step(at, face.NORTH), face.step(at, face.SOUTH)),
+        _ => (face.step(at, face.DOWN), face.step(at, face.UP)),
+    }
+    for spot in [a, b] {
+        let .Some(st) = g.world.block(spot) else { return false }
+        if !g.table.is(st, "pale_oak_logs") { return false }
+        let s_axis = g.table.value(st, "axis")
+        if !s_axis.is_empty() && s_axis != axis { return false }
+    }
+    true
+}
+
+/// Whether the current time of day (or thunder) wakes creaking hearts.
+pub fn is_awake_time(g: game.Game) -> bool {
+    if g.dim != dims.OVERWORLD { return false }
+    if g.sky.thunder > 0.0 { return true }
+    let tod = g.time % 24_000
+    tod >= AWAKE_START && tod < AWAKE_END
+}
+
+/// Registers a creaking heart when placed or woken from a loaded chunk.
+pub fn know(mut g: game.Game, at: wire.Block) {
+    let state = g.world.block(at) ?? return
+    if support.short(g.table, state) != "creaking_heart" { return }
+    let packed = wire.pack(at)
+    if !g.hearts.contains(packed) {
+        g.hearts.insert(packed, Heart { creaking: .None, resin_cd: 0, spawn_cd: 0, last_comp: 0 })
+    }
+    if g.world.tag(at) is .None { g.world.put_tag(at, windows.blank(g, at)) }
+    refresh_state(mut g, at)
+}
+
+/// Re-checks any adjacent creaking hearts when a neighbour block changes (e.g. pale oak logs).
+pub fn neighbor_changed(mut g: game.Game, at: wire.Block) {
+    for side in face.ALL {
+        let nxt = face.step(at, side)
+        if g.world.block(nxt) is .Some(st) {
+            if support.short(g.table, st) == "creaking_heart" {
+                know(mut g, nxt)
+            }
+        }
+    }
+}
+
+/// Tears down the creaking bound to `at` (if any) and removes `at` from tracking.
+pub fn removed(mut g: game.Game, at: wire.Block) {
+    let packed = wire.pack(at)
+    if g.hearts.remove(packed) is .Some(h) {
+        if h.creaking is .Some(cid) {
+            teardown(mut g, cid)
+        }
+    }
+}
+
+priv fn teardown(mut g: game.Game, cid: u32) {
+    let .Some(i) = beasts.number(g, cid) else { return }
+    let b = g.beasts[i].clone()
+    b.cry(mut g, "death")
+    b.leaves_for_good(mut g)
+    g.beasts[i] = move b
+}
+
+/// Updates a heart's `creaking_heart_state` (`uprooted`, `dormant`, `awake`).
+priv fn refresh_state(mut g: game.Game, at: wire.Block) {
+    let packed = wire.pack(at)
+    let state = g.world.block(at) ?? return
+    if support.short(g.table, state) != "creaking_heart" { return }
+    let wanted = if !is_supported(g, at, state) {
+        "uprooted"
+    } else if is_awake_time(g) {
+        "awake"
+    } else {
+        "dormant"
+    }
+    if g.table.value(state, "creaking_heart_state") != wanted {
+        let _ = g.change(at, g.table.with(state, "creaking_heart_state", wanted))
+    }
+    if wanted != "awake" {
+        if g.hearts.lookup(packed) is .Some(h) {
+            if h.creaking is .Some(cid) {
+                teardown(mut g, cid)
+                let nh = h
+                nh.creaking = .None
+                nh.last_comp = 0
+                g.hearts.insert(packed, nh)
+                spark.count(mut g, at)
+            }
+        }
+    }
+}
+
+/// Finds the heart block that owns creaking entity `cid`, if any.
+pub fn owner_of(g: game.Game, cid: u32) -> Option<wire.Block> {
+    for packed in g.hearts.keys() {
+        if g.hearts.lookup(packed) is .Some(h) {
+            if h.creaking == .Some(cid) { return .Some(wire.unpack(packed)) }
+        }
+    }
+    .None
+}
+
+/// Comparator output for a creaking heart: `15 - floor(dist * 15 / 32)` when bound creaking < 32 blocks.
+pub fn signal_for_dist(dist: f64) -> u8 {
+    if dist >= MAX_CREAKING_DIST { return 0 }
+    let raw = 15 - (dist * 15.0 / MAX_CREAKING_DIST).floor().to_i32()
+    if raw < 1 { 1u8 } else if raw > 15 { 15u8 } else { raw.to_u8() }
+}
+
+pub fn comparator_signal(g: game.Game, at: wire.Block) -> u8 {
+    let .Some(h) = g.hearts.lookup(wire.pack(at)) else { return 0 }
+    let .Some(cid) = h.creaking else { return 0 }
+    let .Some(i) = beasts.number(g, cid) else { return 0 }
+    let b = g.beasts[i]
+    if b.is_dying() { return 0 }
+    let mid = body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 }
+    signal_for_dist(beasts.away(mid, b.at))
+}
+
+/// Called when a bound creaking is hit: plays sway/hurt sounds and grows 2..3 resin clumps on
+/// nearby pale oak logs (on a 100-tick cooldown).
+pub fn on_hit_creaking(mut g: game.Game, heart_at: wire.Block, cid: u32, creaking_at: body.Place) {
+    let packed = wire.pack(heart_at)
+    let .Some(h) = g.hearts.lookup(packed) else { return }
+    let hmid = body.Place { x: heart_at.x.to_f64() + 0.5, y: heart_at.y.to_f64() + 0.5, z: heart_at.z.to_f64() + 0.5 }
+    g.noise("minecraft:entity.creaking.sway", creaking_at, game.HOSTILE, 1.0, 1.0, -1)
+    g.noise("minecraft:block.creaking_heart.hurt", hmid, game.BLOCKS, 1.0, 1.0, -1)
+    if h.resin_cd > 0 { return }
+    let nh = h
+    nh.resin_cd = RESIN_COOLDOWN
+    g.hearts.insert(packed, nh)
+    let count = 2u32 + g.dice.below(2)
+    grow_resin(mut g, heart_at, count)
+}
+
+/// Places up to `count` resin clump faces on exposed `#pale_oak_logs` around `heart_at`.
+priv fn grow_resin(mut g: game.Game, heart_at: wire.Block, count: u32) {
+    let .Some(resin_base) = g.table.id("minecraft:resin_clump") else { return }
+    let candidates: Vec<(wire.Block, u32)> = []
+    for dy in -2i32..3 {
+        for dx in -2i32..3 {
+            for dz in -2i32..3 {
+                let log_at = wire.Block { x: heart_at.x + dx, y: heart_at.y + dy, z: heart_at.z + dz }
+                let .Some(lst) = g.world.block(log_at) else { continue }
+                if !g.table.is(lst, "pale_oak_logs") { continue }
+                for side in face.ALL {
+                    let spot = face.step(log_at, side)
+                    let .Some(sst) = g.world.block(spot) else { continue }
+                    let attach = face.opposite(side)
+                    let same = g.table.block(sst) == g.table.block(resin_base)
+                    let open = g.table.has(sst, blocks.IS_AIR) || support.short(g.table, sst) == "water"
+                    if !same && !open { continue }
+                    if same && g.table.value(sst, face.name(attach)) == "true" { continue }
+                    candidates.push((spot, attach))
+                }
+            }
+        }
+    }
+    if candidates.is_empty() { return }
+    // Shuffle candidates.
+    for i in 0..candidates.len() {
+        let j = i + g.dice.below((candidates.len() - i).to_u32()).to_u64()
+        let tmp = candidates[i]
+        candidates[i] = candidates[j]
+        candidates[j] = tmp
+    }
+    let placed = 0u32
+    for c in candidates {
+        if placed >= count { break }
+        let spot = c.0
+        let attach = c.1
+        let .Some(sst) = g.world.block(spot) else { continue }
+        let same = g.table.block(sst) == g.table.block(resin_base)
+        let wet = g.table.has(sst, blocks.HAS_WATER)
+        let base = if same { sst } else { g.table.with(resin_base, "waterlogged", if wet { "true" } else { "false" }) }
+        if g.table.value(base, face.name(attach)) == "true" { continue }
+        let _ = g.change(spot, g.table.with(base, face.name(attach), "true"))
+        let mid = body.Place { x: spot.x.to_f64() + 0.5, y: spot.y.to_f64() + 0.5, z: spot.z.to_f64() + 0.5 }
+        g.noise("minecraft:block.resin.place", mid, game.BLOCKS, 1.0, 1.0, -1)
+        placed += 1
+    }
+}
+
+/// Attempts to spawn a bound creaking within 16 blocks horizontally and 8 blocks vertically.
+priv fn try_spawn(mut g: game.Game, at: wire.Block) -> Option<u32> {
+    let .Some(kind) = beasts.known(g, creakings.NAME) else { return .None }
+    for _ in 0..32 {
+        let dx = g.dice.below(33).to_i32() - 16
+        let dz = g.dice.below(33).to_i32() - 16
+        let dy = g.dice.below(17).to_i32() - 8
+        let sx = at.x + dx
+        let sy = at.y + dy
+        let sz = at.z + dz
+        if !g.world.in_height(sy - 1) || !g.world.in_height(sy + 2) { continue }
+        let floor = g.world.block(wire.Block { x: sx, y: sy - 1, z: sz }) ?? blocks.AIR
+        if !g.table.has(floor, blocks.SOLID) { continue }
+        let b0 = g.world.block(wire.Block { x: sx, y: sy, z: sz }) ?? blocks.AIR
+        let b1 = g.world.block(wire.Block { x: sx, y: sy + 1, z: sz }) ?? blocks.AIR
+        let b2 = g.world.block(wire.Block { x: sx, y: sy + 2, z: sz }) ?? blocks.AIR
+        if !g.table.has(b0, blocks.SOLID) && !g.table.has(b1, blocks.SOLID) && !g.table.has(b2, blocks.SOLID) {
+            let spot = body.Place { x: sx.to_f64() + 0.5, y: sy.to_f64(), z: sz.to_f64() + 0.5 }
+            let id = beasts.add(mut g, kind, spot, false)
+            let hmid = body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 }
+            g.noise("minecraft:block.creaking_heart.spawn", hmid, game.BLOCKS, 1.0, 1.0, -1)
+            g.noise("minecraft:entity.creaking.spawn", spot, game.HOSTILE, 1.0, 1.0, -1)
+            return .Some(id)
+        }
+    }
+    .None
+}
+
+/// One tick of all tracked creaking hearts in the active dimension.
+pub fn tick(mut g: game.Game) {
+    if g.hearts.is_empty() { return }
+    for packed in g.hearts.keys() {
+        let at = wire.unpack(packed)
+        let .Some(state) = g.world.block(at) else { continue }
+        if support.short(g.table, state) != "creaking_heart" {
+            removed(mut g, at)
+            continue
+        }
+        refresh_state(mut g, at)
+        let .Some(h) = g.hearts.lookup(packed) else { continue }
+        let nh = h
+        if nh.resin_cd > 0 { nh.resin_cd -= 1 }
+        if nh.spawn_cd > 0 { nh.spawn_cd -= 1 }
+
+        // Check if bound creaking is still alive and in range.
+        let mid = body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 }
+        let alive_dist = Option<f64>.None
+        if nh.creaking is .Some(cid) {
+            match beasts.number(g, cid) {
+                .Some(bi) => {
+                    let b = g.beasts[bi]
+                    if b.is_dying() {
+                        nh.creaking = .None
+                    } else {
+                        let d = beasts.away(mid, b.at)
+                        if d > DESPAWN_DIST || g.hard == 0 {
+                            teardown(mut g, cid)
+                            nh.creaking = .None
+                        } else {
+                            alive_dist = .Some(d)
+                        }
+                    }
+                },
+                .None => { nh.creaking = .None },
+            }
+        }
+
+        // If awake and no creaking, spawn one when a non-spectator player is within 32 blocks.
+        let cur_state = g.world.block(at) ?? state
+        if nh.creaking is .None && g.table.value(cur_state, "creaking_heart_state") == "awake" && nh.spawn_cd == 0 && g.hard > 0 && g.rules.on("spawn_mobs") {
+            let near_player = false
+            for p in g.players.values_view() {
+                if p.alive() && p.mode != join.SPECTATOR && beasts.away(mid, body.Place { x: p.x, y: p.y, z: p.z }) <= PLAYER_RANGE {
+                    near_player = true
+                    break
+                }
+            }
+            if near_player {
+                nh.spawn_cd = SPAWN_COOLDOWN
+                if try_spawn(mut g, at) is .Some(cid) {
+                    nh.creaking = .Some(cid)
+                    if beasts.number(g, cid) is .Some(bi) {
+                        alive_dist = .Some(beasts.away(mid, g.beasts[bi].at))
+                    }
+                }
+            }
+        }
+
+        let comp = match alive_dist {
+            .Some(d) => signal_for_dist(d),
+            .None => 0u8,
+        }
+        let comp_changed = comp != nh.last_comp
+        nh.last_comp = comp
+        g.hearts.insert(packed, nh)
+        if comp_changed { spark.count(mut g, at) }
+    }
+}
+
+test "comparator distance signal matches official 26.3 measurements" {
+    assert(signal_for_dist(0.0) == 15)
+    assert(signal_for_dist(1.5) == 15)
+    assert(signal_for_dist(2.5) == 14)
+    assert(signal_for_dist(8.0) == 12)
+    assert(signal_for_dist(12.0) == 10)
+    assert(signal_for_dist(16.0) == 8)
+    assert(signal_for_dist(20.0) == 6)
+    assert(signal_for_dist(24.0) == 4)
+    assert(signal_for_dist(28.0) == 2)
+    assert(signal_for_dist(30.0) == 1)
+    assert(signal_for_dist(31.5) == 1)
+    assert(signal_for_dist(32.0) == 0)
+}

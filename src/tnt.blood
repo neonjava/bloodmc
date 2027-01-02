@@ -33,6 +33,7 @@ pub fn light(mut g: game.Game, at: wire.Block, fuse: u32, who: Option<fight.Stri
     if who is .Some(other) { me = other.clone() }
     g.charges.push(Charge { id, uuid: (g.dice.long(), g.dice.long()), at: place, v: body.Place { x: -angle.sin() * 0.02, y: 0.2, z: -angle.cos() * 0.02 }, fuse, landed: false, who: me.clone(), seen: std.Set.new() })
     g.noise("minecraft:entity.tnt.primed", place, 4, 1.0, 1.0, -1)
+    wardens.vibrate(mut g, place, me.entity, wardens.FREQ_OPEN)
 }
 
 priv fn Charge.show(mut c: Charge, mut g: game.Game) {

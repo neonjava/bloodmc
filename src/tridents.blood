@@ -1,0 +1,474 @@
+/// Thrown tridents, Loyalty return, Channeling lightning, Riptide spin attacks and Impaling.
+///
+/// Why: tridents act as both melee and ranged weapons with four dedicated enchantments.
+/// Done: 10-tick charge threshold, 1-durability guard against throwing, thrown flight (speed 2.5,
+/// gravity 0.05, 0.99 drag in both air and water), 8.0 base damage + Impaling (+2.5/level vs
+/// `#minecraft:aquatic`), entity bounce & block sticking, item pickup preserving stack durability
+/// and enchantments, Loyalty homing return (metadata indices 10/11/12, `item.trident.return`),
+/// Channeling lightning on mobs and `#minecraft:lightning_rods` during thunderstorms
+/// (`item.trident.thunder`), and Riptide water/rain launch + 20-tick spin attack collision.
+/// TODO: saving thrown tridents in chunk entity files, drowned trident throwing.
+/// Sources: minecraft.wiki `Trident`, `Loyalty`, `Channeling`, `Riptide`, `Impaling`;
+/// official 26.3 item components (`trident.json`), enchantment JSONs (`loyalty.json`,
+/// `channeling.json`, `riptide.json`, `impaling.json`), entity/block tags (`aquatic.json`,
+/// `lightning_rods.json`); official 26.3 server measurements.
+namespace tridents
+
+pub struct Trident {
+    id: u32
+    uuid: (u64, u64)
+    at: body.Place
+    v: body.Place
+    yaw: f32
+    pitch: f32
+    stack: items.Stack
+    stuck: bool
+    dealt_damage: bool
+    returning: bool
+    return_sound: bool
+    age: u32
+    stuck_age: u32
+    who: fight.Striker
+    owner: Option<i32>
+    left: bool
+    pickup: u8
+    loyalty: u8
+    seen: std.Set<i32>
+}
+
+const GRAVITY: f64 = 0.05
+const DRAG: f64 = 0.99
+const SPEED: f64 = 2.5
+const THROWN_DAMAGE: f32 = 8.0
+const MIN_CHARGE_TICKS: u64 = 10
+const EYES: f64 = 1.62
+const LASTS: u32 = 1_200
+const SHAKES: u32 = 7
+const LOYALTY_DELAY: u32 = 6
+const RIPTIDE_TICKS: u32 = 20
+
+priv fn angles(v: body.Place) -> (f32, f32) {
+    let flat = (v.x * v.x + v.z * v.z).sqrt()
+    ((std.f64.atan2(v.x, v.z) * 180.0 / std.f64.PI).to_f32(), (std.f64.atan2(v.y, flat) * 180.0 / std.f64.PI).to_f32())
+}
+
+priv fn Trident.appearance(t: Trident, number: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    wire.put_varint(mut out, t.id)
+    out.push_u64_be(t.uuid.0)
+    out.push_u64_be(t.uuid.1)
+    wire.put_varint(mut out, number)
+    for v in [t.at.x, t.at.y, t.at.z] { wire.put_f64(mut out, v) }
+    body.put_speed(mut out, t.v)
+    out.push_byte(beasts.turn(t.pitch))
+    out.push_byte(beasts.turn(t.yaw))
+    out.push_byte(0)
+    wire.put_varint(mut out, t.who.entity)
+    out
+}
+
+priv fn Trident.looks(t: Trident) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    wire.put_varint(mut out, t.id)
+    // Measured on official 26.3 (`loy3_meta`: `0b 00 03 0c 08 01 ff` and `0a 08 01 ff`):
+    // 10 (bool) = in_ground, 11 (byte) = loyalty_level, 12 (bool) = enchanted glint.
+    let glint = if t.stack.magic != 0 { 1u8 } else { 0u8 }
+    out.push_bytes([10u8, 8u8, if t.stuck { 1u8 } else { 0u8 }, 11u8, 0u8, t.loyalty, 12u8, 8u8, glint, 255u8])
+    out
+}
+
+priv fn Trident.tell(t: Trident, mut g: game.Game, id: u32, what: [u8]) { for fd in t.seen.items_view() { g.send(fd, id, what) } }
+
+priv fn Trident.show(mut t: Trident, mut g: game.Game) {
+    let place = world.key(t.at.x.floor().to_i32() >> 4, t.at.z.floor().to_i32() >> 4)
+    for fd in g.players.keys() {
+        let sees = match g.players.get_view(fd) {
+            .Some(p) => p.sees(place),
+            .None => false,
+        }
+        if sees && t.seen.insert(fd) {
+            g.send(fd, ids.PLAY_OUT_ADD_ENTITY, t.appearance(g.herd.trident))
+            g.send(fd, ids.PLAY_OUT_SET_ENTITY_DATA, t.looks())
+        } else if !sees && t.seen.remove(fd) {
+            g.send(fd, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(t.id))
+        }
+    }
+    for fd in t.seen.items_view().to_vec() { if !g.players.contains(fd) { let _ = t.seen.remove(fd) } }
+}
+
+priv fn Trident.moved(t: Trident, mut g: game.Game) {
+    let out = std.bytes.Bytes.new()
+    wire.put_varint(mut out, t.id)
+    wire.put_varint(mut out, 0)
+    for v in [t.at.x, t.at.y, t.at.z] { wire.put_f64(mut out, v) }
+    wire.put_f32(mut out, t.yaw)
+    wire.put_f32(mut out, t.pitch)
+    out.push_byte(0)
+    t.tell(mut g, ids.PLAY_OUT_ENTITY_POSITION_SYNC, out)
+    let m = std.bytes.Bytes.new()
+    wire.put_varint(mut m, t.id)
+    body.put_speed(mut m, t.v)
+    t.tell(mut g, ids.PLAY_OUT_SET_ENTITY_MOTION, m)
+}
+
+priv fn too_broken(g: game.Game, s: items.Stack) -> bool {
+    let max_d = g.items.kind(s).max_damage
+    max_d > 0 && s.damage + 1 >= max_d
+}
+
+/// Begins charging a trident when right-clicked in air. True if the item is a trident.
+pub fn draw(mut g: game.Game, fd: i32, slot: u64) -> bool {
+    let .Some(i) = g.players.index_of_opt(fd) else { return false }
+    let p = g.players.values_view()[i]
+    let s = p.slots[slot]
+    if s.is_empty() || g.items.kind(s).name != "minecraft:trident" { return false }
+    if p.mode != join.CREATIVE && too_broken(g, s) { return true }
+    if magic.level(s, "riptide") > 0 && !health.in_water_or_rain(g, p) { return true }
+    let now = g.tick
+    g.players.with_value_mut(i) { mut q => q.draws = .Some((slot, now)) }
+    true
+}
+
+/// Releases a charged trident (either throwing it or triggering Riptide spin attack).
+/// Returns true if the player was charging a trident.
+pub fn let_go(mut g: game.Game, fd: i32) -> bool {
+    let .Some(i) = g.players.index_of_opt(fd) else { return false }
+    let p = g.players.values_view()[i].clone()
+    let .Some(drawn) = p.draws else { return false }
+    let stack = p.slots[drawn.0]
+    if stack.is_empty() || g.items.kind(stack).name != "minecraft:trident" { return false }
+    g.players.with_value_mut(i) { mut q => q.draws = .None }
+    if !p.alive() || g.tick - drawn.1 < MIN_CHARGE_TICKS { return true }
+    let creative = p.mode == join.CREATIVE
+    if !creative && too_broken(g, stack) { return true }
+    let riptide = magic.level(stack, "riptide")
+    let at = body.Place { x: p.x, y: p.y, z: p.z }
+    if riptide > 0 {
+        if !health.in_water_or_rain(g, p) { return true }
+        let snd = if riptide >= 3 { "minecraft:item.trident.riptide_3" } else if riptide == 2 { "minecraft:item.trident.riptide_2" } else { "minecraft:item.trident.riptide_1" }
+        g.noise(snd, at, game.PLAYERS, 1.0, 1.0, -1)
+        if !creative && drawn.0 == game.BAR + p.held { hands.wear(mut g, fd, stack, 1) }
+        if g.players.index_of_opt(fd) is .Some(k) {
+            g.players.with_value_mut(k) { mut q =>
+                q.riptide_ticks = RIPTIDE_TICKS
+                q.riptide_item = stack
+            }
+        }
+        return true
+    }
+    // Non-riptide throw: damage stack by 1 (in survival) and remove from hand.
+    let thrown_stack = stack.with_count(1)
+    if !creative {
+        let wear = magic.worn_by(thrown_stack, 1, false, mut g.dice)
+        thrown_stack = items.Stack { item: thrown_stack.item, count: 1, damage: thrown_stack.damage + wear, magic: thrown_stack.magic, work: thrown_stack.work, extra: thrown_stack.extra }
+        hands.use_up(mut g, fd, drawn.0, items.NOTHING)
+    }
+    let yaw = p.yaw.to_f64() * std.f64.PI / 180.0
+    let pitch = p.pitch.to_f64() * std.f64.PI / 180.0
+    let v = body.Place {
+        x: (-yaw.sin() * pitch.cos() + shots.SPREAD * shots.chance(mut g)) * SPEED,
+        y: (-pitch.sin() + shots.SPREAD * shots.chance(mut g)) * SPEED,
+        z: (yaw.cos() * pitch.cos() + shots.SPREAD * shots.chance(mut g)) * SPEED,
+    }
+    let turned = angles(v)
+    let from = body.Place { x: p.x, y: p.y + EYES - 0.1, z: p.z }
+    let me = fight.Striker { entity: p.entity, name: p.name.clone(), at }
+    let loyalty = magic.level(thrown_stack, "loyalty").to_u8()
+    let id = g.new_entity()
+    let tr = Trident {
+        id,
+        uuid: (g.dice.long(), g.dice.long()),
+        at: from,
+        v,
+        yaw: turned.0,
+        pitch: turned.1,
+        stack: thrown_stack,
+        stuck: false,
+        dealt_damage: false,
+        returning: false,
+        return_sound: false,
+        age: 0,
+        stuck_age: 0,
+        who: me,
+        owner: .Some(fd),
+        left: false,
+        pickup: if creative { shots.CREATIVE } else { shots.EVERYBODY },
+        loyalty,
+        seen: std.Set.new(),
+    }
+    g.tridents.push(move tr)
+    wardens.vibrate(mut g, from, p.entity, wardens.FREQ_SHOOT)
+    g.noise("minecraft:item.trident.throw", at, game.PLAYERS, 1.0, 1.0, -1)
+    true
+}
+
+priv fn try_channeling(mut g: game.Game, stack: items.Stack, hit_pos: body.Place) {
+    if magic.level(stack, "channeling") == 0 { return }
+    if !weather.is_thundering(g) { return }
+    let blk = wire.Block { x: hit_pos.x.floor().to_i32(), y: hit_pos.y.floor().to_i32(), z: hit_pos.z.floor().to_i32() }
+    if !weather.is_open(g, blk) { return }
+    weather.strike(mut g, hit_pos)
+    g.noise("minecraft:item.trident.thunder", hit_pos, 3, 5.0, 1.0, -1)
+}
+
+priv enum Met {
+    Nobody
+    Player(i32)
+    Beast(u32)
+}
+
+priv fn Trident.meets(t: Trident, g: game.Game, to: body.Place) -> (Met, f64) {
+    let best = 2.0f64
+    let who = Met.Nobody
+    let wide = if t.age < 2 { 0.0 } else if t.age > 7 { 0.3 } else { (t.age - 2).to_f64() * 0.05 }
+    for fd in g.players.keys() {
+        let .Some(p) = g.players.get_view(fd) else { continue }
+        if !p.alive() || p.mode == join.SPECTATOR || !t.left && p.entity == t.who.entity { continue }
+        if shots.enters([p.x - 0.3 - wide, p.y - wide, p.z - 0.3 - wide], [p.x + 0.3 + wide, p.y + 1.8 + wide, p.z + 0.3 + wide], t.at, to) is .Some(far) {
+            if far < best {
+                best = far
+                who = .Player(fd)
+            }
+        }
+    }
+    for b in g.beasts {
+        if b.is_dying() || !t.left && b.id == t.who.entity { continue }
+        let half = b.half(g) + wide
+        if shots.enters([b.at.x - half, b.at.y - wide, b.at.z - half], [b.at.x + half, b.at.y + b.tall(g) + wide, b.at.z + half], t.at, to) is .Some(far) {
+            if far < best {
+                best = far
+                who = .Beast(b.id)
+            }
+        }
+    }
+    (who, best)
+}
+
+priv fn Trident.give_to(t: Trident, mut g: game.Game, fd: i32) -> bool {
+    let .Some(p) = g.players.get_view(fd) else { return false }
+    if !p.alive() || p.mode == join.SPECTATOR { return false }
+    let entity = p.entity
+    let creative = p.mode == join.CREATIVE
+    if t.pickup == shots.CREATIVE && !creative { return false }
+    if t.pickup == shots.EVERYBODY && g.give(fd, t.stack) > 0 { return false }
+    let b = std.bytes.Bytes.new()
+    wire.put_varint(mut b, t.id)
+    wire.put_varint(mut b, entity)
+    wire.put_varint(mut b, 1)
+    t.tell(mut g, ids.PLAY_OUT_TAKE_ITEM_ENTITY, b)
+    true
+}
+
+priv fn Trident.fly_home(mut t: Trident, mut g: game.Game) -> bool {
+    let .Some(owner_fd) = t.owner else { return false }
+    let owner_pos: Option<body.Place> = match g.players.get_view(owner_fd) {
+        .Some(p) => if p.alive() && p.mode != join.SPECTATOR { .Some(body.Place { x: p.x, y: p.y + EYES, z: p.z }) } else { .None },
+        .None => .None,
+    }
+    let .Some(target) = owner_pos else {
+        if t.pickup == shots.EVERYBODY {
+            things.add(mut g, t.stack, t.at, body.Place { x: 0.0, y: 0.1, z: 0.0 }, 10)
+        }
+        return false
+    }
+    if !t.return_sound {
+        t.return_sound = true
+        t.stuck = false
+        t.tell(mut g, ids.PLAY_OUT_SET_ENTITY_DATA, t.looks())
+        g.noise("minecraft:item.trident.return", t.at, game.PLAYERS, 10.0, 1.0, -1)
+    }
+    let dx = target.x - t.at.x
+    let dy = target.y - t.at.y
+    let dz = target.z - t.at.z
+    let dist = (dx * dx + dy * dy + dz * dz).sqrt()
+    if dist < 1.5 {
+        if t.give_to(mut g, owner_fd) { return false }
+    }
+    let scale = 0.05 * t.loyalty.to_f64()
+    let norm = if dist > 0.001 { dist } else { 0.001 }
+    t.v = body.Place {
+        x: t.v.x * 0.95 + (dx / norm) * scale,
+        y: t.v.y * 0.95 + (dy / norm) * scale,
+        z: t.v.z * 0.95 + (dz / norm) * scale,
+    }
+    t.at = body.Place { x: t.at.x + t.v.x, y: t.at.y + t.v.y, z: t.at.z + t.v.z }
+    let turned = angles(t.v)
+    t.yaw = turned.0
+    t.pitch = turned.1
+    t.age += 1
+    if t.age % 3 == 0 { t.moved(mut g) }
+    t.age < LASTS
+}
+
+priv fn Trident.step_fly(mut t: Trident, mut g: game.Game) -> bool {
+    let to = body.Place { x: t.at.x + t.v.x, y: t.at.y + t.v.y, z: t.at.z + t.v.z }
+    let block = shots.wall(g, t.at, to)
+    let stops = match block {
+        .Some(found) => found.0,
+        .None => 2.0,
+    }
+    if !t.dealt_damage {
+        let met = t.meets(g, to)
+        if met.1 <= 1.0 && met.1 <= stops {
+            let from = fight.Striker { entity: t.who.entity, name: t.who.name.clone(), at: body.Place { x: t.at.x - t.v.x * 50.0, y: t.at.y, z: t.at.z - t.v.z * 50.0 } }
+            let hit_pos = body.Place { x: t.at.x + t.v.x * met.1, y: t.at.y + t.v.y * met.1, z: t.at.z + t.v.z * met.1 }
+            let hurts = match met.0 {
+                .Player(fd) => {
+                    let mode = match g.players.get_view(fd) {
+                        .Some(p) => p.mode,
+                        .None => join.CREATIVE,
+                    }
+                    g.rules.on("pvp") && health.hurts(mode) && health.struck(mut g, fd, THROWN_DAMAGE, "trident", "death.attack.trident", .Some(from))
+                },
+                .Beast(id) => match beasts.number(g, id) {
+                    .Some(i) => {
+                        let foe = g.herd.kinds[g.beasts[i].kind].name.clone()
+                        let dmg = THROWN_DAMAGE + magic.impaling(t.stack, foe).to_f32()
+                        beasts.hurt(mut g, i, dmg, "trident", .Some(from))
+                    },
+                    .None => false,
+                },
+                .Nobody => false,
+            }
+            t.dealt_damage = true
+            t.v = body.Place { x: t.v.x * -0.01, y: t.v.y * -0.1, z: t.v.z * -0.01 }
+            t.left = true
+            if hurts {
+                try_channeling(mut g, t.stack, hit_pos)
+                g.noise("minecraft:item.trident.hit", hit_pos, game.PLAYERS, 1.0, 1.0, -1)
+            }
+            t.moved(mut g)
+            return true
+        }
+    }
+    if stops <= 1.0 {
+        let speed = (t.v.x * t.v.x + t.v.y * t.v.y + t.v.z * t.v.z).sqrt()
+        let step = 0.05 / (if speed > 0.0001 { speed } else { 0.0001 })
+        t.at = body.Place { x: t.at.x + t.v.x * stops - t.v.x * step, y: t.at.y + t.v.y * stops - t.v.y * step, z: t.at.z + t.v.z * stops - t.v.z * step }
+        t.v = body.Place { x: 0.0, y: 0.0, z: 0.0 }
+        t.stuck = true
+        t.stuck_age = 0
+        t.left = true
+        if block is .Some(found) {
+            let st = g.world.block(found.1) ?? blocks.AIR
+            if g.table.is(st, "lightning_rods") || support.short(g.table, st).ends_with("lightning_rod") {
+                try_channeling(mut g, t.stack, body.Place { x: found.1.x.to_f64() + 0.5, y: found.1.y.to_f64() + 0.5, z: found.1.z.to_f64() + 0.5 })
+            }
+        }
+        g.noise("minecraft:item.trident.hit_ground", t.at, game.PLAYERS, 1.0, 1.2 / (g.dice.part() * 0.2 + 0.9), -1)
+        t.moved(mut g)
+        t.tell(mut g, ids.PLAY_OUT_SET_ENTITY_DATA, t.looks())
+        return true
+    }
+    t.at = to
+    // Tridents keep 0.99 drag in both air and water (not slowed by water).
+    t.v = body.Place { x: t.v.x * DRAG, y: t.v.y * DRAG - GRAVITY, z: t.v.z * DRAG }
+    let turned = angles(t.v)
+    t.yaw = turned.0
+    t.pitch = turned.1
+    t.age += 1
+    if t.age > 2 { t.left = true }
+    if t.age % 10 == 0 { t.moved(mut g) }
+    t.at.y > -128.0
+}
+
+priv fn Trident.step_rest(mut t: Trident, mut g: game.Game) -> bool {
+    t.stuck_age += 1
+    t.age += 1
+    if t.loyalty > 0 && (t.dealt_damage || t.stuck_age >= LOYALTY_DELAY) {
+        t.returning = true
+        return t.fly_home(mut g)
+    }
+    if t.age > LASTS { return false }
+    if body.free(g.table, g.world, body.Place { x: t.at.x, y: t.at.y - 0.06, z: t.at.z }, 0.06, 0.12) {
+        t.stuck = false
+        t.stuck_age = 0
+        t.tell(mut g, ids.PLAY_OUT_SET_ENTITY_DATA, t.looks())
+        return true
+    }
+    if t.stuck_age < SHAKES || t.pickup == shots.NOBODY { return true }
+    for fd in g.players.keys() {
+        let .Some(p) = g.players.get_view(fd) else { continue }
+        if !p.alive() || p.mode == join.SPECTATOR { continue }
+        let side = 1.55
+        if (p.x - t.at.x).abs() > side || (p.z - t.at.z).abs() > side || t.at.y > p.y + 2.3 || t.at.y + 0.5 < p.y - 0.5 { continue }
+        if t.give_to(mut g, fd) { return false }
+    }
+    true
+}
+
+priv fn tick_riptide(mut g: game.Game) {
+    for fd in g.players.keys() {
+        let .Some(i) = g.players.index_of_opt(fd) else { continue }
+        let p = g.players.values_view()[i]
+        if p.riptide_ticks == 0 { continue }
+        let item = p.riptide_item
+        let px = p.x
+        let py = p.y
+        let pz = p.z
+        let me = fight.Striker { entity: p.entity, name: p.name.clone(), at: body.Place { x: px, y: py, z: pz } }
+        let hit = false
+        for b in g.beasts.clone() {
+            if b.is_dying() { continue }
+            let half = b.half(g) + 0.5
+            if (b.at.x - px).abs() > half || (b.at.z - pz).abs() > half || b.at.y > py + 2.0 || b.at.y + b.tall(g) < py - 0.3 { continue }
+            if beasts.number(g, b.id) is .Some(bi) {
+                let foe = g.herd.kinds[g.beasts[bi].kind].name.clone()
+                let dmg = THROWN_DAMAGE + magic.impaling(item, foe).to_f32()
+                if beasts.hurt(mut g, bi, dmg, "player_attack", .Some(me.clone())) {
+                    hit = true
+                }
+            }
+        }
+        if g.players.index_of_opt(fd) is .Some(k) {
+            g.players.with_value_mut(k) { mut q =>
+                if hit || !q.alive() { q.riptide_ticks = 0 } else if q.riptide_ticks > 0 { q.riptide_ticks -= 1 }
+            }
+        }
+    }
+}
+
+/// Runs one tick of all thrown tridents and active Riptide spin attacks.
+pub fn tick(mut g: game.Game) {
+    tick_riptide(mut g)
+    if g.tridents.is_empty() { return }
+    let list = g.tridents.clone()
+    g.tridents.clear()
+    for one in list {
+        let t = one.clone()
+        t.show(mut g)
+        let stays = if g.world.block(wire.Block { x: t.at.x.floor().to_i32(), y: 0, z: t.at.z.floor().to_i32() }) is .None {
+            false
+        } else if t.returning {
+            t.fly_home(mut g)
+        } else if t.loyalty > 0 && t.dealt_damage {
+            t.returning = true
+            t.fly_home(mut g)
+        } else if t.stuck {
+            t.step_rest(mut g)
+        } else {
+            t.step_fly(mut g)
+        }
+        if stays { g.tridents.push(move t) } else { t.tell(mut g, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(t.id)) }
+    }
+}
+
+test "mace smash, breach, wind burst and impaling math" {
+    assert(fight.mace_smash_bonus(1.5, 0) == 0.0)
+    assert(fight.mace_smash_bonus(2.0, 0) == 8.0)
+    assert(fight.mace_smash_bonus(3.0, 0) == 12.0)
+    assert(fight.mace_smash_bonus(5.0, 0) == 16.0)
+    assert(fight.mace_smash_bonus(8.0, 0) == 22.0)
+    assert(fight.mace_smash_bonus(10.0, 0) == 24.0)
+    assert(fight.mace_smash_bonus(5.0, 5) == 28.5)
+    assert((health.through_armor_breach(6.0, 22.0, 8.0, 0.0) - 1.2).abs() < 0.001)
+    assert((health.through_armor_breach(6.0, 22.0, 8.0, 0.15) - 2.1).abs() < 0.001)
+    assert((health.through_armor_breach(6.0, 22.0, 8.0, 0.30) - 3.0).abs() < 0.001)
+    assert((health.through_armor_breach(6.0, 22.0, 8.0, 0.60) - 4.8).abs() < 0.001)
+    assert(fight.wind_burst_mult(1) == 1.2)
+    assert(fight.wind_burst_mult(2) == 1.75)
+    assert(fight.wind_burst_mult(3) == 2.2)
+    assert(magic.is_aquatic("guardian"))
+    assert(!magic.is_aquatic("iron_golem"))
+    assert(!magic.is_aquatic("drowned"))
+}

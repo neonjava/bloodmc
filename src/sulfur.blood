@@ -1,0 +1,320 @@
+/// Sulfur cube block swallowing, body-slot display, shears ejection, TNT fuse, hot harm,
+/// bucketing and the twelve archetype physics profiles.
+///
+/// Why: sulfur cubes absorb blocks from `#minecraft:sulfur_cube_swallowable` into their body slot
+/// and switch from hopping into rigid-body sliding/bouncing governed by 12 archetype tags.
+/// Done: hand and ground swallowing, body slot equipment (slot 6), shears ejection, empty-bucket
+/// capture (`sulfur_cube_bucket`) and dry release, all 12 archetype physics profiles (air drag,
+/// ground friction, vertical/wall bounce, hit knockback and sounds), TNT 120-tick fuse (metadata
+/// 19) + explosion, hot (`magma_block`) contact damage, damage immunity while holding a block.
+/// TODO: player collision pushing (`*.push` sound).
+/// Sources: official 26.3 `registries.toml` (`minecraft:sulfur_cube_swallowable`, the 12
+/// `minecraft:sulfur_cube_archetype/*` item tags, `minecraft:sulfur_cube_with_block_immune_to`);
+/// official 26.3 server measurements of all 12 archetypes (air drag, ground friction, bounce
+/// restitution, punch knockback, equipment slot 6, fuse 120 ticks at metadata 19, hot damage 1.0).
+namespace sulfur
+
+const GRAVITY: f64 = 0.08
+const TNT_FUSE: u32 = 120
+const TNT_POWER: f32 = 4.0
+const HOT_DAMAGE: f32 = 1.0
+
+/// Physics profile of one sulfur cube archetype.
+@derive(Copy)
+pub struct Arch {
+    pub id: u8
+    pub air_drag: f64
+    pub gnd_fric: f64
+    pub bounce: f64
+    pub kb_vx: f64
+    pub kb_vy: f64
+}
+
+pub const ARCH_BOUNCY: u8 = 0
+pub const ARCH_EXPLOSIVE: u8 = 1
+pub const ARCH_FAST_FLAT: u8 = 2
+pub const ARCH_FAST_SLIDING: u8 = 3
+pub const ARCH_HIGH_RESISTANCE: u8 = 4
+pub const ARCH_HOT: u8 = 5
+pub const ARCH_LIGHT: u8 = 6
+pub const ARCH_REGULAR: u8 = 7
+pub const ARCH_SLOW_BOUNCY: u8 = 8
+pub const ARCH_SLOW_FLAT: u8 = 9
+pub const ARCH_SLOW_SLIDING: u8 = 10
+pub const ARCH_STICKY: u8 = 11
+
+const NAMES: [str; 12] = [
+    "bouncy", "explosive", "fast_flat", "fast_sliding", "high_resistance", "hot",
+    "light", "regular", "slow_bouncy", "slow_flat", "slow_sliding", "sticky",
+]
+
+/// Measured physics constants for each of the 12 official archetypes.
+pub fn arch(id: u8) -> Arch {
+    match id {
+        ARCH_BOUNCY          => Arch { id, air_drag: 0.9991, gnd_fric: 0.88, bounce: 0.86, kb_vx: 0.4005, kb_vy: 0.046 },
+        ARCH_EXPLOSIVE       => Arch { id, air_drag: 0.9730, gnd_fric: 0.88, bounce: 0.43, kb_vx: 0.2671, kb_vy: 0.0   },
+        ARCH_FAST_FLAT       => Arch { id, air_drag: 0.9991, gnd_fric: 0.92, bounce: 0.45, kb_vx: 0.5906, kb_vy: 0.0   },
+        ARCH_FAST_SLIDING    => Arch { id, air_drag: 0.9991, gnd_fric: 0.98, bounce: 0.04, kb_vx: 0.1072, kb_vy: 0.0   },
+        ARCH_HIGH_RESISTANCE => Arch { id, air_drag: 0.9991, gnd_fric: 0.60, bounce: 0.14, kb_vx: 0.0400, kb_vy: 0.0   },
+        ARCH_HOT             => Arch { id, air_drag: 0.9910, gnd_fric: 0.88, bounce: 0.45, kb_vx: 0.2671, kb_vy: 0.0   },
+        ARCH_LIGHT           => Arch { id, air_drag: 0.8380, gnd_fric: 0.88, bounce: 0.68, kb_vx: 0.2670, kb_vy: 0.077 },
+        ARCH_SLOW_BOUNCY     => Arch { id, air_drag: 0.9955, gnd_fric: 0.88, bounce: 0.55, kb_vx: 0.0801, kb_vy: 0.0   },
+        ARCH_SLOW_FLAT       => Arch { id, air_drag: 0.9910, gnd_fric: 0.84, bounce: 0.35, kb_vx: 0.0667, kb_vy: 0.0   },
+        ARCH_SLOW_SLIDING    => Arch { id, air_drag: 0.9991, gnd_fric: 0.98, bounce: 0.04, kb_vx: 0.0267, kb_vy: 0.0   },
+        ARCH_STICKY          => Arch { id, air_drag: 0.9991, gnd_fric: 0.20, bounce: 0.00, kb_vx: 0.4005, kb_vy: 0.028 },
+        _                    => Arch { id: ARCH_REGULAR, air_drag: 0.9910, gnd_fric: 0.88, bounce: 0.45, kb_vx: 0.2671, kb_vy: 0.0 },
+    }
+}
+
+pub fn arch_name(id: u8) -> str {
+    if id.to_u64() < NAMES.len { NAMES[id.to_u64()].clone() } else { "regular" }
+}
+
+pub struct Rules {
+    pub swallowable: std.Set<u32>
+    pub by_item: Map<u16, u8>
+}
+
+pub fn empty() -> Rules { Rules { swallowable: std.Set.new(), by_item: Map.new() } }
+
+/// Loads `#minecraft:sulfur_cube_swallowable` and all 12 `sulfur_cube_archetype/*` item tags.
+pub fn load(r: registry.Registries) -> Rules {
+    let out = empty()
+    let sw = r.tag("minecraft:item", "minecraft:sulfur_cube_swallowable") catch { _ => [] }
+    for id in sw { let _ = out.swallowable.insert(id) }
+    for i in 0..NAMES.len {
+        let tag = "minecraft:sulfur_cube_archetype/${NAMES[i]}"
+        let ids = r.tag("minecraft:item", tag) catch { _ => [] }
+        for id in ids { out.by_item.insert(id.to_u16(), i.to_u8()) }
+    }
+    out
+}
+
+pub fn has_block(b: beasts.Beast) -> bool {
+    b.gear.len() > gear.BODY && !b.gear[gear.BODY].is_empty()
+}
+
+pub fn archetype_of(g: game.Game, item: u16) -> Arch {
+    let id = g.sulfur.by_item.lookup(item) ?? ARCH_REGULAR
+    arch(id)
+}
+
+priv fn show_body(b: beasts.Beast, mut g: game.Game) {
+    let out = std.bytes.Bytes.new()
+    wire.put_varint(mut out, b.id)
+    out.push_byte(gear.BODY.to_u8())
+    g.items.put(b.gear[gear.BODY], mut out)
+    b.tell(mut g, ids.PLAY_OUT_SET_EQUIPMENT, out)
+}
+
+priv fn show_fuse(b: beasts.Beast, mut g: game.Game) {
+    let out = std.bytes.Bytes.new()
+    wire.put_varint(mut out, b.id)
+    out.push_bytes([19u8, 1u8])
+    wire.put_varint(mut out, b.fuse)
+    out.push_byte(255u8)
+    b.tell(mut g, ids.PLAY_OUT_SET_ENTITY_DATA, out)
+}
+
+/// Right-click interaction on a sulfur cube: swallow block, shear out block, ignite TNT, or bucket.
+pub fn touch(mut g: game.Game, fd: i32, p: game.Player, mut b: beasts.Beast, slot: u64, hand: u32) -> bool {
+    if b.kind_name(g) != "sulfur_cube" { return false }
+    let s = p.slots[slot]
+    if s.is_empty() { return false }
+    let used = g.items.kind(s).name.clone()
+
+    if !has_block(b) {
+        if used == "minecraft:bucket" {
+            let .Some(item) = g.items.id("minecraft:sulfur_cube_bucket") else { return false }
+            g.noise("minecraft:item.bucket.fill_sulfur_cube", b.at, game.PLAYERS, 1.0, 1.0, -1)
+            hands.use_up(mut g, fd, slot, items.Stack { item, count: 1, damage: 0, magic: 0, work: 0 })
+            b.leaves_for_good(mut g)
+            return true
+        }
+        if g.sulfur.swallowable.contains(s.item.to_u32()) {
+            b.gear[gear.BODY] = s.with_count(1)
+            show_body(b, mut g)
+            g.noise("minecraft:entity.sulfur_cube.absorb", b.at, game.HOSTILE, 1.0, 1.0, -1)
+            hands.use_up(mut g, fd, slot, items.NOTHING)
+            return true
+        }
+        return false
+    }
+
+    if used == "minecraft:shears" {
+        let held = b.gear[gear.BODY]
+        b.gear[gear.BODY] = items.NOTHING
+        b.fuse = 0
+        show_body(b, mut g)
+        g.noise("minecraft:entity.sulfur_cube.eject", b.at, game.HOSTILE, 1.0, 1.0, -1)
+        things.scatter(mut g, body.Place { x: b.at.x, y: b.at.y + 0.5, z: b.at.z }, held)
+        if hand == 0 { hands.wear(mut g, fd, s, 1) }
+        return true
+    }
+
+    if (used == "minecraft:flint_and_steel" || used == "minecraft:fire_charge") && archetype_of(g, b.gear[gear.BODY].item).id == ARCH_EXPLOSIVE && b.fuse == 0 {
+        b.fuse = TNT_FUSE
+        g.noise("minecraft:entity.tnt.primed", b.at, game.BLOCKS, 1.0, 1.0, -1)
+        show_fuse(b, mut g)
+        if used == "minecraft:flint_and_steel" {
+            if hand == 0 { hands.wear(mut g, fd, s, 1) }
+        } else {
+            hands.use_up(mut g, fd, slot, items.NOTHING)
+        }
+        return true
+    }
+    false
+}
+
+/// Handles a blow against a sulfur cube holding a block: absorbs damage and applies archetype push.
+pub fn on_hit(mut g: game.Game, mut b: beasts.Beast, kind: str, by: Option<fight.Striker>) -> bool {
+    if b.kind_name(g) != "sulfur_cube" || !has_block(b) { return false }
+    if kind == "generic_kill" || kind == "out_of_world" { return false }
+    let a = archetype_of(g, b.gear[gear.BODY].item)
+    if by is .Some(who) {
+        let dx = b.at.x - who.at.x
+        let dz = b.at.z - who.at.z
+        let len = (dx * dx + dz * dz).sqrt()
+        if len > 1.0e-4 {
+            b.v.x += dx / len * a.kb_vx
+            b.v.z += dz / len * a.kb_vx
+            b.v.y += a.kb_vy
+            b.shoved = true
+        }
+    }
+    g.noise("minecraft:entity.sulfur_cube.${arch_name(a.id)}.hit", b.at, game.HOSTILE, 1.0, 1.0, -1)
+    true
+}
+
+/// Lets a bare sulfur cube swallow a swallowable dropped item lying near it on the ground.
+pub fn swallow_ground(mut g: game.Game, mut b: beasts.Beast) {
+    if b.kind_name(g) != "sulfur_cube" || has_block(b) || b.is_dying() { return }
+    let half = b.half(g) + 0.5
+    let tall = b.tall(g) + 0.3
+    for i in 0..g.lying.len() {
+        let it = g.lying[i].clone()
+        if it.stack.is_empty() || !g.sulfur.swallowable.contains(it.stack.item.to_u32()) { continue }
+        if (it.at.x - b.at.x).abs() > half || (it.at.z - b.at.z).abs() > half || it.at.y < b.at.y - 0.3 || it.at.y > b.at.y + tall { continue }
+        b.gear[gear.BODY] = it.stack.with_count(1)
+        if it.stack.count <= 1 {
+            g.lying[i].stack = items.NOTHING
+            g.tell_near(it.at.x.floor().to_i32() >> 4, it.at.z.floor().to_i32() >> 4, ids.PLAY_OUT_REMOVE_ENTITIES, things.gone(it.id), -1)
+        } else {
+            g.lying[i].stack = it.stack.with_count(it.stack.count - 1)
+        }
+        show_body(b, mut g)
+        g.noise("minecraft:entity.sulfur_cube.absorb", b.at, game.HOSTILE, 1.0, 1.0, -1)
+        return
+    }
+}
+
+/// One tick of rigid-body physics, TNT fuse, and hot harm for a sulfur cube carrying a block.
+/// Returns true if movement was handled (suppressing normal hopping).
+pub fn step(mut g: game.Game, mut b: beasts.Beast) -> bool {
+    if b.kind_name(g) != "sulfur_cube" { return false }
+    if !has_block(b) {
+        swallow_ground(mut g, mut b)
+        return false
+    }
+    let a = archetype_of(g, b.gear[gear.BODY].item)
+    let half = b.half(g)
+    let tall = b.tall(g)
+    let old_at = b.at
+    let pre_v = b.v
+
+    let m = body.go(g.table, g.world, b.at, half, tall, b.v)
+    b.at = m.at
+
+    let on_ground = m.landed
+    if m.landed {
+        if pre_v.y < -0.15 && a.bounce > 0.0 {
+            let reb = -pre_v.y * a.bounce
+            if reb >= 0.05 {
+                b.v.y = reb
+                on_ground = false
+                g.noise("minecraft:entity.sulfur_cube.bounce", b.at, game.HOSTILE, 1.0, 1.0, -1)
+            } else {
+                b.v.y = 0.0
+            }
+        } else {
+            b.v.y = 0.0
+        }
+    } else if m.hit_head {
+        b.v.y = 0.0
+    } else {
+        if b.v.y == 0.0 && !body.free(g.table, g.world, body.Place { x: b.at.x, y: b.at.y - 0.01, z: b.at.z }, half, 0.01) {
+            on_ground = true
+        } else {
+            b.v.y = (b.v.y - GRAVITY) * a.air_drag
+        }
+    }
+
+    if m.hit_wall && a.bounce > 0.0 {
+        let bounced = false
+        if pre_v.x.abs() > 0.02 && (m.at.x - old_at.x).abs() < pre_v.x.abs() * 0.5 {
+            b.v.x = -pre_v.x * a.bounce
+            bounced = true
+        }
+        if pre_v.z.abs() > 0.02 && (m.at.z - old_at.z).abs() < pre_v.z.abs() * 0.5 {
+            b.v.z = -pre_v.z * a.bounce
+            bounced = true
+        }
+        if bounced { g.noise("minecraft:entity.sulfur_cube.bounce", b.at, game.HOSTILE, 1.0, 1.0, -1) }
+    }
+
+    let hdrag = if on_ground { a.air_drag * a.gnd_fric } else { a.air_drag }
+    b.v.x *= hdrag
+    b.v.z *= hdrag
+    if b.v.x.abs() < 0.0005 { b.v.x = 0.0 }
+    if b.v.z.abs() < 0.0005 { b.v.z = 0.0 }
+    b.landed = on_ground
+    b.peak = b.at.y
+
+    // Hot cube damages touching survival/adventure players.
+    if a.id == ARCH_HOT {
+        for fd in g.players.keys() {
+            let .Some(p) = g.players.get_view(fd) else { continue }
+            if !p.alive() || !health.hurts(p.mode) || p.sneaks { continue }
+            if (p.x - b.at.x).abs() <= half + 0.5 && (p.z - b.at.z).abs() <= half + 0.5 && p.y <= b.at.y + tall + 0.15 && p.y + 1.8 >= b.at.y {
+                let _ = health.hurt(mut g, fd, HOT_DAMAGE, "hot_floor", "death.attack.hotFloor")
+            }
+        }
+    }
+
+    // Explosive (TNT) cube fuse countdown.
+    if b.fuse > 0 {
+        b.fuse -= 1
+        if b.fuse == 0 {
+            let me = fight.Striker { entity: b.id, name: "entity.minecraft.sulfur_cube", at: b.at }
+            let breaks = g.rules.on("mob_griefing")
+            blast.go(mut g, b.at, TNT_POWER, me, if !breaks { .Nothing } else if g.rules.on("mob_explosion_drop_decay") { .Some } else { .All })
+            b.leaves_for_good(mut g)
+        }
+    }
+    true
+}
+
+/// Empties a `sulfur_cube_bucket` at `to`, spawning a small sulfur cube without placing water.
+pub fn empty_bucket(mut g: game.Game, fd: i32, p: game.Player, slot: u64, to: wire.Block) {
+    let middle = body.Place { x: to.x.to_f64() + 0.5, y: to.y.to_f64(), z: to.z.to_f64() + 0.5 }
+    if beasts.known(g, "sulfur_cube") is .Some(kind) {
+        let id = beasts.add(mut g, kind, middle, false)
+        if beasts.number(g, id) is .Some(bi) {
+            g.beasts[bi].resize(1, 4.0)
+        }
+    }
+    g.noise("minecraft:item.bucket.empty_sulfur_cube", middle, game.BLOCKS, 1.0, 1.0, fd)
+    if p.mode != join.CREATIVE {
+        hands.use_up(mut g, fd, slot, items.Stack { item: g.items.id("minecraft:bucket") ?? 0, count: 1, damage: 0, magic: 0, work: 0 })
+    }
+}
+
+test "all 12 archetypes have valid drag, friction and bounce" {
+    for i in 0..12u8 {
+        let a = arch(i)
+        assert(a.air_drag > 0.8 && a.air_drag <= 1.0)
+        assert(a.gnd_fric >= 0.2 && a.gnd_fric <= 0.98)
+        assert(a.bounce >= 0.0 && a.bounce <= 1.0)
+        assert(a.kb_vx > 0.0)
+    }
+}

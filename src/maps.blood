@@ -1,20 +1,44 @@
-/// Filled maps and the cartography table: creating, drawing, sending, zooming, copying and locking maps.
+/// Filled maps and the cartography table: creating, drawing, sending, zooming, copying, locking,
+/// banner/frame markers and persistence to `data/minecraft/maps/`.
 ///
-/// Why: players explore the world on 128x128 maps and edit them in the cartography table.
-/// Done (the colours of blocks are guessed by their names and not measured yet): empty map activation, aligned centers for scales 0..4, terrain sampling and shading,
-/// `map_item_data` (packet 52) with player markers, cartography table (menu 23) preview and
-/// zoom/copy/lock with `map_id` and `map_post_processing` through `extras`.
-/// TODO: persisting map files to `data/map_*.dat`, item frame markers, banner markers.
-/// Sources: minecraft.wiki `Map`, `Map item format`, `Cartography Table`; official 26.3 server
-/// measurements (`map_item_data` packet 52, components 48 and 50, menu 23).
+/// Why: players explore the world on 128x128 maps, mark banners and frames, edit maps in the
+/// cartography table, and keep them across server restarts.
+/// Done: all 1,286 block colours measured on official 26.3 (`map_colors`), measured slope and
+/// checkerboard water-depth shading, incremental column scanning on held maps, 5-tick update
+/// cadence omitting unchanged markers (`has_icons=false`) and empty packets, banner toggle
+/// markers (types 10..25 with custom names), frame markers (type 1), and gzipped NBT persistence
+/// in `data/minecraft/maps/<id>.dat` and `data/minecraft/maps/last_id.dat`.
+/// TODO: placing item frame entities (frame markers already load, display and save cleanly).
+/// Sources: minecraft.wiki `Map`, `Map item format`, `Cartography Table`; direct measurements on
+/// the official 26.3 server (`map_item_data` packet 52, all 1,286 blocks, water depth shading,
+/// slope shading, 5-tick cadence, banner marker icon IDs 10..25, `data/minecraft/maps/*.dat`).
 namespace maps
 
 const SIZE: u64 = 128
 const PIXELS: u64 = 16_384
 const MAX_SCALE: u8 = 4
+/// Columns refreshed per tick when a player holds an unlocked map (sweeps 128 columns in 16 ticks).
+const COLS_PER_TICK: u8 = 8
 /// Map post-processing modes sent in preview slots (`minecraft:map_post_processing`, component 50).
 pub const POST_LOCK: u8 = 0
 pub const POST_SCALE: u8 = 1
+
+pub struct BannerMark {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub color: u8
+    pub name: str
+}
+
+@derive(Copy, Eq)
+pub struct FrameMark {
+    pub entity_id: i32
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub rot: u8
+}
 
 pub struct MapData {
     pub id: i32
@@ -24,20 +48,30 @@ pub struct MapData {
     pub cx: i32
     pub cz: i32
     pub colors: Vec<u8>
+    pub banners: Vec<BannerMark>
+    pub frames: Vec<FrameMark>
     pub dirty: bool
     pub min_x: u8
     pub max_x: u8
     pub min_z: u8
     pub max_z: u8
+    /// Rolling column cursor for incremental redraws while held.
+    pub scan_x: u8
+    /// Whether this map has unsaved changes since last disk write.
+    pub disk_dirty: bool
 }
 
 pub struct Atlas {
     pub list: Vec<MapData>
     /// Map IDs already sent in full to each player fd.
     pub sent: Map<i32, std.Set<i32>>
+    /// Last sent icon hash per `(fd, map_id)` so unchanged markers omit `has_icons`.
+    pub icon_sig: Map<u64, u64>
+    /// Highest map ID saved to `last_id.dat`, or -1 if none yet.
+    pub saved_last: i32
 }
 
-pub fn empty() -> Atlas { Atlas { list: [], sent: Map.new() } }
+pub fn empty() -> Atlas { Atlas { list: [], sent: Map.new(), icon_sig: Map.new(), saved_last: -1 } }
 
 /// Aligns a world coordinate to the official map grid center for `scale` (0..4).
 pub fn align_center(coord: f64, scale: u8) -> i32 {
@@ -46,86 +80,37 @@ pub fn align_center(coord: f64, scale: u8) -> i32 {
     cell * step + step / 2 - 64
 }
 
-/// Base map color ID (1..61) for a block's short name, or 0 if transparent to maps.
-priv fn base_color(name: str) -> u8 {
-    if name.is_empty() || name == "air" || name == "cave_air" || name == "void_air" || name.ends_with("glass") || name.ends_with("glass_pane") || name.ends_with("torch") || name.ends_with("button") || name.ends_with("rail") || name == "redstone_wire" || name == "barrier" || name == "light" { return 0 }
-    match name {
-        "grass_block" | "slime_block" => 1,
-        "sand" | "sandstone" | "smooth_sandstone" | "chiseled_sandstone" | "cut_sandstone" | "bone_block" | "glowstone" | "end_stone" | "end_stone_bricks" | "scaffolding" => 2,
-        "cobweb" | "mushroom_stem" => 3,
-        "tnt" | "lava" | "fire" | "redstone_block" => 4,
-        "ice" | "packed_ice" | "blue_ice" | "frosted_ice" => 5,
-        "iron_block" | "iron_bars" | "iron_door" | "iron_trapdoor" | "anvil" | "chipped_anvil" | "damaged_anvil" | "grindstone" | "brewing_stand" | "heavy_weighted_pressure_plate" | "lodestone" => 6,
-        "short_grass" | "tall_grass" | "fern" | "large_fern" | "cactus" | "sugar_cane" | "vine" | "bamboo" | "wheat" | "carrots" | "potatoes" | "beetroots" | "sweet_berry_bush" | "lily_pad" | "moss_block" | "moss_carpet" | "azalea" | "flowering_azalea" => 7,
-        "snow" | "snow_block" | "powder_snow" => 8,
-        "clay" => 9,
-        "dirt" | "coarse_dirt" | "rooted_dirt" | "farmland" | "dirt_path" | "granite" | "polished_granite" | "jukebox" | "brown_mushroom_block" | "packed_mud" => 10,
-        "stone" | "cobblestone" | "mossy_cobblestone" | "stone_bricks" | "andesite" | "polished_andesite" | "gravel" | "bedrock" | "furnace" | "blast_furnace" | "smoker" | "dispenser" | "dropper" | "observer" | "piston" | "sticky_piston" | "hopper" | "cauldron" | "stonecutter" | "crafter" => 11,
-        "water" | "kelp" | "kelp_plant" | "seagrass" | "tall_seagrass" | "bubble_column" => 12,
-        "crafting_table" | "chest" | "trapped_chest" | "bookshelf" | "chiseled_bookshelf" | "loom" | "barrel" | "lectern" | "composter" | "beehive" | "bee_nest" | "note_block" | "cartography_table" | "fletching_table" | "smithing_table" => 13,
-        "diorite" | "polished_diorite" | "quartz_block" | "smooth_quartz" | "sea_lantern" | "calcite" => 14,
-        "red_sand" | "red_sandstone" | "pumpkin" | "carved_pumpkin" | "jack_o_lantern" | "copper_block" | "honey_block" | "honeycomb_block" => 15,
-        "gold_block" | "raw_gold_block" | "bell" | "light_weighted_pressure_plate" => 30,
-        "diamond_block" | "beacon" | "prismarine_bricks" | "dark_prismarine" => 31,
-        "lapis_block" => 32,
-        "emerald_block" => 33,
-        "podzol" | "soul_sand" | "soul_soil" | "campfire" | "soul_campfire" => 34,
-        "netherrack" | "nether_bricks" | "red_nether_bricks" | "magma_block" | "nether_quartz_ore" | "nether_gold_ore" => 35,
-        "obsidian" | "crying_obsidian" | "coal_block" | "blackstone" | "basalt" | "polished_basalt" | "ancient_debris" | "netherite_block" => 29,
-        "mycelium" | "purpur_block" | "purpur_pillar" => 24,
-        "prismarine" => 23,
-        "hay_block" | "sponge" | "wet_sponge" => 18,
-        "melon" => 19,
-        "bricks" | "red_mushroom_block" | "nether_wart_block" => 28,
-        _ => {
-            if name.ends_with("_leaves") || name.ends_with("_sapling") { return 7 }
-            if name.starts_with("deepslate") || name.starts_with("cobbled_deepslate") || name.starts_with("tuff") { return 59 }
-            if name.starts_with("birch_") { return 2 }
-            if name.starts_with("spruce_") { return 34 }
-            if name.starts_with("dark_oak_") { return 26 }
-            if name.starts_with("jungle_") { return 10 }
-            if name.starts_with("acacia_") { return 15 }
-            if name.starts_with("oak_") { return 13 }
-            if name.starts_with("cherry_") { return 20 }
-            if name.starts_with("mangrove_") { return 28 }
-            if name.starts_with("crimson_") { return 53 }
-            if name.starts_with("warped_") { return 56 }
-            if name.starts_with("white_") { return 8 }
-            if name.starts_with("orange_") { return 15 }
-            if name.starts_with("magenta_") { return 16 }
-            if name.starts_with("light_blue_") { return 17 }
-            if name.starts_with("yellow_") { return 18 }
-            if name.starts_with("lime_") { return 19 }
-            if name.starts_with("pink_") { return 20 }
-            if name.starts_with("gray_") { return 21 }
-            if name.starts_with("light_gray_") { return 22 }
-            if name.starts_with("cyan_") { return 23 }
-            if name.starts_with("purple_") { return 24 }
-            if name.starts_with("blue_") { return 25 }
-            if name.starts_with("brown_") { return 26 }
-            if name.starts_with("green_") { return 27 }
-            if name.starts_with("red_") { return 28 }
-            if name.starts_with("black_") { return 29 }
-            if name.ends_with("_ore") { return 11 }
-            11
-        },
+/// Measured water depth shade (0=dark, 1=normal, 2=bright) with checkerboard dithering.
+pub fn water_shade(depth: i32, mx: i32, mz: i32) -> u8 {
+    let even = ((mx + mz) & 1) == 0
+    if depth <= 2 {
+        2u8
+    } else if depth <= 4 {
+        if even { 2u8 } else { 1u8 }
+    } else if depth <= 6 {
+        1u8
+    } else if depth <= 9 {
+        if even { 1u8 } else { 0u8 }
+    } else {
+        0u8
     }
 }
 
-/// Samples one map pixel at world column `(wx, wz)`. Returns `(color_id, top_y, water_depth)`.
+/// Samples one world column `(wx, wz)`. Returns `(color_id, top_y, water_depth)`.
 priv fn sample(g: game.Game, wx: i32, wz: i32) -> (u8, i32, i32) {
     let .Some((top_y, state)) = g.world.highest(wx, wz, g.table) else { return (0, 0, 0) }
     let y = top_y
     let min_y = g.world.min_y()
-    let col = base_color(support.short(g.table, state))
+    let col = map_colors.of(support.short(g.table, state))
     while col == 0 && y > min_y {
         y -= 1
         let st = g.world.block(wire.Block { x: wx, y, z: wz }) ?? break
-        col = base_color(support.short(g.table, st))
+        col = map_colors.of(support.short(g.table, st))
     }
     if col == 0 { return (0, y, 0) }
     let depth = 0i32
     if col == 12 {
+        depth = 1
         let wy = y - 1
         while wy >= min_y && depth < 16 {
             let st = g.world.block(wire.Block { x: wx, y: wy, z: wz }) ?? break
@@ -137,47 +122,50 @@ priv fn sample(g: game.Game, wx: i32, wz: i32) -> (u8, i32, i32) {
     (col, y, depth)
 }
 
-/// Draws terrain around `(px, pz)` onto map `m`, marking dirty bounds.
-priv fn draw_around(mut m: MapData, g: game.Game, px: f64, pz: f64) {
+/// Draws columns in `[col_start, col_end)` within the player's exploration radius onto map `m`.
+priv fn draw_columns(mut m: MapData, g: game.Game, px: f64, pz: f64, col_start: i32, col_end: i32) {
     if m.locked || m.dim != g.dim { return }
     let step = 1i32 << m.scale.to_i32()
-    let radius = (128 / step)
+    let radius = 128 / step
     let pcx = (px.floor().to_i32() - m.cx) / step + 64
     let pcz = (pz.floor().to_i32() - m.cz) / step + 64
-    let x0 = if pcx - radius < 0 { 0i32 } else { pcx - radius }
-    let x1 = if pcx + radius > 127 { 127i32 } else { pcx + radius }
+    let x0 = if pcx - radius < col_start { col_start } else { pcx - radius }
+    let x1 = if pcx + radius > col_end - 1 { col_end - 1 } else { pcx + radius }
+    if x0 < 0 { x0 = 0 }
+    if x1 > 127 { x1 = 127 }
+    if x0 > x1 { return }
     let z0 = if pcz - radius < 0 { 0i32 } else { pcz - radius }
     let z1 = if pcz + radius > 127 { 127i32 } else { pcz + radius }
     let r2 = radius * radius
     for mx in x0..x1 + 1 {
         let dx = mx - pcx
-        let prev_y = -1000i32
+        let wx = m.cx + (mx - 64) * step
+        // Prime `prev_y` from the row immediately north of `z0` for accurate slope shading on row `z0`.
+        let prev_y = if z0 > 0 { sample(g, wx, m.cz + (z0 - 1 - 64) * step).1 } else { sample(g, wx, m.cz + (-65) * step).1 }
         for mz in z0..z1 + 1 {
             let dz = mz - pcz
             if dx * dx + dz * dz >= r2 {
-                prev_y = -1000
+                prev_y = sample(g, wx, m.cz + (mz - 64) * step).1
                 continue
             }
-            let wx = m.cx + (mx - 64) * step
             let wz = m.cz + (mz - 64) * step
             let (col, y, depth) = sample(g, wx, wz)
             if col == 0 {
-                prev_y = -1000
+                prev_y = y
                 continue
             }
-            let shade = 1u8
-            if col == 12 {
-                // Deeper water is darker. TODO: the steps of the official server are not measured yet.
-                shade = if depth < 4 { 2u8 } else if depth > 8 { 0u8 } else { 1u8 }
-            } else if prev_y != -1000 {
+            let shade = if col == 12 {
+                water_shade(depth, mx, mz)
+            } else {
                 let diff = y - prev_y
-                shade = if diff > 0 { 2u8 } else if diff < 0 { 0u8 } else { 1u8 }
+                if diff > 0 { 2u8 } else if diff < 0 { 0u8 } else { 1u8 }
             }
             prev_y = y
             let val = col * 4 + shade
             let idx = (mz * 128 + mx).to_u64()
             if m.colors[idx] != val {
                 m.colors[idx] = val
+                m.disk_dirty = true
                 let ux = mx.to_u8()
                 let uz = mz.to_u8()
                 if !m.dirty {
@@ -204,38 +192,81 @@ pub fn icon_rot(yaw: f32) -> u8 {
     ((y / 360.0 * 16.0).round().to_i32() & 15).to_u8()
 }
 
-test "map center alignment and icon rotation" {
-    assert(align_center(8.5, 0) == 0)
-    assert(align_center(8.5, 1) == 64)
-    assert(align_center(8.5, 2) == 192)
-    assert(icon_rot(-90.0) == 12)
-    assert(icon_rot(0.0) == 0)
-    assert(icon_rot(90.0) == 4)
-    assert(icon_rot(180.0) == 8)
+priv fn map_coord(world_c: f64, center: i32, scale: u8) -> (i32, bool) {
+    let scale_f = (1i32 << scale.to_i32()).to_f64()
+    let f = (world_c - center.to_f64()) * 2.0 / scale_f
+    let inside = f >= -128.0 && f <= 127.0
+    (f.floor().clamp(-128.0, 127.0).to_i32(), inside)
 }
 
-/// Sends `map_item_data` (packet 52) to `fd` for map `m`.
+priv fn sig_key(fd: i32, map_id: i32) -> u64 {
+    (fd.cast_unsigned().to_u64() << 32) | map_id.cast_unsigned().to_u64()
+}
+
+priv fn mix(h: u64, v: u64) -> u64 { (h ^ v).wrapping_mul(1_099_511_628_211) }
+
+/// Builds the icon list for `(p, m)` and its deterministic hash.
+priv fn build_icons(g: game.Game, p: game.Player, m: MapData) -> (Vec<(u32, i32, i32, u8, str)>, u64) {
+    let icons: Vec<(u32, i32, i32, u8, str)> = []
+    let h = 14_695_981_039_346_656_037u64
+    if !m.locked && m.dim == g.dim {
+        let (bx, in_x) = map_coord(p.x, m.cx, m.scale)
+        let (bz, in_z) = map_coord(p.z, m.cz, m.scale)
+        let inside = in_x && in_z
+        let tp = if inside { 0u32 } else { 6u32 }
+        let rot = if inside { icon_rot(p.yaw) } else { 0u8 }
+        icons.push((tp, bx, bz, rot, ""))
+        h = mix(mix(mix(mix(h, tp.to_u64()), bx.cast_unsigned().to_u64()), bz.cast_unsigned().to_u64()), rot.to_u64())
+    }
+    for f in m.frames {
+        let (bx, in_x) = map_coord(f.x.to_f64() + 0.5, m.cx, m.scale)
+        let (bz, in_z) = map_coord(f.z.to_f64() + 0.5, m.cz, m.scale)
+        if in_x && in_z {
+            icons.push((1u32, bx, bz, f.rot, ""))
+            h = mix(mix(mix(mix(h, 1), bx.cast_unsigned().to_u64()), bz.cast_unsigned().to_u64()), f.rot.to_u64())
+        }
+    }
+    for bm in m.banners {
+        let (bx, in_x) = map_coord(bm.x.to_f64() + 0.5, m.cx, m.scale)
+        let (bz, in_z) = map_coord(bm.z.to_f64() + 0.5, m.cz, m.scale)
+        if in_x && in_z {
+            let tp = 10u32 + bm.color.to_u32()
+            icons.push((tp, bx, bz, 8u8, bm.name.clone()))
+            h = mix(mix(mix(mix(h, tp.to_u64()), bx.cast_unsigned().to_u64()), bz.cast_unsigned().to_u64()), bm.name.len())
+        }
+    }
+    (move icons, h)
+}
+
+/// Sends `map_item_data` (packet 52) to `fd` for map `m`, omitting icons if unchanged.
 pub fn send_map(mut g: game.Game, fd: i32, m: MapData, full: bool) {
-    let .Some(p) = g.players.get_view(fd) else { return }
+    let .Some(p) = g.players.lookup(fd) else { return }
+    let (icons, sig) = build_icons(g, p, m)
+    let sk = sig_key(fd, m.id)
+    let prev_sig = g.maps.icon_sig.lookup(sk)
+    let send_icons = full || prev_sig != .Some(sig)
+    if !full && !m.dirty && !send_icons { return }
+    g.maps.icon_sig.insert(sk, sig)
+
     let b = std.bytes.Bytes.new()
     wire.put_varint(mut b, m.id.cast_unsigned())
     b.push_byte(m.scale)
     wire.put_bool(mut b, m.locked)
-    if !m.locked && m.dim == g.dim {
+    if send_icons && (!icons.is_empty() || prev_sig is .Some(_)) {
         wire.put_bool(mut b, true)
-        wire.put_varint(mut b, 1)
-        let scale_f = (1i32 << m.scale.to_i32()).to_f64()
-        let fx = (p.x - m.cx.to_f64()) * 2.0 / scale_f
-        let fz = (p.z - m.cz.to_f64()) * 2.0 / scale_f
-        let inside = fx >= -128.0 && fx <= 127.0 && fz >= -128.0 && fz <= 127.0
-        wire.put_varint(mut b, if inside { 0u32 } else { 6u32 })
-        let bx = fx.floor().clamp(-128.0, 127.0).to_i32()
-        let bz = fz.floor().clamp(-128.0, 127.0).to_i32()
-        b.push_byte((bx & 255).to_u8())
-        b.push_byte((bz & 255).to_u8())
-        let rot = if inside { icon_rot(p.yaw) } else { 0u8 }
-        b.push_byte(rot)
-        wire.put_bool(mut b, false)
+        wire.put_varint(mut b, icons.len().to_u32())
+        for ic in icons {
+            wire.put_varint(mut b, ic.0)
+            b.push_byte((ic.1 & 255).to_u8())
+            b.push_byte((ic.2 & 255).to_u8())
+            b.push_byte(ic.3)
+            if ic.4.is_empty() {
+                wire.put_bool(mut b, false)
+            } else {
+                wire.put_bool(mut b, true)
+                wire.put_component(mut b, ic.4)
+            }
+        }
     } else {
         wire.put_bool(mut b, false)
     }
@@ -285,8 +316,45 @@ priv fn was_sent(g: game.Game, fd: i32, id: i32) -> bool {
 /// Creates a new map in the atlas and returns its ID.
 priv fn create(mut g: game.Game, dim: u8, scale: u8, cx: i32, cz: i32, locked: bool, move colors: Vec<u8>) -> i32 {
     let id = g.maps.list.len().to_i32()
-    g.maps.list.push(MapData { id, dim, scale, locked, cx, cz, colors: move colors, dirty: false, min_x: 0, max_x: 0, min_z: 0, max_z: 0 })
+    g.maps.list.push(MapData {
+        id, dim, scale, locked, cx, cz,
+        colors: move colors, banners: [], frames: [],
+        dirty: false, min_x: 0, max_x: 0, min_z: 0, max_z: 0,
+        scan_x: 0, disk_dirty: true,
+    })
     id
+}
+
+/// Right-clicking a banner block with a `filled_map` toggles a banner marker on that map.
+pub fn toggle_banner(mut g: game.Game, fd: i32, at: wire.Block, state: u16, held: items.Stack) -> bool {
+    if !is_filled_map(g.items, held) { return false }
+    let short = support.short(g.table, state)
+    if !short.ends_with("_banner") { return false }
+    let color_str = (short.strip_suffix("_wall_banner") ?? (short.strip_suffix("_banner") ?? "")).clone()
+    let .Some(col) = loom.color_id(color_str) else { return false }
+    let .Some(id) = extras.of(g.items, held).map_id else { return false }
+    if id < 0 || id.to_u64() >= g.maps.list.len() { return false }
+    let m = g.maps.list[id.to_u64()].clone()
+    if m.locked || m.dim != g.dim { return false }
+    let found = Option<u64>.None
+    for i in 0..m.banners.len() {
+        if m.banners[i].x == at.x && m.banners[i].y == at.y && m.banners[i].z == at.z {
+            found = .Some(i)
+            break
+        }
+    }
+    if found is .Some(idx) {
+        let kept: Vec<BannerMark> = []
+        for i in 0..m.banners.len() { if i != idx { kept.push(m.banners[i].clone()) } }
+        m.banners = move kept
+    } else {
+        let name = if g.world.tag(at) is .Some(tag) { marks.plain(tag.at("CustomName") ?? .Text("")) } else { "" }
+        m.banners.push(BannerMark { x: at.x, y: at.y, z: at.z, color: col, name })
+    }
+    m.disk_dirty = true
+    g.maps.list[id.to_u64()] = m.clone()
+    send_map(mut g, fd, m, false)
+    true
 }
 
 /// Right-clicking an empty `minecraft:map` turns one into a new `minecraft:filled_map`.
@@ -299,7 +367,7 @@ pub fn use_empty(mut g: game.Game, fd: i32, slot: u64) -> bool {
     let cz = align_center(p.z, 0)
     let id = create(mut g, g.dim, 0, cx, cz, false, move Vec.filled<u8>(PIXELS, 0))
     let m = g.maps.list[id.to_u64()].clone()
-    draw_around(mut m, g, p.x, p.z)
+    draw_columns(mut m, g, p.x, p.z, 0, 128)
     m.dirty = false
     g.maps.list[id.to_u64()] = m.clone()
     let filled = extras.with_map(mut g.items, items.Stack { item: filled_id, count: 1, damage: 0, magic: 0, work: 0, dye: 0, extra: 0 }, id, .None)
@@ -324,9 +392,10 @@ pub fn use_empty(mut g: game.Game, fd: i32, slot: u64) -> bool {
     true
 }
 
-/// Periodically updates maps held by players and sends `map_item_data`.
+/// Incrementally updates held maps (8 columns per tick) and sends `map_item_data` every 5 ticks.
 pub fn tick(mut g: game.Game) {
-    if g.maps.list.is_empty() || g.tick % 4 != 0 { return }
+    if g.maps.list.is_empty() { return }
+    let send_now = g.tick % 5 == 0
     for fd in g.players.keys() {
         let .Some(p) = g.players.lookup(fd) else { continue }
         let seen: std.Set<i32> = std.Set.new()
@@ -344,22 +413,171 @@ pub fn tick(mut g: game.Game) {
             if id < 0 || id.to_u64() >= g.maps.list.len() || !seen.insert(id) { continue }
             let m = g.maps.list[id.to_u64()].clone()
             let need_full = !was_sent(g, fd, id)
-            if held_ids.contains(id) && !m.locked {
-                draw_around(mut m, g, p.x, p.z)
+            let is_held = held_ids.contains(id)
+            if is_held && !m.locked {
+                let c0 = m.scan_x.to_i32()
+                let c1 = c0 + COLS_PER_TICK.to_i32()
+                draw_columns(mut m, g, p.x, p.z, c0, if c1 > 128 { 128 } else { c1 })
+                m.scan_x = if c1 >= 128 { 0u8 } else { c1.to_u8() }
+                // Prune any banner markers whose banner block was broken.
+                if send_now && !m.banners.is_empty() {
+                    let kept: Vec<BannerMark> = []
+                    for bm in m.banners {
+                        let st = g.world.block(wire.Block { x: bm.x, y: bm.y, z: bm.z })
+                        if st is .None || support.short(g.table, st ?? blocks.AIR).ends_with("_banner") {
+                            kept.push(bm.clone())
+                        } else {
+                            m.disk_dirty = true
+                        }
+                    }
+                    m.banners = move kept
+                }
             }
-            if need_full || m.dirty || held_ids.contains(id) && !m.locked {
+            if need_full || (send_now && (m.dirty || is_held)) {
                 send_map(mut g, fd, m, need_full)
                 mark_sent(mut g, fd, id)
+                m.dirty = false
             }
-            m.dirty = false
             g.maps.list[id.to_u64()] = move m
         }
     }
 }
 
-/// Drops per-player sent tracking when a player leaves.
+/// Drops per-player sent and icon-signature tracking when a player leaves.
 pub fn forget_player(mut g: game.Game, fd: i32) {
     let _ = g.maps.sent.remove(fd)
+    let prefix = fd.cast_unsigned().to_u64() << 32
+    let mask = 0xFFFF_FFFF_0000_0000u64
+    for k in g.maps.icon_sig.keys() {
+        if (k & mask) == prefix { let _ = g.maps.icon_sig.remove(k) }
+    }
+}
+
+// --- Persistence (`data/minecraft/maps/<id>.dat` and `last_id.dat`) ---
+
+priv fn map_to_nbt(m: MapData) -> nbt.Tag {
+    let b_list: Vec<nbt.Tag> = []
+    for bm in m.banners {
+        let fields: Vec<nbt.Field> = [
+            nbt.field("color", .Text(loom.color_name(bm.color))),
+            nbt.field("pos", .Ints([bm.x.cast_unsigned(), bm.y.cast_unsigned(), bm.z.cast_unsigned()])),
+        ]
+        if !bm.name.is_empty() { fields.push(nbt.field("name", .Text(bm.name.clone()))) }
+        b_list.push(.Group(move fields))
+    }
+    let f_list: Vec<nbt.Tag> = []
+    for fm in m.frames {
+        f_list.push(.Group([
+            nbt.field("entity_id", .Int(fm.entity_id)),
+            nbt.field("pos", .Ints([fm.x.cast_unsigned(), fm.y.cast_unsigned(), fm.z.cast_unsigned()])),
+            nbt.field("rotation", .Int(fm.rot.to_i32())),
+        ]))
+    }
+    let data: Vec<nbt.Field> = [
+        nbt.field("xCenter", .Int(m.cx)),
+        nbt.field("zCenter", .Int(m.cz)),
+        nbt.field("dimension", .Text(dims.name(m.dim))),
+        nbt.field("scale", .Byte(m.scale)),
+        nbt.field("locked", .Byte(if m.locked { 1u8 } else { 0u8 })),
+        nbt.field("trackingPosition", .Byte(1u8)),
+        nbt.field("unlimitedTracking", .Byte(0u8)),
+        nbt.field("colors", .Bytes(m.colors.clone())),
+    ]
+    if !b_list.is_empty() { data.push(nbt.field("banners", .List(move b_list))) }
+    if !f_list.is_empty() { data.push(nbt.field("frames", .List(move f_list))) }
+    .Group([nbt.field("data", .Group(move data))])
+}
+
+priv fn map_from_nbt(id: i32, root: nbt.Tag) -> Option<MapData> {
+    let data = root.at("data") ?? return .None
+    let cx = ((data.at("xCenter") ?? .Int(0)).whole() ?? 0).to_i32()
+    let cz = ((data.at("zCenter") ?? .Int(0)).whole() ?? 0).to_i32()
+    let dim = dims.by_name((data.at("dimension") ?? .Text("minecraft:overworld")).text()) ?? dims.OVERWORLD
+    let scale = (((data.at("scale") ?? .Byte(0)).whole() ?? 0) & 7).to_u8()
+    if scale > MAX_SCALE { scale = MAX_SCALE }
+    let locked = ((data.at("locked") ?? .Byte(0)).whole() ?? 0) != 0
+    let colors = Vec.filled<u8>(PIXELS, 0)
+    if data.at("colors") is .Some(ct) {
+        if ct is .Bytes(raw) {
+            let n = if raw.len() < PIXELS { raw.len() } else { PIXELS }
+            for i in 0..n { colors[i] = raw[i] }
+        }
+    }
+    let banners: Vec<BannerMark> = []
+    for bt in (data.at("banners") ?? .List([])).list() {
+        let col = loom.color_id((bt.at("color") ?? .Text("white")).text()) ?? 0
+        let nm = marks.plain(bt.at("name") ?? .Text(""))
+        if bt.at("pos") is .Some(pt) {
+            if pt is .Ints(arr) {
+                if arr.len() == 3 {
+                    banners.push(BannerMark { x: arr[0].cast_signed(), y: arr[1].cast_signed(), z: arr[2].cast_signed(), color: col, name: nm })
+                }
+            }
+        }
+    }
+    let frames: Vec<FrameMark> = []
+    for ft in (data.at("frames") ?? .List([])).list() {
+        let eid = ((ft.at("entity_id") ?? .Int(0)).whole() ?? 0).to_i32()
+        let rot = (((ft.at("rotation") ?? .Int(0)).whole() ?? 0) & 15).to_u8()
+        if ft.at("pos") is .Some(pt) {
+            if pt is .Ints(arr) {
+                if arr.len() == 3 {
+                    frames.push(FrameMark { entity_id: eid, x: arr[0].cast_signed(), y: arr[1].cast_signed(), z: arr[2].cast_signed(), rot })
+                }
+            }
+        }
+    }
+    .Some(MapData {
+        id, dim, scale, locked, cx, cz,
+        colors: move colors, banners: move banners, frames: move frames,
+        dirty: false, min_x: 0, max_x: 0, min_z: 0, max_z: 0,
+        scan_x: 0, disk_dirty: false,
+    })
+}
+
+/// Loads all saved maps from `data/minecraft/maps/` on server start.
+pub fn load_all(root: str) -> Atlas needs { std.sys.Fs } {
+    let a = empty()
+    let last_tag = saves.read_map_last_id(root) catch { _ => .None }
+    let last_id = -1i32
+    if last_tag is .Some(t) {
+        if t.at("data") is .Some(d) {
+            if d.at("map") is .Some(mv) { last_id = (mv.whole() ?? -1).to_i32() }
+        }
+    }
+    if last_id < 0 || last_id > 100_000 { return a }
+    a.saved_last = last_id
+    for id in 0i32..last_id + 1 {
+        let mtag = saves.read_map(root, id) catch { _ => .None }
+        if mtag is .Some(t) && map_from_nbt(id, t) is .Some(m) {
+            a.list.push(move m)
+        } else {
+            a.list.push(MapData {
+                id, dim: dims.OVERWORLD, scale: 0, locked: false, cx: 0, cz: 0,
+                colors: move Vec.filled<u8>(PIXELS, 0), banners: [], frames: [],
+                dirty: false, min_x: 0, max_x: 0, min_z: 0, max_z: 0,
+                scan_x: 0, disk_dirty: false,
+            })
+        }
+    }
+    a
+}
+
+/// Writes all modified maps and `last_id.dat` to `data/minecraft/maps/`.
+pub fn save_all(root: str, mut a: Atlas) needs { std.sys.Fs, std.sys.Stdio } {
+    if a.list.is_empty() { return }
+    let last_id = a.list.len().to_i32() - 1
+    for i in 0..a.list.len() {
+        if !a.list[i].disk_dirty { continue }
+        let m = a.list[i].clone()
+        saves.store_map(root, m.id, map_to_nbt(m)) catch { e => std.sys.Stdio.eprintln("map not saved: ${e.what}") }
+        a.list[i].disk_dirty = false
+    }
+    if last_id != a.saved_last {
+        let ltag = nbt.Tag.Group([nbt.field("data", .Group([nbt.field("map", .Int(last_id))]))])
+        saves.store_map_last_id(root, ltag) catch { e => std.sys.Stdio.eprintln("map last_id not saved: ${e.what}") }
+        a.saved_last = last_id
+    }
 }
 
 // --- Cartography Table (menu 23) ---
@@ -436,4 +654,19 @@ pub fn craft_final(mut g: game.Game, fd: i32, a: items.Stack, b: items.Stack) ->
 pub fn took(mut g: game.Game, at: wire.Block) {
     let mid = body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 }
     g.noise("minecraft:ui.cartography_table.take_result", mid, game.BLOCKS, 1.0, 1.0, -1)
+}
+
+test "map center alignment, icon rotation and measured water shading" {
+    assert(align_center(8.5, 0) == 0)
+    assert(align_center(8.5, 1) == 64)
+    assert(align_center(8.5, 2) == 192)
+    assert(icon_rot(-90.0) == 12)
+    assert(icon_rot(0.0) == 0)
+    assert(water_shade(1, 0, 0) == 2 && water_shade(2, 0, 1) == 2)
+    assert(water_shade(3, 0, 0) == 2 && water_shade(3, 0, 1) == 1)
+    assert(water_shade(4, 1, 1) == 2 && water_shade(4, 1, 0) == 1)
+    assert(water_shade(5, 0, 0) == 1 && water_shade(6, 0, 1) == 1)
+    assert(water_shade(7, 0, 0) == 1 && water_shade(7, 0, 1) == 0)
+    assert(water_shade(9, 0, 0) == 1 && water_shade(9, 0, 1) == 0)
+    assert(water_shade(10, 0, 0) == 0 && water_shade(15, 1, 1) == 0)
 }

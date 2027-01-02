@@ -56,6 +56,7 @@ pub fn shoot(mut g: game.Game, who: fight.Striker, from: body.Place, v: body.Pla
     let turned = angles(v)
     let a = Arrow { id, uuid: (g.dice.long(), g.dice.long()), at: from, v, yaw: turned.0, pitch: turned.1, harm, critical, stuck: false, age: 0, who: who.clone(), left: false, item, pickup, flames: false, punch: 0, bolt: false, seen: std.Set.new() }
     g.arrows.push(move a)
+    wardens.vibrate(mut g, from, who.entity, wardens.FREQ_SHOOT)
 }
 
 priv fn angles(v: body.Place) -> (f32, f32) {

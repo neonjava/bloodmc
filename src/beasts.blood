@@ -56,8 +56,9 @@ pub struct Book {
     pub kinds: Vec<Kind>
     /// For each biome the chances of each group of creatures.
     wild: Vec<Vec<Vec<Chance>>>
-    /// Numbers of the arrow and of what an explosion shows.
+    /// Numbers of the arrow, trident and of what an explosion shows.
     pub arrow: u32
+    pub trident: u32
     /// Small and large fireball, wind charge, bullet of a shulker.
     pub fireballs: Vec<u32>
     pub fangs: u32
@@ -251,7 +252,7 @@ priv fn chances(list: std.json.Value) -> Vec<Chance> {
 }
 
 pub fn load(data: str, r: registry.Registries) -> Book needs { std.sys.Fs } fails { registry.Problem } {
-    let b = Book { all: std.Set.new(), kin: Map.new(), cats: r.names("minecraft:cat_variant"), biomes: r.names("minecraft:worldgen/biome"), kinds: [], wild: [], arrow: r.number("minecraft:entity_type", "minecraft:arrow") ?? 0, fireballs: [], fangs: r.number("minecraft:entity_type", "minecraft:evoker_fangs") ?? 0, gust: r.number("minecraft:particle_type", "minecraft:gust_emitter_large") ?? 0, boom: r.number("minecraft:particle_type", "minecraft:sonic_boom") ?? 0, faller: r.number("minecraft:entity_type", "minecraft:falling_block") ?? 0, charge: r.number("minecraft:entity_type", "minecraft:tnt") ?? 0, orb: r.number("minecraft:entity_type", "minecraft:experience_orb") ?? 0, thrown: [], boats: [], carts: [], climes: [], bolt: r.number("minecraft:entity_type", "minecraft:lightning_bolt") ?? 0, burst: r.number("minecraft:particle_type", "minecraft:explosion_emitter") ?? 0, pop: r.number("minecraft:particle_type", "minecraft:explosion") ?? 0, poof: r.number("minecraft:particle_type", "minecraft:poof") ?? 0, smoke: r.number("minecraft:particle_type", "minecraft:smoke") ?? 0 }
+    let b = Book { all: std.Set.new(), kin: Map.new(), cats: r.names("minecraft:cat_variant"), biomes: r.names("minecraft:worldgen/biome"), kinds: [], wild: [], arrow: r.number("minecraft:entity_type", "minecraft:arrow") ?? 0, trident: r.number("minecraft:entity_type", "minecraft:trident") ?? 0, fireballs: [], fangs: r.number("minecraft:entity_type", "minecraft:evoker_fangs") ?? 0, gust: r.number("minecraft:particle_type", "minecraft:gust_emitter_large") ?? 0, boom: r.number("minecraft:particle_type", "minecraft:sonic_boom") ?? 0, faller: r.number("minecraft:entity_type", "minecraft:falling_block") ?? 0, charge: r.number("minecraft:entity_type", "minecraft:tnt") ?? 0, orb: r.number("minecraft:entity_type", "minecraft:experience_orb") ?? 0, thrown: [], boats: [], carts: [], climes: [], bolt: r.number("minecraft:entity_type", "minecraft:lightning_bolt") ?? 0, burst: r.number("minecraft:particle_type", "minecraft:explosion_emitter") ?? 0, pop: r.number("minecraft:particle_type", "minecraft:explosion") ?? 0, poof: r.number("minecraft:particle_type", "minecraft:poof") ?? 0, smoke: r.number("minecraft:particle_type", "minecraft:smoke") ?? 0 }
     for name in ["snowball", "egg", "ender_pearl", "splash_potion", "experience_bottle"] { b.thrown.push(r.number("minecraft:entity_type", "minecraft:$name") ?? 0) }
     for name in ["small_fireball", "fireball", "breeze_wind_charge", "shulker_bullet", "wither_skull"] { b.fireballs.push(r.number("minecraft:entity_type", "minecraft:$name") ?? 0) }
     for name in r.names("minecraft:entity_type") { let _ = b.all.insert((name.strip_prefix("minecraft:") ?? name).clone()) }
@@ -468,7 +469,7 @@ pub fn add(mut g: game.Game, kind: u64, at: body.Place, calf: bool) -> u32 {
 }
 
 /// Makes a slime of a size. Its health goes with it.
-priv fn Beast.resize(mut b: Beast, size: u8, each: f32) {
+pub fn Beast.resize(mut b: Beast, size: u8, each: f32) {
     b.size = size
     // Slimes have the square of their size, sulfur cubes the same for each half block.
     b.health = if each > 0.0 { size.to_f32() * each } else { (size.to_u32() * size.to_u32()).to_f32() }
@@ -609,6 +610,12 @@ priv fn Beast.looks(b: Beast, g: game.Game) -> std.bytes.Bytes {
         },
         "strider" => out.push_bytes([19u8, 8u8, if b.aims > 0 { 1u8 } else { 0u8 }]),
         "rabbit" | "axolotl" => out.push_bytes([18u8, 1u8, b.coat.to_u8()]),
+        "sulfur_cube" => {
+            if b.fuse > 0 {
+                out.push_bytes([19u8, 1u8])
+                wire.put_varint(mut out, b.fuse)
+            }
+        },
         _ => (),
     }
     // A bat that does not hang.
@@ -653,9 +660,23 @@ pub fn hurt(mut g: game.Game, i: u64, harm: f32, kind: str, by: Option<fight.Str
     let b = g.beasts[i].clone()
     if b.dying > 0 || harm <= 0.0 { return false }
     // Breezes turn back what is shot at them.
-    if kind == "arrow" && g.herd.kinds[b.kind].name == breezes.NAME { return false }
+    if (kind == "arrow" || kind == "trident") && g.herd.kinds[b.kind].name == breezes.NAME { return false }
     if g.herd.kinds[b.kind].name == withers.NAME && withers.shrugs(g, b, kind) { return false }
     if (b.spell == wardens.RISES || b.spell == wardens.DIGS) && g.herd.kinds[b.kind].name == wardens.NAME { return false }
+    if g.herd.kinds[b.kind].name == creakings.NAME && kind != "generic_kill" && kind != "out_of_world" {
+        if hearts.owner_of(g, b.id) is .Some(heart_at) {
+            if b.safe == 0 {
+                b.safe = 10
+                g.beasts[i] = move b
+                hearts.on_hit_creaking(mut g, heart_at, g.beasts[i].id, g.beasts[i].at)
+            }
+            return false
+        }
+    }
+    if g.herd.kinds[b.kind].name == CUBE && sulfur.on_hit(mut g, mut b, kind, by) {
+        g.beasts[i] = move b
+        return false
+    }
     // Witches know magic.
     let sore = if kind == "magic" && g.herd.kinds[b.kind].brews { harm * 0.15 } else { harm }
     if g.herd.kinds[b.kind].name == stands.ARMOR {
@@ -673,7 +694,7 @@ pub fn hurt(mut g: game.Game, i: u64, harm: f32, kind: str, by: Option<fight.Str
     if health.armor_helps(kind) {
         let worn = gear.armor(g.items, b.gear)
         let own = (if g.herd.kinds[b.kind].name == shulkers.NAME && b.spell == 0 { shulkers.SHELL } else { foes.armor(g.herd.kinds[b.kind].name) }) * (if g.herd.kinds[b.kind].gait == .Hops { b.size.to_f32() } else { 1.0 })
-        if worn.0 + own > 0.0 { counts = health.through_armor(counts, worn.0 + own, worn.1) }
+        if worn.0 + own > 0.0 { counts = health.through_armor_breach(counts, worn.0 + own, worn.1, g.breach) }
     }
     let old_hp = b.health
     b.last = sore
@@ -711,7 +732,7 @@ pub fn hurt(mut g: game.Game, i: u64, harm: f32, kind: str, by: Option<fight.Str
         b.sits = false
         if g.herd.kinds[b.kind].name == withers.NAME { withers.on_hurt(mut b) }
         if by is .Some(who) { if g.herd.kinds[b.kind].name == wardens.NAME { wardens.on_hurt(mut b, g, who.entity) } }
-        wardens.sound(mut g, b.at, b.id)
+        wardens.vibrate(mut g, b.at, b.id, wardens.FREQ_DAMAGE)
     }
     if b.health <= 0.0 {
         if villagers.try_infect(mut g, mut b, by) {
@@ -828,9 +849,11 @@ priv fn drop(mut g: game.Game, b: Beast) {
     let name = g.herd.kinds[b.kind].name.clone()
     let facts = "${if b.fire > 0 { "burns" } else { "" }} ${if b.struck > b.age { "slain" } else { "" }}"
     let mid = body.Place { x: b.at.x, y: b.at.y + 0.3, z: b.at.z }
-    if b.struck > b.age {
-        let k = g.herd.kinds[b.kind]
-        let points = if k.gait == .Hops { b.size.to_u32() } else if k.name.contains("guardian") || k.name == "blaze" || k.name == "evoker" || k.name == "breeze" { 10 } else if k.name == withers.NAME { 50 } else if k.name == "vex" { 3 } else if k.name == creakings.NAME { 0 } else if k.name == "ravager" || k.name == "piglin_brute" { 20 } else if k.hunts { 5 } else if k.group == roster.AMBIENT { 0 } else { 1 + g.dice.below(3) }
+    wardens.vibrate(mut g, b.at, b.id, wardens.FREQ_EXPLODE)
+    let k = g.herd.kinds[b.kind]
+    let points = if k.gait == .Hops { b.size.to_u32() } else if k.name.contains("guardian") || k.name == "blaze" || k.name == "evoker" || k.name == "breeze" { 10 } else if k.name == withers.NAME { 50 } else if k.name == "vex" { 3 } else if k.name == creakings.NAME { 0 } else if k.name == "ravager" || k.name == "piglin_brute" { 20 } else if k.hunts { 5 } else if k.group == roster.AMBIENT { 0 } else { 1 + g.dice.below(3) }
+    let absorbed = sculk.absorb_xp(mut g, b.at, points)
+    if b.struck > b.age && !absorbed {
         orbs.spill(mut g, b.at, points)
     }
     if name == withers.NAME { if g.items.id("minecraft:nether_star") is .Some(item) { things.scatter(mut g, mid, items.Stack { item, count: 1, damage: 0, magic: 0, work: 0 }) } }
@@ -1438,6 +1461,7 @@ priv fn Beast.move_freely(mut b: Beast, mut g: game.Game) -> bool {
     let wet = g.table.has(here, blocks.HAS_WATER)
     if b.sits || gait == .Walks || gait == .Both && !wet || g.table.has(here, blocks.HAS_LAVA) { return false }
     if gait == .Hops {
+        if k.name == CUBE && sulfur.step(mut g, mut b) { return true }
         if b.landed {
             if b.turns > 0 { b.turns -= 1 }
             if b.dry > 0 { b.dry -= 1 }
@@ -2033,7 +2057,7 @@ pub fn interact(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire
             return
         }
     }
-    if stands.touch(mut g, fd, p, mut b, slot, high) || allays.touch(mut g, fd, p, mut b, slot) || coppers.touch(mut g, fd, p, mut b, slot) || buckets.touch(mut g, fd, p, mut b, slot) || barter.touch(mut g, fd, mut b, slot) || riding.touch(mut g, fd, p, mut b, slot) || pets.touch(mut g, fd, p, mut b, slot) || villagers.interact(mut g, fd, p, mut b, slot) || golems.interact(mut g, fd, p, mut b, slot) || traders.interact(mut g, fd, p, mut b, slot) {
+    if stands.touch(mut g, fd, p, mut b, slot, high) || allays.touch(mut g, fd, p, mut b, slot) || coppers.touch(mut g, fd, p, mut b, slot) || sulfur.touch(mut g, fd, p, mut b, slot, hand) || buckets.touch(mut g, fd, p, mut b, slot) || barter.touch(mut g, fd, mut b, slot) || riding.touch(mut g, fd, p, mut b, slot) || pets.touch(mut g, fd, p, mut b, slot) || villagers.interact(mut g, fd, p, mut b, slot) || golems.interact(mut g, fd, p, mut b, slot) || traders.interact(mut g, fd, p, mut b, slot) {
         fight.swing(mut g, fd)
         if number(g, id) is .Some(n) {
             if b.id == 0 { let _ = g.beasts.swap_remove(n) catch { _ => return } } else { g.beasts[n] = move b }
@@ -2190,6 +2214,15 @@ pub fn restore(mut g: game.Game, was: nbt.Tag) {
     let turned = (tag.at("Rotation") ?? .List([])).list()
     b.yaw = if turned.len() == 2 { turned[0].real_or(0.0).to_f32() } else { 0.0 }
     b.head = b.yaw
+    let mot = (tag.at("Motion") ?? .List([])).list()
+    if mot.len() == 3 {
+        let mx = mot[0].real_or(0.0)
+        let my = mot[1].real_or(0.0)
+        let mz = mot[2].real_or(0.0)
+        if mx.is_finite() && my.is_finite() && mz.is_finite() && mx.abs() < 10.0 && my.abs() < 10.0 && mz.abs() < 10.0 {
+            b.v = body.Place { x: mx, y: my, z: mz }
+        }
+    }
     b.more_back(g, tag)
     marks.set(mut g, id, marks.read(tag))
     villagers.restore(mut g, mut b, tag)

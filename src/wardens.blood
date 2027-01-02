@@ -10,14 +10,32 @@ namespace wardens
 
 pub const NAME: str = "warden"
 
-/// Something that was heard: where, whose it was, when and in which world.
+/// Something that was heard: where, whose it was, when, in which world, and its frequency (1..15).
 @derive(Copy)
 pub struct Echo {
-    at: body.Place
-    who: u32
-    tick: u64
-    dim: u8
+    pub at: body.Place
+    pub who: u32
+    pub tick: u64
+    pub dim: u8
+    pub freq: u8
 }
+
+/// Official vibration frequencies (1..15) shared by wardens and sculk sensors.
+pub const FREQ_STEP: u8 = 1
+pub const FREQ_LAND: u8 = 2
+pub const FREQ_SHOOT: u8 = 3
+pub const FREQ_ACTION: u8 = 4
+pub const FREQ_DISMOUNT: u8 = 5
+pub const FREQ_INTERACT: u8 = 6
+pub const FREQ_DAMAGE: u8 = 7
+pub const FREQ_EAT: u8 = 8
+pub const FREQ_CLOSE: u8 = 9
+pub const FREQ_OPEN: u8 = 10
+pub const FREQ_CHANGE: u8 = 11
+pub const FREQ_BREAK: u8 = 12
+pub const FREQ_PLACE: u8 = 13
+pub const FREQ_TELEPORT: u8 = 14
+pub const FREQ_EXPLODE: u8 = 15
 
 /// Its poses, by their numbers.
 const STANDS: u32 = 0
@@ -58,8 +76,11 @@ const EVENT_STRIKE: u8 = 4
 const EVENT_HEARS: u8 = 61
 const EVENT_BOOM: u8 = 62
 
-/// Something can be heard.
-pub fn sound(mut g: game.Game, at: body.Place, who: u32) { g.echoes.push(Echo { at, who, tick: g.tick, dim: g.dim }) }
+/// Something can be heard with a specific vibration frequency (1..15).
+pub fn vibrate(mut g: game.Game, at: body.Place, who: u32, freq: u8) { g.echoes.push(Echo { at, who, tick: g.tick, dim: g.dim, freq }) }
+
+/// Something can be heard (defaults to step frequency 1).
+pub fn sound(mut g: game.Game, at: body.Place, who: u32) { vibrate(mut g, at, who, FREQ_STEP) }
 
 /// Forgets what was heard by all.
 pub fn tick(mut g: game.Game) {
@@ -108,6 +129,7 @@ priv fn hear(mut b: beasts.Beast, mut g: game.Game) {
     for e in g.echoes {
         let far = beasts.away(e.at, b.at)
         if e.dim != g.dim || e.who == b.id || far > HEARS || e.tick + far.floor().to_u64() + 2 != g.tick { continue }
+        if sculk.occluded(g, e.at, body.Place { x: b.at.x, y: b.at.y + 1.5, z: b.at.z }) { continue }
         b.turns = DEAF_FOR
         b.dry = 0
         b.event(mut g, EVENT_HEARS)

@@ -1,15 +1,16 @@
 /// Right-click block interactions: lecterns, jukeboxes, chiseled bookshelves, decorated pots,
-/// campfires, cauldrons, flower pots, cake and candles.
+/// campfires, cauldrons, flower pots, cake, candles and daylight detectors.
 ///
-/// Why: many blocks respond directly to items in the player's hand without opening a generic container.
-/// Done: lectern book placing/opening/buttons, jukebox discs and level events 1010/1011, chiseled
-/// bookshelf 6-slot face hit and sounds, decorated pot storage and wobble, campfire 4-slot cooking
-/// and block entity data, cauldrons (water/lava/powder snow/bottles/washing), all 39 flower pots,
-/// cake eating and candle cakes, candle extinguishing.
-/// TODO: lectern redstone pulse on page turn, cauldron rain/dripstone filling.
-/// Sources: minecraft.wiki `Lectern`, `Jukebox`, `Chiseled Bookshelf`, `Decorated Pot`,
-/// `Campfire`, `Cauldron`, `Flower Pot`, `Cake`, `Candle`; official 26.3 server measurements
-/// and `registries.toml` (`minecraft:jukebox_song`).
+/// Why: many blocks respond directly to items in the player's hand or update periodically over the day.
+/// Done: lectern book placing/opening/buttons/2-tick page-turn pulse/comparator signal, daylight
+/// detector 20-tick updates across clear/rain/thunder/shade/inverted/dimensions, jukebox discs and
+/// level events 1010/1011, chiseled bookshelf 6-slot face hit and sounds, decorated pot storage
+/// and wobble, campfire 4-slot cooking and block entity data, cauldrons (water/lava/powder snow/
+/// bottles/washing), all 39 flower pots, cake eating and candle cakes, candle extinguishing.
+/// TODO: none.
+/// Sources: minecraft.wiki `Daylight Detector`, `Light`, `Lectern`, `Jukebox`, `Chiseled Bookshelf`,
+/// `Decorated Pot`, `Campfire`, `Cauldron`, `Flower Pot`, `Cake`, `Candle`; official 26.3 server
+/// measurements and `registries.toml` (`minecraft:jukebox_song`).
 namespace interact
 
 const JUKEBOX_PLAY: u32 = 1_010
@@ -263,6 +264,11 @@ pub fn use_on(mut g: game.Game, fd: i32, p: game.Player, hand: u32, at: wire.Blo
     let item = if held.is_empty() { "" } else { (g.items.kind(held).name.strip_prefix("minecraft:") ?? "").clone() }
     let name = support.short(g.table, state).clone()
     let mid = middle(at)
+
+    // 0. Filled map right-clicking a banner toggles a banner map marker
+    if maps.toggle_banner(mut g, fd, at, state, held) { return true }
+    if name == "vault" { return trials.use_vault(mut g, fd, p, hand, at, state) }
+    if name == "trial_spawner" { return trials.use_spawner(mut g, fd, p, hand, at, state) }
 
     // 1. Lectern: place writable/written book when empty
     if name == "lectern" && g.table.value(state, "has_book") == "false" {
@@ -546,8 +552,18 @@ priv fn lectern_pages(g: game.Game, at: wire.Block) -> i32 {
 /// Opens another page, if the book has it. The number comes from a client and can be anything.
 priv fn turn_to(mut g: game.Game, fd: i32, at: wire.Block, page: i32) {
     if page < 0 || page >= lectern_pages(g, at) { return }
+    let old = lectern_page(g, at)
     g.world.put_tag(at, windows.blank(g, at).put("Page", .Int(page)))
     tell_lectern(mut g, fd, at)
+    if page != old {
+        if g.world.block(at) is .Some(st) {
+            if support.short(g.table, st) == "lectern" {
+                let _ = g.change(at, g.table.with(st, "powered", "true"))
+                spark.delay(mut g, at, 2)
+                spark.count(mut g, at)
+            }
+        }
+    }
 }
 
 pub fn tell_lectern(mut g: game.Game, fd: i32, at: wire.Block) {
@@ -621,7 +637,15 @@ pub fn fullness(g: game.Game, at: wire.Block, name: str, state: u16) -> Option<u
             let most = g.items.kind(s).stack.to_f64()
             .Some((1.0 + (s.count.to_f64() / most) * 14.0).floor().to_u8())
         },
-        "lectern" => .Some(if g.table.value(state, "has_book") == "true" { 1 } else { 0 }),
+        "lectern" => {
+            if g.table.value(state, "has_book") != "true" { return .Some(0) }
+            let pages = lectern_pages(g, at)
+            let page = lectern_page(g, at)
+            if pages <= 1 { return .Some(15) }
+            let ratio = page.to_f64() / (pages - 1).to_f64()
+            let sig = (1.0 + ratio * 14.0).floor().to_i32()
+            .Some(if sig < 1 { 1u8 } else if sig > 15 { 15u8 } else { sig.to_u8() })
+        },
         _ => {
             if name.ends_with("copper_golem_statue") {
                 return .Some(match g.table.value(state, "copper_golem_pose") {
@@ -637,15 +661,160 @@ pub fn fullness(g: game.Game, at: wire.Block, name: str, state: u16) -> Option<u
     }
 }
 
-/// Computes daylight detector redstone power (0..15) for current time of day.
+/// Exact Java Edition internal sky light intervals at sky light 15 (minecraft.wiki `Light`).
+const SKY_CLEAR: [(i32, u64, u64); 11] = [
+    (15, 23_961, 12_040), (14, 23_791, 12_209), (13, 23_624, 12_376),
+    (12, 23_460, 12_541), (11, 23_297, 12_704), (10, 23_135, 12_866),
+    (9,  22_974, 13_026), (8,  22_813, 13_187), (7,  22_653, 13_347),
+    (6,  22_492, 13_508), (5,  22_331, 13_669),
+]
+const SKY_RAIN: [(i32, u64, u64); 8] = [
+    (12, 23_992, 12_009), (11, 23_746, 12_255), (10, 23_505, 12_496),
+    (9,  23_267, 12_733), (8,  23_032, 12_968), (7,  22_799, 13_202),
+    (6,  22_566, 13_435), (5,  22_331, 13_669),
+]
+const SKY_THUNDER: [(i32, u64, u64); 6] = [
+    (10, 60,     11_940), (9,  23_701, 12_299), (8,  23_353, 12_647),
+    (7,  23_011, 12_989), (6,  22_672, 13_329), (5,  22_331, 13_669),
+]
+
+/// Exact Java Edition daylight detector power intervals at sky light 15 (minecraft.wiki `Daylight Detector`).
+const DET_CLEAR: [(u32, u64, u64); 15] = [
+    (15, 4_295,  7_705), (14, 3_176,  8_825), (13, 2_445,  9_556),
+    (12, 1_866, 10_135), (11, 1_372, 10_628), (10,   934, 11_066),
+    (9,    536, 11_464), (8,    167, 11_834), (7, 23_961, 12_040),
+    (6, 23_768, 12_232), (5, 23_530, 12_470), (4, 23_297, 12_704),
+    (3, 23_070, 12_930), (2, 22_782, 13_218), (1, 22_331, 13_669),
+]
+const DET_RAIN: [(u32, u64, u64); 12] = [
+    (12, 4_109,  7_891), (11, 2_876,  9_124), (10, 2_070,  9_930),
+    (9,  1_430, 10_570), (8,    883, 11_118), (7,    395, 11_606),
+    (6, 23_992, 12_009), (5, 23_746, 12_255), (4, 23_505, 12_496),
+    (3, 23_232, 12_768), (2, 22_799, 13_202), (1, 22_331, 13_669),
+]
+const DET_THUNDER: [(u32, u64, u64); 10] = [
+    (10, 3_943,  8_058), (9,  2_609,  9_391), (8,  1_736, 10_265),
+    (7,  1_040, 10_961), (6,    442, 11_559), (5,     60, 11_940),
+    (4, 23_701, 12_299), (3, 23_353, 12_647), (2, 22_944, 13_057),
+    (1, 22_331, 13_669),
+]
+
+/// Sun angle attenuation by distance from noon (6000), taken from the pure-angle edges of `DET_CLEAR`.
+const SUN_EDGES: [(u64, f64); 15] = [
+    (0, 1.0), (1_705, 0.966_667), (2_825, 0.9), (3_556, 0.833_333),
+    (4_135, 0.766_667), (4_628, 0.7), (5_066, 0.633_333), (5_464, 0.566_667),
+    (5_834, 0.5), (6_232, 0.423_077), (6_470, 0.375), (6_930, 0.277_778),
+    (7_218, 0.214_286), (7_669, 0.1), (7_670, 0.0),
+]
+
+priv fn in_tick_range(t: u64, a: u64, b: u64) -> bool {
+    if a <= b { t >= a && t <= b } else { t >= a || t <= b }
+}
+
+priv fn sky_table_clear(t: u64) -> i32 {
+    for row in SKY_CLEAR { if in_tick_range(t, row.1, row.2) { return row.0 } }
+    4
+}
+
+priv fn sky_table_rain(t: u64) -> i32 {
+    for row in SKY_RAIN { if in_tick_range(t, row.1, row.2) { return row.0 } }
+    4
+}
+
+priv fn sky_table_thunder(t: u64) -> i32 {
+    for row in SKY_THUNDER { if in_tick_range(t, row.1, row.2) { return row.0 } }
+    4
+}
+
+priv fn det_table_clear(t: u64) -> u32 {
+    for row in DET_CLEAR { if in_tick_range(t, row.1, row.2) { return row.0 } }
+    0
+}
+
+priv fn det_table_rain(t: u64) -> u32 {
+    for row in DET_RAIN { if in_tick_range(t, row.1, row.2) { return row.0 } }
+    0
+}
+
+priv fn det_table_thunder(t: u64) -> u32 {
+    for row in DET_THUNDER { if in_tick_range(t, row.1, row.2) { return row.0 } }
+    0
+}
+
+priv fn sun_factor(t: u64) -> f64 {
+    let fwd = (t + 24_000 - 6_000) % 24_000
+    let bwd = (6_000 + 24_000 - t) % 24_000
+    let d = if fwd < bwd { fwd } else { bwd }
+    for i in 0..SUN_EDGES.len - 1 {
+        let a = SUN_EDGES[i]
+        let b = SUN_EDGES[i + 1]
+        if d <= b.0 {
+            if b.0 == a.0 { return a.1 }
+            return a.1 + (b.1 - a.1) * (d - a.0).to_f64() / (b.0 - a.0).to_f64()
+        }
+    }
+    0.0
+}
+
+/// Computes Overworld daylight detector power (0..15) from the minecraft.wiki `Light` and
+/// `Daylight Detector` tables (verified against all 228 measured official 26.3 points).
+pub fn daylight_power_of(time: u64, sky_light: u8, rain: f32, thunder: f32, inverted: bool) -> u32 {
+    let t = time % 24_000
+    let lc = sky_table_clear(t).to_f64()
+    let lr = sky_table_rain(t).to_f64()
+    let lt = sky_table_thunder(t).to_f64()
+    let r = rain.to_f64().clamp(0.0, 1.0)
+    let th = thunder.to_f64().clamp(0.0, 1.0)
+    let l_rain = lc + (lr - lc) * r
+    let l15 = (l_rain + (lt - l_rain) * th).round().to_i32()
+    let internal = l15 - (15 - sky_light.to_i32())
+    if inverted {
+        let pwr = 15 - internal
+        return if pwr < 0 { 0u32 } else if pwr > 15 { 15u32 } else { pwr.to_u32() }
+    }
+    if sky_light == 15 {
+        if r < 0.01 && th < 0.01 { return det_table_clear(t) }
+        if r >= 0.99 && th < 0.01 { return det_table_rain(t) }
+        if r >= 0.99 && th >= 0.99 { return det_table_thunder(t) }
+    }
+    if internal <= 0 { return 0 }
+    let out = (internal.to_f64() * sun_factor(t)).round().to_i32()
+    if out < 0 { 0u32 } else if out > 15 { 15u32 } else { out.to_u32() }
+}
+
 pub fn daylight_power(g: game.Game, at: wire.Block, inverted: bool) -> u32 {
-    let day = (g.time % 24_000).to_f64()
-    let angle = ((day / 24_000.0) - 0.25) * std.f64.PI * 2.0
-    let sun = angle.cos()
-    let raw = if sun > 0.0 { (sun * 15.0).round().to_i32() } else { 0i32 }
-    let sky = if raw < 0 { 0i32 } else if raw > 15 { 15i32 } else { raw }
-    let pwr = if inverted { 15 - sky } else { sky }
-    if pwr < 0 { 0u32 } else if pwr > 15 { 15u32 } else { pwr.to_u32() }
+    if g.dim == dims.NETHER { return if inverted { 15 } else { 0 } }
+    if g.dim == dims.END {
+        if !inverted { return 0 }
+        let sky_light = beasts.light_at(g, at).1
+        return (15u8 - sky_light).to_u32()
+    }
+    let sky_light = beasts.light_at(g, at).1
+    daylight_power_of(g.time, sky_light, g.sky.rain, g.sky.thunder, inverted)
+}
+
+/// Registers a daylight detector for 20-tick periodic power updates (survives chunk reload).
+pub fn know_daylight(mut g: game.Game, at: wire.Block) {
+    let _ = g.detectors.insert(wire.pack(at))
+    if g.world.tag(at) is .None { g.world.put_tag(at, windows.blank(g, at)) }
+}
+
+/// Updates all tracked daylight detectors every 20 ticks (matching official 26.3).
+pub fn tick_daylight(mut g: game.Game) {
+    if g.tick % 20 != 0 || g.detectors.is_empty() { return }
+    for packed in g.detectors.items_view().to_vec() {
+        let at = wire.unpack(packed)
+        let .Some(state) = g.world.block(at) else { continue }
+        if support.short(g.table, state) != "daylight_detector" {
+            let _ = g.detectors.remove(packed)
+            continue
+        }
+        let inv = g.table.value(state, "inverted") == "true"
+        let pwr = daylight_power(g, at, inv)
+        if g.table.value(state, "power") != "$pwr" {
+            let _ = g.change(at, g.table.with(state, "power", "$pwr"))
+        }
+    }
 }
 
 /// Lights up an unlit redstone ore block.
@@ -671,42 +840,6 @@ pub fn teleport_egg(mut g: game.Game, at: wire.Block, state: u16) {
     }
 }
 
-/// Activates nearby inactive vaults when a player is within 4.5 blocks, and deactivates when alone.
-pub fn tick_vaults(mut g: game.Game) {
-    if g.tick % 10 != 0 || g.players.is_empty() { return }
-    let checked: std.Set<u64> = std.Set.new()
-    for fd in g.players.keys() {
-        let .Some(p) = g.players.get_view(fd) else { continue }
-        if !p.alive() || p.mode == join.SPECTATOR { continue }
-        let center = wire.Block { x: p.x.floor().to_i32(), y: p.y.floor().to_i32(), z: p.z.floor().to_i32() }
-        let found = g.world.scan_blocks(center, 6, 4, 32) { st => support.short(g.table, st) == "vault" }
-        for at in found {
-            if !checked.insert(wire.pack(at)) { continue }
-            let state = g.world.block(at) ?? continue
-            let vstate = g.table.value(state, "vault_state")
-            if vstate != "inactive" && vstate != "active" { continue }
-            let near = false
-            for fd2 in g.players.keys() {
-                let .Some(q) = g.players.get_view(fd2) else { continue }
-                if !q.alive() || q.mode == join.SPECTATOR { continue }
-                let dx = q.x - (at.x.to_f64() + 0.5)
-                let dy = q.y - (at.y.to_f64() + 0.5)
-                let dz = q.z - (at.z.to_f64() + 0.5)
-                let lim = if vstate == "inactive" { 4.0 } else { 4.5 }
-                if dx * dx + dy * dy + dz * dz <= lim * lim {
-                    near = true
-                    break
-                }
-            }
-            if vstate == "inactive" && near {
-                let _ = g.change(at, g.table.with(state, "vault_state", "active"))
-            } else if vstate == "active" && !near {
-                let _ = g.change(at, g.table.with(state, "vault_state", "inactive"))
-            }
-        }
-    }
-}
-
 /// Blocks that vanish 1 tick later when set without support, or plant bodies that become tips.
 pub fn schedule_fragile(mut g: game.Game, at: wire.Block, state: u16) {
     let name = support.short(g.table, state)
@@ -725,10 +858,22 @@ pub fn schedule_fragile(mut g: game.Game, at: wire.Block, state: u16) {
     }
 }
 
-/// Executes the 1-tick delayed support / tip check scheduled by `schedule_fragile`.
+/// Executes the delayed checks scheduled by `schedule_fragile`, lectern pulses and lightning rods.
 pub fn delayed_check(mut g: game.Game, at: wire.Block) -> bool {
     let state = g.world.block(at) ?? return false
     let name = support.short(g.table, state)
+    if name == "lectern" && g.table.value(state, "powered") == "true" {
+        let _ = g.change(at, g.table.with(state, "powered", "false"))
+        return true
+    }
+    if oxidation.is_rod(name) && g.table.value(state, "powered") == "true" {
+        let _ = g.change(at, g.table.with(state, "powered", "false"))
+        return true
+    }
+    if name == "cauldron" || name == "water_cauldron" {
+        growing.finish_drip(mut g, at)
+        return true
+    }
     if name == "kelp_plant" || name == "twisting_vines_plant" {
         let above = support.short(g.table, g.world.block(face.step(at, face.UP)) ?? blocks.AIR)
         let ok = if name == "kelp_plant" { above == "kelp" || above == "kelp_plant" } else { above == "twisting_vines" || above == "twisting_vines_plant" }

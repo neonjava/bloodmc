@@ -4,9 +4,10 @@
 /// step of their life then.
 /// Done: crops, stems with their fruit, saplings, cane, cactus, bamboo, kelp and vines, berries,
 /// cocoa, nether wart, farmland, grass that spreads, leaves that rot, snow and ice that melt,
-/// mushrooms.
-/// TODO: copper, coral, frogs' and turtles' eggs, chorus, sculk.
-/// Sources: minecraft.wiki `Tick`, `Tutorials/Crop farming`, `Sapling`, `Grass Block`; RustMC.
+/// mushrooms, copper oxidation and pointed dripstone cauldron filling.
+/// TODO: coral, frogs' and turtles' eggs, chorus, sculk.
+/// Sources: minecraft.wiki `Tick`, `Tutorials/Crop farming`, `Sapling`, `Grass Block`,
+/// `Oxidation`, `Pointed Dripstone`; official 26.3 server measurements.
 namespace growing
 
 @derive(Copy, Eq)
@@ -31,6 +32,8 @@ pub enum Way {
     Snow
     Ice
     LitOre
+    Copper
+    Dripstone
 }
 
 /// How many blocks of each part of a chunk are picked in a tick.
@@ -77,7 +80,8 @@ priv fn way(t: blocks.Table, state: u16) -> Way {
         "snow" => .Snow,
         "ice" => .Ice,
         "redstone_ore" | "deepslate_redstone_ore" => if t.value(state, "lit") == "true" { .LitOre } else { .Still },
-        _ => if name.ends_with("_sapling") { .Sapling } else if t.is(state, "leaves") && t.value(state, "distance") == LOST && t.value(state, "persistent") == "false" { .Leaves } else { .Still },
+        "pointed_dripstone" => if t.value(state, "vertical_direction") == "down" { .Dripstone } else { .Still },
+        _ => if oxidation.is_oxidizable(name) { .Copper } else if name.ends_with("_sapling") { .Sapling } else if t.is(state, "leaves") && t.value(state, "distance") == LOST && t.value(state, "persistent") == "false" { .Leaves } else { .Still },
     }
 }
 
@@ -203,6 +207,112 @@ priv fn live(mut g: game.Game, at: wire.Block, state: u16) {
         .Snow => { if beasts.light_at(g, at).0 > 11 { put(mut g, at, blocks.AIR) } },
         .Ice => { if beasts.light_at(g, at).0 > 11 - g.table.opacity(state) { if dims.water_evaporates(g.dim) { put(mut g, at, blocks.AIR) } else { put_named(mut g, at, "water") } } },
         .LitOre => put(mut g, at, g.table.with(state, "lit", "false")),
+        .Copper => oxidation.random_tick(mut g, at, state),
+        .Dripstone => drip_cauldron(mut g, at),
+    }
+}
+
+/// Fills a cauldron below a downward stalactite when its uppermost block receives a random tick.
+/// Probabilities from minecraft.wiki `Pointed Dripstone`: 45/256 for water, 15/256 for lava.
+/// Official 26.3 emits level event 1504 at the tip and fills the cauldron 50 ticks later (1047/1046).
+priv fn drip_cauldron(mut g: game.Game, top: wire.Block) {
+    // Only the uppermost block of the stalactite triggers dripping.
+    let roof = up(top)
+    let .Some(rst) = g.world.block(roof) else { return }
+    if support.short(g.table, rst) == "pointed_dripstone" && g.table.value(rst, "vertical_direction") == "down" { return }
+    if !g.table.has(rst, blocks.SOLID) { return }
+    let .Some(src) = g.world.block(up(roof)) else { return }
+    let sname = support.short(g.table, src)
+    let is_water = (sname == "water" && g.table.value(src, "level") == "0") || g.table.value(src, "waterlogged") == "true"
+    let is_lava = sname == "lava" && g.table.value(src, "level") == "0"
+    if !is_water && !is_lava { return }
+    // Stalactite must be less than 11 blocks tall; walk down to find the tip.
+    let tip = top
+    for _ in 0..10 {
+        let nxt = down(tip)
+        let .Some(nst) = g.world.block(nxt) else { break }
+        if support.short(g.table, nst) == "pointed_dripstone" && g.table.value(nst, "vertical_direction") == "down" {
+            tip = nxt
+        } else {
+            break
+        }
+    }
+    let below_tip = down(tip)
+    if g.world.block(below_tip) is .Some(bst) {
+        if support.short(g.table, bst) == "pointed_dripstone" && g.table.value(bst, "vertical_direction") == "down" { return }
+    }
+    // Random-tick drip probabilities: 45/256 water, 15/256 lava.
+    if is_water && g.dice.below(256) >= 45 { return }
+    if is_lava && g.dice.below(256) >= 15 { return }
+    // Walk down up to 10 blocks below the tip to find a cauldron.
+    let spot = below_tip
+    for _ in 0..10 {
+        let .Some(st) = g.world.block(spot) else { return }
+        let cname = support.short(g.table, st)
+        if cname == "cauldron" || (cname == "water_cauldron" && is_water) {
+            interact.level_event(mut g, tip, 1_504, 0)
+            spark.delay(mut g, spot, 50)
+            return
+        }
+        if !g.table.has(st, blocks.IS_AIR) { return }
+        spot = down(spot)
+    }
+}
+
+/// Completes a scheduled cauldron drip 50 ticks after level event 1504 at the stalactite tip.
+pub fn finish_drip(mut g: game.Game, at: wire.Block) {
+    let .Some(st) = g.world.block(at) else { return }
+    let cname = support.short(g.table, st)
+    if cname != "cauldron" && cname != "water_cauldron" { return }
+    // Walk up up to 10 air blocks to locate the downward stalactite tip.
+    let spot = up(at)
+    let tip = Option<wire.Block>.None
+    for _ in 0..10 {
+        let .Some(ust) = g.world.block(spot) else { return }
+        if support.short(g.table, ust) == "pointed_dripstone" && g.table.value(ust, "vertical_direction") == "down" {
+            tip = .Some(spot)
+            break
+        }
+        if !g.table.has(ust, blocks.IS_AIR) { return }
+        spot = up(spot)
+    }
+    let .Some(cur) = tip else { return }
+    // Walk up the stalactite (at most 10 blocks) to find the solid roof and fluid source above it.
+    for _ in 0..10 {
+        let nxt = up(cur)
+        let .Some(nst) = g.world.block(nxt) else { return }
+        if support.short(g.table, nst) == "pointed_dripstone" && g.table.value(nst, "vertical_direction") == "down" {
+            cur = nxt
+        } else {
+            break
+        }
+    }
+    let roof = up(cur)
+    let .Some(rst) = g.world.block(roof) else { return }
+    if support.short(g.table, rst) == "pointed_dripstone" && g.table.value(rst, "vertical_direction") == "down" { return }
+    if !g.table.has(rst, blocks.SOLID) { return }
+    let .Some(src) = g.world.block(up(roof)) else { return }
+    let sname = support.short(g.table, src)
+    let is_water = (sname == "water" && g.table.value(src, "level") == "0") || g.table.value(src, "waterlogged") == "true"
+    let is_lava = sname == "lava" && g.table.value(src, "level") == "0"
+    if cname == "cauldron" {
+        if is_water {
+            if g.table.id("minecraft:water_cauldron") is .Some(wc) {
+                put(mut g, at, g.table.with(wc, "level", "1"))
+                interact.level_event(mut g, at, 1_047, 0)
+            }
+        } else if is_lava {
+            if g.table.id("minecraft:lava_cauldron") is .Some(lc) {
+                put(mut g, at, lc)
+                interact.level_event(mut g, at, 1_046, 0)
+            }
+        }
+    } else if cname == "water_cauldron" && is_water {
+        let lv = std.num.parse_u32(g.table.value(st, "level")) ?? 0
+        if lv < 3 {
+            put(mut g, at, g.table.with(st, "level", "${lv + 1}"))
+            interact.level_event(mut g, at, 1_047, 0)
+        }
     }
 }
 

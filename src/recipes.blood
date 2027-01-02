@@ -26,13 +26,40 @@ pub struct Cooked {
     pub experience: f32
 }
 
+pub struct StoneCut {
+    pub from: Vec<u16>
+    pub result: items.Stack
+}
+
+pub struct SmithTransform {
+    pub template: Vec<u16>
+    pub base: Vec<u16>
+    pub addition: Vec<u16>
+    pub result: items.Stack
+}
+
+pub struct SmithTrim {
+    pub template: Vec<u16>
+    pub base: Vec<u16>
+    pub addition: Vec<u16>
+    pub pattern: u8
+}
+
 pub struct Book {
     shaped: Vec<Shaped>
     loose: Vec<Loose>
     pub smelting: Vec<Cooked>
     pub smoking: Vec<Cooked>
     pub blasting: Vec<Cooked>
+    pub campfire: Vec<Cooked> = []
     pub brews: Vec<brewing.Brew>
+    pub stonecutting: Vec<StoneCut> = []
+    pub smith_transform: Vec<SmithTransform> = []
+    pub smith_trim: Vec<SmithTrim> = []
+    pub smith_templates: Vec<u16> = []
+    pub smith_bases: Vec<u16> = []
+    pub smith_additions: Vec<u16> = []
+    pub brewing_inputs: Vec<u16> = []
 }
 
 priv fn view_or(v: std.json.Value, key: str) -> std.json.Value { v.get(key) catch { _ => .Null } }
@@ -46,8 +73,17 @@ priv fn result(v: std.json.Value, r: registry.Registries) -> Option<items.Stack>
     .Some(items.Stack { item: item.to_u16(), count: count.to_u8(), damage: 0, magic: 0, work: 0 })
 }
 
+priv fn add_unique(mut dst: Vec<u16>, src: [u16]) {
+    for id in src {
+        if !dst.contains(id) { dst.push(id) }
+    }
+}
+
 pub fn load(data: str, r: registry.Registries) -> Book needs { std.sys.Fs } fails { registry.Problem } {
-    let b = Book { shaped: [], loose: [], smelting: [], smoking: [], blasting: [], brews: [] }
+    let b = Book { shaped: [], loose: [], smelting: [], smoking: [], blasting: [], campfire: [], brews: [], stonecutting: [], smith_transform: [], smith_trim: [], smith_templates: [], smith_bases: [], smith_additions: [], brewing_inputs: [] }
+    for bname in ["minecraft:potion", "minecraft:splash_potion", "minecraft:lingering_potion"] {
+        if r.number("minecraft:item", bname) is .Some(id) { b.brewing_inputs.push(id.to_u16()) }
+    }
     let dir = "$data/generated/data/minecraft/recipe"
     let names: Vec<str> = []
     for entry in std.sys.Fs.list(dir) catch { _ => fail registry.Problem { what: "$dir cannot be read" } } { names.push(entry.name.clone()) }
@@ -59,6 +95,18 @@ pub fn load(data: str, r: registry.Registries) -> Book needs { std.sys.Fs } fail
         let kind = view_or(v, "type").as_str() ?? ""
         if kind == "minecraft:brewing" {
             if brewing.read(v, r) is .Some(one) { b.brews.push(one) }
+            continue
+        }
+        if kind == "minecraft:smithing_trim" {
+            let pat_name = view_or(v, "pattern").as_str() ?? ""
+            let pat = r.id("minecraft:trim_pattern", pat_name) catch { _ => continue }
+            let tpl = loot.items_of(view_or(v, "template"), r)
+            let base = loot.items_of(view_or(v, "base"), r)
+            let add = loot.items_of(view_or(v, "addition"), r)
+            add_unique(mut b.smith_templates, tpl)
+            add_unique(mut b.smith_bases, base)
+            add_unique(mut b.smith_additions, add)
+            b.smith_trim.push(SmithTrim { template: move tpl, base: move base, addition: move add, pattern: pat.to_u8() })
             continue
         }
         let .Some(made) = result(v, r) else { continue }
@@ -86,10 +134,62 @@ pub fn load(data: str, r: registry.Registries) -> Book needs { std.sys.Fs } fail
             "minecraft:smelting" => b.smelting.push(cooked(v, made, r)),
             "minecraft:smoking" => b.smoking.push(cooked(v, made, r)),
             "minecraft:blasting" => b.blasting.push(cooked(v, made, r)),
+            "minecraft:campfire_cooking" => b.campfire.push(cooked(v, made, r)),
+            "minecraft:stonecutting" => b.stonecutting.push(StoneCut { from: loot.items_of(view_or(v, "ingredient"), r), result: made }),
+            "minecraft:smithing_transform" => {
+                let tpl = loot.items_of(view_or(v, "template"), r)
+                let base = loot.items_of(view_or(v, "base"), r)
+                let add = loot.items_of(view_or(v, "addition"), r)
+                add_unique(mut b.smith_templates, tpl)
+                add_unique(mut b.smith_bases, base)
+                add_unique(mut b.smith_additions, add)
+                b.smith_transform.push(SmithTransform { template: move tpl, base: move base, addition: move add, result: made })
+            },
             _ => (),
         }
     }
     b
+}
+
+priv fn put_prop_set(mut out: std.bytes.Bytes, key: str, ids_list: [u16]) {
+    wire.put_text(mut out, key)
+    wire.put_varint(mut out, ids_list.len().to_u32())
+    for id in ids_list { wire.put_varint(mut out, id.to_u32()) }
+}
+
+priv fn cooked_inputs(list: [Cooked]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for c in list { add_unique(mut out, c.from) }
+    out
+}
+
+/// Builds the `update_recipes` packet sent on join (property sets and stonecutter recipes).
+pub fn Book.update_packet(b: Book) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let reagents: Vec<u16> = []
+    for br in b.brews { if !reagents.contains(br.with) { reagents.push(br.with) } }
+    wire.put_varint(mut out, 9)
+    put_prop_set(mut out, "minecraft:smithing_addition", b.smith_additions)
+    put_prop_set(mut out, "minecraft:brewing_input", b.brewing_inputs)
+    put_prop_set(mut out, "minecraft:furnace_input", cooked_inputs(b.smelting))
+    put_prop_set(mut out, "minecraft:smoker_input", cooked_inputs(b.smoking))
+    put_prop_set(mut out, "minecraft:brewing_reagent", reagents)
+    put_prop_set(mut out, "minecraft:campfire_input", cooked_inputs(b.campfire))
+    put_prop_set(mut out, "minecraft:smithing_base", b.smith_bases)
+    put_prop_set(mut out, "minecraft:blast_furnace_input", cooked_inputs(b.blasting))
+    put_prop_set(mut out, "minecraft:smithing_template", b.smith_templates)
+    wire.put_varint(mut out, b.stonecutting.len().to_u32())
+    for sc in b.stonecutting {
+        wire.put_varint(mut out, sc.from.len().to_u32() + 1)
+        for id in sc.from { wire.put_varint(mut out, id.to_u32()) }
+        // SlotDisplay::ItemStack (id 5): item id, count, added=0, removed=0.
+        wire.put_varint(mut out, 5)
+        wire.put_varint(mut out, sc.result.item.to_u32())
+        wire.put_varint(mut out, sc.result.count.to_u32())
+        wire.put_varint(mut out, 0)
+        wire.put_varint(mut out, 0)
+    }
+    out
 }
 
 priv fn cooked(v: std.json.Value, made: items.Stack, r: registry.Registries) -> Cooked {

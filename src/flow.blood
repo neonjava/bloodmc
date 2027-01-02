@@ -398,12 +398,18 @@ pub fn bucket(mut g: game.Game, fd: i32, slot: u64) -> bool {
     let .Some(p) = g.players.lookup(fd) else { return false }
     let used = g.items.kind(p.slots[slot]).name.clone()
     let alive = buckets.inside(used)
-    if used != "minecraft:bucket" && used != "minecraft:water_bucket" && used != "minecraft:lava_bucket" && alive is .None { return false }
+    let is_cube = used == "minecraft:sulfur_cube_bucket"
+    if used != "minecraft:bucket" && used != "minecraft:water_bucket" && used != "minecraft:lava_bucket" && !is_cube && alive is .None { return false }
     if p.mode != join.SURVIVAL && p.mode != join.CREATIVE { return true }
     let empty = used == "minecraft:bucket"
     let lava = used == "minecraft:lava_bucket"
     let .Some(found) = look(g, p, empty) else { return true }
     let spot = found.0
+    if is_cube {
+        let to = face.step(spot, found.1)
+        if g.world.in_height(to.y) { sulfur.empty_bucket(mut g, fd, p, slot, to) }
+        return true
+    }
     let state = g.world.block(spot) ?? return true
     let middle = body.Place { x: spot.x.to_f64() + 0.5, y: spot.y.to_f64() + 0.5, z: spot.z.to_f64() + 0.5 }
     if empty {

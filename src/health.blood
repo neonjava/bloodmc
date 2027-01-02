@@ -115,15 +115,30 @@ pub fn Health.feed(mut h: Health, food: u32, more: f32) {
 
 pub fn Health.falls_from(h: Health, y: f64) -> bool { (h.peak ?? y) > y }
 
+/// Current fallen distance in blocks since leaving the ground.
+pub fn Health.fall_distance(h: Health, y: f64) -> f64 {
+    let d = (h.peak ?? y) - y
+    if d > 0.0 { d } else { 0.0 }
+}
+
+/// Resets accumulated fall distance at height `y` (e.g. after a mace smash).
+pub fn Health.reset_fall(mut h: Health, y: f64) { h.peak = .Some(y) }
+
 /// Forgets how far the player fell.
 pub fn Health.land(mut h: Health) { h.peak = .None }
 
 /// Damage that armor lets through.
 pub fn through_armor(damage: f32, armor: f32, tough: f32) -> f32 {
+    through_armor_breach(damage, armor, tough, 0.0)
+}
+
+/// Damage that armor lets through with an additive Breach armor-effectiveness reduction (`0.15 * level`).
+pub fn through_armor_breach(damage: f32, armor: f32, tough: f32, breach: f32) -> f32 {
     let works = armor - damage / (2.0 + tough / 4.0)
     if works < armor * 0.2 { works = armor * 0.2 }
     if works > 20.0 { works = 20.0 }
-    damage * (1.0 - works / 25.0)
+    let eff = (works / 25.0 - breach).clamp(0.0, 1.0)
+    damage * (1.0 - eff)
 }
 
 /// Healing and hunger of one tick. True if the player starves.
@@ -268,6 +283,14 @@ priv fn look(g: game.Game, p: game.Player) -> Around {
     a
 }
 
+/// Whether the player is currently touching water or exposed to rain (for Riptide).
+pub fn in_water_or_rain(g: game.Game, p: game.Player) -> bool {
+    if look(g, p).water { return true }
+    let feet = wire.Block { x: low(p.x), y: low(p.y), z: low(p.z) }
+    let head = wire.Block { x: low(p.x), y: low(p.y + eyes(p)), z: low(p.z) }
+    weather.wets(g, feet) || weather.wets(g, head)
+}
+
 /// A player moved from the height `from`: counts how far they fall.
 pub fn fell(mut g: game.Game, fd: i32, from: f64) {
     let .Some(p) = g.players.lookup(fd) else { return }
@@ -291,7 +314,12 @@ pub fn fell(mut g: game.Game, fd: i32, from: f64) {
             q.health.peak = .Some(peak)
         }
     }
-    if far > 0.0 && p.mode != join.SPECTATOR { growing.trample(mut g, body.Place { x: p.x, y: p.y, z: p.z }, far) }
+    if far > 0.0 && p.mode != join.SPECTATOR {
+        growing.trample(mut g, body.Place { x: p.x, y: p.y, z: p.z }, far)
+        if far >= 0.5 && !p.sneaks && !sculk.dampens(g, wire.Block { x: low(p.x), y: low(p.y - 0.2), z: low(p.z) }) {
+            wardens.vibrate(mut g, body.Place { x: p.x, y: p.y, z: p.z }, p.entity, wardens.FREQ_LAND)
+        }
+    }
     if far <= 0.0 || !hurts(p.mode) { return }
     let floor = support.short(g.table, g.world.block(wire.Block { x: low(p.x), y: low(p.y - 0.2), z: low(p.z) }) ?? blocks.AIR)
     let harm = (far + 1.0e-6 - SAFE_FALL).floor()
@@ -353,7 +381,7 @@ pub fn struck(mut g: game.Game, fd: i32, full: f32, kind: str, words: str, by: O
     let fresh = p.health.safe == 0
     let counts = if fresh { harm } else { harm - p.health.last }
     if counts <= 0.0 { return false }
-    if fresh { wardens.sound(mut g, body.Place { x: p.x, y: p.y, z: p.z }, p.entity) }
+    if fresh { wardens.vibrate(mut g, body.Place { x: p.x, y: p.y, z: p.z }, p.entity, wardens.FREQ_DAMAGE) }
     let dealt = counts
     let p_ground = p.ground
     let yaw = p.yaw
@@ -368,7 +396,7 @@ pub fn struck(mut g: game.Game, fd: i32, full: f32, kind: str, words: str, by: O
             tough += g.items.kind(p.slots[slot]).tough
         }
         if armor > 0.0 {
-            dealt = through_armor(counts, armor, tough)
+            dealt = through_armor_breach(counts, armor, tough, g.breach)
             wear(mut g, fd, counts)
         }
     }
@@ -619,7 +647,7 @@ pub fn looks(p: game.Player) -> std.bytes.Bytes {
     b.push_bytes([6u8, 20u8, if p.nap is .Some(_) { 2u8 } else { p.health.pose }])
     b.push_bytes([14u8, 11u8, if p.nap is .Some(_) { 1u8 } else { 0u8 }])
     if p.nap is .Some(nap) { b.push_u64_be(wire.pack(nap.bed)) }
-    let hand = if p.eats is .Some(m) { if m.slot == game.SLOTS - 1 { 3u8 } else { 1u8 } } else if p.draws is .Some(d) { if d.0 == game.SLOTS - 1 { 3u8 } else { 1u8 } } else { 0u8 }
+    let hand = (if p.eats is .Some(m) { if m.slot == game.SLOTS - 1 { 3u8 } else { 1u8 } } else if p.draws is .Some(d) { if d.0 == game.SLOTS - 1 { 3u8 } else { 1u8 } } else { 0u8 }) | (if p.riptide_ticks > 0 { 4u8 } else { 0u8 })
     b.push_bytes([8u8, 0u8, hand])
     b.push_bytes([9u8, 3u8])
     wire.put_f32(mut b, p.health.points)
@@ -636,7 +664,7 @@ pub fn looks(p: game.Player) -> std.bytes.Bytes {
 priv fn show_looks(mut g: game.Game, fd: i32) {
     let .Some(i) = g.players.index_of_opt(fd) else { return }
     let p = g.players.values_view()[i]
-    let hand = if p.eats is .Some(_) || p.draws is .Some(_) { 16u8 } else { 0u8 }
+    let hand = (if p.eats is .Some(_) || p.draws is .Some(_) { 16u8 } else { 0u8 }) | (if p.riptide_ticks > 0 { 32u8 } else { 0u8 })
     let flags = (if p.health.fire > 0 { 1u8 } else { 0u8 }) | (if p.sneaks { 2u8 } else { 0u8 }) | (if p.sprints { 8u8 } else { 0u8 }) | (if p.nap is .Some(_) { 4u8 } else { 0u8 }) | hand
     let around = (p.health.extra.to_u32() * 200 + p.health.cold.to_u32()) * 8 + p.health.pose.to_u32()
     for e in p.effects { around = around * 41 % 1_000_003 + e.kind + 1 }
@@ -653,10 +681,16 @@ priv fn show_looks(mut g: game.Game, fd: i32) {
 pub fn use_item(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.Malformed } {
     let hand = wire.varint(mut r)?
     let sequence = wire.varint(mut r)?
-    let _ = game.f32_of(mut r)?
-    let _ = game.f32_of(mut r)?
+    let yaw = game.f32_of(mut r)?
+    let pitch = game.f32_of(mut r)?
     wire.finish(r)?
     if hand > 1 { fail wire.Malformed {} }
+    if g.players.index_of_opt(fd) is .Some(pi) {
+        g.players.with_value_mut(pi) { mut q =>
+            q.yaw = yaw
+            q.pitch = pitch.clamp(-90.0, 90.0)
+        }
+    }
     hands.ack(mut g, fd, sequence)
     let .Some(p) = g.players.lookup(fd) else { return }
     if p.eats is .Some(_) || p.mode == join.SPECTATOR { return }
@@ -665,7 +699,7 @@ pub fn use_item(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire
     if s.is_empty() { return }
     let eats = g.items.kind(s).eats
     let always = g.items.kind(s).nutrition == 0 || g.items.kind(s).always
-    if fight.put_on(mut g, fd, slot) || shots.draw(mut g, fd, slot) || end_portal.throw_eye(mut g, fd, slot) || throws.throw(mut g, fd, slot) || shield.raise(mut g, fd, slot) || boats.place(mut g, fd, slot) || flow.bucket(mut g, fd, slot) || flow.bottle(mut g, fd, slot) || flow.float(mut g, fd, slot) || maps.use_empty(mut g, fd, slot) { return }
+    if fight.put_on(mut g, fd, slot) || shots.draw(mut g, fd, slot) || tridents.draw(mut g, fd, slot) || end_portal.throw_eye(mut g, fd, slot) || throws.throw(mut g, fd, slot) || shield.raise(mut g, fd, slot) || boats.place(mut g, fd, slot) || flow.bucket(mut g, fd, slot) || flow.bottle(mut g, fd, slot) || flow.float(mut g, fd, slot) || maps.use_empty(mut g, fd, slot) { return }
     if eats == 0 || !always && p.health.food >= FULL && p.mode != join.CREATIVE { return }
     let meal = Meal { slot, item: s.item, left: eats }
     let .Some(i) = g.players.index_of_opt(fd) else { return }

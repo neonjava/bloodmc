@@ -239,6 +239,7 @@ priv fn write_level(mut s: Server) needs { std.sys.Fs, std.sys.Stdio } {
     let sky = s.g.sky.clocks
     s.g.focus(prev)
     saves.store_level(s.settings.root, saves.Level { seed: s.g.info.seed, age: s.g.tick, time: ow_time, end_time, sky, hard: s.g.hard, rules: s.g.rules.saved() }) catch { e => std.sys.Stdio.eprintln("not saved: ${e.what}") }
+    maps.save_all(s.settings.root, mut s.g.maps)
 }
 
 /// Saves everything across all dimensions before the end and waits until it is done.

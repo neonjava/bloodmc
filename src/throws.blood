@@ -111,6 +111,7 @@ pub fn launch(mut g: game.Game, who: fight.Striker, owner: Option<i32>, what: Wh
     let id = g.new_entity()
     let t = Thrown { id, uuid: (g.dice.long(), g.dice.long()), what, looks, at: from, v, age: 0, who: who.clone(), owner, seen: std.Set.new() }
     g.throws.push(move t)
+    wardens.vibrate(mut g, from, who.entity, wardens.FREQ_SHOOT)
 }
 
 priv fn Thrown.number(t: Thrown, g: game.Game) -> u32 {

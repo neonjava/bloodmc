@@ -19,6 +19,9 @@ pub struct Boat {
     side: bool
     harm: f32
     oars: (bool, bool)
+    /// Ticks remaining before a bubble column pulls the boat under or throws it up (metadata 13).
+    bubble_time: u32
+    bubble_drag: bool
     seen: std.Set<i32>
     told: body.Place
     told_yaw: f32
@@ -33,6 +36,9 @@ const LIFTS: f64 = 0.061_538_46
 const SURFACE: f64 = 0.888_888_9
 const BREAKS: f32 = 40.0
 const SHAKES: u32 = 10
+const BUBBLE_TICKS: u32 = 60
+const BUBBLE_PLUNGE: f64 = -0.525
+const BUBBLE_LAUNCH: f64 = 0.45
 const REACH: f64 = 5.0
 
 /// The names of all boats.
@@ -50,7 +56,7 @@ pub fn Boat.seat(b: Boat, g: game.Game) -> f64 { if g.herd.boats[b.kind].0.ends_
 
 pub fn add(mut g: game.Game, kind: u64, at: body.Place, yaw: f32) {
     let id = g.new_entity()
-    let b = Boat { id, uuid: (g.dice.long(), g.dice.long()), kind, at, v: body.Place { x: 0.0, y: 0.0, z: 0.0 }, yaw, shakes: 0, side: false, harm: 0.0, oars: (false, false), seen: std.Set.new(), told: at, told_yaw: yaw, age: 0 }
+    let b = Boat { id, uuid: (g.dice.long(), g.dice.long()), kind, at, v: body.Place { x: 0.0, y: 0.0, z: 0.0 }, yaw, shakes: 0, side: false, harm: 0.0, oars: (false, false), bubble_time: 0, bubble_drag: false, seen: std.Set.new(), told: at, told_yaw: yaw, age: 0 }
     g.boats.push(move b)
 }
 
@@ -150,8 +156,46 @@ priv fn Boat.looks(b: Boat) -> std.bytes.Bytes {
     wire.put_varint(mut out, if b.side { 1 } else { std.u32.MAX })
     out.push_bytes([10u8, 3u8])
     wire.put_f32(mut out, b.harm)
-    out.push_bytes([11u8, 8u8, if b.oars.0 { 1u8 } else { 0u8 }, 12u8, 8u8, if b.oars.1 { 1u8 } else { 0u8 }, 255u8])
+    out.push_bytes([11u8, 8u8, if b.oars.0 { 1u8 } else { 0u8 }, 12u8, 8u8, if b.oars.1 { 1u8 } else { 0u8 }, 13u8, 1u8])
+    wire.put_varint(mut out, b.bubble_time)
+    out.push_byte(255u8)
     out
+}
+
+priv fn Boat.bubble_meta(b: Boat) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    wire.put_varint(mut out, b.id)
+    out.push_bytes([13u8, 1u8])
+    wire.put_varint(mut out, b.bubble_time)
+    out.push_byte(255u8)
+    out
+}
+
+/// Checks whether the boat sits on the surface of a bubble column (`drag=true` for magma, `false` for soul sand).
+priv fn bubble_surface(g: game.Game, at: body.Place) -> Option<bool> {
+    let x = at.x.floor().to_i32()
+    let z = at.z.floor().to_i32()
+    let y = (at.y - 0.05).floor().to_i32()
+    let state = g.world.block(wire.Block { x, y, z }) ?? return .None
+    if support.short(g.table, state) != bubbles.COLUMN { return .None }
+    let above = g.world.block(wire.Block { x, y: y + 1, z }) ?? blocks.AIR
+    if g.table.has(above, blocks.HAS_WATER) { return .None }
+    // Boat must be near the water surface, not airborne high above it.
+    if at.y > y.to_f64() + SURFACE + 0.15 { return .None }
+    .Some(g.table.value(state, "drag") == "true")
+}
+
+/// Whether the boat is submerged inside a bubble column (`Some(drag)`).
+priv fn bubble_under(g: game.Game, at: body.Place) -> Option<bool> {
+    let x = at.x.floor().to_i32()
+    let z = at.z.floor().to_i32()
+    let y = at.y.floor().to_i32()
+    let state = g.world.block(wire.Block { x, y, z }) ?? return .None
+    if support.short(g.table, state) != bubbles.COLUMN { return .None }
+    let top_y = (at.y + TALL).floor().to_i32()
+    let above = g.world.block(wire.Block { x, y: top_y, z }) ?? blocks.AIR
+    if !g.table.has(above, blocks.HAS_WATER) && at.y + TALL > y.to_f64() + SURFACE { return .None }
+    .Some(g.table.value(state, "drag") == "true")
 }
 
 priv fn Boat.show(mut b: Boat, mut g: game.Game) {
@@ -195,13 +239,23 @@ priv fn water(g: game.Game, at: body.Place) -> Option<f64> {
 }
 
 /// What moves a boat that nobody steers.
-priv fn Boat.drift(mut b: Boat, g: game.Game) {
+priv fn Boat.drift(mut b: Boat, g: game.Game, impulse: Option<f64>) {
     let slows = 0.9f64
-    let lift = 0.0f64
-    if water(g, b.at) is .Some(top) { lift = (top - b.at.y) / TALL }
-    if lift > 1.6 { lift = 1.6 }
-    b.v = body.Place { x: b.v.x * slows, y: b.v.y - GRAVITY, z: b.v.z * slows }
-    if lift > 0.0 { b.v.y = (b.v.y + lift * LIFTS) * 0.75 }
+    let under = bubble_under(g, b.at)
+    if impulse is .Some(vy) {
+        b.v = body.Place { x: b.v.x * slows, y: vy, z: b.v.z * slows }
+    } else if under == .Some(true) {
+        // Submerged in a downward magma column: pulled straight to the bottom (~ -0.255/tick).
+        let vy = bubbles.push(g, b.at, TALL, b.v.y)
+        b.v = body.Place { x: b.v.x * slows, y: (vy - GRAVITY) * 0.75, z: b.v.z * slows }
+    } else {
+        let lift = 0.0f64
+        if water(g, b.at) is .Some(top) { lift = (top - b.at.y) / TALL }
+        if lift > 1.6 { lift = 1.6 }
+        b.v = body.Place { x: b.v.x * slows, y: b.v.y - GRAVITY, z: b.v.z * slows }
+        if lift > 0.0 { b.v.y = (b.v.y + lift * LIFTS) * 0.75 }
+        if under == .Some(false) { b.v.y = bubbles.push(g, b.at, TALL, b.v.y) }
+    }
     if b.v.x.abs() < 0.003 { b.v.x = 0.0 }
     if b.v.z.abs() < 0.003 { b.v.z = 0.0 }
     let m = body.go(g.table, g.world, b.at, HALF, TALL, b.v)
@@ -219,16 +273,39 @@ pub fn tick(mut g: game.Game) {
         b.show(mut g)
         b.age += 1
         let steers = riding.driver(g, b.id)
-        if steers is .None {
-            b.oars = (false, false)
-            if g.world.block(wire.Block { x: b.at.x.floor().to_i32(), y: 0, z: b.at.z.floor().to_i32() }) is .Some(_) { b.drift(g) }
+        let prev_bubble = b.bubble_time
+        let impulse = Option<f64>.None
+        if bubble_surface(g, b.at) is .Some(drag) {
+            if b.bubble_time == 0 {
+                b.bubble_time = BUBBLE_TICKS
+                b.bubble_drag = drag
+            }
+            if b.bubble_time > 0 {
+                b.bubble_time -= 1
+                if b.bubble_time == 0 {
+                    if b.bubble_drag {
+                        riding.eject(mut g, b.id)
+                        steers = .None
+                        impulse = .Some(BUBBLE_PLUNGE)
+                    } else {
+                        impulse = .Some(BUBBLE_LAUNCH)
+                    }
+                }
+            }
+        } else {
+            b.bubble_time = 0
+        }
+        if b.bubble_time != prev_bubble { b.tell(mut g, ids.PLAY_OUT_SET_ENTITY_DATA, b.bubble_meta()) }
+        if steers is .None || impulse is .Some(_) {
+            if steers is .None { b.oars = (false, false) }
+            if g.world.block(wire.Block { x: b.at.x.floor().to_i32(), y: 0, z: b.at.z.floor().to_i32() }) is .Some(_) { b.drift(g, impulse) }
         }
         let shook = b.shakes > 0
         if b.shakes > 0 { b.shakes -= 1 }
         if b.harm > 0.0 { b.harm = if b.harm > 1.0 { b.harm - 1.0 } else { 0.0 } }
         if shook && b.shakes == 0 { b.tell(mut g, ids.PLAY_OUT_SET_ENTITY_DATA, b.looks()) }
         let far = (b.at.x - b.told.x).abs() + (b.at.y - b.told.y).abs() + (b.at.z - b.told.z).abs()
-        if b.age % 3 == 0 && (far > 0.005 || b.yaw != b.told_yaw) {
+        if (b.age % 3 == 0 || impulse is .Some(_)) && (far > 0.005 || b.yaw != b.told_yaw) {
             let out = std.bytes.Bytes.new()
             wire.put_varint(mut out, b.id)
             wire.put_varint(mut out, 0)
@@ -236,8 +313,8 @@ pub fn tick(mut g: game.Game) {
             wire.put_f32(mut out, b.yaw)
             wire.put_f32(mut out, 0.0)
             out.push_byte(1)
-            // The one who steers knows it already.
-            for fd in b.seen.items_view() { if steers != .Some(fd) { g.send(fd, ids.PLAY_OUT_ENTITY_POSITION_SYNC, out) } }
+            // The one who steers knows it already, unless a bubble column just launched it.
+            for fd in b.seen.items_view() { if steers != .Some(fd) || impulse is .Some(_) { g.send(fd, ids.PLAY_OUT_ENTITY_POSITION_SYNC, out) } }
             b.told = b.at
             b.told_yaw = b.yaw
         }

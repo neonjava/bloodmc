@@ -1,0 +1,221 @@
+/// Copper oxidation over random ticks, lightning rod attraction, 8-tick rod pulse and
+/// lightning de-oxidation of unwaxed copper blocks.
+///
+/// Why: all 15 unwaxed copper families oxidize over time depending on copper within Manhattan
+/// distance 4, waxed copper never oxidizes or cleans, and lightning rods attract bolts, emit a
+/// power-15 pulse for 8 ticks, and clean nearby unwaxed copper.
+/// Done: all 15 copper families (including copper chests, doors, bulbs, statues, bars, chains,
+/// lanterns, grates and lightning rods), official oxidation probability (`64/1125` pre-roll,
+/// Manhattan-4 neighbour scan, `0.75`/`1.0` modifier × `((higher+1)/(higher+same+1))^2`),
+/// lightning rod attraction within 128 blocks, 8-tick powered pulse, lightning de-oxidation walk.
+/// TODO: none.
+/// Sources: minecraft.wiki `Oxidation`, `Lightning Rod`; official 26.3 server measurements
+/// (8-tick rod pulse, power 15, unwaxed copper cleaned while waxed stays untouched, all 15
+/// copper families from official `registries.json`).
+namespace oxidation
+
+/// Base pre-check probability per random tick (`64 / 1125`).
+const BASE_CHANCE: f32 = 0.056_888_89
+const RADIUS: i32 = 4
+const ROD_PULSE_TICKS: u64 = 8
+const ROD_ATTRACT_RANGE: i32 = 128
+
+/// All 15 copper families: (unaffected, exposed, weathered, oxidized).
+const FAMILIES: [(str, str, str, str); 15] = [
+    ("copper_block", "exposed_copper", "weathered_copper", "oxidized_copper"),
+    ("chiseled_copper", "exposed_chiseled_copper", "weathered_chiseled_copper", "oxidized_chiseled_copper"),
+    ("copper_bars", "exposed_copper_bars", "weathered_copper_bars", "oxidized_copper_bars"),
+    ("copper_bulb", "exposed_copper_bulb", "weathered_copper_bulb", "oxidized_copper_bulb"),
+    ("copper_chain", "exposed_copper_chain", "weathered_copper_chain", "oxidized_copper_chain"),
+    ("copper_chest", "exposed_copper_chest", "weathered_copper_chest", "oxidized_copper_chest"),
+    ("copper_door", "exposed_copper_door", "weathered_copper_door", "oxidized_copper_door"),
+    ("copper_golem_statue", "exposed_copper_golem_statue", "weathered_copper_golem_statue", "oxidized_copper_golem_statue"),
+    ("copper_grate", "exposed_copper_grate", "weathered_copper_grate", "oxidized_copper_grate"),
+    ("copper_lantern", "exposed_copper_lantern", "weathered_copper_lantern", "oxidized_copper_lantern"),
+    ("copper_trapdoor", "exposed_copper_trapdoor", "weathered_copper_trapdoor", "oxidized_copper_trapdoor"),
+    ("cut_copper", "exposed_cut_copper", "weathered_cut_copper", "oxidized_cut_copper"),
+    ("cut_copper_slab", "exposed_cut_copper_slab", "weathered_cut_copper_slab", "oxidized_cut_copper_slab"),
+    ("cut_copper_stairs", "exposed_cut_copper_stairs", "weathered_cut_copper_stairs", "oxidized_cut_copper_stairs"),
+    ("lightning_rod", "exposed_lightning_rod", "weathered_lightning_rod", "oxidized_lightning_rod"),
+]
+
+/// Returns `(family_index, stage 0..3)` for any unwaxed copper block, or `.None` for waxed/other.
+pub fn info(name: str) -> Option<(u64, u8)> {
+    if name.starts_with("waxed_") { return .None }
+    for i in 0..FAMILIES.len {
+        let f = FAMILIES[i]
+        if name == f.0 { return .Some((i, 0)) }
+        if name == f.1 { return .Some((i, 1)) }
+        if name == f.2 { return .Some((i, 2)) }
+        if name == f.3 { return .Some((i, 3)) }
+    }
+    .None
+}
+
+pub fn is_oxidizable(name: str) -> bool {
+    match info(name) {
+        .Some((_, st)) => st < 3,
+        .None => false,
+    }
+}
+
+pub fn is_rod(name: str) -> bool { name.ends_with("lightning_rod") }
+
+priv fn stage_name(fam: u64, stage: u8) -> str {
+    let f = FAMILIES[fam]
+    match stage {
+        0 => f.0.clone(),
+        1 => f.1.clone(),
+        2 => f.2.clone(),
+        _ => f.3.clone(),
+    }
+}
+
+/// Converts `state` to the target copper block `target_short`, preserving shared block properties.
+priv fn copy_state(t: blocks.Table, state: u16, target_short: str) -> Option<u16> {
+    let base = t.id("minecraft:$target_short")?
+    let out = base
+    for prop in ["facing", "half", "hinge", "open", "powered", "lit", "type", "waterlogged", "shape", "copper_golem_pose", "hanging", "axis", "north", "south", "east", "west"] {
+        let val = t.value(state, prop)
+        if !val.is_empty() { out = t.with(out, prop, val) }
+    }
+    .Some(out)
+}
+
+/// Changes the oxidation stage of a copper block (and both halves of a copper door).
+priv fn set_stage(mut g: game.Game, at: wire.Block, state: u16, fam: u64, next_stage: u8) {
+    let target = stage_name(fam, next_stage)
+    let .Some(nst) = copy_state(g.table, state, target) else { return }
+    let _ = g.change(at, nst)
+    if g.table.is(state, "doors") && shape.partner(g.table, state, at) is .Some(half) {
+        if g.world.block(half) is .Some(hst) {
+            if copy_state(g.table, hst, target) is .Some(nhst) { let _ = g.change(half, nhst) }
+        }
+    }
+}
+
+/// One random tick on an unwaxed oxidizable copper block (stages 0..2).
+pub fn random_tick(mut g: game.Game, at: wire.Block, state: u16) {
+    if g.dice.part() >= BASE_CHANCE { return }
+    let name = support.short(g.table, state)
+    let .Some((fam, my_stage)) = info(name) else { return }
+    if my_stage >= 3 { return }
+    // For doors, only the lower half initiates oxidation.
+    if g.table.is(state, "doors") && g.table.value(state, "half") == "upper" { return }
+
+    let same = 0u32
+    let higher = 0u32
+    for dx in -RADIUS..RADIUS + 1 {
+        let rem_y = RADIUS - dx.abs()
+        for dy in -rem_y..rem_y + 1 {
+            let rem_z = rem_y - dy.abs()
+            for dz in -rem_z..rem_z + 1 {
+                if dx == 0 && dy == 0 && dz == 0 { continue }
+                let nb = wire.Block { x: at.x + dx, y: at.y + dy, z: at.z + dz }
+                let .Some(st) = g.world.block(nb) else { continue }
+                let .Some((_, stg)) = info(support.short(g.table, st)) else { continue }
+                if stg < my_stage { return }
+                if stg > my_stage { higher += 1 } else { same += 1 }
+            }
+        }
+    }
+    let c = (higher + 1).to_f64() / (higher + same + 1).to_f64()
+    let m = if my_stage == 0 { 0.75 } else { 1.0 }
+    if g.dice.real() < m * c * c {
+        set_stage(mut g, at, state, fam, my_stage + 1)
+    }
+}
+
+/// Finds the nearest open-sky lightning rod within a 128-block sphere of `at`.
+pub fn find_rod(g: game.Game, at: wire.Block) -> Option<wire.Block> {
+    let found = g.world.scan_blocks(at, ROD_ATTRACT_RANGE, ROD_ATTRACT_RANGE, 64) { st => is_rod(support.short(g.table, st)) }
+    let best = Option<wire.Block>.None
+    let best_d = (ROD_ATTRACT_RANGE * ROD_ATTRACT_RANGE + 1).to_i64()
+    for r in found {
+        let dx = (r.x - at.x).to_i64()
+        let dy = (r.y - at.y).to_i64()
+        let dz = (r.z - at.z).to_i64()
+        let d2 = dx * dx + dy * dy + dz * dz
+        if d2 >= best_d { continue }
+        // Must have only air above the rod.
+        let open = true
+        for y in r.y + 1..g.world.max_y() {
+            let st = g.world.block(wire.Block { x: r.x, y, z: r.z }) ?? blocks.AIR
+            if !g.table.has(st, blocks.IS_AIR) {
+                open = false
+                break
+            }
+        }
+        if open {
+            best = .Some(r)
+            best_d = d2
+        }
+    }
+    best
+}
+
+/// Steps an unwaxed copper block back by one stage (or all the way to stage 0 if `full`).
+priv fn clean_one(mut g: game.Game, at: wire.Block, full: bool) -> bool {
+    let .Some(state) = g.world.block(at) else { return false }
+    let .Some((fam, stg)) = info(support.short(g.table, state)) else { return false }
+    if stg == 0 { return false }
+    let next = if full { 0u8 } else { stg - 1 }
+    set_stage(mut g, at, state, fam, next)
+    interact.level_event(mut g, at, 3_002, 0)
+    true
+}
+
+/// Called when lightning strikes `at`: activates any lightning rod (8-tick pulse) and cleans copper.
+pub fn on_lightning(mut g: game.Game, at: wire.Block) {
+    let origin = at
+    let below = face.step(at, face.DOWN)
+    // Check if lightning struck a lightning rod directly or right above one.
+    for spot in [at, below] {
+        let .Some(st) = g.world.block(spot) else { continue }
+        if is_rod(support.short(g.table, st)) {
+            let _ = g.change(spot, g.table.with(st, "powered", "true"))
+            spark.delay(mut g, spot, ROD_PULSE_TICKS)
+            if face.named(g.table.value(st, "facing")) is .Some(f) {
+                origin = face.step(spot, face.opposite(f))
+            } else {
+                origin = face.step(spot, face.DOWN)
+            }
+            let _ = clean_one(mut g, spot, true)
+            break
+        }
+    }
+    // Clean struck copper block fully, then run 3..5 random walks of 1..8 steps (minecraft.wiki `Oxidation`).
+    let start = if info(support.short(g.table, g.world.block(origin) ?? blocks.AIR)) is .Some(_) { origin } else { below }
+    let _ = clean_one(mut g, start, true)
+    let walks = 3u32 + g.dice.below(3)
+    for _ in 0..walks {
+        let cur = start
+        let steps = 1u32 + g.dice.below(8)
+        for _ in 0..steps {
+            let moved = false
+            for _ in 0..10 {
+                let dx = g.dice.below(3).to_i32() - 1
+                let dy = g.dice.below(3).to_i32() - 1
+                let dz = g.dice.below(3).to_i32() - 1
+                let nb = wire.Block { x: cur.x + dx, y: cur.y + dy, z: cur.z + dz }
+                let .Some(nst) = g.world.block(nb) else { continue }
+                if info(support.short(g.table, nst)) is .Some(_) {
+                    let _ = clean_one(mut g, nb, false)
+                    cur = nb
+                    moved = true
+                    break
+                }
+            }
+            if !moved { break }
+        }
+    }
+}
+
+test "copper oxidation families and wax immunity" {
+    assert(info("copper_block") == .Some((0, 0)))
+    assert(info("oxidized_copper") == .Some((0, 3)))
+    assert(info("weathered_lightning_rod") == .Some((14, 2)))
+    assert(info("waxed_copper_block") is .None)
+    assert(info("waxed_oxidized_copper") is .None)
+    assert(is_rod("lightning_rod") && is_rod("waxed_oxidized_lightning_rod"))
+}

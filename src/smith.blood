@@ -1,0 +1,193 @@
+/// Smithing table (netherite upgrades and armor trims) and stonecutter.
+///
+/// Why: both workstations transform items using official recipe JSONs and send their state via
+/// container data slots and `update_recipes`.
+/// Done: menu 21 (`container.upgrade`) with slot restrictions, transforms preserving components,
+/// armor trims as component 58 (`minecraft:trim`), level event 1044; menu 24 (`container.stonecutter`)
+/// with button selection, preview, shift-click crafting, and `ui.stonecutter.take_result`.
+/// TODO: none.
+/// Sources: minecraft.wiki `Smithing Table`, `Stonecutter`, `Armor trim`; official 26.3 server
+/// measurements; official `registries.toml` (`minecraft:trim_material`, `minecraft:trim_pattern`)
+/// and `data/minecraft/recipe` (`stonecutting`, `smithing_transform`, `smithing_trim`).
+namespace smith
+
+const SMITHING_USED: u32 = 1_044
+
+/// All 11 trim materials in the exact order of `minecraft:trim_material` in 26.3.
+pub const TRIM_MATERIALS: [str; 11] = [
+    "amethyst", "copper", "diamond", "emerald", "gold", "iron",
+    "lapis", "netherite", "quartz", "redstone", "resin",
+]
+
+/// All 18 trim patterns in the exact order of `minecraft:trim_pattern` in 26.3.
+pub const TRIM_PATTERNS: [str; 18] = [
+    "bolt", "coast", "dune", "eye", "flow", "host", "raiser", "rib", "sentry",
+    "shaper", "silence", "snout", "spire", "tide", "vex", "ward", "wayfinder", "wild",
+]
+
+pub fn material_id(name: str) -> Option<u8> {
+    let short = name.strip_prefix("minecraft:") ?? name
+    for i in 0..TRIM_MATERIALS.len { if TRIM_MATERIALS[i] == short { return .Some(i.to_u8()) } }
+    .None
+}
+
+pub fn material_name(id: u8) -> str {
+    if id.to_u64() < TRIM_MATERIALS.len { "minecraft:${TRIM_MATERIALS[id.to_u64()]}" } else { "minecraft:iron" }
+}
+
+pub fn pattern_id(name: str) -> Option<u8> {
+    let short = name.strip_prefix("minecraft:") ?? name
+    for i in 0..TRIM_PATTERNS.len { if TRIM_PATTERNS[i] == short { return .Some(i.to_u8()) } }
+    .None
+}
+
+pub fn pattern_name(id: u8) -> str {
+    if id.to_u64() < TRIM_PATTERNS.len { "minecraft:${TRIM_PATTERNS[id.to_u64()]}" } else { "minecraft:coast" }
+}
+
+/// Encodes an armor trim as NBT for item saving.
+pub fn trim_tag(mat: u8, pat: u8) -> nbt.Tag {
+    .Group([
+        nbt.field("material", .Text(material_name(mat))),
+        nbt.field("pattern", .Text(pattern_name(pat))),
+    ])
+}
+
+/// Reads an armor trim from NBT.
+pub fn read_trim(tag: nbt.Tag) -> Option<(u8, u8)> {
+    let mat = material_id((tag.at("material") ?? .Text("")).text())?
+    let pat = pattern_id((tag.at("pattern") ?? .Text("")).text())?
+    .Some((mat, pat))
+}
+
+pub fn is_template(b: recipes.Book, item: u16) -> bool { b.smith_templates.contains(item) }
+pub fn is_base(b: recipes.Book, item: u16) -> bool { b.smith_bases.contains(item) }
+pub fn is_addition(b: recipes.Book, item: u16) -> bool { b.smith_additions.contains(item) }
+
+/// Computes the smithing table output stack for the three input slots.
+pub fn preview(mut g: game.Game, tpl: items.Stack, base: items.Stack, add: items.Stack) -> items.Stack {
+    if tpl.is_empty() || base.is_empty() || add.is_empty() { return items.NOTHING }
+    for r in g.book.smith_transform {
+        if r.template.contains(tpl.item) && r.base.contains(base.item) && r.addition.contains(add.item) {
+            return items.Stack {
+                item: r.result.item,
+                count: 1,
+                damage: base.damage,
+                magic: base.magic,
+                work: base.work,
+                dye: base.dye,
+                extra: base.extra,
+            }
+        }
+    }
+    for r in g.book.smith_trim {
+        if r.template.contains(tpl.item) && r.base.contains(base.item) && r.addition.contains(add.item) {
+            let .Some(mat) = g.items.kind(add).trim_material else { continue }
+            if extras.of(g.items, base).trim == .Some((mat, r.pattern)) { return items.NOTHING }
+            return extras.with_trim(mut g.items, base.with_count(1), mat, r.pattern)
+        }
+    }
+    items.NOTHING
+}
+
+/// Sends property 0 (`hasRecipeError`) to a player looking into a smithing table.
+pub fn tell_smith(mut g: game.Game, fd: i32, has_err: bool) {
+    let .Some(p) = g.players.lookup(fd) else { return }
+    let b = std.bytes.Bytes.new()
+    wire.put_varint(mut b, p.window)
+    b.push_u16_be(0)
+    b.push_u16_be(if has_err { 1 } else { 0 })
+    g.send(fd, ids.PLAY_OUT_CONTAINER_SET_DATA, b)
+}
+
+/// Recomputes the smithing table output preview (stored in `p.bench[0]`) and updates the client.
+pub fn update_smith(mut g: game.Game, fd: i32) {
+    let .Some(i) = g.players.index_of_opt(fd) else { return }
+    let p = g.players.values_view()[i].clone()
+    if !(p.open is .Smith { .. }) { return }
+    let tpl = p.bench[1]
+    let base = p.bench[2]
+    let add = p.bench[3]
+    let out = preview(mut g, tpl, base, add)
+    let err = !tpl.is_empty() && !base.is_empty() && !add.is_empty() && out.is_empty()
+    let prev_err = p.loom_pick == 1
+    g.players.with_value_mut(i) { mut q =>
+        q.bench[0] = out
+        q.loom_pick = if err { 1 } else { 0 }
+    }
+    windows.show(mut g, fd)
+    if err != prev_err { tell_smith(mut g, fd, err) }
+}
+
+/// Emits level event 1044 (`block.smithing_table.use`) when an item is taken from the smithing table.
+pub fn took_smith(mut g: game.Game, at: wire.Block) {
+    interact.level_event(mut g, at, SMITHING_USED, 0)
+}
+
+/// All stonecutting results for `item`, in exact recipe order.
+pub fn cuts_for(b: recipes.Book, item: u16) -> Vec<items.Stack> {
+    let out: Vec<items.Stack> = []
+    for r in b.stonecutting {
+        if r.from.contains(item) { out.push(r.result) }
+    }
+    out
+}
+
+pub fn has_cuts(b: recipes.Book, item: u16) -> bool {
+    for r in b.stonecutting {
+        if r.from.contains(item) { return true }
+    }
+    false
+}
+
+/// Sends property 0 (selected stonecutter recipe index) to the client.
+pub fn tell_cutter(mut g: game.Game, fd: i32) {
+    let .Some(p) = g.players.lookup(fd) else { return }
+    let b = std.bytes.Bytes.new()
+    wire.put_varint(mut b, p.window)
+    b.push_u16_be(0)
+    b.push_u16_be((p.loom_pick & 65_535).to_u16())
+    g.send(fd, ids.PLAY_OUT_CONTAINER_SET_DATA, b)
+}
+
+/// Recomputes stonecutter output preview (stored in `p.bench[0]`) and updates the client.
+pub fn update_cutter(mut g: game.Game, fd: i32, reset_pick: bool) {
+    let .Some(i) = g.players.index_of_opt(fd) else { return }
+    let p = g.players.values_view()[i].clone()
+    if !(p.open is .Cutter { .. }) { return }
+    let inp = p.bench[1]
+    let cuts = if inp.is_empty() { [] } else { cuts_for(g.book, inp.item) }
+    let pick = if reset_pick || cuts.is_empty() { -1i32 } else { p.loom_pick }
+    if pick < 0 || pick.to_u64() >= cuts.len() { pick = -1 }
+    let out = if pick >= 0 { cuts[pick.to_u64()] } else { items.NOTHING }
+    let changed = pick != p.loom_pick
+    g.players.with_value_mut(i) { mut q =>
+        q.loom_pick = pick
+        q.bench[0] = out
+    }
+    windows.show(mut g, fd)
+    if changed { tell_cutter(mut g, fd) }
+}
+
+/// Handles `container_button_click` for a stonecutter.
+pub fn press_cutter(mut g: game.Game, fd: i32, window: u32, btn: u32) {
+    let .Some(i) = g.players.index_of_opt(fd) else { return }
+    let p = g.players.values_view()[i].clone()
+    if !(p.open is .Cutter { .. }) || window != p.window || !p.alive() || p.mode == join.SPECTATOR { return }
+    if p.bench[1].is_empty() { return }
+    let cuts = cuts_for(g.book, p.bench[1].item)
+    if btn.to_u64() >= cuts.len() { return }
+    let pick = btn.to_i32()
+    g.players.with_value_mut(i) { mut q =>
+        q.loom_pick = pick
+        q.bench[0] = cuts[btn.to_u64()]
+    }
+    tell_cutter(mut g, fd)
+    windows.show(mut g, fd)
+}
+
+/// Plays `ui.stonecutter.take_result` when taking an item from a stonecutter.
+pub fn took_cutter(mut g: game.Game, at: wire.Block) {
+    let mid = body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 }
+    g.noise("minecraft:ui.stonecutter.take_result", mid, game.BLOCKS, 1.0, 1.0, -1)
+}

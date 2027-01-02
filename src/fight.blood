@@ -2,10 +2,13 @@
 ///
 /// Why: a blow counts by the weapon, by how long the player waited, and by how they move.
 /// Done: waiting between blows, critical hits, sprinting, sweeping swords, pushing back, tool
-/// wear, sounds; swinging arms, held items and armor are shown to others.
-/// TODO: shields, maces, spears, tridents, enchantments.
-/// Sources: minecraft.wiki `Damage` and `Attack cooldown`; RustMC's tests against the official
-/// server.
+/// wear, sounds; mace smash attacks (piecewise fall bonus, Density, Breach, Wind Burst,
+/// 3.5-block AoE knockback, fall negation, level event 2013 & smash sounds); swinging arms,
+/// held items and armor are shown to others.
+/// TODO: shields, spears.
+/// Sources: minecraft.wiki `Damage`, `Attack cooldown`, `Mace`; official 26.3 item components
+/// (`mace.json`), enchantment JSONs (`density.json`, `breach.json`, `wind_burst.json`), and
+/// official 26.3 server measurements.
 namespace fight
 
 /// Who or what strikes.
@@ -23,8 +26,37 @@ const EYES: f64 = 1.62
 pub const PUSH: f64 = 0.4
 const RAM: f64 = 0.5
 const STRONG: f32 = 0.9
+const MACE_SMASH_MIN_FALL: f64 = 1.5
+const MACE_HEAVY_FALL: f64 = 5.0
+const MACE_AOE_RADIUS: f64 = 3.5
+const MACE_AOE_FACTOR: f64 = 0.7
+const LE_MACE_SMASH: u32 = 2_013
 /// The slots others see, in the order of the protocol: hands, feet, legs, chest, head.
 const SHOWN: [u64; 6] = [0, 45, 8, 7, 6, 5]
+
+/// Mace smash bonus damage for `fall_dist` blocks fallen plus `density` level.
+pub fn mace_smash_bonus(fall_dist: f64, density: u32) -> f64 {
+    if fall_dist <= MACE_SMASH_MIN_FALL { return 0.0 }
+    let base = if fall_dist <= 3.0 {
+        4.0 * fall_dist
+    } else if fall_dist <= 8.0 {
+        12.0 + 2.0 * (fall_dist - 3.0)
+    } else {
+        22.0 + (fall_dist - 8.0)
+    }
+    base + 0.5 * density.to_f64() * fall_dist
+}
+
+/// Wind Burst upward knockback multiplier from official `wind_burst.json`.
+pub fn wind_burst_mult(level: u32) -> f64 {
+    match level {
+        0 => 0.0,
+        1 => 1.2,
+        2 => 1.75,
+        3 => 2.2,
+        _ => 1.5 + 0.35 * (level - 1).to_f64(),
+    }
+}
 
 /// The speed of something that was pushed away from `from`.
 pub fn pushed(v: body.Place, at: body.Place, from: body.Place, landed: bool, force: f64) -> body.Place {
@@ -73,6 +105,10 @@ pub fn attack(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.M
     if charge > 1.0 { charge = 1.0 }
     let strong = charge > STRONG
     let falls = !p.ground && p.falls()
+    let is_mace = !held.is_empty() && g.items.kind(held).name == "minecraft:mace"
+    let fall_dist = if is_mace && !p.ground && !p.flies { p.health.fall_distance(p.y) } else { 0.0 }
+    let smash = is_mace && fall_dist > MACE_SMASH_MIN_FALL
+    if smash { hurts += mace_smash_bonus(fall_dist, magic.level(held, "density")) }
     let critical = strong && falls && !p.sprints
     let rams = strong && p.sprints
     let harm = hurts.to_f32() * (0.2 + charge * charge * 0.8) * (if critical { 1.5f32 } else { 1.0f32 })
@@ -81,17 +117,23 @@ pub fn attack(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.M
     let me = Striker { entity: p.entity, name: p.name.clone(), at: body.Place { x: p.x, y: p.y, z: p.z } }
     let sword = !held.is_empty() && g.items.kind(held).name.ends_with("_sword")
     let there = body.Place { x: 0.0, y: 0.0, z: 0.0 }
+    let target_ground = false
     let landed = false
+    let dmg_kind = if smash { "mace_smash" } else { "player_attack" }
+    let breach = 0.15f32 * magic.level(held, "breach").to_f32()
     if beasts.number(g, struck) is .Some(i) {
         let b = g.beasts[i]
         there = b.at
+        target_ground = b.landed
         if away(eye, b.at, b.half(g), b.tall(g)) > reach { return }
         let now = g.tick
         if g.players.index_of_opt(fd) is .Some(k) { g.players.with_value_mut(k) { mut q => q.struck_at = now } }
         extra = magic.sharper(held, g.herd.kinds[b.kind].name).to_f32() * charge
         g.looting = magic.level(held, "looting")
-        landed = beasts.hurt(mut g, i, harm + extra, "player_attack", .Some(me.clone()))
+        g.breach = breach
+        landed = beasts.hurt(mut g, i, harm + extra, dmg_kind, .Some(me.clone()))
         g.looting = 0
+        g.breach = 0.0
         let far = magic.level(held, "knockback").to_f64() + (if rams { 1.0 } else { 0.0 })
         if landed && far > 0.0 { beasts.push(mut g, struck, ahead(p, me.at), RAM * far) }
         if landed && magic.level(held, "fire_aspect") > 0 { beasts.kindle(mut g, struck, magic.level(held, "fire_aspect") * 80) }
@@ -103,14 +145,60 @@ pub fn attack(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.M
         let .Some(other) = foe else { return }
         let .Some(o) = g.players.lookup(other) else { return }
         there = body.Place { x: o.x, y: o.y, z: o.z }
+        target_ground = o.ground
         if away(eye, there, 0.3, 1.8) > reach { return }
         let now = g.tick
         if g.players.index_of_opt(fd) is .Some(k) { g.players.with_value_mut(k) { mut q => q.struck_at = now } }
-        landed = g.rules.on("pvp") && health.hurts(o.mode) && health.struck(mut g, other, harm + magic.sharper(held, "player").to_f32() * charge, "player_attack", "death.attack.player", .Some(me.clone()))
+        g.breach = breach
+        landed = g.rules.on("pvp") && health.hurts(o.mode) && health.struck(mut g, other, harm + magic.sharper(held, "player").to_f32() * charge, dmg_kind, "death.attack.player", .Some(me.clone()))
+        g.breach = 0.0
     }
     let sound = if !landed { "nodamage" } else if rams { "knockback" } else if critical { "crit" } else if strong && sword && p.ground { "sweep" } else if strong { "strong" } else { "weak" }
     g.noise("minecraft:entity.player.attack.$sound", me.at, game.PLAYERS, 1.0, 1.0, -1)
     if !landed { return }
+    if smash {
+        // Negate fall damage, bounce attacker slightly upward (`[0, 0.01, 0]` measured on 26.3),
+        // play smash sound & particles (level event 2013), and push nearby entities away.
+        if g.players.index_of_opt(fd) is .Some(k) {
+            g.players.with_value_mut(k) { mut q => q.health.reset_fall(q.y) }
+        }
+        let pm = std.bytes.Bytes.new()
+        wire.put_varint(mut pm, p.entity)
+        body.put_speed(mut pm, body.Place { x: 0.0, y: 0.01, z: 0.0 })
+        g.send(fd, ids.PLAY_OUT_SET_ENTITY_MOTION, pm)
+        let heavy = fall_dist > MACE_HEAVY_FALL
+        let smash_snd = if !target_ground {
+            "minecraft:item.mace.smash_air"
+        } else if heavy {
+            "minecraft:item.mace.smash_ground_heavy"
+        } else {
+            "minecraft:item.mace.smash_ground"
+        }
+        g.noise(smash_snd, there, game.PLAYERS, 1.0, 1.0, -1)
+        let t_blk = wire.Block { x: there.x.floor().to_i32(), y: there.y.floor().to_i32(), z: there.z.floor().to_i32() }
+        interact.level_event(mut g, t_blk, LE_MACE_SMASH, 750)
+        // AoE knockback within 3.5 blocks of target (`(3.5 - dist) * 0.7 * (heavy ? 2 : 1)` horiz, `0.7` vert).
+        let scale = if heavy { 2.0 } else { 1.0 }
+        for b in g.beasts.clone() {
+            if b.id == struck || b.is_dying() { continue }
+            let dx = b.at.x - there.x
+            let dy = b.at.y - there.y
+            let dz = b.at.z - there.z
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt()
+            if dist >= MACE_AOE_RADIUS { continue }
+            let flat = (dx * dx + dz * dz).sqrt()
+            if flat < 0.0001 { continue }
+            let resist = 1.0 - foes.firmness(g.herd.kinds[b.kind].name)
+            let power = (MACE_AOE_RADIUS - dist) * MACE_AOE_FACTOR * scale * resist
+            if power > 0.0 {
+                beasts.shove(mut g, b.id, body.Place { x: (dx / flat) * power, y: MACE_AOE_FACTOR * resist, z: (dz / flat) * power })
+            }
+        }
+        let wb = magic.level(held, "wind_burst")
+        if wb > 0 {
+            blast.wind_burst(mut g, fd, me.at, MACE_AOE_RADIUS, wind_burst_mult(wb))
+        }
+    }
     pets.call(mut g, p.uuid, struck)
     if critical {
         let b = std.bytes.Bytes.new()

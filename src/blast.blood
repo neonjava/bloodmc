@@ -262,6 +262,7 @@ pub fn go(mut g: game.Game, at: body.Place, power: f32, who: fight.Striker, left
 
 /// Blows up at a place, optionally setting fire and using a custom damage type (beds, anchors).
 pub fn go_fire(mut g: game.Game, at: body.Place, power: f32, who: fight.Striker, left: Loot, sets_fire: bool, harm_kind: str, death_msg: str) {
+    wardens.vibrate(mut g, at, who.entity, wardens.FREQ_EXPLODE)
     let (blocks_hit, fire_spots, touched) = if left is .Nothing { (std.Set.new<u64>(), std.Set.new<u64>(), 0u32) } else { reached(mut g, at, power, sets_fire) }
     let whole = left is .All
     let pushed: Map<i32, body.Place> = Map.new()
@@ -347,6 +348,11 @@ pub fn go_fire(mut g: game.Game, at: body.Place, power: f32, who: fight.Striker,
 
 /// Shows one player a burst of wind, which pushes them if `push` says so.
 pub fn puff(mut g: game.Game, fd: i32, at: body.Place, power: f64, push: Option<body.Place>) {
+    puff_sound(mut g, fd, at, power, push, "minecraft:entity.breeze.wind_burst")
+}
+
+/// Shows one player a burst of wind with a chosen sound event.
+pub fn puff_sound(mut g: game.Game, fd: i32, at: body.Place, power: f64, push: Option<body.Place>, sound: str) {
     let b = std.bytes.Bytes.new()
     for v in [at.x, at.y, at.z] { wire.put_f64(mut b, v) }
     wire.put_f32(mut b, power.to_f32())
@@ -358,8 +364,18 @@ pub fn puff(mut g: game.Game, fd: i32, at: body.Place, power: f64, push: Option<
         b.push_byte(0)
     }
     wire.put_varint(mut b, g.herd.gust)
-    wire.put_varint(mut b, (g.sounds.lookup("minecraft:entity.breeze.wind_burst") ?? 0) + 1)
+    wire.put_varint(mut b, (g.sounds.lookup(sound) ?? 0) + 1)
     wire.put_varint(mut b, 0)
     b.push_byte(1)
     g.send(fd, ids.PLAY_OUT_EXPLODE, b)
+}
+
+/// Mace Wind Burst explosion at `at` pushing the attacker upward (`wind_burst.json`).
+pub fn wind_burst(mut g: game.Game, attacker: i32, at: body.Place, radius: f64, mult: f64) {
+    for fd in g.players.keys() {
+        let .Some(p) = g.players.get_view(fd) else { continue }
+        if (p.x - at.x).abs() > 64.0 || (p.z - at.z).abs() > 64.0 { continue }
+        let push: Option<body.Place> = if fd == attacker { .Some(body.Place { x: 0.0, y: mult, z: 0.0 }) } else { .None }
+        puff_sound(mut g, fd, at, radius, push, "minecraft:entity.wind_charge.wind_burst")
+    }
 }

@@ -70,6 +70,22 @@ priv fn gives(g: game.Game, at: wire.Block, side: u32, strong: bool, wires: bool
         if g.table.value(state, "powered") != "true" { return 0 }
         return if !strong || side == face.DOWN { FULL } else { 0 }
     }
+    if name == "sculk_sensor" || name == "calibrated_sculk_sensor" || name == "daylight_detector" {
+        if strong { return 0 }
+        return (std.num.parse_u32(g.table.value(state, "power")) ?? 0).to_u8()
+    }
+    if name == "lectern" {
+        if g.table.value(state, "powered") != "true" { return 0 }
+        return if !strong || side == face.DOWN { FULL } else { 0 }
+    }
+    if oxidation.is_rod(name) {
+        if g.table.value(state, "powered") != "true" { return 0 }
+        let back = match face.named(g.table.value(state, "facing")) {
+            .Some(f) => face.opposite(f),
+            .None => face.DOWN,
+        }
+        return if !strong || side == back { FULL } else { 0 }
+    }
     if name == "redstone_torch" || name == "redstone_wall_torch" {
         if g.table.value(state, "lit") != "true" { return 0 }
         if strong { return if side == face.UP { FULL } else { 0 } }
@@ -93,6 +109,9 @@ priv fn carries(g: game.Game, at: wire.Block) -> bool {
     let state = g.world.block(at) ?? return false
     g.table.has(state, blocks.OPAQUE) && g.table.has(state, blocks.SOLID) && support.short(g.table, state) != "redstone_block"
 }
+
+/// The power that comes to a place from one of its sides (used by calibrated sculk sensors).
+pub fn side_power(g: game.Game, at: wire.Block, side: u32) -> u8 { from_side(g, at, side, true) }
 
 /// The power that comes to a place from one of its sides.
 priv fn from_side(g: game.Game, at: wire.Block, side: u32, wires: bool) -> u8 {
@@ -140,8 +159,8 @@ priv fn joins(g: game.Game, at: wire.Block, side: u32) -> bool {
     if name == "repeater" { return face.axis(held(g, state)) == face.axis(side) }
     if name == "observer" { return g.table.value(state, "facing") == face.name(side) }
     match name {
-        "redstone_wire" | "redstone_torch" | "redstone_wall_torch" | "redstone_block" | "lever" | "comparator" | "daylight_detector" | "tripwire_hook" | "target" | "lectern" | "trapped_chest" | "detector_rail" => true,
-        _ => is_button(name) || is_plate(name),
+        "redstone_wire" | "redstone_torch" | "redstone_wall_torch" | "redstone_block" | "lever" | "comparator" | "daylight_detector" | "tripwire_hook" | "target" | "lectern" | "trapped_chest" | "detector_rail" | "sculk_sensor" | "calibrated_sculk_sensor" => true,
+        _ => is_button(name) || is_plate(name) || oxidation.is_rod(name),
     }
 }
 
@@ -180,6 +199,8 @@ priv fn fullness(g: game.Game, at: wire.Block) -> Option<u8> {
     if name == "cake" { return .Some((14 - 2 * (std.num.parse_u32(g.table.value(state, "bites")) ?? 0)).to_u8()) }
     if name == "detector_rail" { return .Some(rails.detector_signal(g, at)) }
     if name == "crafter" { return .Some(crafter.fullness(g, at)) }
+    if name == "sculk_sensor" || name == "calibrated_sculk_sensor" { return .Some(sculk.comparator_signal(g, at)) }
+    if name == "creaking_heart" { return .Some(hearts.comparator_signal(g, at)) }
     if interact.fullness(g, at, name, state) is .Some(n) { return .Some(n) }
     let size = hoppers.size(name)
     if size == 0 { return .None }
@@ -237,8 +258,8 @@ pub fn stir(mut g: game.Game, at: wire.Block, old: u16, new: u16) { g.sparks.pus
 /// Whether a kind of block gives power at all. Only these make a junction of rails look again.
 priv fn is_source(name: str) -> bool {
     match name {
-        "redstone_wire" | "redstone_torch" | "redstone_wall_torch" | "repeater" | "comparator" | "observer" | "redstone_block" | "lever" | "target" | "daylight_detector" | "detector_rail" | "tripwire_hook" | "trapped_chest" | "lectern" => true,
-        _ => is_button(name) || is_plate(name),
+        "redstone_wire" | "redstone_torch" | "redstone_wall_torch" | "repeater" | "comparator" | "observer" | "redstone_block" | "lever" | "target" | "daylight_detector" | "detector_rail" | "tripwire_hook" | "trapped_chest" | "lectern" | "sculk_sensor" | "calibrated_sculk_sensor" => true,
+        _ => is_button(name) || is_plate(name) || oxidation.is_rod(name),
     }
 }
 
@@ -264,7 +285,10 @@ priv fn tellers(g: game.Game, c: Change) -> Vec<wire.Block> {
         let on = g.table.value(c.old, "powered") == "true" || (std.num.parse_u32(g.table.value(c.old, "power")) ?? 0) > 0
         if gone && !on { continue }
         if name == "lever" || is_button(name) { out.push(face.step(c.at, held(g, state))) }
-        if is_plate(name) { out.push(face.step(c.at, face.DOWN)) }
+        if is_plate(name) || name == "lectern" { out.push(face.step(c.at, face.DOWN)) }
+        if oxidation.is_rod(name) {
+            if face.named(g.table.value(state, "facing")) is .Some(f) { out.push(face.step(c.at, face.opposite(f))) }
+        }
     }
     out
 }

@@ -116,8 +116,11 @@ pub struct Player {
     pub steers: bool
     /// The tick of the last blow, and what others see in the hands and as armor.
     pub struck_at: u64
-    /// The slot of a bow that is drawn, and since when.
+    /// The slot of a bow or trident that is drawn, and since when.
     pub draws: Option<(u64, u64)>
+    /// Remaining ticks of an active Riptide spin attack, and the trident stack used.
+    pub riptide_ticks: u32
+    pub riptide_item: items.Stack
     pub shown: Vec<items.Stack>
     pub dig: Option<hands.Dig>
     /// Nether portal wait ticks and post-travel cooldown.
@@ -161,6 +164,8 @@ pub struct Game {
     pub loot: loot.Loot
     pub book: recipes.Book
     pub trade_book: trades.Book
+    pub sulfur: sulfur.Rules
+    pub trial_configs: trials.Book
     /// The kinds of creatures, and those that live.
     pub herd: beasts.Book
     pub beasts: Vec<beasts.Beast>
@@ -174,6 +179,7 @@ pub struct Game {
     /// In how many seconds phantoms may come.
     pub phantoms: u32
     pub arrows: Vec<shots.Arrow>
+    pub tridents: Vec<tridents.Trident>
     pub sky: weather.Sky
     /// How hard it is, from 0 to 3.
     pub hard: u8
@@ -207,6 +213,11 @@ pub struct Game {
     /// The places of furnaces that have something to do.
     pub ovens: std.Set<u64>
     pub beacons: std.Set<u64>
+    pub detectors: std.Set<u64>
+    pub vaults: std.Set<u64>
+    pub spawners: Map<u64, trials.Spawner>
+    pub sculk: sculk.State
+    pub hearts: Map<u64, hearts.Heart>
     pub cages: Map<u64, cages.Cage>
     /// Where hives are.
     pub hives: std.Set<u64>
@@ -222,8 +233,9 @@ pub struct Game {
     /// Pistons that want to move, out or in, and the blocks that are on their way.
     pub shoves: Vec<piston.Shove>
     pub moving: Vec<piston.Moving>
-    /// The looting of the blow that is dealt now.
+    /// The looting and Breach armor-effectiveness reduction of the blow dealt now.
     pub looting: u32
+    pub breach: f32
     pub charms: charms.Rules
     pub clicks: Map<u64, u64>
     /// Who writes on which sign.
@@ -385,6 +397,8 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         loot: move drops,
         book: move book,
         trade_book: trades.empty_book(),
+        sulfur: sulfur.empty(),
+        trial_configs: trials.empty_book(),
         herd: move herd,
         beasts: [],
         folk: Map.new(),
@@ -392,6 +406,7 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         traders: Map.new(),
         trader_clock: traders.new_clock(),
         arrows: [],
+        tridents: [],
         sky: weather.new(weather.still()),
         phantoms: 0,
         hard: hard.NORMAL,
@@ -416,6 +431,11 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         ops: move ops,
         ovens: std.Set.new(),
         beacons: std.Set.new(),
+        detectors: std.Set.new(),
+        vaults: std.Set.new(),
+        spawners: Map.new(),
+        sculk: sculk.empty(),
+        hearts: Map.new(),
         cages: Map.new(),
         hives: std.Set.new(),
         hoppers: Map.new(),
@@ -426,6 +446,7 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         shoves: [],
         moving: [],
         looting: 0,
+        breach: 0.0,
         charms: move charm_rules,
         clicks: Map.new(),
         writers: Map.new(),
@@ -462,6 +483,7 @@ priv fn Game.swap_slot(mut g: Game, slot: u64) {
     std.mem.swap(mut g.trader_clock, mut s.trader_clock)
     std.mem.swap(mut g.phantoms, mut s.phantoms)
     std.mem.swap(mut g.arrows, mut s.arrows)
+    std.mem.swap(mut g.tridents, mut s.tridents)
     std.mem.swap(mut g.throws, mut s.throws)
     std.mem.swap(mut g.embers, mut s.embers)
     std.mem.swap(mut g.fangs, mut s.fangs)
@@ -475,6 +497,11 @@ priv fn Game.swap_slot(mut g: Game, slot: u64) {
     std.mem.swap(mut g.waits, mut s.waits)
     std.mem.swap(mut g.ovens, mut s.ovens)
     std.mem.swap(mut g.beacons, mut s.beacons)
+    std.mem.swap(mut g.detectors, mut s.detectors)
+    std.mem.swap(mut g.vaults, mut s.vaults)
+    std.mem.swap(mut g.spawners, mut s.spawners)
+    std.mem.swap(mut g.sculk, mut s.sculk)
+    std.mem.swap(mut g.hearts, mut s.hearts)
     std.mem.swap(mut g.cages, mut s.cages)
     std.mem.swap(mut g.hives, mut s.hives)
     std.mem.swap(mut g.hoppers, mut s.hoppers)
@@ -661,6 +688,8 @@ pub fn Game.join(mut g: Game, fd: i32, move file: Option<nbt.Tag>) {
         steers,
         struck_at: g.tick,
         draws: .None,
+        riptide_ticks: 0,
+        riptide_item: items.NOTHING,
         shown: [],
         dig: .None,
         portal_ticks: 0,
@@ -696,6 +725,7 @@ pub fn Game.join(mut g: Game, fd: i32, move file: Option<nbt.Tag>) {
     g.place(fd)
     g.recentre(fd)
     g.show_all_slots(fd)
+    g.send(fd, ids.PLAY_OUT_UPDATE_RECIPES, g.book.update_packet())
     orbs.tell(mut g, fd)
     effects.tell_all(mut g, fd)
     weather.show(mut g, fd)
@@ -976,11 +1006,15 @@ priv fn Game.walk(mut g: Game, fd: i32, id: u32, mut r: std.bytes.Reader) fails 
         let under = g.world.block(under_at) ?? blocks.AIR
         let uname = support.short(g.table, under)
         if uname == "redstone_ore" || uname == "deepslate_redstone_ore" { interact.light_redstone_ore(mut g, under_at, under) }
+        sculk.stepped_on(mut g, fd, x, y, z)
     }
     if steps {
-        let under = g.world.block(wire.Block { x: x.floor().to_i32(), y: (y - 0.2).floor().to_i32(), z: z.floor().to_i32() }) ?? blocks.AIR
+        let under_at = wire.Block { x: x.floor().to_i32(), y: (y - 0.2).floor().to_i32(), z: z.floor().to_i32() }
+        let under = g.world.block(under_at) ?? blocks.AIR
         treads.under_foot(mut g, under, body.Place { x, y, z }, PLAYERS, fd)
-        wardens.sound(mut g, body.Place { x, y, z }, by)
+        if !sculk.dampens(g, under_at) && !sculk.dampens(g, wire.Block { x: x.floor().to_i32(), y: y.floor().to_i32(), z: z.floor().to_i32() }) {
+            wardens.vibrate(mut g, body.Place { x, y, z }, by, wardens.FREQ_STEP)
+        }
     }
     health.fell(mut g, fd, from)
     if crossed { g.recentre(fd) }
@@ -1057,14 +1091,24 @@ pub fn Game.change(mut g: Game, at: wire.Block, state: u16) -> bool {
     if old == state { return true }
     if !g.world.set(at, state, g.table) { return false }
     if support.short(g.table, old) == "beacon" && support.short(g.table, state) != "beacon" { beacon.removed(mut g, at) }
-    let same_copper_chest = support.short(g.table, old).ends_with("copper_chest") && support.short(g.table, state).ends_with("copper_chest")
+    let old_short = support.short(g.table, old).clone()
+    let new_short = support.short(g.table, state).clone()
+    if old_short != new_short && sculk.is_sculk_block(old_short) { sculk.forget(mut g, at, old_short) }
+    if old_short == "creaking_heart" && new_short != "creaking_heart" { hearts.removed(mut g, at) }
+    let same_copper_chest = old_short.ends_with("copper_chest") && new_short.ends_with("copper_chest")
     if g.table.block(old) != g.table.block(state) && !same_copper_chest { g.world.drop_tag(at) }
     news.note(mut g, at)
     flow.wake(mut g, at)
     spark.stir(mut g, at, old, state)
-    if support.short(g.table, state) == "hopper" { hoppers.know(mut g, at) }
-    if support.short(g.table, state) == "beacon" { beacon.know(mut g, at) }
-    if hives.is_one(support.short(g.table, state)) { hives.know(mut g, at) }
+    if new_short == "hopper" { hoppers.know(mut g, at) }
+    if new_short == "beacon" { beacon.know(mut g, at) }
+    if new_short == "daylight_detector" { interact.know_daylight(mut g, at) }
+    if new_short == "vault" { trials.know_vault(mut g, at) }
+    if new_short == "trial_spawner" { trials.know_spawner(mut g, at) }
+    if sculk.is_sculk_block(new_short) { sculk.know(mut g, at) }
+    if new_short == "creaking_heart" { hearts.know(mut g, at) }
+    if new_short != "creaking_heart" { hearts.neighbor_changed(mut g, at) }
+    if hives.is_one(new_short) { hives.know(mut g, at) }
     portals.on_block_changed(mut g, at, old, state)
     end_portal.on_block_changed(mut g, at, old, state)
     golems.check_built(mut g, at, state)
@@ -1353,7 +1397,8 @@ priv fn Game.step_dim(mut g: Game) {
     }
     windows.tick(mut g)
     beacon.tick(mut g)
-    interact.tick_vaults(mut g)
+    interact.tick_daylight(mut g)
+    trials.tick(mut g)
     maps.tick(mut g)
     things.tick(mut g)
     beasts.tick(mut g)
@@ -1361,9 +1406,12 @@ priv fn Game.step_dim(mut g: Game) {
     carts.tick(mut g)
     riding.tick(mut g)
     shots.tick(mut g)
+    tridents.tick(mut g)
     throws.tick(mut g)
     embers.tick(mut g)
     evokers.tick(mut g)
+    sculk.tick(mut g)
+    hearts.tick(mut g)
     wardens.tick(mut g)
     tnt.tick(mut g)
     if g.dim == dims.OVERWORLD {

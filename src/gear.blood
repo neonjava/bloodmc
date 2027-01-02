@@ -6,10 +6,11 @@
 /// Sources: minecraft.wiki `Zombie`, `Skeleton`, `Armor`, `Regional difficulty`; RustMC.
 namespace gear
 
-/// Main hand, off hand, feet, legs, chest, head: the numbers that the game has for them.
+/// Main hand, off hand, feet, legs, chest, head, body: the numbers that the game has for them.
 pub const HEAD: u64 = 5
-const SLOTS: u64 = 6
-const NAMES: [str; 6] = ["mainhand", "offhand", "feet", "legs", "chest", "head"]
+pub const BODY: u64 = 6
+const SLOTS: u64 = 7
+const NAMES: [str; 7] = ["mainhand", "offhand", "feet", "legs", "chest", "head", "body"]
 /// From worst to best.
 const MATERIALS: [str; 6] = ["leather", "copper", "golden", "chainmail", "iron", "diamond"]
 const PIECES: [(u64, str); 4] = [(5, "helmet"), (4, "chestplate"), (3, "leggings"), (2, "boots")]
@@ -113,7 +114,7 @@ pub fn held(t: items.Items, id: u32, has: [items.Stack]) -> std.bytes.Bytes {
 pub fn armor(kinds: items.Items, has: [items.Stack]) -> (f32, f32) {
     let armor = 0.0f32
     let tough = 0.0f32
-    for i in 2..SLOTS {
+    for i in 2..6u64 {
         if has[i].is_empty() { continue }
         armor += kinds.kind(has[i]).armor
         tough += kinds.kind(has[i]).tough

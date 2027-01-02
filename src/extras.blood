@@ -13,11 +13,19 @@ pub struct Extra {
     pub patterns: Vec<(u8, u8)>
     pub map_id: Option<i32>
     pub map_post: Option<u8>
+    pub trim: Option<(u8, u8)>
+    pub pages: Vec<str>
+    pub book_title: str
+    pub book_author: str
+    pub book_written: bool
 }
 
 const NAMED: u32 = 6
 const MAP_ID: u32 = 48
 const MAP_POST: u32 = 50
+const WRITABLE_BOOK: u32 = 56
+const WRITTEN_BOOK: u32 = 57
+const TRIM: u32 = 58
 const PATTERNS: u32 = 74
 const HOLDS: u32 = 77
 /// Most slots that a box may have in a file.
@@ -25,11 +33,11 @@ const MOST: u64 = 27
 /// The mark that a stack of a file gets when it is read, with its number in the list.
 const MARK: str = "bloodmc:extra"
 
-pub fn nothing() -> Extra { Extra { name: "", inside: [], patterns: [], map_id: .None, map_post: .None } }
+pub fn nothing() -> Extra { Extra { name: "", inside: [], patterns: [], map_id: .None, map_post: .None, trim: .None, pages: [], book_title: "", book_author: "", book_written: false } }
 
 fn Extra.says_nothing(e: Extra) -> bool {
     for s in e.inside { if !s.is_empty() { return false } }
-    e.name.is_empty() && e.patterns.is_empty() && e.map_id is .None && e.map_post is .None
+    e.name.is_empty() && e.patterns.is_empty() && e.map_id is .None && e.map_post is .None && e.trim is .None && e.pages.is_empty() && !e.book_written
 }
 
 pub fn of(t: items.Items, s: items.Stack) -> Extra {
@@ -48,6 +56,11 @@ pub fn number(mut t: items.Items, move e: Extra) -> u32 {
     for p in e.patterns { key = "$key\np ${p.0} ${p.1}" }
     if e.map_id is .Some(id) { key = "$key\nm $id" }
     if e.map_post is .Some(post) { key = "$key\nmp $post" }
+    if e.trim is .Some(tr) { key = "$key\nt ${tr.0} ${tr.1}" }
+    if e.book_written || !e.pages.is_empty() {
+        key = "$key\nb ${e.book_written} ${e.book_title}\n${e.book_author}"
+        for pg in e.pages { key = "$key\npg $pg" }
+    }
     if t.numbers.lookup(key) is .Some(n) { return n }
     t.extras.push(move e)
     let n = t.extras.len().to_u32()
@@ -92,11 +105,20 @@ pub fn with_map(mut t: items.Items, s: items.Stack, id: i32, post: Option<u8>) -
     out
 }
 
+/// A stack with an armor trim (material index, pattern index).
+pub fn with_trim(mut t: items.Items, s: items.Stack, mat: u8, pat: u8) -> items.Stack {
+    let e = of(t, s)
+    e.trim = .Some((mat, pat))
+    let out = s
+    out.extra = number(mut t, move e)
+    out
+}
+
 /// How many parts of an item this is for clients.
 pub fn count(t: items.Items, s: items.Stack) -> u32 {
     if s.extra == 0 { return 0 }
     let e = of(t, s)
-    (if e.name.is_empty() { 0u32 } else { 1u32 }) + (if e.map_id is .Some(_) { 1u32 } else { 0u32 }) + (if e.map_post is .Some(_) { 1u32 } else { 0u32 }) + (if e.patterns.is_empty() { 0u32 } else { 1u32 }) + (if e.inside.is_empty() { 0u32 } else { 1u32 })
+    (if e.name.is_empty() { 0u32 } else { 1u32 }) + (if e.map_id is .Some(_) { 1u32 } else { 0u32 }) + (if e.map_post is .Some(_) { 1u32 } else { 0u32 }) + (if e.book_written || !e.pages.is_empty() { 1u32 } else { 0u32 }) + (if e.trim is .Some(_) { 1u32 } else { 0u32 }) + (if e.patterns.is_empty() { 0u32 } else { 1u32 }) + (if e.inside.is_empty() { 0u32 } else { 1u32 })
 }
 
 pub fn put(t: items.Items, s: items.Stack, mut out: std.bytes.Bytes) {
@@ -113,6 +135,31 @@ pub fn put(t: items.Items, s: items.Stack, mut out: std.bytes.Bytes) {
     if e.map_post is .Some(post) {
         wire.put_varint(mut out, MAP_POST)
         wire.put_varint(mut out, post.to_u32())
+    }
+    if e.book_written {
+        wire.put_varint(mut out, WRITTEN_BOOK)
+        wire.put_text(mut out, e.book_title)
+        out.push_byte(0)
+        wire.put_text(mut out, e.book_author)
+        wire.put_varint(mut out, 0)
+        wire.put_varint(mut out, e.pages.len().to_u32())
+        for pg in e.pages {
+            wire.put_component(mut out, pg)
+            out.push_byte(0)
+        }
+        out.push_byte(1)
+    } else if !e.pages.is_empty() {
+        wire.put_varint(mut out, WRITABLE_BOOK)
+        wire.put_varint(mut out, e.pages.len().to_u32())
+        for pg in e.pages {
+            wire.put_text(mut out, pg)
+            out.push_byte(0)
+        }
+    }
+    if e.trim is .Some(tr) {
+        wire.put_varint(mut out, TRIM)
+        wire.put_varint(mut out, tr.0.to_u32() + 1)
+        wire.put_varint(mut out, tr.1.to_u32() + 1)
     }
     if !e.patterns.is_empty() {
         wire.put_varint(mut out, PATTERNS)
@@ -146,6 +193,24 @@ pub fn saved(t: items.Items, s: items.Stack, mut more: Vec<nbt.Field>) {
     let e = of(t, s)
     if !e.name.is_empty() { more.push(nbt.field("minecraft:custom_name", .Text(e.name.clone()))) }
     if e.map_id is .Some(id) { more.push(nbt.field("minecraft:map_id", .Int(id))) }
+    if e.trim is .Some(tr) { more.push(nbt.field("minecraft:trim", smith.trim_tag(tr.0, tr.1))) }
+    if e.book_written {
+        let plist: Vec<nbt.Tag> = []
+        for pg in e.pages { plist.push(.Group([nbt.field("raw", .Text(pg.clone()))])) }
+        more.push(nbt.field("minecraft:written_book_content", .Group([
+            nbt.field("title", .Group([nbt.field("raw", .Text(e.book_title.clone()))])),
+            nbt.field("author", .Text(e.book_author.clone())),
+            nbt.field("generation", .Int(0)),
+            nbt.field("pages", .List(move plist)),
+            nbt.field("resolved", .Byte(1)),
+        ])))
+    } else if !e.pages.is_empty() {
+        let plist: Vec<nbt.Tag> = []
+        for pg in e.pages { plist.push(.Group([nbt.field("raw", .Text(pg.clone()))])) }
+        more.push(nbt.field("minecraft:writable_book_content", .Group([
+            nbt.field("pages", .List(move plist)),
+        ])))
+    }
     if !e.patterns.is_empty() { more.push(nbt.field("minecraft:banner_patterns", loom.patterns_tag(e.patterns))) }
     if e.inside.is_empty() { return }
     let list: Vec<nbt.Tag> = []
@@ -163,7 +228,7 @@ pub fn marked(t: items.Items, parts: nbt.Tag) -> u32 {
 pub fn mentions(tag: nbt.Tag) -> bool {
     match tag {
         .Group(fields) => {
-            for f in fields { if f.name == "minecraft:custom_name" || f.name == "minecraft:container" || f.name == "minecraft:banner_patterns" || f.name == "minecraft:map_id" || mentions(f.tag) { return true } }
+            for f in fields { if f.name == "minecraft:custom_name" || f.name == "minecraft:container" || f.name == "minecraft:banner_patterns" || f.name == "minecraft:map_id" || f.name == "minecraft:trim" || f.name == "minecraft:written_book_content" || f.name == "minecraft:writable_book_content" || mentions(f.tag) { return true } }
             false
         },
         .List(all) => {
@@ -184,6 +249,31 @@ pub fn learn(mut t: items.Items, tag: nbt.Tag) -> nbt.Tag {
             for f in out {
                 if f.name == "minecraft:custom_name" { e.name = marks.plain(f.tag) }
                 if f.name == "minecraft:map_id" { if f.tag.whole() is .Some(id) { e.map_id = .Some(id.to_i32()) } }
+                if f.name == "minecraft:trim" { e.trim = smith.read_trim(f.tag) }
+                if f.name == "minecraft:written_book_content" {
+                    e.book_written = true
+                    e.book_title = match f.tag.at("title") ?? .Text("") {
+                        .Text(s) => s.clone(),
+                        other => (other.at("raw") ?? .Text("")).text().clone(),
+                    }
+                    e.book_author = (f.tag.at("author") ?? .Text("")).text().clone()
+                    for pg in (f.tag.at("pages") ?? .List([])).list() {
+                        let txt = match pg {
+                            .Text(s) => s.clone(),
+                            other => marks.plain(other.at("raw") ?? other),
+                        }
+                        e.pages.push(move txt)
+                    }
+                }
+                if f.name == "minecraft:writable_book_content" {
+                    for pg in (f.tag.at("pages") ?? .List([])).list() {
+                        let txt = match pg {
+                            .Text(s) => s.clone(),
+                            other => (other.at("raw") ?? .Text("")).text().clone(),
+                        }
+                        e.pages.push(move txt)
+                    }
+                }
                 if f.name == "minecraft:banner_patterns" { e.patterns = loom.read_patterns(f.tag) }
                 if f.name == "minecraft:container" {
                     for one in f.tag.list() {

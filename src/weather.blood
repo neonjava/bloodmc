@@ -2,9 +2,10 @@
 ///
 /// Why: weather changes light, fire, fields and what monsters dare to do.
 /// Done: clocks for rain and thunder, their slow beginning and end, snow and ice in cold land,
-/// lightning with fire, putting out fires and burning creatures, wet farmland, `/weather`.
-/// TODO: lightning rods, charged creepers, cauldrons that fill, pigs struck by lightning.
-/// Sources: minecraft.wiki `Rain`, `Thunderstorm`, `Lightning`, `Snowfall`; RustMC.
+/// lightning with fire and lightning rod attraction, putting out fires and burning creatures,
+/// wet farmland, cauldrons filling from rain and snowfall, `/weather`.
+/// TODO: charged creepers, pigs struck by lightning.
+/// Sources: minecraft.wiki `Rain`, `Thunderstorm`, `Lightning`, `Snowfall`, `Cauldron`, `Powder Snow`, `Lightning Rod`.
 namespace weather
 
 /// How long each lasts, in ticks, and what it is now.
@@ -20,8 +21,8 @@ pub struct Clocks {
 pub struct Sky {
     pub clocks: Clocks
     /// How strong rain and thunder are, from 0 to 1.
-    rain: f32
-    thunder: f32
+    pub rain: f32
+    pub thunder: f32
     bolts: Vec<Bolt>
 }
 
@@ -112,7 +113,7 @@ pub fn is_cold(g: game.Game, at: wire.Block) -> bool { warmth(g, at) < FREEZES }
 /// Whether rain, not snow, falls on a place.
 pub fn wets(g: game.Game, at: wire.Block) -> bool { dims.has_weather(g.dim) && is_raining(g) && g.herd.climes[g.world.biome(at).to_u64()].1 && !is_cold(g, at) && is_open(g, at) }
 
-priv fn is_open(g: game.Game, at: wire.Block) -> bool {
+pub fn is_open(g: game.Game, at: wire.Block) -> bool {
     for y in at.y + 1..g.world.max_y() { if stops(g, g.world.block(wire.Block { x: at.x, y, z: at.z }) ?? return false) { return false } }
     true
 }
@@ -157,12 +158,13 @@ pub fn tick(mut g: game.Game) {
         g.tell(ids.PLAY_OUT_GAME_EVENT, join.event(THUNDER_IS, thunder), -1)
     }
     let storms = is_thundering(g)
+    let ticks_on = (g.rules.number("random_tick_speed") ?? 3) > 0
     let columns: Vec<(i32, i32)> = []
     let struck: Vec<(i32, i32)> = []
     for place in g.living {
         let x = world.x_of(place) * 16
         let z = world.z_of(place) * 16
-        if g.dice.below(16) == 0 { columns.push((x + g.dice.below(16).to_i32(), z + g.dice.below(16).to_i32())) }
+        if ticks_on && g.dice.below(16) == 0 { columns.push((x + g.dice.below(16).to_i32(), z + g.dice.below(16).to_i32())) }
         if storms && g.dice.below(STRIKES) == 0 { struck.push((x + g.dice.below(16).to_i32(), z + g.dice.below(16).to_i32())) }
     }
     for one in columns { settles(mut g, one.0, one.1) }
@@ -172,13 +174,34 @@ pub fn tick(mut g: game.Game) {
     flash(mut g)
 }
 
-/// Ice on still water, and snow on the ground, where it is cold.
+/// Ice on still water, snow on the ground, and cauldrons filling from rain or snow.
 priv fn settles(mut g: game.Game, x: i32, z: i32) {
-    if !is_cold(g, wire.Block { x, y: 200, z }) { return }
     let .Some(y) = top(g, x, z) else { return }
     let at = wire.Block { x, y, z }
-    if !is_cold(g, at) { return }
     let state = g.world.block(at) ?? return
+    let cname = support.short(g.table, state)
+    // Cauldrons fill by rain (5% chance) or snow (10% chance) on precipitation ticks.
+    if is_raining(g) && g.herd.climes[g.world.biome(at).to_u64()].1 && (cname == "cauldron" || cname == "water_cauldron" || cname == "powder_snow_cauldron") {
+        let cold = is_cold(g, at)
+        if cold && g.dice.below(10) == 0 {
+            if cname == "cauldron" {
+                if g.table.id("minecraft:powder_snow_cauldron") is .Some(ps) { growing.put(mut g, at, g.table.with(ps, "level", "1")) }
+            } else if cname == "powder_snow_cauldron" {
+                let lv = std.num.parse_u32(g.table.value(state, "level")) ?? 0
+                if lv < 3 { growing.put(mut g, at, g.table.with(state, "level", "${lv + 1}")) }
+            }
+        } else if !cold && g.dice.below(20) == 0 {
+            if cname == "cauldron" {
+                if g.table.id("minecraft:water_cauldron") is .Some(wc) { growing.put(mut g, at, g.table.with(wc, "level", "1")) }
+            } else if cname == "water_cauldron" {
+                let lv = std.num.parse_u32(g.table.value(state, "level")) ?? 0
+                if lv < 3 { growing.put(mut g, at, g.table.with(state, "level", "${lv + 1}")) }
+            }
+        }
+        return
+    }
+    if !is_cold(g, wire.Block { x, y: 200, z }) { return }
+    if !is_cold(g, at) { return }
     if g.table.name(state) == "minecraft:water[level=0]" {
         let shore = false
         for side in face.SIDES { shore = shore || !g.table.has(g.world.block(face.step(at, side)) ?? state, blocks.HAS_WATER) }
@@ -192,8 +215,12 @@ priv fn settles(mut g: game.Game, x: i32, z: i32) {
     growing.put_named(mut g, on, "snow")
 }
 
-/// Lightning goes for somebody who stands near.
+/// Lightning goes for a nearby lightning rod first, else somebody who stands near.
 priv fn drawn(g: game.Game, at: body.Place) -> body.Place {
+    let here = wire.Block { x: at.x.floor().to_i32(), y: at.y.floor().to_i32(), z: at.z.floor().to_i32() }
+    if oxidation.find_rod(g, here) is .Some(rod) {
+        return body.Place { x: rod.x.to_f64() + 0.5, y: rod.y.to_f64() + 1.0, z: rod.z.to_f64() + 0.5 }
+    }
     for p in g.players.values_view() { if p.alive() && (p.x - at.x).abs() < 3.5 && (p.z - at.z).abs() < 3.5 && p.y > at.y - 4.0 { return body.Place { x: p.x, y: p.y, z: p.z } } }
     for b in g.beasts { if (b.at.x - at.x).abs() < 3.5 && (b.at.z - at.z).abs() < 3.5 && b.at.y > at.y - 4.0 { return b.at } }
     at
@@ -215,6 +242,7 @@ pub fn strike(mut g: game.Game, at: body.Place) {
     let flashes = 1 + g.dice.below(3)
     g.sky.bolts.push(Bolt { id, at, bright: 2, dark: 0, flashes })
     let here = wire.Block { x: at.x.floor().to_i32(), y: at.y.floor().to_i32(), z: at.z.floor().to_i32() }
+    oxidation.on_lightning(mut g, here)
     let _ = fire.set(mut g, here, 0)
     for _ in 0..4 {
         let to = wire.Block { x: here.x + g.dice.below(3).to_i32() - 1, y: here.y + g.dice.below(3).to_i32() - 1, z: here.z + g.dice.below(3).to_i32() - 1 }

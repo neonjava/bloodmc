@@ -108,7 +108,7 @@ pub fn World.take(mut w: World, move done: workers.Done, t: blocks.Table) {
             for tag in one.tags {
                 if (tag.at("id") ?? .Text("")).text() == "minecraft:mob_spawner" || (tag.at("id") ?? .Text("")).text() == "minecraft:hopper" || (tag.at("id") ?? .Text("")).text() == "minecraft:beehive" { w.cages.push(wire.Block { x: ((tag.at("x") ?? .Int(0)).whole() ?? 0).to_i32(), y: ((tag.at("y") ?? .Int(0)).whole() ?? 0).to_i32(), z: ((tag.at("z") ?? .Int(0)).whole() ?? 0).to_i32() }) }
                 let what = (tag.at("id") ?? .Text("")).text()
-                let works = what == "minecraft:beacon" || what.ends_with("campfire")
+                let works = what == "minecraft:beacon" || what.ends_with("campfire") || what == "minecraft:sculk_sensor" || what == "minecraft:calibrated_sculk_sensor" || what == "minecraft:sculk_shrieker" || what == "minecraft:sculk_catalyst" || what == "minecraft:creaking_heart" || what == "minecraft:daylight_detector" || what == "minecraft:vault" || what == "minecraft:trial_spawner"
                 if !works && ((tag.at("lit_time_remaining") ?? .Int(0)).whole() ?? 0) + ((tag.at("BrewTime") ?? .Int(0)).whole() ?? 0) == 0 { continue }
                 w.burning.push(wire.Block { x: ((tag.at("x") ?? .Int(0)).whole() ?? 0).to_i32(), y: ((tag.at("y") ?? .Int(0)).whole() ?? 0).to_i32(), z: ((tag.at("z") ?? .Int(0)).whole() ?? 0).to_i32() })
             }

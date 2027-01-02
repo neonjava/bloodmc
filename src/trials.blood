@@ -1,0 +1,822 @@
+/// Vaults and Trial Spawners: key unlocking, item ejection, rewarded-player tracking,
+/// wave spawning, cooldowns, Bad Omen -> Trial Omen conversion and ominous state.
+///
+/// Why: Trial Chambers rely on vaults (per-player reward blocks opened by trial keys) and
+/// trial spawners (wave-based mob challenges that eject loot, cool down and upgrade to ominous).
+/// Done: vault activation/deactivation (4.0/4.5 blocks, unrewarded players only), key matching
+/// (normal & ominous via config NBT), 14-tick unlocking, 20-tick item ejection with official
+/// loot tables and sounds/level events 3015-3017, 128-player FIFO reward tracking, trial spawner
+/// spawn-egg setup, survival/adventure 14-block player detection, wave spawning (40t interval,
+/// 2+1/player simultaneous, 6+2/player total, level events 3011-3013/3019), 40t reward wait,
+/// 20t/30t reward ejection (level event 3014, sounds), 36000t cooldown, Bad Omen -> Trial Omen
+/// conversion (`event.mob_effect.trial_omen`), ominous conversion (level event 3020, mob reset),
+/// and full chunk/server restart persistence via block entity NBT.
+/// TODO: ominous item spawner projectiles, trial chamber equipment loadouts on ominous mobs.
+/// Sources: minecraft.wiki `Vault`, `Vault/Sounds`, `Trial Spawner`, `Ominous Trial Spawner`,
+/// `Java Edition protocol/Packets` (level events 3011-3020); official 26.3 loot tables
+/// (`chests/trial_chambers/reward*.json`, `spawners/**/trial_chamber/*.json`), trial spawner
+/// configs (`trial_spawner/**/*.json`), and trial chamber structure NBT; official 26.3
+/// server measurements.
+namespace trials
+
+const LE_TS_SPAWN_AT: u32 = 3_011
+const LE_TS_SPAWN_MOB: u32 = 3_012
+const LE_TS_DETECT: u32 = 3_013
+const LE_TS_EJECT: u32 = 3_014
+const LE_VAULT_ACTIVATE: u32 = 3_015
+const LE_VAULT_DEACTIVATE: u32 = 3_016
+const LE_VAULT_EJECT: u32 = 3_017
+const LE_TS_DETECT_OMINOUS: u32 = 3_019
+const LE_TS_OMINOUS_ACTIVATE: u32 = 3_020
+
+const VAULT_MAX_REWARDED: u64 = 128
+const VAULT_UNLOCK_TICKS: u64 = 14
+const VAULT_EJECT_INTERVAL: u64 = 20
+
+const TS_DEFAULT_RANGE: f64 = 14.0
+const TS_DEFAULT_COOLDOWN: u64 = 36_000
+const TS_DEFAULT_SPAWN_INTERVAL: u64 = 40
+const TS_DEFAULT_SPAWN_RANGE: i32 = 4
+const TS_REWARD_WAIT: u64 = 40
+const TS_FIRST_EJECT: u64 = 20
+const TS_EJECT_INTERVAL: u64 = 30
+const TRIAL_OMEN_BASE_TICKS: u32 = 18_000
+
+/// Preset trial spawner config loaded from `data/minecraft/trial_spawner/**/*.json`.
+pub struct Config {
+    pub mob: str
+    pub spawn_interval: Option<u64>
+    pub base_total: Option<u32>
+    pub total_per_player: Option<f64>
+    pub base_simul: Option<u32>
+    pub simul_per_player: Option<f64>
+    pub spawn_range: Option<i32>
+    pub loot: Vec<(str, u32)>
+}
+
+pub struct Book {
+    configs: Map<str, Config>
+}
+
+pub fn empty_book() -> Book { Book { configs: Map.new() } }
+
+priv fn norm_cfg_key(raw: str) -> str {
+    (raw.strip_prefix("minecraft:") ?? raw).clone()
+}
+
+priv fn parse_config_json(v: std.json.Value) -> Config {
+    let mob = ""
+    if v.get_view("spawn_potentials") is .Some(pots) && pots.is_array() && pots.len() > 0 {
+        let first = pots.at(0) catch { _ => .Null }
+        let data = first.get_view("data") ?? .Null
+        let ent = data.get_view("entity") ?? .Null
+        let id = (ent.get_view("id") ?? .Null).as_str() ?? ""
+        mob = (id.strip_prefix("minecraft:") ?? id).clone()
+    }
+    let spawn_interval: Option<u64> = match v.get_view("ticks_between_spawn") {
+        .Some(x) => match x.as_f64() {
+            .Some(n) => if n >= 1.0 { .Some(n.to_u64()) } else { .None },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let base_total: Option<u32> = match v.get_view("total_mobs") {
+        .Some(x) => match x.as_f64() {
+            .Some(n) => if n >= 1.0 { .Some(n.to_u32()) } else { .None },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let total_per_player: Option<f64> = match v.get_view("total_mobs_added_per_player") {
+        .Some(x) => x.as_f64(),
+        .None => .None,
+    }
+    let base_simul: Option<u32> = match v.get_view("simultaneous_mobs") {
+        .Some(x) => match x.as_f64() {
+            .Some(n) => if n >= 1.0 { .Some(n.to_u32()) } else { .None },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let simul_per_player: Option<f64> = match v.get_view("simultaneous_mobs_added_per_player") {
+        .Some(x) => x.as_f64(),
+        .None => .None,
+    }
+    let spawn_range: Option<i32> = match v.get_view("spawn_range") {
+        .Some(x) => match x.as_f64() {
+            .Some(n) => if n >= 1.0 && n <= 16.0 { .Some(n.to_i32()) } else { .None },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let loot: Vec<(str, u32)> = []
+    if v.get_view("loot_tables_to_eject") is .Some(arr) && arr.is_array() {
+        for i in 0..arr.len() {
+            let one = arr.at(i) catch { _ => .Null }
+            let tbl = (one.get_view("data") ?? .Null).as_str() ?? ""
+            let w = ((one.get_view("weight") ?? .Null).as_f64() ?? 1.0).to_u32()
+            if !tbl.is_empty() && w > 0 { loot.push((loot_key(tbl), w)) }
+        }
+    }
+    Config { mob, spawn_interval, base_total, total_per_player, base_simul, simul_per_player, spawn_range, loot: move loot }
+}
+
+priv fn load_cfg_dir(mut out: Map<str, Config>, root: str, rel: str) needs { std.sys.Fs } {
+    let dir = if rel.is_empty() { root.clone() } else { "$root/$rel" }
+    let entries = std.sys.Fs.list(dir) catch { _ => return }
+    for entry in entries {
+        let next = if rel.is_empty() { entry.name.clone() } else { "$rel/${entry.name}" }
+        if entry.name.ends_with(".json") {
+            let short = (next.strip_suffix(".json") ?? "").clone()
+            let raw = registry.read("$dir/${entry.name}") catch { _ => continue }
+            let file = std.json.Value.parse_bytes(raw) catch { _ => continue }
+            out.insert(move short, parse_config_json(file))
+        } else {
+            load_cfg_dir(mut out, root, next)
+        }
+    }
+}
+
+pub fn load(data: str) -> Book needs { std.sys.Fs } {
+    let configs: Map<str, Config> = Map.new()
+    load_cfg_dir(mut configs, "$data/generated/data/minecraft/trial_spawner", "")
+    Book { configs: move configs }
+}
+
+/// Runtime state of a tracked trial spawner (persisted in block entity NBT).
+pub struct Spawner {
+    pub mob: str
+    pub range: f64
+    pub cooldown_len: u64
+    pub spawn_interval: u64
+    pub base_total: u32
+    pub total_per_player: f64
+    pub base_simul: u32
+    pub simul_per_player: f64
+    pub spawn_range: i32
+    pub total_spawned: u32
+    pub current_mobs: Vec<u32>
+    pub detected: Vec<str>
+    pub next_spawn: u64
+    pub next_step: u64
+    pub cooldown_end: u64
+    pub rewards_left: u32
+    pub reward_table: str
+    pub loot_pool: Vec<(str, u32)>
+}
+
+pub fn Spawner.empty() -> Spawner {
+    Spawner {
+        mob: "",
+        range: TS_DEFAULT_RANGE,
+        cooldown_len: TS_DEFAULT_COOLDOWN,
+        spawn_interval: TS_DEFAULT_SPAWN_INTERVAL,
+        base_total: 6,
+        total_per_player: 2.0,
+        base_simul: 2,
+        simul_per_player: 1.0,
+        spawn_range: TS_DEFAULT_SPAWN_RANGE,
+        total_spawned: 0,
+        current_mobs: [],
+        detected: [],
+        next_spawn: 0,
+        next_step: 0,
+        cooldown_end: 0,
+        rewards_left: 0,
+        reward_table: "",
+        loot_pool: [],
+    }
+}
+
+priv fn middle(at: wire.Block) -> body.Place {
+    body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 }
+}
+
+priv fn uuid_str(g: game.Game, fd: i32) -> str {
+    let .Some(info) = g.roster.get_view(fd) else { return "$fd" }
+    "${info.1}:${info.2}"
+}
+
+priv fn player_dist2(p: game.Player, at: wire.Block) -> f64 {
+    let dx = p.x - (at.x.to_f64() + 0.5)
+    let dy = p.y - (at.y.to_f64() + 0.5)
+    let dz = p.z - (at.z.to_f64() + 0.5)
+    dx * dx + dy * dy + dz * dz
+}
+
+priv fn eject_item(mut g: game.Game, at: wire.Block, stack: items.Stack) {
+    if stack.is_empty() { return }
+    let left = stack.count
+    let most = g.items.kind(stack).stack
+    while left > 0 {
+        let some = if left > most { most } else { left }
+        left -= some
+        let pos = body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 1.0, z: at.z.to_f64() + 0.5 }
+        let vx = (g.dice.real() - 0.5) * 0.12
+        let vz = (g.dice.real() - 0.5) * 0.12
+        things.add(mut g, stack.with_count(some), pos, body.Place { x: vx, y: 0.25, z: vz }, 10)
+    }
+}
+
+/// Normalizes a Minecraft loot table resource location to a `g.loot.chest` key.
+pub fn loot_key(table_id: str) -> str {
+    let s = table_id.strip_prefix("minecraft:") ?? table_id
+    let c = s.strip_prefix("chests/") ?? s
+    c.clone()
+}
+
+// ---------------------------------------------------------------------------
+// VAULTS
+// ---------------------------------------------------------------------------
+
+pub fn know_vault(mut g: game.Game, at: wire.Block) {
+    let _ = g.vaults.insert(wire.pack(at))
+    if g.world.tag(at) is .None {
+        g.world.put_tag(at, windows.blank(g, at).put("id", .Text("minecraft:vault")))
+    }
+}
+
+priv fn vault_tag(g: game.Game, at: wire.Block) -> nbt.Tag {
+    match g.world.tag(at) {
+        .Some(t) => t,
+        .None => windows.blank(g, at).put("id", .Text("minecraft:vault")),
+    }
+}
+
+priv fn vault_config_str(tag: nbt.Tag, key: str, fallback: str) -> str {
+    let cfg = tag.at("config") ?? .Group([])
+    let v = (cfg.at(key) ?? .Text("")).text()
+    if v.is_empty() { fallback.clone() } else { v.clone() }
+}
+
+priv fn vault_config_f64(tag: nbt.Tag, key: str, fallback: f64) -> f64 {
+    let cfg = tag.at("config") ?? .Group([])
+    match cfg.at(key) {
+        .Some(.Double(d)) => d,
+        .Some(.Float(f)) => f.to_f64(),
+        .Some(.Int(i)) => i.to_f64(),
+        _ => fallback,
+    }
+}
+
+priv fn vault_key_item(tag: nbt.Tag) -> str {
+    let cfg = tag.at("config") ?? .Group([])
+    let ki = cfg.at("key_item") ?? .Group([])
+    let id = (ki.at("id") ?? .Text("")).text()
+    if id.is_empty() { "minecraft:trial_key" } else { id.clone() }
+}
+
+priv fn vault_rewarded(tag: nbt.Tag) -> Vec<str> {
+    let out: Vec<str> = []
+    let sd = tag.at("server_data") ?? .Group([])
+    if sd.at("rewarded_players") is .Some(.List(items)) {
+        for one in items {
+            let t = one.text()
+            if !t.is_empty() { out.push(t.clone()) }
+        }
+    }
+    out
+}
+
+priv fn vault_items(g: game.Game, tag: nbt.Tag) -> Vec<items.Stack> {
+    let out: Vec<items.Stack> = []
+    let sd = tag.at("server_data") ?? .Group([])
+    if sd.at("items_to_eject") is .Some(.List(items)) {
+        for one in items {
+            let st = g.items.restored(one)
+            if !st.is_empty() { out.push(st) }
+        }
+    }
+    out
+}
+
+priv fn vault_resumes_at(tag: nbt.Tag) -> u64 {
+    let sd = tag.at("server_data") ?? .Group([])
+    let n = (sd.at("state_updating_resumes_at") ?? .Long(0)).whole() ?? 0
+    if n < 0 { 0u64 } else { n.to_u64() }
+}
+
+priv fn vault_total_eject(tag: nbt.Tag) -> u32 {
+    let sd = tag.at("server_data") ?? .Group([])
+    let n = (sd.at("total_ejections_needed") ?? .Int(0)).whole() ?? 0
+    if n < 0 { 0u32 } else { n.to_u32() }
+}
+
+priv fn save_vault_sd(mut g: game.Game, at: wire.Block, tag: nbt.Tag, rewarded: Vec<str>, eject: Vec<items.Stack>, total: u32, resumes: u64) {
+    let rlist: Vec<nbt.Tag> = []
+    for u in rewarded { rlist.push(.Text(u.clone())) }
+    let ilist: Vec<nbt.Tag> = []
+    for s in eject { ilist.push(.Group(g.items.saved(s))) }
+    let sd = nbt.Tag.Group([
+        nbt.field("rewarded_players", .List(move rlist)),
+        nbt.field("items_to_eject", .List(move ilist)),
+        nbt.field("total_ejections_needed", .Int(total.to_i32())),
+        nbt.field("state_updating_resumes_at", .Long(resumes)),
+    ])
+    g.world.put_tag(at, tag.clone().put("server_data", sd))
+}
+
+/// Right-click interaction on a vault block.
+pub fn use_vault(mut g: game.Game, fd: i32, p: game.Player, hand: u32, at: wire.Block, state: u16) -> bool {
+    know_vault(mut g, at)
+    let vstate = g.table.value(state, "vault_state")
+    if vstate != "active" { return false }
+    let tag = vault_tag(g, at)
+    let uid = uuid_str(g, fd)
+    let rewarded = vault_rewarded(tag)
+    let mid = middle(at)
+    if rewarded.contains(uid) {
+        g.noise("minecraft:block.vault.reject_rewarded_player", mid, game.BLOCKS, 1.0, 1.0, -1)
+        return true
+    }
+    let slot = if hand == 0 { game.BAR + p.held } else { game.SLOTS - 1 }
+    let held = p.slots[slot]
+    let want_key = vault_key_item(tag)
+    if held.is_empty() || g.items.kind(held).name != want_key {
+        g.noise("minecraft:block.vault.insert_item_fail", mid, game.BLOCKS, 1.0, 1.0, -1)
+        return true
+    }
+    // Consume key, record rewarded player (cap 128 FIFO), roll loot and enter unlocking state.
+    hands.use_up(mut g, fd, slot, items.NOTHING)
+    rewarded.push(uid)
+    while rewarded.len() > VAULT_MAX_REWARDED { let _ = rewarded.remove(0) catch { _ => "" } }
+    let ltable = vault_config_str(tag, "loot_table", "minecraft:chests/trial_chambers/reward")
+    let raw = g.loot.chest(loot_key(ltable), mut g.dice)
+    let eject: Vec<items.Stack> = []
+    for one in raw {
+        let left = one.1
+        let most = g.items.kinds[one.0.to_u64()].stack.to_u32()
+        while left > 0 {
+            let n = if left > most { most } else { left }
+            left -= n
+            eject.push(items.Stack { item: one.0, count: n.to_u8(), damage: 0, magic: 0, work: 0 })
+        }
+    }
+    let total = eject.len().to_u32()
+    save_vault_sd(mut g, at, tag, rewarded, eject, total, g.tick + VAULT_UNLOCK_TICKS)
+    let _ = g.change(at, g.table.with(state, "vault_state", "unlocking"))
+    g.noise("minecraft:block.vault.insert_item", mid, game.BLOCKS, 1.0, 1.0, -1)
+    true
+}
+
+priv fn has_unrewarded_near(g: game.Game, at: wire.Block, rewarded: Vec<str>, lim: f64) -> bool {
+    let lim2 = lim * lim
+    for fd in g.players.keys() {
+        let .Some(q) = g.players.get_view(fd) else { continue }
+        if !q.alive() || q.mode == join.SPECTATOR { continue }
+        if rewarded.contains(uuid_str(g, fd)) { continue }
+        if player_dist2(q, at) <= lim2 { return true }
+    }
+    false
+}
+
+priv fn tick_vaults(mut g: game.Game) {
+    // Also discover any nearby vaults not yet registered (e.g. from pre-existing structures).
+    if g.tick % 20 == 0 && !g.players.is_empty() {
+        for fd in g.players.keys() {
+            let .Some(p) = g.players.get_view(fd) else { continue }
+            if !p.alive() || p.mode == join.SPECTATOR { continue }
+            let center = wire.Block { x: p.x.floor().to_i32(), y: p.y.floor().to_i32(), z: p.z.floor().to_i32() }
+            let found = g.world.scan_blocks(center, 6, 4, 32) { st => support.short(g.table, st) == "vault" }
+            for at in found {
+                know_vault(mut g, at)
+            }
+        }
+    }
+    for packed in g.vaults.items_view().to_vec() {
+        let at = wire.unpack(packed)
+        let .Some(state) = g.world.block(at) else { continue }
+        if support.short(g.table, state) != "vault" {
+            let _ = g.vaults.remove(packed)
+            continue
+        }
+        let vstate = g.table.value(state, "vault_state")
+        let tag = vault_tag(g, at)
+        let mid = middle(at)
+        if vstate == "unlocking" {
+            let resumes = vault_resumes_at(tag)
+            if g.tick >= resumes {
+                let rewarded = vault_rewarded(tag)
+                let eject = vault_items(g, tag)
+                let total = vault_total_eject(tag)
+                save_vault_sd(mut g, at, tag, rewarded, eject, total, g.tick + VAULT_EJECT_INTERVAL)
+                let _ = g.change(at, g.table.with(state, "vault_state", "ejecting"))
+                g.noise("minecraft:block.vault.open_shutter", mid, game.BLOCKS, 1.0, 1.0, -1)
+            }
+        } else if vstate == "ejecting" {
+            let resumes = vault_resumes_at(tag)
+            if g.tick >= resumes {
+                let rewarded = vault_rewarded(tag)
+                let eject = vault_items(g, tag)
+                let total = vault_total_eject(tag)
+                if !eject.is_empty() {
+                    let stack = eject.remove(0) catch { _ => items.NOTHING }
+                    let done = if total > eject.len().to_u32() { total - eject.len().to_u32() } else { 1u32 }
+                    let pitch = 0.8f32 + 0.4f32 * (done.to_f32() / (if total == 0 { 1.0f32 } else { total.to_f32() }))
+                    eject_item(mut g, at, stack)
+                    g.noise("minecraft:block.vault.eject_item", mid, game.BLOCKS, 1.0, pitch, -1)
+                    interact.level_event(mut g, at, LE_VAULT_EJECT, 0)
+                    save_vault_sd(mut g, at, tag, rewarded, eject, total, g.tick + VAULT_EJECT_INTERVAL)
+                } else {
+                    g.noise("minecraft:block.vault.close_shutter", mid, game.BLOCKS, 1.0, 1.0, -1)
+                    let deact = vault_config_f64(tag, "deactivation_range", 4.5)
+                    let stay_active = has_unrewarded_near(g, at, rewarded, deact)
+                    save_vault_sd(mut g, at, tag, rewarded, [], 0, 0)
+                    if stay_active {
+                        let _ = g.change(at, g.table.with(state, "vault_state", "active"))
+                    } else {
+                        let _ = g.change(at, g.table.with(state, "vault_state", "inactive"))
+                        interact.level_event(mut g, at, LE_VAULT_DEACTIVATE, 0)
+                    }
+                }
+            }
+        } else if g.tick % 20 == 0 {
+            let rewarded = vault_rewarded(tag)
+            if vstate == "inactive" {
+                let act = vault_config_f64(tag, "activation_range", 4.0)
+                if has_unrewarded_near(g, at, rewarded, act) {
+                    let _ = g.change(at, g.table.with(state, "vault_state", "active"))
+                    interact.level_event(mut g, at, LE_VAULT_ACTIVATE, 0)
+                }
+            } else if vstate == "active" {
+                let deact = vault_config_f64(tag, "deactivation_range", 4.5)
+                if !has_unrewarded_near(g, at, rewarded, deact) {
+                    let _ = g.change(at, g.table.with(state, "vault_state", "inactive"))
+                    interact.level_event(mut g, at, LE_VAULT_DEACTIVATE, 0)
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TRIAL SPAWNERS
+// ---------------------------------------------------------------------------
+
+priv fn tag_mob_name(tag: nbt.Tag) -> str {
+    let sd = tag.at("spawn_data") ?? .Group([])
+    let ent = sd.at("entity") ?? .Group([])
+    let id = (ent.at("id") ?? .Text("")).text()
+    (id.strip_prefix("minecraft:") ?? id).clone()
+}
+
+priv fn apply_config(mut sp: Spawner, cfg: Config) {
+    if !cfg.mob.is_empty() { sp.mob = cfg.mob.clone() }
+    if cfg.spawn_interval is .Some(n) { sp.spawn_interval = n }
+    if cfg.base_total is .Some(n) { sp.base_total = n }
+    if cfg.total_per_player is .Some(n) { sp.total_per_player = n }
+    if cfg.base_simul is .Some(n) { sp.base_simul = n }
+    if cfg.simul_per_player is .Some(n) { sp.simul_per_player = n }
+    if cfg.spawn_range is .Some(n) { sp.spawn_range = n }
+    if !cfg.loot.is_empty() { sp.loot_pool = cfg.loot.clone() }
+}
+
+priv fn apply_config_tag(mut sp: Spawner, book: Book, v: nbt.Tag) {
+    match v {
+        .Text(name) => {
+            if book.configs.get_view_str(norm_cfg_key(name)) is .Some(c) {
+                apply_config(mut sp, c)
+            }
+        },
+        .Group(_) => {
+            if v.at("ticks_between_spawn") is .Some(x) {
+                let n = x.whole() ?? 40
+                if n >= 1 { sp.spawn_interval = n.to_u64() }
+            }
+            if v.at("total_mobs") is .Some(x) {
+                let n = x.real_or(6.0)
+                if n >= 1.0 { sp.base_total = n.to_u32() }
+            }
+            if v.at("total_mobs_added_per_player") is .Some(x) {
+                sp.total_per_player = x.real_or(2.0)
+            }
+            if v.at("simultaneous_mobs") is .Some(x) {
+                let n = x.real_or(2.0)
+                if n >= 1.0 { sp.base_simul = n.to_u32() }
+            }
+            if v.at("simultaneous_mobs_added_per_player") is .Some(x) {
+                sp.simul_per_player = x.real_or(1.0)
+            }
+            if v.at("spawn_range") is .Some(x) {
+                let n = x.whole() ?? 4
+                if n >= 1 && n <= 16 { sp.spawn_range = n.to_i32() }
+            }
+            if v.at("spawn_potentials") is .Some(.List(pots)) && !pots.is_empty() {
+                let data = pots[0].at("data") ?? .Group([])
+                let ent = data.at("entity") ?? .Group([])
+                let id = (ent.at("id") ?? .Text("")).text()
+                let short = (id.strip_prefix("minecraft:") ?? id).clone()
+                if !short.is_empty() { sp.mob = short }
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn load_spawner(book: Book, tag: nbt.Tag, ominous: bool) -> Spawner {
+    let sp = Spawner.empty()
+    if tag.at("required_player_range") is .Some(v) {
+        let n = v.whole() ?? 14
+        if n >= 1 && n <= 128 { sp.range = n.to_f64() }
+    }
+    if tag.at("target_cooldown_length") is .Some(v) {
+        let n = v.whole() ?? 36_000
+        if n >= 0 { sp.cooldown_len = n.to_u64() }
+    }
+    if tag.at("normal_config") is .Some(nc) {
+        apply_config_tag(mut sp, book, nc)
+    }
+    if ominous {
+        if tag.at("ominous_config") is .Some(oc) {
+            apply_config_tag(mut sp, book, oc)
+        }
+    }
+    let sd_mob = tag_mob_name(tag)
+    if !sd_mob.is_empty() { sp.mob = sd_mob }
+    if tag.at("total_mobs_spawned") is .Some(v) {
+        let n = v.whole() ?? 0
+        if n >= 0 { sp.total_spawned = n.to_u32() }
+    }
+    if tag.at("cooldown_ends_at") is .Some(v) {
+        let n = v.whole() ?? 0
+        if n >= 0 { sp.cooldown_end = n.to_u64() }
+    }
+    if tag.at("ejecting_loot_table") is .Some(v) { sp.reward_table = v.text().clone() }
+    sp
+}
+
+priv fn save_spawner(mut g: game.Game, at: wire.Block, sp: Spawner) {
+    let base = match g.world.tag(at) {
+        .Some(t) => t,
+        .None => windows.blank(g, at).put("id", .Text("minecraft:trial_spawner")),
+    }
+    let t = base
+        .put("required_player_range", .Int(sp.range.round().to_i32()))
+        .put("target_cooldown_length", .Int(sp.cooldown_len.to_i32()))
+        .put("total_mobs_spawned", .Int(sp.total_spawned.to_i32()))
+        .put("cooldown_ends_at", .Long(sp.cooldown_end))
+    if !sp.mob.is_empty() {
+        t = t.put("spawn_data", .Group([nbt.field("entity", .Group([nbt.field("id", .Text("minecraft:${sp.mob}"))]))]))
+    }
+    if !sp.reward_table.is_empty() {
+        t = t.put("ejecting_loot_table", .Text(sp.reward_table.clone()))
+    } else {
+        t = t.without("ejecting_loot_table")
+    }
+    g.world.put_tag(at, t)
+}
+
+pub fn know_spawner(mut g: game.Game, at: wire.Block) {
+    let packed = wire.pack(at)
+    if g.spawners.contains(packed) { return }
+    let tag = g.world.tag(at) ?? windows.blank(g, at).put("id", .Text("minecraft:trial_spawner"))
+    let ominous = match g.world.block(at) {
+        .Some(st) => g.table.value(st, "ominous") == "true",
+        .None => false,
+    }
+    g.spawners.insert(packed, load_spawner(g.trial_configs, tag, ominous))
+}
+
+/// Right-click interaction on a trial spawner (spawn egg sets the mob type).
+pub fn use_spawner(mut g: game.Game, fd: i32, p: game.Player, hand: u32, at: wire.Block, state: u16) -> bool {
+    let slot = if hand == 0 { game.BAR + p.held } else { game.SLOTS - 1 }
+    let held = p.slots[slot]
+    if held.is_empty() { return false }
+    let iname = (g.items.kind(held).name.strip_prefix("minecraft:") ?? "").clone()
+    let mob = (iname.strip_suffix("_spawn_egg") catch { _ => return false }).clone()
+    if beasts.known(g, mob) is .None { return false }
+    know_spawner(mut g, at)
+    let packed = wire.pack(at)
+    let sp = g.spawners.lookup(packed) ?? Spawner.empty()
+    sp.mob = mob.clone()
+    sp.total_spawned = 0
+    sp.current_mobs = []
+    sp.detected = []
+    sp.cooldown_end = 0
+    sp.rewards_left = 0
+    sp.reward_table = ""
+    save_spawner(mut g, at, sp)
+    g.spawners.insert(packed, move sp)
+    let _ = g.change(at, g.table.with(state, "trial_spawner_state", "waiting_for_players"))
+    hands.use_up(mut g, fd, slot, items.NOTHING)
+    true
+}
+
+priv fn despawn_mob(mut g: game.Game, id: u32) {
+    let .Some(idx) = beasts.number(g, id) else { return }
+    let b = g.beasts.remove(idx) catch { _ => return }
+    b.leaves_for_good(mut g)
+}
+
+priv fn pick_ts_loot(mut g: game.Game, sp: Spawner, ominous: bool) -> str {
+    if !sp.loot_pool.is_empty() {
+        let total = 0u32
+        for one in sp.loot_pool { total += one.1 }
+        if total > 0 {
+            let pick = g.dice.below(total)
+            for one in sp.loot_pool {
+                if pick < one.1 { return one.0.clone() }
+                pick -= one.1
+            }
+        }
+    }
+    if ominous {
+        if g.dice.below(10) < 3 { "spawners/ominous/trial_chamber/key" } else { "spawners/ominous/trial_chamber/consumables" }
+    } else {
+        if g.dice.below(2) == 0 { "spawners/trial_chamber/key" } else { "spawners/trial_chamber/consumables" }
+    }
+}
+
+priv fn spawn_wave_mob(mut g: game.Game, at: wire.Block, mob: str, spread: i32, ominous: bool) -> Option<u32> {
+    let .Some(kind) = beasts.known(g, mob) else { return .None }
+    if g.hard == hard.PEACEFUL && g.herd.kinds[kind].group == roster.MONSTER { return .None }
+    let half = g.herd.kinds[kind].half
+    let tall = g.herd.kinds[kind].tall
+    let mid = middle(at)
+    let r = spread.to_f64()
+    for _ in 0..16 {
+        let to = body.Place {
+            x: mid.x + (g.dice.real() - g.dice.real()) * r,
+            y: (at.y + g.dice.below(3).to_i32() - 1).to_f64(),
+            z: mid.z + (g.dice.real() - g.dice.real()) * r,
+        }
+        if !body.free(g.table, g.world, to, half, tall) { continue }
+        let eid = beasts.add(mut g, kind, to, false)
+        let data = if ominous { 1u32 } else { 0u32 }
+        interact.level_event(mut g, at, LE_TS_SPAWN_AT, data)
+        let mblk = wire.Block { x: to.x.floor().to_i32(), y: to.y.floor().to_i32(), z: to.z.floor().to_i32() }
+        interact.level_event(mut g, mblk, LE_TS_SPAWN_MOB, data)
+        return .Some(eid)
+    }
+    .None
+}
+
+priv fn tick_spawners(mut g: game.Game) {
+    // Periodically discover any nearby trial spawners not yet registered.
+    if g.tick % 20 == 0 && !g.players.is_empty() {
+        for fd in g.players.keys() {
+            let .Some(p) = g.players.get_view(fd) else { continue }
+            if !p.alive() || p.mode == join.SPECTATOR { continue }
+            let center = wire.Block { x: p.x.floor().to_i32(), y: p.y.floor().to_i32(), z: p.z.floor().to_i32() }
+            let found = g.world.scan_blocks(center, 15, 6, 32) { st => support.short(g.table, st) == "trial_spawner" }
+            for at in found {
+                know_spawner(mut g, at)
+            }
+        }
+    }
+    let bad_omen_id = effects.number("bad_omen")
+    let trial_omen_id = effects.number("trial_omen")
+    for packed in g.spawners.keys() {
+        let at = wire.unpack(packed)
+        let .Some(state) = g.world.block(at) else { continue }
+        if support.short(g.table, state) != "trial_spawner" {
+            let _ = g.spawners.remove(packed)
+            continue
+        }
+        let .Some(sp) = g.spawners.lookup(packed) else { continue }
+        let ts_state = g.table.value(state, "trial_spawner_state").clone()
+        let ominous = g.table.value(state, "ominous") == "true"
+        let mid = middle(at)
+
+        // Prune dead or vanished mobs from current_mobs.
+        let alive_mobs: Vec<u32> = []
+        for eid in sp.current_mobs {
+            if beasts.number(g, eid) is .Some(_) { alive_mobs.push(eid) }
+        }
+        sp.current_mobs = alive_mobs
+
+        // Find nearby survival/adventure alive players within required_player_range.
+        let near_uids: Vec<str> = []
+        let omen_hits: Vec<(i32, u32, body.Place)> = []
+        let has_trial_omen = false
+        let lim2 = sp.range * sp.range
+        for fd in g.players.keys() {
+            let .Some(q) = g.players.get_view(fd) else { continue }
+            if !q.alive() || (q.mode != join.SURVIVAL && q.mode != join.ADVENTURE) { continue }
+            if player_dist2(q, at) > lim2 { continue }
+            near_uids.push(uuid_str(g, fd))
+            let bad_lv = effects.level(q, "bad_omen")
+            if bad_lv > 0 {
+                omen_hits.push((fd, bad_lv, body.Place { x: q.x, y: q.y, z: q.z }))
+                has_trial_omen = true
+            } else if effects.level(q, "trial_omen") > 0 {
+                has_trial_omen = true
+            }
+        }
+        // Convert Bad Omen -> Trial Omen when approaching a trial spawner.
+        for hit in omen_hits {
+            if trial_omen_id is .Some(toid) {
+                let _ = effects.take(mut g, hit.0, bad_omen_id)
+                let _ = effects.give(mut g, hit.0, effects.Effect { kind: toid, strength: 0, left: TRIAL_OMEN_BASE_TICKS * hit.1, ambient: false })
+                g.noise("minecraft:event.mob_effect.trial_omen", hit.2, game.PLAYERS, 1.0, 1.0, -1)
+            }
+        }
+
+        // Convert to ominous trial spawner if a nearby player has Trial Omen.
+        if !ominous && has_trial_omen && !sp.mob.is_empty() && (ts_state == "waiting_for_players" || ts_state == "active" || ts_state == "cooldown") {
+            for eid in sp.current_mobs { despawn_mob(mut g, eid) }
+            sp.current_mobs = []
+            sp.total_spawned = 0
+            sp.cooldown_end = 0
+            if g.world.tag(at) is .Some(tt) {
+                if tt.at("ominous_config") is .Some(oc) {
+                    apply_config_tag(mut sp, g.trial_configs, oc)
+                }
+            }
+            sp.next_spawn = g.tick + sp.spawn_interval
+            for u in near_uids { if !sp.detected.contains(u) { sp.detected.push(u.clone()) } }
+            ominous = true
+            ts_state = "active"
+            let next_st = g.table.with(g.table.with(state, "ominous", "true"), "trial_spawner_state", "active")
+            let _ = g.change(at, next_st)
+            interact.level_event(mut g, at, LE_TS_OMINOUS_ACTIVATE, 1)
+            save_spawner(mut g, at, sp)
+            g.spawners.insert(packed, move sp)
+            continue
+        }
+
+        let can_spawn = g.hard != hard.PEACEFUL && (g.rules.number("spawn_mobs") ?? 1) != 0
+        if ts_state == "inactive" {
+            if !sp.mob.is_empty() {
+                let _ = g.change(at, g.table.with(state, "trial_spawner_state", "waiting_for_players"))
+            }
+        } else if ts_state == "waiting_for_players" {
+            if !sp.mob.is_empty() && can_spawn && !near_uids.is_empty() {
+                for u in near_uids { if !sp.detected.contains(u) { sp.detected.push(u.clone()) } }
+                sp.total_spawned = 0
+                sp.next_spawn = g.tick + sp.spawn_interval
+                let _ = g.change(at, g.table.with(state, "trial_spawner_state", "active"))
+                interact.level_event(mut g, at, if ominous { LE_TS_DETECT_OMINOUS } else { LE_TS_DETECT }, sp.detected.len().to_u32())
+                save_spawner(mut g, at, sp)
+            }
+        } else if ts_state == "active" {
+            for u in near_uids { if !sp.detected.contains(u) { sp.detected.push(u.clone()) } }
+            let extra = if sp.detected.len() > 1 { (sp.detected.len() - 1).to_f64() } else { 0.0 }
+            let total_cap = sp.base_total + (extra * sp.total_per_player).floor().to_u32()
+            let simul_cap = sp.base_simul + (extra * sp.simul_per_player).floor().to_u32() + (if ominous { 1u32 } else { 0u32 })
+            if sp.total_spawned >= total_cap && sp.current_mobs.is_empty() {
+                sp.next_step = g.tick + TS_REWARD_WAIT
+                sp.rewards_left = if sp.detected.is_empty() { 1u32 } else { sp.detected.len().to_u32() }
+                sp.reward_table = pick_ts_loot(mut g, sp, ominous)
+                let _ = g.change(at, g.table.with(state, "trial_spawner_state", "waiting_for_reward_ejection"))
+                save_spawner(mut g, at, sp)
+            } else if can_spawn && sp.total_spawned < total_cap && sp.current_mobs.len().to_u32() < simul_cap && g.tick >= sp.next_spawn {
+                if spawn_wave_mob(mut g, at, sp.mob, sp.spawn_range, ominous) is .Some(eid) {
+                    sp.current_mobs.push(eid)
+                    sp.total_spawned += 1
+                    save_spawner(mut g, at, sp)
+                }
+                sp.next_spawn = g.tick + sp.spawn_interval
+            }
+        } else if ts_state == "waiting_for_reward_ejection" {
+            if g.tick >= sp.next_step {
+                sp.next_step = g.tick + TS_FIRST_EJECT
+                let _ = g.change(at, g.table.with(state, "trial_spawner_state", "ejecting_reward"))
+                g.noise("minecraft:block.trial_spawner.open_shutter", mid, game.BLOCKS, 1.0, 1.0, -1)
+            }
+        } else if ts_state == "ejecting_reward" {
+            if g.tick >= sp.next_step {
+                if sp.rewards_left > 0 {
+                    let tbl = if sp.reward_table.is_empty() { pick_ts_loot(mut g, sp, ominous) } else { sp.reward_table.clone() }
+                    for one in g.loot.chest(loot_key(tbl), mut g.dice) {
+                        eject_item(mut g, at, items.Stack { item: one.0, count: one.1.to_u8(), damage: 0, magic: 0, work: 0 })
+                    }
+                    interact.level_event(mut g, at, LE_TS_EJECT, if ominous { 1u32 } else { 0u32 })
+                    sp.rewards_left -= 1
+                    sp.next_step = g.tick + TS_EJECT_INTERVAL
+                } else {
+                    g.noise("minecraft:block.trial_spawner.close_shutter", mid, game.BLOCKS, 1.0, 1.0, -1)
+                    sp.cooldown_end = g.tick + sp.cooldown_len
+                    sp.reward_table = ""
+                    let _ = g.change(at, g.table.with(state, "trial_spawner_state", "cooldown"))
+                    save_spawner(mut g, at, sp)
+                }
+            }
+        } else if ts_state == "cooldown" {
+            if g.tick >= sp.cooldown_end {
+                sp.total_spawned = 0
+                sp.current_mobs = []
+                sp.detected = []
+                sp.cooldown_end = 0
+                let next_name = if sp.mob.is_empty() { "inactive" } else { "waiting_for_players" }
+                let next_st = g.table.with(g.table.with(state, "ominous", "false"), "trial_spawner_state", next_name)
+                let _ = g.change(at, next_st)
+                save_spawner(mut g, at, sp)
+            }
+        }
+        g.spawners.insert(packed, move sp)
+    }
+}
+
+/// Runs one tick of all vaults and trial spawners in the active dimension.
+pub fn tick(mut g: game.Game) {
+    tick_vaults(mut g)
+    tick_spawners(mut g)
+}
+
+test "vault and trial spawner loot key normalization" {
+    assert(loot_key("minecraft:chests/trial_chambers/reward") == "trial_chambers/reward")
+    assert(loot_key("minecraft:chests/trial_chambers/reward_ominous") == "trial_chambers/reward_ominous")
+    assert(loot_key("spawners/trial_chamber/key") == "spawners/trial_chamber/key")
+    assert(loot_key("minecraft:spawners/ominous/trial_chamber/consumables") == "spawners/ominous/trial_chamber/consumables")
+}

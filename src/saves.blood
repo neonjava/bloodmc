@@ -48,7 +48,7 @@ pub fn prepare(root: str) needs { std.sys.Fs } fails { Trouble } {
             std.sys.Fs.make_dir_all("$root/dimensions/minecraft/$f/$kind") catch { e => fail trouble(root, e) }
         }
     }
-    for dir in ["players/data", "bloodmc"] {
+    for dir in ["players/data", "bloodmc", "data/minecraft/maps"] {
         std.sys.Fs.make_dir_all("$root/$dir") catch { e => fail trouble(root, e) }
     }
 }
@@ -411,4 +411,16 @@ pub fn player(root: str, uuid: [u8]) -> Option<nbt.Tag> needs { std.sys.Fs } fai
 
 pub fn store_player(root: str, uuid: [u8], tag: nbt.Tag) needs { std.sys.Fs } fails { Trouble } {
     write_small("$root/players/data/${uuid_text(uuid)}.dat", tag.clone().put("DataVersion", .Int(DATA_VERSION)))?
+}
+
+pub fn read_map(root: str, id: i32) -> Option<nbt.Tag> needs { std.sys.Fs } fails { Trouble } { read_small("$root/data/minecraft/maps/$id.dat")? }
+
+pub fn store_map(root: str, id: i32, tag: nbt.Tag) needs { std.sys.Fs } fails { Trouble } {
+    write_small("$root/data/minecraft/maps/$id.dat", tag.clone().put("DataVersion", .Int(DATA_VERSION)))?
+}
+
+pub fn read_map_last_id(root: str) -> Option<nbt.Tag> needs { std.sys.Fs } fails { Trouble } { read_small("$root/data/minecraft/maps/last_id.dat")? }
+
+pub fn store_map_last_id(root: str, tag: nbt.Tag) needs { std.sys.Fs } fails { Trouble } {
+    write_small("$root/data/minecraft/maps/last_id.dat", tag.clone().put("DataVersion", .Int(DATA_VERSION)))?
 }

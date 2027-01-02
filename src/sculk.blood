@@ -1,0 +1,655 @@
+/// Sculk sensors, calibrated sculk sensors, sculk shriekers and sculk catalysts.
+///
+/// Why: shares `wardens.Echo` vibrations so sensors, shriekers and wardens react to the same
+/// game events, muffled by wool, while catalysts convert nearby mob deaths into spreading sculk.
+/// Done: standard (8-block, 30t active, 10t cooldown) and calibrated (16-block, 10t active, 10t
+/// cooldown, back-side frequency filter) sensors with distance power, comparator frequencies 1..15,
+/// wool occlusion, amethyst resonance; shriekers (90t shriek, level event 3007, player warning
+/// levels 1..4 with 10s cooldown & 10m decay, 260t darkness within 40 blocks, `wardens.rise` at
+/// warning 4); catalysts (8-block XP absorption, 8t bloom, spreading sculk/veins/buds).
+/// TODO: vibration travel particles (`minecraft:vibration`).
+/// Sources: minecraft.wiki `Sculk Sensor`, `Calibrated Sculk Sensor`, `Sculk Shrieker`,
+/// `Sculk Catalyst`; official 26.3 server measurements (distance powers, phases, sounds,
+/// comparator signals, darkness duration 260 ticks, shriek 90 ticks, catalyst bloom 8 ticks);
+/// official block tags (`occludes_vibration_signals`, `dampens_vibrations`, `sculk_replaceable`,
+/// `vibration_resonators`).
+namespace sculk
+
+const SENSOR_RANGE: f64 = 8.0
+const CAL_RANGE: f64 = 16.0
+const SENSOR_ACTIVE: u32 = 30
+const CAL_ACTIVE: u32 = 10
+const COOLDOWN: u32 = 10
+const SHRIEK_TICKS: u32 = 90
+const SHRIEK_RANGE: f64 = 8.0
+const WARN_COOLDOWN: u32 = 200
+const WARN_DECAY: u32 = 12_000
+const DARK_RANGE: f64 = 40.0
+const DARK_TICKS: u32 = 260
+const WARDEN_CHECK: f64 = 48.0
+const CATALYST_RANGE: f64 = 8.0
+const BLOOM_TICKS: u32 = 8
+const EVENT_SHRIEK: u32 = 3_007
+
+/// Phase of a sculk sensor.
+const PHASE_INACTIVE: u8 = 0
+const PHASE_ACTIVE: u8 = 1
+const PHASE_COOLDOWN: u8 = 2
+
+/// Neighbour offsets sharing a side or an edge (18 places around a block).
+const NEAR: [u32; 18] = [1, 3, 4, 5, 7, 9, 10, 11, 12, 14, 15, 16, 17, 19, 21, 22, 23, 25]
+
+@derive(Copy)
+pub struct Sensor {
+    pub calibrated: bool
+    pub phase: u8
+    pub timer: u32
+    pub last_freq: u8
+}
+
+@derive(Copy)
+pub struct Shrieker {
+    pub timer: u32
+    pub warn: u8
+}
+
+@derive(Copy)
+pub struct Catalyst {
+    pub bloom: u32
+}
+
+@derive(Copy)
+pub struct Warning {
+    pub level: u8
+    pub cd: u32
+    pub decay: u32
+}
+
+@derive(Copy)
+pub struct Cursor {
+    pub at: wire.Block
+    pub origin: wire.Block
+    pub charge: u32
+    pub wait: u32
+}
+
+pub struct State {
+    pub sensors: Map<u64, Sensor>
+    pub shriekers: Map<u64, Shrieker>
+    pub catalysts: Map<u64, Catalyst>
+    pub cursors: Vec<Cursor>
+    pub warnings: Map<i32, Warning>
+}
+
+pub fn empty() -> State {
+    State {
+        sensors: Map.new(),
+        shriekers: Map.new(),
+        catalysts: Map.new(),
+        cursors: [],
+        warnings: Map.new(),
+    }
+}
+
+/// Whether `name` is a sculk ticking block.
+pub fn is_sculk_block(name: str) -> bool {
+    match name {
+        "sculk_sensor" | "calibrated_sculk_sensor" | "sculk_shrieker" | "sculk_catalyst" => true,
+        _ => false,
+    }
+}
+
+/// Registers a sculk block when placed or woken from a loaded chunk.
+pub fn know(mut g: game.Game, at: wire.Block) {
+    let state = g.world.block(at) ?? return
+    let name = support.short(g.table, state)
+    let packed = wire.pack(at)
+    match name {
+        "sculk_sensor" | "calibrated_sculk_sensor" => {
+            if !g.sculk.sensors.contains(packed) {
+                let phase_str = g.table.value(state, "sculk_sensor_phase")
+                let phase = if phase_str == "active" { PHASE_ACTIVE } else if phase_str == "cooldown" { PHASE_COOLDOWN } else { PHASE_INACTIVE }
+                let cal = name == "calibrated_sculk_sensor"
+                let timer = if phase == PHASE_ACTIVE { if cal { CAL_ACTIVE } else { SENSOR_ACTIVE } } else if phase == PHASE_COOLDOWN { COOLDOWN } else { 0 }
+                let freq = if g.world.tag(at) is .Some(tag) {
+                    (((tag.at("last_vibration_frequency") ?? .Int(0)).whole() ?? 0) & 15).to_u8()
+                } else { 0u8 }
+                g.sculk.sensors.insert(packed, Sensor { calibrated: cal, phase, timer, last_freq: if phase == PHASE_ACTIVE { freq } else { 0 } })
+            }
+            if g.world.tag(at) is .None { g.world.put_tag(at, windows.blank(g, at)) }
+        },
+        "sculk_shrieker" => {
+            if !g.sculk.shriekers.contains(packed) {
+                let shrieking = g.table.value(state, "shrieking") == "true"
+                g.sculk.shriekers.insert(packed, Shrieker { timer: if shrieking { SHRIEK_TICKS } else { 0 }, warn: 0 })
+            }
+            if g.world.tag(at) is .None { g.world.put_tag(at, windows.blank(g, at)) }
+        },
+        "sculk_catalyst" => {
+            if !g.sculk.catalysts.contains(packed) {
+                let blooming = g.table.value(state, "bloom") == "true"
+                g.sculk.catalysts.insert(packed, Catalyst { bloom: if blooming { BLOOM_TICKS } else { 0 } })
+            }
+            if g.world.tag(at) is .None { g.world.put_tag(at, windows.blank(g, at)) }
+        },
+        _ => (),
+    }
+}
+
+/// Removes a sculk block when broken or replaced by another block kind.
+pub fn forget(mut g: game.Game, at: wire.Block, old_name: str) {
+    let packed = wire.pack(at)
+    match old_name {
+        "sculk_sensor" | "calibrated_sculk_sensor" => { let _ = g.sculk.sensors.remove(packed) },
+        "sculk_shrieker" => { let _ = g.sculk.shriekers.remove(packed) },
+        "sculk_catalyst" => { let _ = g.sculk.catalysts.remove(packed) },
+        _ => (),
+    }
+}
+
+/// Comparator output for a sculk sensor (vibration frequency 1..15 while active, 0 otherwise).
+pub fn comparator_signal(g: game.Game, at: wire.Block) -> u8 {
+    let .Some(s) = g.sculk.sensors.lookup(wire.pack(at)) else { return 0 }
+    if s.phase == PHASE_ACTIVE { s.last_freq } else { 0 }
+}
+
+/// Redstone power (1..15) emitted by a sensor at `dist` within `range`, matching official 26.3.
+pub fn power_for(dist: f64, range: f64) -> u8 {
+    let raw = 15 - (dist * 15.0 / range).floor().to_i32()
+    if raw < 1 { 1u8 } else if raw > 15 { 15u8 } else { raw.to_u8() }
+}
+
+/// Whether a wool block (`#minecraft:occludes_vibration_signals`) lies strictly between `from` and `to`.
+pub fn occluded(g: game.Game, from: body.Place, to: body.Place) -> bool {
+    let dx = to.x - from.x
+    let dy = to.y - from.y
+    let dz = to.z - from.z
+    let dist = (dx * dx + dy * dy + dz * dz).sqrt()
+    if dist < 0.25 { return false }
+    let steps = (dist * 4.0).ceil().to_u32()
+    let dst_b = wire.Block { x: to.x.floor().to_i32(), y: to.y.floor().to_i32(), z: to.z.floor().to_i32() }
+    let prev = wire.Block { x: from.x.floor().to_i32(), y: from.y.floor().to_i32(), z: from.z.floor().to_i32() }
+    for step in 1..steps {
+        let t = step.to_f64() / steps.to_f64()
+        let b = wire.Block {
+            x: (from.x + dx * t).floor().to_i32(),
+            y: (from.y + dy * t).floor().to_i32(),
+            z: (from.z + dz * t).floor().to_i32(),
+        }
+        if b == prev || b == dst_b { continue }
+        prev = b
+        if g.world.block(b) is .Some(st) {
+            if g.table.is(st, "occludes_vibration_signals") { return true }
+        }
+    }
+    false
+}
+
+/// Whether a block dampens vibrations (`#minecraft:dampens_vibrations`).
+pub fn dampens(g: game.Game, at: wire.Block) -> bool {
+    match g.world.block(at) {
+        .Some(st) => g.table.is(st, "dampens_vibrations"),
+        .None => false,
+    }
+}
+
+/// Finds the player fd whose entity ID is `who`, if any.
+priv fn player_by_entity(g: game.Game, who: u32) -> Option<i32> {
+    if who == 0 { return .None }
+    for fd in g.players.keys() {
+        if g.players.get_view(fd) is .Some(p) {
+            if p.entity == who { return .Some(fd) }
+        }
+    }
+    .None
+}
+
+/// Triggers a sculk shrieker (from stepping on it or from a nearby sensor hearing a player).
+pub fn trigger_shrieker(mut g: game.Game, at: wire.Block, player_fd: Option<i32>) {
+    let packed = wire.pack(at)
+    let state = g.world.block(at) ?? return
+    if support.short(g.table, state) != "sculk_shrieker" { return }
+    know(mut g, at)
+    let .Some(sh) = g.sculk.shriekers.lookup(packed) else { return }
+    if sh.timer > 0 || g.table.value(state, "shrieking") == "true" { return }
+
+    let can_summon = g.table.value(state, "can_summon") == "true"
+    let warn = 0u8
+    if can_summon {
+        if player_fd is .Some(fd) {
+            if g.players.get_view(fd) is .Some(p) {
+                if p.alive() && health.hurts(p.mode) {
+                    let w = g.sculk.warnings.lookup(fd) ?? Warning { level: 0, cd: 0, decay: WARN_DECAY }
+                    if w.cd == 0 {
+                        if w.level < 4 { w.level += 1 }
+                        w.cd = WARN_COOLDOWN
+                        w.decay = WARN_DECAY
+                        g.sculk.warnings.insert(fd, w)
+                        warn = w.level
+                    } else {
+                        return
+                    }
+                    // Apply Darkness (260 ticks) to all survival/adventure players within 40 blocks.
+                    let mid = body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 }
+                    if effects.number("darkness") is .Some(dk) {
+                        for other in g.players.keys() {
+                            let .Some(op) = g.players.get_view(other) else { continue }
+                            if op.alive() && health.hurts(op.mode) && beasts.away(body.Place { x: op.x, y: op.y, z: op.z }, mid) <= DARK_RANGE {
+                                let _ = effects.give(mut g, other, effects.Effect { kind: dk, strength: 0, left: DARK_TICKS })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _ = g.change(at, g.table.with(state, "shrieking", "true"))
+    interact.level_event(mut g, at, EVENT_SHRIEK, 0)
+    g.sculk.shriekers.insert(packed, Shrieker { timer: SHRIEK_TICKS, warn })
+}
+
+/// Checks if a player stepped directly on a sculk shrieker.
+pub fn stepped_on(mut g: game.Game, fd: i32, x: f64, y: f64, z: f64) {
+    let at = wire.Block { x: x.floor().to_i32(), y: y.floor().to_i32(), z: z.floor().to_i32() }
+    let below = wire.Block { x: at.x, y: (y - 0.2).floor().to_i32(), z: at.z }
+    for spot in [at, below] {
+        if g.world.block(spot) is .Some(st) {
+            if support.short(g.table, st) == "sculk_shrieker" {
+                trigger_shrieker(mut g, spot, .Some(fd))
+                return
+            }
+        }
+    }
+}
+
+/// Triggers any sculk shriekers within 8 blocks of an activated sensor when caused by a player.
+priv fn alert_shriekers(mut g: game.Game, sensor_at: wire.Block, who: u32) {
+    let .Some(fd) = player_by_entity(g, who) else { return }
+    let from = body.Place { x: sensor_at.x.to_f64() + 0.5, y: sensor_at.y.to_f64() + 0.5, z: sensor_at.z.to_f64() + 0.5 }
+    for packed in g.sculk.shriekers.keys() {
+        let sh_at = wire.unpack(packed)
+        let to = body.Place { x: sh_at.x.to_f64() + 0.5, y: sh_at.y.to_f64() + 0.5, z: sh_at.z.to_f64() + 0.5 }
+        if beasts.away(from, to) <= SHRIEK_RANGE && !occluded(g, from, to) {
+            trigger_shrieker(mut g, sh_at, .Some(fd))
+        }
+    }
+}
+
+/// Spawns a warden near `at` if none already exists within 48 blocks.
+priv fn summon_warden(mut g: game.Game, at: wire.Block) {
+    let mid = body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 }
+    for b in g.beasts {
+        if g.herd.kinds[b.kind].name == wardens.NAME && !b.is_dying() && beasts.away(b.at, mid) <= WARDEN_CHECK { return }
+    }
+    for _ in 0..20 {
+        let dx = g.dice.below(11).to_i32() - 5
+        let dz = g.dice.below(11).to_i32() - 5
+        let sx = at.x + dx
+        let sz = at.z + dz
+        for dy_step in 0i32..13 {
+            let sy = at.y + 6 - dy_step
+            if !g.world.in_height(sy) || !g.world.in_height(sy - 1) || !g.world.in_height(sy + 2) { continue }
+            let floor = g.world.block(wire.Block { x: sx, y: sy - 1, z: sz }) ?? blocks.AIR
+            if !g.table.has(floor, blocks.SOLID) { continue }
+            let b0 = g.world.block(wire.Block { x: sx, y: sy, z: sz }) ?? blocks.AIR
+            let b1 = g.world.block(wire.Block { x: sx, y: sy + 1, z: sz }) ?? blocks.AIR
+            let b2 = g.world.block(wire.Block { x: sx, y: sy + 2, z: sz }) ?? blocks.AIR
+            if !g.table.has(b0, blocks.SOLID) && !g.table.has(b1, blocks.SOLID) && !g.table.has(b2, blocks.SOLID) {
+                wardens.rise(mut g, body.Place { x: sx.to_f64() + 0.5, y: sy.to_f64(), z: sz.to_f64() + 0.5 })
+                return
+            }
+        }
+    }
+}
+
+/// Absorbs experience from a dying mob within 8 blocks of a sculk catalyst. True if absorbed.
+pub fn absorb_xp(mut g: game.Game, at: body.Place, xp: u32) -> bool {
+    if xp == 0 || g.sculk.catalysts.is_empty() { return false }
+    let best_d = CATALYST_RANGE + 1.0
+    let best_p = 0u64
+    let found = false
+    for packed in g.sculk.catalysts.keys() {
+        let cat_at = wire.unpack(packed)
+        let mid = body.Place { x: cat_at.x.to_f64() + 0.5, y: cat_at.y.to_f64() + 0.5, z: cat_at.z.to_f64() + 0.5 }
+        let d = beasts.away(at, mid)
+        if d <= CATALYST_RANGE && d < best_d {
+            best_d = d
+            best_p = packed
+            found = true
+        }
+    }
+    if !found { return false }
+    let cat_at = wire.unpack(best_p)
+    let state = g.world.block(cat_at) ?? return false
+    if support.short(g.table, state) != "sculk_catalyst" { return false }
+    let _ = g.change(cat_at, g.table.with(state, "bloom", "true"))
+    g.sculk.catalysts.insert(best_p, Catalyst { bloom: BLOOM_TICKS })
+    let mid = body.Place { x: cat_at.x.to_f64() + 0.5, y: cat_at.y.to_f64() + 0.5, z: cat_at.z.to_f64() + 0.5 }
+    g.noise("minecraft:block.sculk_catalyst.bloom", mid, game.BLOCKS, 2.0, 0.6 + g.dice.part() * 0.4, -1)
+    let start = wire.Block { x: at.x.floor().to_i32(), y: at.y.floor().to_i32(), z: at.z.floor().to_i32() }
+    let charge = if xp > 1_000 { 1_000u32 } else { xp }
+    g.sculk.cursors.push(Cursor { at: start, origin: cat_at, charge, wait: 1 })
+    true
+}
+
+priv fn open_for_vein(t: blocks.Table, state: u16) -> bool {
+    t.has(state, blocks.IS_AIR) || support.short(t, state) == "water"
+}
+
+priv fn vein_on(mut g: game.Game, at: wire.Block, side: u32, vein_base: u16) {
+    let there = g.world.block(at) ?? return
+    let same = g.table.block(there) == g.table.block(vein_base)
+    if !same && !open_for_vein(g.table, there) { return }
+    let behind = g.world.block(face.step(at, side)) ?? return
+    if !g.table.is(behind, "sculk_replaceable") { return }
+    let wet = g.table.has(there, blocks.HAS_WATER)
+    let base = if same { there } else { g.table.with(vein_base, "waterlogged", if wet { "true" } else { "false" }) }
+    let _ = g.change(at, g.table.with(base, face.name(side), "true"))
+}
+
+priv fn bare_vein(mut g: game.Game, at: wire.Block, sculk_st: u16, vein_base: u16) {
+    let there = g.world.block(at) ?? return
+    if g.table.block(there) != g.table.block(vein_base) { return }
+    let next = there
+    for side in face.ALL {
+        if g.table.value(next, face.name(side)) == "true" && (g.world.block(face.step(at, side)) ?? blocks.AIR) == sculk_st {
+            next = g.table.with(next, face.name(side), "false")
+        }
+    }
+    let any = false
+    for side in face.ALL { if g.table.value(next, face.name(side)) == "true" { any = true } }
+    if !any {
+        let _ = g.change(at, if g.table.has(next, blocks.HAS_WATER) { g.table.id("minecraft:water") ?? blocks.AIR } else { blocks.AIR })
+    } else if next != there {
+        let _ = g.change(at, next)
+    }
+}
+
+priv fn maybe_bud(mut g: game.Game, on: wire.Block, origin: wire.Block, charge: u32) {
+    if charge < 2 || g.dice.below(11) != 0 { return }
+    let dx0 = on.x - origin.x
+    let dy0 = on.y - origin.y
+    let dz0 = on.z - origin.z
+    if dx0 * dx0 + dy0 * dy0 + dz0 * dz0 <= 16 { return }
+    let at = face.step(on, face.UP)
+    let there = g.world.block(at) ?? return
+    let vein_id = g.table.id("minecraft:sculk_vein") ?? blocks.AIR
+    if !open_for_vein(g.table, there) && g.table.block(there) != g.table.block(vein_id) { return }
+    let sen_id = g.table.id("minecraft:sculk_sensor") ?? return
+    let shr_id = g.table.id("minecraft:sculk_shrieker") ?? return
+    for dx in -4i32..5 {
+        for dz in -4i32..5 {
+            for dy in 0i32..3 {
+                let st = g.world.block(wire.Block { x: at.x + dx, y: at.y + dy, z: at.z + dz }) ?? blocks.AIR
+                if g.table.block(st) == g.table.block(sen_id) || g.table.block(st) == g.table.block(shr_id) { return }
+            }
+        }
+    }
+    let wet = if g.table.has(there, blocks.HAS_WATER) { "true" } else { "false" }
+    let pick = if g.dice.below(11) == 0 { g.table.with(shr_id, "can_summon", "false") } else { sen_id }
+    let _ = g.change(at, g.table.with(pick, "waterlogged", wet))
+}
+
+priv fn step_cursors(mut g: game.Game) {
+    if g.sculk.cursors.is_empty() { return }
+    let .Some(sculk_st) = g.table.id("minecraft:sculk") else { return }
+    let .Some(vein_st) = g.table.id("minecraft:sculk_vein") else { return }
+    let kept: Vec<Cursor> = []
+    let current = g.sculk.cursors.clone()
+    g.sculk.cursors.clear()
+    for c in current {
+        if c.charge == 0 { continue }
+        if c.wait > 0 {
+            let next_c = c
+            next_c.wait -= 1
+            kept.push(next_c)
+            continue
+        }
+        let cur = c
+        cur.wait = 1
+        let there = g.world.block(cur.at) ?? blocks.AIR
+        let turned = false
+        if there != sculk_st {
+            // Shuffle face order using rng.
+            let order = face.ALL.to_vec()
+            for i in 0..order.len() {
+                let j = i + g.dice.below((order.len() - i).to_u32()).to_u64()
+                let tmp = order[i]
+                order[i] = order[j]
+                order[j] = tmp
+            }
+            for side in order {
+                let behind = face.step(cur.at, side)
+                let bst = g.world.block(behind) ?? blocks.AIR
+                if !g.table.is(bst, "sculk_replaceable") { continue }
+                let _ = g.change(behind, sculk_st)
+                for other in face.ALL {
+                    let nxt = face.step(behind, other)
+                    let nst = g.world.block(nxt) ?? blocks.AIR
+                    if !open_for_vein(g.table, nst) && g.table.block(nst) != g.table.block(vein_st) { continue }
+                    let back = face.opposite(other)
+                    for way in face.ALL {
+                        if way == other || way == back { continue }
+                        vein_on(mut g, nxt, way, vein_st)
+                        vein_on(mut g, face.step(nxt, way), back, vein_st)
+                        vein_on(mut g, face.step(behind, way), face.opposite(way), vein_st)
+                    }
+                }
+                for other in face.ALL { bare_vein(mut g, face.step(behind, other), sculk_st, vein_st) }
+                let mid = body.Place { x: behind.x.to_f64() + 0.5, y: behind.y.to_f64() + 0.5, z: behind.z.to_f64() + 0.5 }
+                g.noise("minecraft:block.sculk.spread", mid, game.BLOCKS, 1.0, 0.8 + g.dice.part() * 0.4, -1)
+                maybe_bud(mut g, behind, cur.origin, cur.charge)
+                cur.charge -= 1
+                turned = true
+                break
+            }
+        }
+        if !turned {
+            // Move to one of the 18 neighbour spots that is sculk or vein, preferring a vein next to replaceable stone.
+            let near = NEAR.to_vec()
+            for i in 0..near.len() {
+                let j = i + g.dice.below((near.len() - i).to_u32()).to_u64()
+                let tmp = near[i]
+                near[i] = near[j]
+                near[j] = tmp
+            }
+            let goal = Option<wire.Block>.None
+            for k in near {
+                let nxt = wire.Block { x: cur.at.x + (k % 3).to_i32() - 1, y: cur.at.y + (k / 3 % 3).to_i32() - 1, z: cur.at.z + (k / 9).to_i32() - 1 }
+                let found = g.world.block(nxt) ?? blocks.AIR
+                if found != sculk_st && g.table.block(found) != g.table.block(vein_st) { continue }
+                goal = .Some(nxt)
+                if found == sculk_st { continue }
+                let rest = false
+                for side in face.ALL {
+                    if g.table.is(g.world.block(face.step(nxt, side)) ?? blocks.AIR, "sculk_replaceable") { rest = true }
+                }
+                if rest && g.dice.below(10) < 6 { break }
+            }
+            if goal is .Some(nxt) {
+                cur.at = nxt
+            } else {
+                cur.charge = 0
+            }
+        }
+        if cur.charge > 0 { kept.push(cur) }
+    }
+    for c in g.sculk.cursors { kept.push(c) }
+    g.sculk.cursors = move kept
+}
+
+/// One tick of all sculk sensors, shriekers, catalysts, cursors and player warnings.
+pub fn tick(mut g: game.Game) {
+    // 1. Player warning cooldowns and 10-minute decay.
+    for fd in g.sculk.warnings.keys() {
+        let .Some(w) = g.sculk.warnings.lookup(fd) else { continue }
+        if !g.players.contains(fd) {
+            let _ = g.sculk.warnings.remove(fd)
+            continue
+        }
+        let nw = w
+        if nw.cd > 0 { nw.cd -= 1 }
+        if nw.level > 0 {
+            if nw.decay > 0 {
+                nw.decay -= 1
+            } else {
+                nw.level -= 1
+                nw.decay = WARN_DECAY
+            }
+        }
+        g.sculk.warnings.insert(fd, nw)
+    }
+
+    // 2. Sensors and calibrated sensors.
+    let resound: Vec<(body.Place, u32, u8)> = []
+    for packed in g.sculk.sensors.keys() {
+        let at = wire.unpack(packed)
+        let .Some(state) = g.world.block(at) else { continue }
+        let name = support.short(g.table, state)
+        if name != "sculk_sensor" && name != "calibrated_sculk_sensor" {
+            let _ = g.sculk.sensors.remove(packed)
+            continue
+        }
+        let .Some(s) = g.sculk.sensors.lookup(packed) else { continue }
+        let mid = body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 }
+        let wet = g.table.value(state, "waterlogged") == "true"
+
+        if s.phase == PHASE_ACTIVE {
+            if s.timer > 1 {
+                g.sculk.sensors.insert(packed, Sensor { calibrated: s.calibrated, phase: PHASE_ACTIVE, timer: s.timer - 1, last_freq: s.last_freq })
+            } else {
+                g.sculk.sensors.insert(packed, Sensor { calibrated: s.calibrated, phase: PHASE_COOLDOWN, timer: COOLDOWN, last_freq: 0 })
+                let next_st = g.table.with(g.table.with(state, "sculk_sensor_phase", "cooldown"), "power", "0")
+                let _ = g.change(at, next_st)
+                g.world.put_tag(at, windows.blank(g, at).put("last_vibration_frequency", .Int(0)))
+                spark.count(mut g, at)
+            }
+            continue
+        }
+        if s.phase == PHASE_COOLDOWN {
+            if s.timer > 1 {
+                g.sculk.sensors.insert(packed, Sensor { calibrated: s.calibrated, phase: PHASE_COOLDOWN, timer: s.timer - 1, last_freq: 0 })
+            } else {
+                g.sculk.sensors.insert(packed, Sensor { calibrated: s.calibrated, phase: PHASE_INACTIVE, timer: 0, last_freq: 0 })
+                let _ = g.change(at, g.table.with(state, "sculk_sensor_phase", "inactive"))
+                if !wet { g.noise("minecraft:block.sculk_sensor.clicking_stop", mid, game.BLOCKS, 1.0, 0.8 + g.dice.part() * 0.4, -1) }
+            }
+            continue
+        }
+
+        // Inactive: listen to shared `g.echoes`.
+        if g.echoes.is_empty() { continue }
+        let range = if s.calibrated { CAL_RANGE } else { SENSOR_RANGE }
+        let filter = 0u8
+        if s.calibrated {
+            if face.named(g.table.value(state, "facing")) is .Some(f) {
+                filter = spark.side_power(g, at, face.opposite(f))
+            }
+        }
+        let best_d = range + 1.0
+        let best_e = Option<wardens.Echo>.None
+        for e in g.echoes {
+            if e.dim != g.dim || e.freq == 0 { continue }
+            if filter > 0 && e.freq != filter { continue }
+            let d = beasts.away(e.at, mid)
+            if d > range { continue }
+            let delay = d.floor().to_u64()
+            if delay == 0 { delay = 1 }
+            if e.tick + delay != g.tick { continue }
+            if occluded(g, e.at, mid) { continue }
+            if d < best_d {
+                best_d = d
+                best_e = .Some(e)
+            }
+        }
+        if best_e is .Some(e) {
+            let pw = power_for(best_d, range)
+            let dur = if s.calibrated { CAL_ACTIVE } else { SENSOR_ACTIVE }
+            g.sculk.sensors.insert(packed, Sensor { calibrated: s.calibrated, phase: PHASE_ACTIVE, timer: dur, last_freq: e.freq })
+            let next_st = g.table.with(g.table.with(state, "sculk_sensor_phase", "active"), "power", "$pw")
+            let _ = g.change(at, next_st)
+            g.world.put_tag(at, windows.blank(g, at).put("last_vibration_frequency", .Int(e.freq.to_i32())))
+            spark.count(mut g, at)
+            if !wet { g.noise("minecraft:block.sculk_sensor.clicking", mid, game.BLOCKS, 1.0, 0.8 + g.dice.part() * 0.4, -1) }
+            alert_shriekers(mut g, at, e.who)
+            // Amethyst vibration resonance: re-emit same frequency from adjacent amethyst block.
+            for side in face.ALL {
+                let adj = face.step(at, side)
+                if g.world.block(adj) is .Some(ast) {
+                    if g.table.is(ast, "vibration_resonators") {
+                        resound.push((body.Place { x: adj.x.to_f64() + 0.5, y: adj.y.to_f64() + 0.5, z: adj.z.to_f64() + 0.5 }, e.who, e.freq))
+                    }
+                }
+            }
+        }
+    }
+    for r in resound {
+        g.noise("minecraft:block.amethyst_block.resonate", r.0, game.BLOCKS, 1.0, 1.0, -1)
+        wardens.vibrate(mut g, r.0, r.1, r.2)
+    }
+
+    // 3. Shriekers.
+    for packed in g.sculk.shriekers.keys() {
+        let at = wire.unpack(packed)
+        let .Some(state) = g.world.block(at) else { continue }
+        if support.short(g.table, state) != "sculk_shrieker" {
+            let _ = g.sculk.shriekers.remove(packed)
+            continue
+        }
+        let .Some(sh) = g.sculk.shriekers.lookup(packed) else { continue }
+        if sh.timer == 0 { continue }
+        if sh.timer > 1 {
+            g.sculk.shriekers.insert(packed, Shrieker { timer: sh.timer - 1, warn: sh.warn })
+            continue
+        }
+        g.sculk.shriekers.insert(packed, Shrieker { timer: 0, warn: 0 })
+        let _ = g.change(at, g.table.with(state, "shrieking", "false"))
+        let mid = body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 }
+        match sh.warn {
+            1 => g.noise("minecraft:entity.warden.nearby_close", mid, game.HOSTILE, 5.0, 1.0, -1),
+            2 => g.noise("minecraft:entity.warden.nearby_closer", mid, game.HOSTILE, 5.0, 1.0, -1),
+            3 => g.noise("minecraft:entity.warden.nearby_closest", mid, game.HOSTILE, 5.0, 1.0, -1),
+            4 => {
+                g.noise("minecraft:entity.warden.agitated", mid, game.HOSTILE, 5.0, 1.0, -1)
+                summon_warden(mut g, at)
+            },
+            _ => (),
+        }
+    }
+
+    // 4. Catalysts bloom timeout & spreading cursors.
+    for packed in g.sculk.catalysts.keys() {
+        let at = wire.unpack(packed)
+        let .Some(state) = g.world.block(at) else { continue }
+        if support.short(g.table, state) != "sculk_catalyst" {
+            let _ = g.sculk.catalysts.remove(packed)
+            continue
+        }
+        let .Some(cat) = g.sculk.catalysts.lookup(packed) else { continue }
+        if cat.bloom == 0 { continue }
+        if cat.bloom > 1 {
+            g.sculk.catalysts.insert(packed, Catalyst { bloom: cat.bloom - 1 })
+        } else {
+            g.sculk.catalysts.insert(packed, Catalyst { bloom: 0 })
+            let _ = g.change(at, g.table.with(state, "bloom", "false"))
+        }
+    }
+    step_cursors(mut g)
+}
+
+test "distance power matches official 26.3 measurements" {
+    assert(power_for(1.0, 8.0) == 14)
+    assert(power_for(2.0, 8.0) == 12)
+    assert(power_for(3.0, 8.0) == 10)
+    assert(power_for(4.0, 8.0) == 8)
+    assert(power_for(5.0, 8.0) == 6)
+    assert(power_for(6.0, 8.0) == 4)
+    assert(power_for(7.0, 8.0) == 2)
+    assert(power_for(8.0, 8.0) == 1)
+    assert(power_for(1.0, 16.0) == 15)
+    assert(power_for(4.0, 16.0) == 12)
+    assert(power_for(8.0, 16.0) == 8)
+    assert(power_for(12.0, 16.0) == 4)
+    assert(power_for(15.0, 16.0) == 1)
+    assert(power_for(16.0, 16.0) == 1)
+}

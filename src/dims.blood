@@ -122,6 +122,7 @@ pub struct State {
     pub trader_clock: traders.Clock
     pub phantoms: u32
     pub arrows: Vec<shots.Arrow>
+    pub tridents: Vec<tridents.Trident>
     pub throws: Vec<throws.Thrown>
     pub embers: Vec<embers.Ember>
     pub fangs: Vec<evokers.Fang>
@@ -135,6 +136,11 @@ pub struct State {
     pub waits: flow.Waiting
     pub ovens: std.Set<u64>
     pub beacons: std.Set<u64>
+    pub detectors: std.Set<u64>
+    pub vaults: std.Set<u64>
+    pub spawners: Map<u64, trials.Spawner>
+    pub sculk: sculk.State
+    pub hearts: Map<u64, hearts.Heart>
     pub cages: Map<u64, cages.Cage>
     pub hives: std.Set<u64>
     pub hoppers: Map<u64, u64>
@@ -163,6 +169,7 @@ pub fn State.empty(dim: u8) -> State {
         trader_clock: traders.new_clock(),
         phantoms: 0,
         arrows: [],
+        tridents: [],
         throws: [],
         embers: [],
         fangs: [],
@@ -176,6 +183,11 @@ pub fn State.empty(dim: u8) -> State {
         waits: flow.none(),
         ovens: std.Set.new(),
         beacons: std.Set.new(),
+        detectors: std.Set.new(),
+        vaults: std.Set.new(),
+        spawners: Map.new(),
+        sculk: sculk.empty(),
+        hearts: Map.new(),
         cages: Map.new(),
         hives: std.Set.new(),
         hoppers: Map.new(),

@@ -76,7 +76,7 @@ pub fn shrink(mut g: game.Game, i: u64, left: items.Stack) {
 pub fn toss(mut g: game.Game, stack: items.Stack, at: body.Place, v: body.Place) { add(mut g, stack, at, v, 10) }
 
 /// Puts items into the world, in stacks as large as they may be.
-priv fn add(mut g: game.Game, stack: items.Stack, at: body.Place, v: body.Place, delay: u32) {
+pub fn add(mut g: game.Game, stack: items.Stack, at: body.Place, v: body.Place, delay: u32) {
     if stack.is_empty() { return }
     let uuid = (g.dice.long() & 0xFFFF_FFFF_FFFF_0FFF | 0x4000, g.dice.long() >> 2 | 1u64 << 63)
     let id = g.new_entity()

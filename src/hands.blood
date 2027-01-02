@@ -126,11 +126,12 @@ priv fn finish(mut g: game.Game, fd: i32, at: wire.Block) {
         orbs.spill(mut g, body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 }, points)
     }
     hives.on_break(mut g, fd, at)
+    let damp = g.table.is(state, "dampens_vibrations")
     if drops { g.harvest(at, fd, tool) } else {
         boxes.saved(mut g, at)
         g.shatter(at, fd)
     }
-    hearable(mut g, fd, at)
+    if !damp { hearable(mut g, fd, at, wardens.FREQ_BREAK) }
     let changed: Vec<wire.Block> = [at]
     if other is .Some(half) && g.world.block(half) is .Some(there) {
         if g.table.block(there) == g.table.block(state) {
@@ -202,7 +203,7 @@ pub fn action(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.M
         SWAP => swap(mut g, fd),
         LET_GO => {
             health.stop(mut g, fd)
-            shots.let_go(mut g, fd)
+            if !tridents.let_go(mut g, fd) { shots.let_go(mut g, fd) }
         },
         _ => (),
     }
@@ -283,6 +284,7 @@ priv fn open(mut g: game.Game, fd: i32, at: wire.Block, state: u16) -> bool {
     // Who opens it hears it from their own client.
     let mid = body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 }
     g.noise(spark.creak(support.short(g.table, state), next == "true"), mid, 4, 1.0, 0.9 + g.dice.part() * 0.1, fd)
+    hearable(mut g, fd, at, if next == "true" { wardens.FREQ_OPEN } else { wardens.FREQ_CLOSE })
     g.settle([at])
     true
 }
@@ -300,10 +302,10 @@ priv fn in_the_way(g: game.Game, at: wire.Block) -> bool {
     false
 }
 
-/// Lets wardens hear what a player did to a block.
-priv fn hearable(mut g: game.Game, fd: i32, at: wire.Block) {
+/// Lets wardens and sculk sensors hear what a player did to a block.
+priv fn hearable(mut g: game.Game, fd: i32, at: wire.Block, freq: u8) {
     let .Some(p) = g.players.get_view(fd) else { return }
-    wardens.sound(mut g, body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 }, p.entity)
+    wardens.vibrate(mut g, body.Place { x: at.x.to_f64() + 0.5, y: at.y.to_f64() + 0.5, z: at.z.to_f64() + 0.5 }, p.entity, freq)
 }
 
 /// A click on a block with the item in the hand.
@@ -364,7 +366,7 @@ priv fn put_down(mut g: game.Game, fd: i32, p: game.Player, hand: u32, c: place.
         g.noise("minecraft:block.fire.extinguish", mid, game.BLOCKS, 0.5, pitch, -1)
     }
     treads.placed(mut g, edits[0].at, edits[0].state, fd)
-    hearable(mut g, fd, edits[0].at)
+    if !g.table.is(edits[0].state, "dampens_vibrations") { hearable(mut g, fd, edits[0].at, wardens.FREQ_PLACE) }
     if p.mode != join.CREATIVE {
         let .Some(i) = g.players.index_of_opt(fd) else { return }
         g.players.with_value_mut(i) { mut q =>

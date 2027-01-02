@@ -49,6 +49,8 @@ priv struct Entry {
     when: Vec<When>
     /// Nothing for an entry that drops nothing.
     item: Option<u16>
+    /// Nested loot table key (`minecraft:loot_table`), or empty.
+    sub: str
     /// The first of these that may drop does, if there are any.
     either: Vec<Entry>
     changes: Vec<Change>
@@ -212,12 +214,20 @@ priv fn entry(v: std.json.Value, r: registry.Registries) -> Entry {
     let either: Vec<Entry> = []
     for one in list_of(part(v, "children")) { either.push(entry(one, r)) }
     let item = if kind == "minecraft:item" { r.number("minecraft:item", part(v, "name").as_str() ?? "") } else { Option<u32>.None }
+    let sub = if kind == "minecraft:loot_table" {
+        let raw = part(v, "value").as_str() ?? ""
+        let no_ns = raw.strip_prefix("minecraft:") ?? raw
+        (no_ns.strip_prefix("chests/") ?? no_ns).clone()
+    } else {
+        ""
+    }
     Entry {
         when: conditions(part(v, "condition"), r),
         item: match item {
             .Some(id) => .Some(id.to_u16()),
             .None => .None,
         },
+        sub,
         either: move either,
         changes: changes(part(v, "modifier"), part(v, "name").as_str() ?? "", r),
         weight: (part(v, "weight").as_f64() ?? 1.0).to_u32(),
@@ -272,6 +282,7 @@ pub fn load(data: str, r: registry.Registries) -> Loot needs { std.sys.Fs } fail
         l.of_beast.insert(short.clone(), parse(file, r))
     }
     load_chest_dir(mut l.of_chest, "$data/generated/data/minecraft/loot_table/chests", "", r)
+    load_chest_dir(mut l.of_chest, "$data/generated/data/minecraft/loot_table/spawners", "spawners", r)
     for name in [BARTER, DIGGING] {
         let gives = std.json.Value.parse_bytes(registry.read("$data/generated/data/minecraft/loot_table/gameplay/$name.json")?) catch { _ => fail registry.Problem { what: "the loot of $name is not JSON" } }
         l.of_chest.insert(name.clone(), parse(gives, r))
@@ -287,10 +298,10 @@ pub fn Loot.block(l: Loot, block: str, name: str, tool: items.Stack, mut r: rng.
     }
 }
 
-/// What lies in a chest that nobody opened yet.
+/// What lies in a chest, vault or trial spawner that nobody opened yet.
 pub fn Loot.chest(l: Loot, name: str, mut r: rng.Rng) -> Vec<(u16, u32)> {
     match l.of_chest.get_view_str(name) {
-        .Some(t) => t.draw(EMPTY, items.NOTHING, mut r),
+        .Some(t) => draw_nested(l.of_chest, t, EMPTY, items.NOTHING, mut r, 0),
         .None => [],
     }
 }
@@ -306,7 +317,13 @@ pub fn Loot.beast(l: Loot, name: str, facts: str, looting: u32, mut r: rng.Rng) 
 }
 
 pub fn Table.draw(t: Table, name: str, tool: items.Stack, mut r: rng.Rng) -> Vec<(u16, u32)> {
+    let empty: Map<str, Table> = Map.new()
+    draw_nested(empty, t, name, tool, mut r, 0)
+}
+
+priv fn draw_nested(tables: Map<str, Table>, t: Table, name: str, tool: items.Stack, mut r: rng.Rng, depth: u32) -> Vec<(u16, u32)> {
     let out: Vec<(u16, u32)> = []
+    if depth > 6 { return out }
     for pool in t.pools {
         if !holds(pool.when, name, tool, mut r) { continue }
         for _ in 0..roll(pool.rolls, mut r) {
@@ -316,7 +333,7 @@ pub fn Table.draw(t: Table, name: str, tool: items.Stack, mut r: rng.Rng) -> Vec
             let at = r.below(sum)
             for e in pool.entries {
                 if at < e.weight {
-                    let _ = give(e, name, tool, mut r, mut out)
+                    let _ = give_nested(tables, e, name, tool, mut r, mut out, depth)
                     break
                 }
                 at -= e.weight
@@ -327,10 +344,16 @@ pub fn Table.draw(t: Table, name: str, tool: items.Stack, mut r: rng.Rng) -> Vec
 }
 
 /// Adds what an entry drops. False if it may not drop now.
-priv fn give(e: Entry, name: str, tool: items.Stack, mut r: rng.Rng, mut out: Vec<(u16, u32)>) -> bool {
+priv fn give_nested(tables: Map<str, Table>, e: Entry, name: str, tool: items.Stack, mut r: rng.Rng, mut out: Vec<(u16, u32)>, depth: u32) -> bool {
     if !holds(e.when, name, tool, mut r) { return false }
+    if !e.sub.is_empty() {
+        if tables.get_view_str(e.sub) is .Some(sub_t) {
+            for one in draw_nested(tables, sub_t, name, tool, mut r, depth + 1) { out.push(one) }
+        }
+        return true
+    }
     for one in e.either {
-        if give(one, name, tool, mut r, mut out) { return true }
+        if give_nested(tables, one, name, tool, mut r, mut out, depth) { return true }
     }
     let .Some(item) = e.item else { return e.either.is_empty() }
     let count = 1i32

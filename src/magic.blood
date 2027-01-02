@@ -1,11 +1,13 @@
 /// Enchantments: which ones an item has, and how much they do.
 ///
 /// Why: better tools, weapons and armor are what players work towards.
-/// Done: up to seven on one item; sharpness, smite, bane of arthropods, knockback, fire aspect,
-/// looting, all protections, feather falling, thorns, efficiency, silk touch, fortune,
-/// unbreaking, power, punch, flame, infinity, mending, sweeping edge, respiration, aqua affinity, depth strider, swift sneak.
-/// TODO: frost walker, soul speed, crossbows, tridents, maces, fishing, both curses.
-/// Sources: minecraft.wiki `Enchanting` and the page of each enchantment.
+/// Done: up to seven on one item; sharpness, smite, bane of arthropods, impaling, density, breach,
+/// wind burst, loyalty, riptide, channeling, knockback, fire aspect, looting, all protections,
+/// feather falling, thorns, efficiency, silk touch, fortune, unbreaking, power, punch, flame,
+/// infinity, mending, sweeping edge, respiration, aqua affinity, depth strider, swift sneak.
+/// TODO: frost walker, soul speed, crossbows, fishing, both curses.
+/// Sources: minecraft.wiki `Enchanting` and the page of each enchantment; official 26.3
+/// enchantment JSONs and `#minecraft:aquatic` tag.
 namespace magic
 
 /// In the order of the official registry, by which clients know them.
@@ -71,6 +73,19 @@ pub fn with(magic: u64, kind: u32, level: u32) -> u64 {
     out
 }
 
+/// Official `#minecraft:aquatic` (`#minecraft:sensitive_to_impaling`) entity types.
+pub fn is_aquatic(foe: str) -> bool {
+    match foe {
+        "turtle" | "axolotl" | "guardian" | "elder_guardian" | "cod" | "pufferfish" | "salmon" | "tropical_fish" | "dolphin" | "squid" | "glow_squid" | "tadpole" | "nautilus" | "zombie_nautilus" => true,
+        _ => false,
+    }
+}
+
+/// Impaling bonus damage against aquatic mobs (+2.5 per level, from official `impaling.json`).
+pub fn impaling(s: items.Stack, foe: str) -> f64 {
+    if is_aquatic(foe) { 2.5 * level(s, "impaling").to_f64() } else { 0.0 }
+}
+
 /// How much more a weapon hurts something.
 pub fn sharper(s: items.Stack, foe: str) -> f64 {
     let sharp = level(s, "sharpness")
@@ -80,7 +95,7 @@ pub fn sharper(s: items.Stack, foe: str) -> f64 {
         "spider" | "cave_spider" | "silverfish" | "endermite" | "bee" => more += 2.5 * level(s, "bane_of_arthropods").to_f64(),
         _ => (),
     }
-    more
+    more + impaling(s, foe)
 }
 
 /// What is left of some damage behind enchanted armor.
@@ -92,7 +107,7 @@ pub fn shielded(worn: [items.Stack], harm: f32, kind: str) -> f32 {
         match kind {
             "in_fire" | "on_fire" | "lava" | "hot_floor" | "campfire" | "fireball" => points += 2 * level(s, "fire_protection"),
             "explosion" | "player_explosion" => points += 2 * level(s, "blast_protection"),
-            "arrow" | "mob_projectile" | "thrown" => points += 2 * level(s, "projectile_protection"),
+            "arrow" | "trident" | "mob_projectile" | "thrown" => points += 2 * level(s, "projectile_protection"),
             "fall" | "stalagmite" | "ender_pearl" => points += 3 * level(s, "feather_falling"),
             _ => (),
         }

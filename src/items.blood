@@ -60,6 +60,9 @@ pub struct Kind {
     /// The sound of putting it on, and its wear for a blow.
     pub wears: str
     pub blunts: u16
+    /// Trim material registry index when this item can trim armor in a smithing table.
+    pub trim_material: Option<u8>
+    trim_mat_name: str
 }
 
 pub struct Items {
@@ -175,6 +178,12 @@ pub fn load(dir: str, times: str, r: registry.Registries, b: blocks.Table) -> It
             let tag = kind.repair.replace("#", "")
             for id in r.tag("minecraft:item", tag)? { kind.repairs.insert(id) }
         } else if r.number("minecraft:item", kind.repair) is .Some(id) { kind.repairs.insert(id) }
+        if !kind.trim_mat_name.is_empty() {
+            if (r.id("minecraft:trim_material", kind.trim_mat_name) catch { _ => 255u32 }) < 255u32 {
+                let tid = r.id("minecraft:trim_material", kind.trim_mat_name) catch { _ => 0u32 }
+                kind.trim_material = .Some(tid.to_u8())
+            }
+        }
         ids.insert(name.clone(), kinds.len().to_u16())
         kinds.push(move kind)
     }
@@ -210,6 +219,8 @@ pub fn parse(name: str, text: [u8]) -> Kind fails { std.json.Bad, std.Malformed 
         enchantable: 0,
         repairs: std.Set.new(),
         repair: "",
+        trim_material: .None,
+        trim_mat_name: "",
     }
     let parts = std.json.Cursor.new(text).field("components")?
     while parts.next_field()? is .Some(part) {
@@ -218,6 +229,7 @@ pub fn parse(name: str, text: [u8]) -> Kind fails { std.json.Bad, std.Malformed 
             "minecraft:repairable" => { k.repair = part.value.field("items")?.as_str()?.clone() },
             "minecraft:enchantable" => { k.enchantable = part.value.field("value")?.as_u64()?.to_u8() },
             "minecraft:max_damage" => { k.max_damage = part.value.as_u64()?.to_u16() },
+            "minecraft:provides_trim_material" => { k.trim_mat_name = part.value.as_str()? },
             "minecraft:food" => {
                 let food = part.value
                 while food.next_field()? is .Some(f) {
