@@ -21,6 +21,8 @@ enum Trunk {
     Cherry { branches: growth.Number, length: growth.Number, low: i32, high: i32, end: growth.Number }
     /// Short branches to some sides, `above` rows below the top.
     Poplar { branches: growth.Number, above: i32 }
+    /// Goes to one side near its top and on from there. It has leaves from the row `from` on.
+    Bending { length: growth.Number, from: i32 }
     /// Branches that climb to the side, each with its own crown.
     Climbing { chance: f32, steps: growth.Number, length: growth.Number }
 }
@@ -239,6 +241,7 @@ pub fn parse(v: std.json.Value, t: blocks.Table) -> Tree fails { registry.Proble
             steps: growth.number(growth.view_or(trunk, "extra_branch_steps")),
             length: growth.number(growth.view_or(trunk, "extra_branch_length")),
         },
+        "minecraft:bending_trunk_placer" => .Bending { length: growth.number(growth.view_or(trunk, "bend_length")), from: growth.whole(trunk, "min_height_for_leaves", 1) },
         "minecraft:poplar_trunk_placer" => .Poplar { branches: growth.number(growth.view_or(trunk, "branch_amount")), above: growth.whole(trunk, "trunk_height_above_branches", 4) },
         _ => .Straight,
     }
@@ -278,7 +281,7 @@ pub fn parse(v: std.json.Value, t: blocks.Table) -> Tree fails { registry.Proble
         },
         extras: extras(v, "decorators", t),
         vine: t.block(t.need("minecraft:vine")?),
-        dirt: t.need("minecraft:dirt")?,
+        dirt: growth.state_of(growth.view_or(v, "below_trunk_provider"), t) ?? t.need("minecraft:dirt")?,
     }
 }
 
@@ -353,7 +356,10 @@ pub fn Tree.grow(k: Tree, mut s: growth.Site, t: blocks.Table, ground: wire.Bloc
     let bare: Vec<wire.Block> = []
     for leaf in m.leaves { bare.push(leaf.0) }
     let leaves: Vec<(wire.Block, u16)> = []
-    for i in hashed(bare, true) { leaves.push(m.leaves[i]) }
+    // Where a leaf was put more than once, the last one stays.
+    let last: Map<(i32, i32, i32), u16> = Map.new()
+    for leaf in m.leaves { last.insert((leaf.0.x, leaf.0.y, leaf.0.z), leaf.1) }
+    for i in hashed(bare, true) { leaves.push((bare[i], last.lookup((bare[i].x, bare[i].y, bare[i].z)) ?? m.leaves[i].1)) }
     m.leaves = leaves
     let logs: Vec<wire.Block> = []
     for i in hashed(m.logs, true) { logs.push(m.logs[i]) }
@@ -462,6 +468,27 @@ priv fn Tree.wood(k: Tree, mut s: growth.Site, mut m: Made, t: blocks.Table, hei
             k.soil(mut s, mut m, t, at)
             for up in 0..height { let _ = k.put_log(mut s, mut m, t, over(at, 0, up, 0), "y", mut r) }
             [Bough { at: over(at, 0, height, 0), radius: 0, wide: false }]
+        },
+        // Measured on six azaleas: all logs are where these draws put them.
+        .Bending { length, from } => {
+            k.soil(mut s, mut m, t, at)
+            let side = r.below(4).to_u64()
+            let out: Vec<Bough> = []
+            let far = 0i32
+            for up in 0..height {
+                let late = r.below(2).to_i32()
+                if up + 2 >= height + late { far += 1 }
+                let here = over(at, SIDE_X[side] * far, up, SIDE_Z[side] * far)
+                let _ = k.put_log(mut s, mut m, t, here, "y", mut r)
+                if up >= from { out.push(Bough { at: here, radius: 0, wide: false }) }
+            }
+            for _ in 0..growth.draw(length, mut r) + 1 {
+                let here = over(at, SIDE_X[side] * far, height, SIDE_Z[side] * far)
+                let _ = k.put_log(mut s, mut m, t, here, "y", mut r)
+                if height >= from { out.push(Bough { at: here, radius: 0, wide: false }) }
+                far += 1
+            }
+            out
         },
         .Climbing { chance: often, steps, length } => {
             let out: Vec<Bough> = []

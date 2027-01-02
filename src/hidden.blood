@@ -470,9 +470,11 @@ pub fn Kind.put(k: Kind, mut s: growth.Site, t: blocks.Table, at: wire.Block, mu
                         steps -= 1
                     }
                     let ground = at_up(place, way)
-                    if !t.has(s.look(place), blocks.IS_AIR) || !t.is(s.look(ground), onto) { continue }
+                    if !t.has(s.look(place), blocks.IS_AIR) || !t.has(s.look(ground), blocks.SOLID) { continue }
+                    // Ores and others that stay also take their draws. Measured on first patches of 60 chunks.
                     let rows = growth.draw(deep, mut r)
                     if deeper > 0.0 && r.part() < deeper { rows += 1 }
+                    if !t.is(s.look(ground), onto) { continue }
                     let down = ground
                     for _ in 0..rows {
                         if !t.is(s.look(down), onto) { break }
@@ -504,7 +506,8 @@ pub fn Kind.put(k: Kind, mut s: growth.Site, t: blocks.Table, at: wire.Block, mu
             }
             if !s.inside(at.x, at.z) || all == 0 { return [] }
             let room = 0i32
-            while room < all && onto.holds(s, t, at_up(at, room * way)) { room += 1 }
+            // Measured on cave vines: one that would reach the ground ends a block above it.
+            while room < all && onto.holds(s, t, at_up(at, (room + 1) * way)) { room += 1 }
             let less = all - room
             for i in 0..longs.len() {
                 // The tip stays, or the foot.
