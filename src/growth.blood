@@ -725,9 +725,9 @@ priv fn Site.plant(mut s: Site, t: blocks.Table, at: wire.Block, state: u16) {
 
 /// Puts a heap down, 5 or 7 blocks long and wide and two rows high. What is further from the middle comes
 /// less often, and a few blocks lie anywhere. On paths only every second one stays.
-/// Measured on 1,600 heaps of the official server: the chance is 0.71 in the middle, and falls by 0.1
-/// for each block of the squared distance, down to 0.03. The order of draws is from heaps in official
-/// villages: of the six orders only this one gives the same blocks.
+/// Source: the chances are counted on 1,600 heaps of the official server: 0.71 in the middle, 0.1 less for
+/// each block of the squared distance, and 0.03 at least. How the official server draws them is not known,
+/// so single heaps differ, and so does the luck of what comes after them in the chunk.
 priv fn Site.pile(mut s: Site, t: blocks.Table, at: wire.Block, list: Vec<(u16, u32)>, turned: bool, mut r: rng.Rng) {
     // The lowest rows of the world stay free.
     if at.y < s.c.min_y + 5 { return }
@@ -736,9 +736,8 @@ priv fn Site.pile(mut s: Site, t: blocks.Table, at: wire.Block, list: Vec<(u16, 
     for dz in -long..long + 1 {
         for dy in 0i32..2 {
             for dx in -wide..wide + 1 {
-                let far = (dx * dx + dz * dz).to_f32()
-                let more = r.part() * 10.0
-                if far > more - r.part() * 6.0 { if r.part() >= 0.031 { continue } }
+                let chance = 0.71 - (dx * dx + dz * dz).to_f32() * 0.1
+                if r.part() >= (if chance > 0.03 { chance } else { 0.03 }) { continue }
                 let here = wire.Block { x: at.x + dx, y: at.y + dy, z: at.z + dz }
                 if !t.has(s.look(here), blocks.IS_AIR) { continue }
                 let below = s.look(wire.Block { x: here.x, y: here.y - 1, z: here.z })
