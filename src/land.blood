@@ -31,6 +31,7 @@ priv struct Hills {
     depth: u32
     guess: u32
     caves: caves.Caves
+    pillars: pillars.Pillars
     /// The five other numbers that choose a biome.
     places: Vec<u32>
 }
@@ -84,9 +85,10 @@ pub fn Land.new(data: str, seed: i64, flat: bool, t: blocks.Table, r: registry.R
     for key in ["temperature", "vegetation", "continents", "erosion", "ridges"] { places.push(net.build(density.part(router, key)?)?) }
     let rules = surface.load(mut net, t, r)?
     let holes = caves.load(mut net, dir, seed)?
+    let ice = pillars.load(mut net, t, r)?
     let table = climate.parse(registry.read("$data/generated/reports/biome_parameters/minecraft/overworld.json")?, r)?
     l.growth = .Some(growth.load(dir, seed, table.order(), t, r)?)
-    l.hills = .Some(Hills { net: move net, rules: move rules, climate: move table, caves: move holes, ground, depth, guess, places: move places })
+    l.hills = .Some(Hills { net: move net, rules: move rules, climate: move table, caves: move holes, pillars: move ice, ground, depth, guess, places: move places })
     l.start = l.find_start(t)
     l
 }
@@ -370,6 +372,11 @@ priv fn Land.shape(l: Land, h: Hills, mut c: chunk.Chunk, t: blocks.Table, mut m
             veins.tell(mut p, col * high + row)
             if h.rules.at(h.net, mut p) is .Some(state) { raw[col * high + row] = state }
             if bottom == row { bottom = high }
+        }
+        let biome = c.biomes[((SEA - chunk.MIN_Y) >> 2).to_u64() * 16 + (z >> 2) * 4 + (x >> 2)]
+        if h.pillars.grows_in(biome) {
+            let (wx, wz) = (c.x * 16 + x.to_i32(), c.z * 16 + z.to_i32())
+            h.pillars.put(h.net, mut raw, col * high, chunk.MIN_Y, wx, wz, h.rules.luck(wx, wz), l.water)
         }
     }
     // From the top down, so that grass that is cut away moves to the earth below it.

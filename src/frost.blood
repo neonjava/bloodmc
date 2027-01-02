@@ -43,7 +43,8 @@ pub fn Frost.add(mut f: Frost, biome: std.json.Value) {
     f.warmth.push((growth.view_or(biome, "temperature").as_f64() ?? 0.5, growth.view_or(biome, "temperature_modifier").as_str() == .Some("frozen")))
 }
 
-priv fn Frost.patch(f: Frost, x: f64, z: f64) -> bool {
+/// Whether a place lies in a warm patch of a frozen ocean.
+pub fn Frost.patch(f: Frost, x: f64, z: f64) -> bool {
     let sum = 0.0f64
     let scale = 0.05f64
     let weight = 1.0f64

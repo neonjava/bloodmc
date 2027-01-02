@@ -6,7 +6,8 @@
 /// Measured as chances only, because the order of their draws was not found: the ragged edge, the slot
 /// cut through some, and the snow. So an iceberg has the official place, size and turn, but single
 /// blocks at its edge differ.
-/// Lumps of blue ice are done: all 70 of two official worlds are the same, block for block.
+/// Lumps of blue ice are done: all 70 of two official worlds are the same, block for block. Nearly all packed
+/// ice of a frozen ocean is made in `pillars`, not here.
 /// TODO: the order of the draws for the single blocks.
 /// Sources: the official data files; minecraft.wiki `Iceberg`; measurements.
 namespace icebergs
@@ -173,13 +174,16 @@ pub fn put(mut s: growth.Site, t: blocks.Table, ice: u16, at: wire.Block, mut r:
     }
 }
 
-/// Grows a lump of blue ice from water with packed ice beside or above it.
+/// Grows a lump of blue ice from water, or from right above water, with packed ice beside or above.
 pub fn lump(mut s: growth.Site, t: blocks.Table, at: wire.Block, mut r: rng.Rng) {
-    if !s.inside(at.x, at.z) || at.y >= SEA || t.name(s.look(at)) != "minecraft:water" { return }
+    if !s.inside(at.x, at.z) || at.y >= SEA { return }
+    let water = t.id("minecraft:water")
+    if water != .Some(s.look(at)) && water != .Some(s.look(wire.Block { x: at.x, y: at.y - 1, z: at.z })) { return }
+    let packed = t.id("minecraft:packed_ice")
     let touches = false
     for side in [(1i32, 0i32, 0i32), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, 1, 0)] {
         let there = s.look(wire.Block { x: at.x + side.0, y: at.y + side.1, z: at.z + side.2 })
-        if t.name(there) == "minecraft:packed_ice" { touches = true }
+        if packed == .Some(there) { touches = true }
     }
     if !touches { return }
     let .Some(blue) = t.id("minecraft:blue_ice") else { return }

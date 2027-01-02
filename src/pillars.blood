@@ -1,0 +1,87 @@
+/// Ice pillars that belong to the ground of frozen oceans.
+///
+/// Why: most packed ice of a frozen ocean is not an iceberg of `icebergs` but made with the land, by three
+/// noises of the data files. Their rule is not in the files, so it is measured: a world of nothing but
+/// these pillars is rebuilt block by block from seed, holes and snow included.
+/// Sources: the official data files for the noises; minecraft.wiki `Noise`; measurements of an official
+/// world with flat ground (100,000 columns).
+namespace pillars
+
+/// The row of the water line.
+const SEA: i32 = 63
+/// The scales at which the noises are read.
+const WIDE: f64 = 1.28
+const ROOF: f64 = 1.17
+/// The height grows with the square of the smaller noise. Below the least height there is nothing.
+const BY_SURFACE: f64 = 81.675
+const BY_PILLAR: f64 = 270.0
+const LEAST: f64 = 3.888
+/// A cap: this much, and more where its noise is strong.
+const CAP: f64 = 14.0
+const BY_ROOF: f64 = 60.0
+/// How much lower it is in warm patches, and how deep it goes below its mirrored height.
+const MELTED: f64 = 2.0
+const DEEPER: f64 = 7.0
+/// The share of holes in the air and under water.
+const HOLES: f64 = 0.01
+const HOLES_BELOW: f64 = 0.15
+
+pub struct Pillars {
+    surface: u32
+    pillar: u32
+    roof: u32
+    frost: frost.Frost
+    biomes: Vec<u8>
+    ice: u16
+    snow: u16
+}
+
+pub fn load(mut n: density.Net, t: blocks.Table, r: registry.Registries) -> Pillars needs { std.sys.Fs } fails { registry.Problem } {
+    let biomes: Vec<u8> = []
+    for name in ["minecraft:frozen_ocean", "minecraft:deep_frozen_ocean"] { biomes.push(r.id("minecraft:worldgen/biome", name)?.to_u8()) }
+    Pillars {
+        surface: n.noise("minecraft:iceberg_surface")?, pillar: n.noise("minecraft:iceberg_pillar")?, roof: n.noise("minecraft:iceberg_pillar_roof")?,
+        frost: frost.new(t)?, biomes: move biomes, ice: t.need("minecraft:packed_ice")?, snow: t.need("minecraft:snow_block")?,
+    }
+}
+
+pub fn Pillars.grows_in(p: Pillars, biome: u8) -> bool { p.biomes.contains(biome) }
+
+/// How far it reaches above the water line, 0 for nothing.
+priv fn Pillars.height(p: Pillars, n: density.Net, x: f64, z: f64) -> f64 {
+    let thick = n.sample(p.pillar, x * WIDE, 0.0, z * WIDE).to_f64()
+    if thick <= 0.0 { return 0.0 }
+    let wave = n.sample(p.surface, x, 0.0, z).to_f64()
+    let high = std.num.min(wave * wave * BY_SURFACE, thick * thick * BY_PILLAR)
+    if high <= LEAST { return 0.0 }
+    let cap = (n.sample(p.roof, x * ROOF, 0.0, z * ROOF).to_f64().abs() * BY_ROOF).ceil() + CAP
+    high = std.num.min(high, cap)
+    if !p.frost.patch(x, z) { return high }
+    if high > MELTED * 2.0 { high - MELTED } else { 0.0 }
+}
+
+/// Puts the pillar of a column into it. `cells` holds the blocks of the column from the lowest up.
+/// `luck` is the one of the column.
+pub fn Pillars.put(p: Pillars, n: density.Net, mut cells: Vec<u16>, start: u64, min_y: i32, x: i32, z: i32, from: rng.Rng, water: u16) {
+    let high = p.height(n, x.to_f64(), z.to_f64())
+    if high <= 0.0 { return }
+    let luck = from
+    let most = 3 + luck.below(4)
+    let snow_from = SEA + 19 + luck.below(10).to_i32()
+    let end = SEA.to_f64() - DEEPER - high
+    let y = (SEA.to_f64() - 1.0 + high).floor().to_i32()
+    let snowy = 0u32
+    while y.to_f64() > end && y >= min_y {
+        let at = start + (y - min_y).to_u64()
+        let there = cells[at]
+        if there == blocks.AIR && luck.real() > HOLES || there == water && luck.real() > HOLES_BELOW {
+            if snowy < most && y >= snow_from {
+                cells[at] = p.snow
+                snowy += 1
+            } else {
+                cells[at] = p.ice
+            }
+        }
+        y -= 1
+    }
+}

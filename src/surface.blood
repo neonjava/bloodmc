@@ -3,7 +3,7 @@
 /// Why: the land is made of stone first; the material rules of the official data files then say
 /// which stone becomes what.
 /// Done: all conditions and rules of the Overworld.
-/// TODO: icebergs, the pillars of eroded badlands, the soft borders of biomes.
+/// TODO: the pillars of eroded badlands, the soft borders of biomes.
 /// Sources: minecraft.wiki `Surface rule`; RustMC's tests against the official server.
 namespace surface
 
@@ -289,6 +289,9 @@ priv fn bands(n: density.Net, t: blocks.Table) -> Vec<u16> fails { registry.Prob
     }
     out
 }
+
+/// The luck of a column.
+pub fn Rules.luck(s: Rules, x: i32, z: i32) -> rng.Rng { s.forks.at(x, 0, z) }
 
 /// Begins a column. `guess` is where the formulas expect the surface.
 pub fn Rules.column(s: Rules, n: density.Net, x: i32, z: i32, guess: f32) -> Spot {
