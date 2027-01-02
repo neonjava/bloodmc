@@ -284,7 +284,7 @@ const WAIT_NS: u64 = 250_000
 
 /// Gathers the nine chunks around one. Land that is missing is made here, unless another thread is
 /// at it: that is waited for after all others, so no two threads wait for each other.
-pub fn gather(store: std.sync.Mutex<Store>, x: i32, z: i32, t: blocks.Table, make: (i32, i32) -> chunk.Chunk) -> Area needs { std.sys.Clock } {
+pub fn gather(store: std.sync.Mutex<Store>, x: i32, z: i32, t: blocks.Table, make: (i32, i32) -> Raw) -> Area needs { std.sys.Clock } {
     let found: Vec<Option<Raw>> = []
     for i in 0i32..9 {
         let cx = x + i % 3 - 1
@@ -294,7 +294,7 @@ pub fn gather(store: std.sync.Mutex<Store>, x: i32, z: i32, t: blocks.Table, mak
             found.push(known)
             continue
         }
-        let raw = Raw.new(make(cx, cz), t)
+        let raw = make(cx, cz)
         store.with { mut s => s.keep(raw.clone()) }
         found.push(.Some(move raw))
     }
@@ -311,7 +311,7 @@ pub fn gather(store: std.sync.Mutex<Store>, x: i32, z: i32, t: blocks.Table, mak
         }
         match move one {
             .Some(raw) => parts.push(move raw),
-            .None => parts.push(Raw.new(make(cx, cz), t)),
+            .None => parts.push(make(cx, cz)),
         }
     }
     Area.new(move parts)

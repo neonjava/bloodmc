@@ -35,3 +35,18 @@ test "different seeds produce different pillar height permutations" {
     }
     assert !same
 }
+
+test "End exit podium matches official 45-block geometry (41 bedrock + 4 wall torches)" {
+    let bedrock = 0u32
+    let torches = 0u32
+    for dy in 0i32..5 {
+        for wz in -3i32..4 {
+            for wx in -3i32..4 {
+                let k = end_land.podium_cell(wx, dy, wz)
+                if k == 1 { bedrock += 1 }
+                else if k == 2 { torches += 1 }
+            }
+        }
+    }
+    assert bedrock == 41 && torches == 4
+}

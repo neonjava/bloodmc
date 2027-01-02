@@ -316,6 +316,20 @@ priv fn run_ctx(mut g: game.Game, ctx: Context, words: [str]) fails { Wrong } {
                 tell.push(("commands.list.players", ["${g.online()}", "${g.info.max_players}", names]))
             },
             "seed" => tell.push(("commands.seed.success", ["${g.info.seed}"])),
+            "locate" => {
+                need(words, 3)?
+                if words[1] != "structure" { fail wrong("command.unknown.argument", words[1]) }
+                let target = words[2]
+                let ids = g.structs.resolve_target(target)
+                if ids.is_empty() { fail wrong("commands.locate.structure.invalid", target) }
+                let px = ctx.pos.x.floor().to_i32()
+                let pz = ctx.pos.z.floor().to_i32()
+                if g.structs.locate(ctx.dim, px, pz, ids) is .Some((sname, found)) {
+                    tell.push(("commands.locate.structure.success", [sname, "[${found.x}, ~, ${found.z}]", "${found.dist}"]))
+                } else {
+                    fail wrong("commands.locate.structure.not_found", target)
+                }
+            },
             "me" => {
                 need(words, 2)?
                 say(mut g, g.player_dim.keys(), after(words, 1), "emote_command", ctx.caller_name, "")
@@ -817,6 +831,7 @@ priv fn commands() -> Vec<Node> {
     }
     out.push(word("tag", [part("targets", .Entities, [word("list", []), word("add", [part("name", .Text, [])]), word("remove", [part("name", .Text, [])])])]))
     out.push(word("execute", [word("in", [part("dimension", .Text, [word("run", [part("command", .Rest, [])])])])]))
+    out.push(word("locate", [word("structure", [part("structure", .Text, [])])]))
     out
 }
 

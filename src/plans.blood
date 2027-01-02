@@ -1,0 +1,1133 @@
+/// Building plans: reading official `structure/*.nbt` templates, turning and mirroring,
+/// processor lists, block entities, loot chests, template entities, waterlogging, and terrain
+/// fitting (`beard_thin`, `beard_box`, `bury`, `encapsulate`).
+///
+/// Why: almost every vanilla structure (jigsaw villages, outposts, bastions, cities, trial
+/// chambers, igloos, shipwrecks, ocean ruins, ruined portals, fossils, End cities) is assembled
+/// from official `.nbt` building plans and `worldgen/processor_list/*.json` files under `--data`.
+/// Done: gzipped NBT template loader with multi-palette support, full block-state and coordinate
+/// rotation/mirroring, all 4 vanilla processor types (`rule`, `block_rot`, `capped`,
+/// `protected_blocks`), block entities with loot table seeds, roster-filtered entity placement,
+/// waterlogging control, and the vanilla beardifier/bury terrain adaptation kernel.
+/// TODO: custom item-frame / painting entity types (not in `roster.blood`).
+/// Sources: minecraft.wiki `Structure block file format`, `Processor list`, `Jigsaw`;
+/// official 26.3 `data/minecraft/structure/*.nbt` and `worldgen/processor_list/*.json`.
+namespace plans
+
+/// Maximum uncompressed size of a single `.nbt` template file (16 MiB).
+const MAX_TEMPLATE_BYTES: u64 = 16_777_216
+/// Beardifier kernel radius in blocks (24x24x24 centered at 12).
+const BEARD_RAD: i32 = 12
+
+/// Clockwise rotation around Y.
+@derive(Copy, Eq)
+pub enum Rotation {
+    Rot0
+    Rot90
+    Rot180
+    Rot270
+}
+
+/// Mirroring across an axis (applied before rotation).
+@derive(Copy, Eq)
+pub enum Mirror {
+    None
+    /// Flips Z (`z -> -z`, swaps north <-> south).
+    LeftRight
+    /// Flips X (`x -> -x`, swaps east <-> west).
+    FrontBack
+}
+
+pub fn rot_of(n: u32) -> Rotation {
+    match n & 3 {
+        1 => .Rot90,
+        2 => .Rot180,
+        3 => .Rot270,
+        _ => .Rot0,
+    }
+}
+
+pub fn rot_add(a: Rotation, b: Rotation) -> Rotation {
+    let av = match a { .Rot0 => 0u32, .Rot90 => 1, .Rot180 => 2, .Rot270 => 3 }
+    let bv = match b { .Rot0 => 0u32, .Rot90 => 1, .Rot180 => 2, .Rot270 => 3 }
+    rot_of(av + bv)
+}
+
+/// Transforms a local integer position `(x, y, z)` by mirror then rotation around `(0, 0, 0)`.
+pub fn transform_pos(x: i32, y: i32, z: i32, mirror: Mirror, rot: Rotation) -> (i32, i32, i32) {
+    let mx = if mirror is .FrontBack { -x } else { x }
+    let mz = if mirror is .LeftRight { -z } else { z }
+    match rot {
+        .Rot0 => (mx, y, mz),
+        .Rot90 => (-mz, y, mx),
+        .Rot180 => (-mx, y, -mz),
+        .Rot270 => (mz, y, -mx),
+    }
+}
+
+/// Transforms a local floating-point entity position `(x, y, z)` by mirror then rotation.
+pub fn transform_pos_f(x: f64, y: f64, z: f64, mirror: Mirror, rot: Rotation) -> (f64, f64, f64) {
+    // Vanilla shifts around block corner (0.5, 0.5) for entities relative to origin.
+    let mx = if mirror is .FrontBack { 1.0 - x } else { x }
+    let mz = if mirror is .LeftRight { 1.0 - z } else { z }
+    match rot {
+        .Rot0 => (mx, y, mz),
+        .Rot90 => (1.0 - mz, y, mx),
+        .Rot180 => (1.0 - mx, y, 1.0 - mz),
+        .Rot270 => (mz, y, 1.0 - mx),
+    }
+}
+
+/// Transforms an entity yaw (degrees) by mirror and rotation.
+pub fn transform_yaw(yaw: f32, mirror: Mirror, rot: Rotation) -> f32 {
+    let y = match mirror {
+        .None => yaw,
+        .LeftRight => 180.0 - yaw,
+        .FrontBack => -yaw,
+    }
+    let add = match rot {
+        .Rot0 => 0.0f32,
+        .Rot90 => 90.0,
+        .Rot180 => 180.0,
+        .Rot270 => 270.0,
+    }
+    let out = y + add
+    while out >= 180.0 { out -= 360.0 }
+    while out < -180.0 { out += 360.0 }
+    out
+}
+
+/// Axis-aligned inclusive 3D integer bounding box.
+@derive(Copy, Eq)
+pub struct Box3 {
+    pub min_x: i32
+    pub min_y: i32
+    pub min_z: i32
+    pub max_x: i32
+    pub max_y: i32
+    pub max_z: i32
+}
+
+pub fn Box3.from_size(ox: i32, oy: i32, oz: i32, sx: i32, sy: i32, sz: i32, mirror: Mirror, rot: Rotation) -> Box3 {
+    if sx <= 0 || sy <= 0 || sz <= 0 {
+        return Box3 { min_x: ox, min_y: oy, min_z: oz, max_x: ox, max_y: oy, max_z: oz }
+    }
+    let (dx, dy, dz) = transform_pos(sx - 1, sy - 1, sz - 1, mirror, rot)
+    let x1 = ox + dx
+    let y1 = oy + dy
+    let z1 = oz + dz
+    Box3 {
+        min_x: if ox < x1 { ox } else { x1 },
+        min_y: if oy < y1 { oy } else { y1 },
+        min_z: if oz < z1 { oz } else { z1 },
+        max_x: if ox > x1 { ox } else { x1 },
+        max_y: if oy > y1 { oy } else { y1 },
+        max_z: if oz > z1 { oz } else { z1 },
+    }
+}
+
+pub fn Box3.intersects(a: Box3, b: Box3) -> bool {
+    a.max_x >= b.min_x && a.min_x <= b.max_x && a.max_y >= b.min_y && a.min_y <= b.max_y && a.max_z >= b.min_z && a.min_z <= b.max_z
+}
+
+pub fn Box3.intersects_xz(a: Box3, min_x: i32, min_z: i32, max_x: i32, max_z: i32) -> bool {
+    a.max_x >= min_x && a.min_x <= max_x && a.max_z >= min_z && a.min_z <= max_z
+}
+
+pub fn Box3.contains_point(a: Box3, x: i32, y: i32, z: i32) -> bool {
+    x >= a.min_x && x <= a.max_x && y >= a.min_y && y <= a.max_y && z >= a.min_z && z <= a.max_z
+}
+
+pub fn Box3.center(a: Box3) -> (i32, i32, i32) {
+    (a.min_x + (a.max_x - a.min_x) / 2, a.min_y + (a.max_y - a.min_y) / 2, a.min_z + (a.max_z - a.min_z) / 2)
+}
+
+pub fn Box3.encapsulate(a: Box3, b: Box3) -> Box3 {
+    Box3 {
+        min_x: if a.min_x < b.min_x { a.min_x } else { b.min_x },
+        min_y: if a.min_y < b.min_y { a.min_y } else { b.min_y },
+        min_z: if a.min_z < b.min_z { a.min_z } else { b.min_z },
+        max_x: if a.max_x > b.max_x { a.max_x } else { b.max_x },
+        max_y: if a.max_y > b.max_y { a.max_y } else { b.max_y },
+        max_z: if a.max_z > b.max_z { a.max_z } else { b.max_z },
+    }
+}
+
+/// Transforms a horizontal cardinal direction string by mirror then rotation.
+pub fn transform_dir(dir: str, mirror: Mirror, rot: Rotation) -> str {
+    let d = match mirror {
+        .None => dir,
+        .LeftRight => match dir { "north" => "south", "south" => "north", _ => dir },
+        .FrontBack => match dir { "east" => "west", "west" => "east", _ => dir },
+    }
+    match rot {
+        .Rot0 => d.clone(),
+        .Rot90 => match d { "north" => "east", "east" => "south", "south" => "west", "west" => "north", _ => d }.clone(),
+        .Rot180 => match d { "north" => "south", "east" => "west", "south" => "north", "west" => "east", _ => d }.clone(),
+        .Rot270 => match d { "north" => "west", "west" => "south", "south" => "east", "east" => "north", _ => d }.clone(),
+    }
+}
+
+priv fn transform_rail_shape(shape: str, mirror: Mirror, rot: Rotation) -> str {
+    let s = match mirror {
+        .None => shape,
+        .LeftRight => match shape {
+            "ascending_north" => "ascending_south",
+            "ascending_south" => "ascending_north",
+            "south_east" => "north_east",
+            "south_west" => "north_west",
+            "north_west" => "south_west",
+            "north_east" => "south_east",
+            _ => shape,
+        },
+        .FrontBack => match shape {
+            "ascending_east" => "ascending_west",
+            "ascending_west" => "ascending_east",
+            "south_east" => "south_west",
+            "south_west" => "south_east",
+            "north_west" => "north_east",
+            "north_east" => "north_west",
+            _ => shape,
+        },
+    }
+    match rot {
+        .Rot0 => s.clone(),
+        .Rot90 => match s {
+            "north_south" => "east_west",
+            "east_west" => "north_south",
+            "ascending_east" => "ascending_south",
+            "ascending_west" => "ascending_north",
+            "ascending_north" => "ascending_east",
+            "ascending_south" => "ascending_west",
+            "south_east" => "south_west",
+            "south_west" => "north_west",
+            "north_west" => "north_east",
+            "north_east" => "south_east",
+            _ => s,
+        }.clone(),
+        .Rot180 => match s {
+            "ascending_east" => "ascending_west",
+            "ascending_west" => "ascending_east",
+            "ascending_north" => "ascending_south",
+            "ascending_south" => "ascending_north",
+            "south_east" => "north_west",
+            "south_west" => "north_east",
+            "north_west" => "south_east",
+            "north_east" => "south_west",
+            _ => s,
+        }.clone(),
+        .Rot270 => match s {
+            "north_south" => "east_west",
+            "east_west" => "north_south",
+            "ascending_east" => "ascending_north",
+            "ascending_west" => "ascending_south",
+            "ascending_north" => "ascending_west",
+            "ascending_south" => "ascending_east",
+            "south_east" => "north_east",
+            "south_west" => "south_east",
+            "north_west" => "south_west",
+            "north_east" => "north_west",
+            _ => s,
+        }.clone(),
+    }
+}
+
+priv fn transform_orientation(orient: str, mirror: Mirror, rot: Rotation) -> str {
+    let parts = orient.split("_")
+    if parts.len() != 2 { return orient.clone() }
+    let a = transform_dir(parts[0], mirror, rot)
+    let b = transform_dir(parts[1], mirror, rot)
+    "${a}_${b}"
+}
+
+/// Transforms a block state by mirror and clockwise Y rotation.
+pub fn transform_state(t: blocks.Table, state: u16, mirror: Mirror, rot: Rotation) -> u16 {
+    if mirror is .None && rot is .Rot0 { return state }
+    let full = t.name(state)
+    let br = full.find("[") catch { _ => return state }
+    let cur = state
+
+    // 1. facing
+    let fac = blocks.value_in(full, "facing")
+    if !fac.is_empty() {
+        let nf = transform_dir(fac, mirror, rot)
+        if nf != fac { cur = t.with(cur, "facing", nf) }
+    }
+    // 2. axis (logs, basalt, hay, pillars, chain, portals)
+    let ax = blocks.value_in(full, "axis")
+    if !ax.is_empty() && (rot is .Rot90 || rot is .Rot270) {
+        if ax == "x" { cur = t.with(cur, "axis", "z") }
+        else if ax == "z" { cur = t.with(cur, "axis", "x") }
+    }
+    // 3. rotation (0..15: signs, banners, skulls)
+    let rs = blocks.value_in(full, "rotation")
+    if !rs.is_empty() {
+        let rv = std.num.parse_u64(rs) catch { _ => 999 }
+        if rv < 16 {
+            let m = match mirror {
+                .None => rv,
+                .LeftRight => (8 + 16 - rv) & 15,
+                .FrontBack => (16 - rv) & 15,
+            }
+            let add = match rot { .Rot0 => 0u64, .Rot90 => 4, .Rot180 => 8, .Rot270 => 12 }
+            let nr = (m + add) & 15
+            if nr != rv { cur = t.with(cur, "rotation", "$nr") }
+        }
+    }
+    // 4. orientation (jigsaws, crafters)
+    let ori = blocks.value_in(full, "orientation")
+    if !ori.is_empty() {
+        let no = transform_orientation(ori, mirror, rot)
+        if no != ori { cur = t.with(cur, "orientation", no) }
+    }
+    // 5. horizontal 4-way connections (fences, walls, panes, bars, redstone, vines, mushrooms, fire)
+    let vn = blocks.value_in(full, "north")
+    let ve = blocks.value_in(full, "east")
+    let vs = blocks.value_in(full, "south")
+    let vw = blocks.value_in(full, "west")
+    if !vn.is_empty() && !ve.is_empty() && !vs.is_empty() && !vw.is_empty() {
+        let (mn, me, ms, mw) = match mirror {
+            .None => (vn, ve, vs, vw),
+            .LeftRight => (vs, ve, vn, vw),
+            .FrontBack => (vn, vw, vs, ve),
+        }
+        let (rn, re, rso, rw) = match rot {
+            .Rot0 => (mn, me, ms, mw),
+            .Rot90 => (mw, mn, me, ms),
+            .Rot180 => (ms, mw, mn, me),
+            .Rot270 => (me, ms, mw, mn),
+        }
+        cur = t.with(cur, "north", rn)
+        cur = t.with(cur, "east", re)
+        cur = t.with(cur, "south", rso)
+        cur = t.with(cur, "west", rw)
+    }
+    // 6. shape (rails and stairs)
+    let sh = blocks.value_in(full, "shape")
+    if !sh.is_empty() {
+        let bname = t.block_name(state)
+        if bname.ends_with("rail") {
+            let ns = transform_rail_shape(sh, mirror, rot)
+            if ns != sh { cur = t.with(cur, "shape", ns) }
+        } else if !(mirror is .None) {
+            let ns = match sh {
+                "inner_left" => "inner_right",
+                "inner_right" => "inner_left",
+                "outer_left" => "outer_right",
+                "outer_right" => "outer_left",
+                _ => sh,
+            }
+            if ns != sh { cur = t.with(cur, "shape", ns) }
+        }
+    }
+    // 7. hinge (doors) & type (double chests) when mirrored
+    if !(mirror is .None) {
+        let h = blocks.value_in(full, "hinge")
+        if h == "left" { cur = t.with(cur, "hinge", "right") }
+        else if h == "right" { cur = t.with(cur, "hinge", "left") }
+        let bname = t.block_name(state)
+        if bname.ends_with("chest") {
+            let ct = blocks.value_in(full, "type")
+            if ct == "left" { cur = t.with(cur, "type", "right") }
+            else if ct == "right" { cur = t.with(cur, "type", "left") }
+        }
+    }
+    let _ = br
+    cur
+}
+
+/// One block inside a structure template.
+pub struct PlanBlock {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub state_idx: u16
+    pub nbt: Option<nbt.Tag>
+}
+
+/// Pre-parsed jigsaw connector inside a template (for Piece 3 jigsaw assembly).
+pub struct JigsawInfo {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    /// Front direction (`north`, `east`, `south`, `west`, `up`, `down`).
+    pub front: str
+    /// Top direction (`north`, `east`, `south`, `west`, `up`, `down`).
+    pub top: str
+    pub name: str
+    pub target: str
+    pub pool: str
+    pub final_state: u16
+    pub rollable: bool
+    pub sel_prio: i32
+    pub place_prio: i32
+}
+
+/// One entity inside a structure template.
+pub struct PlanEntity {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub kind: str
+    pub nbt: nbt.Tag
+}
+
+/// Parsed `.nbt` building plan.
+pub struct Template {
+    pub name: str
+    pub sx: i32
+    pub sy: i32
+    pub sz: i32
+    pub palettes: Vec<Vec<u16>>
+    pub blocks: Vec<PlanBlock>
+    pub jigsaws: Vec<JigsawInfo>
+    pub entities: Vec<PlanEntity>
+}
+
+/// Resolves a block `id`/`Name` + optional `properties`/`Properties` NBT compound into a state ID.
+pub fn resolve_nbt_state(t: blocks.Table, entry: nbt.Tag) -> u16 {
+    let name_tag = match entry.at("id") {
+        .Some(v) => v,
+        .None => entry.at("Name") ?? .Text("minecraft:air"),
+    }
+    let name = name_tag.text()
+    let base = t.id(name) ?? blocks.AIR
+    let props = match entry.at("properties") {
+        .Some(p) => p,
+        .None => match entry.at("Properties") {
+            .Some(p2) => p2,
+            .None => return base,
+        },
+    }
+    let .Group(fields) = props else { return base }
+    let cur = base
+    for f in fields {
+        let val = f.tag.text()
+        if !val.is_empty() { cur = t.with(cur, f.name, val) }
+    }
+    cur
+}
+
+/// Resolves a block state string like `"minecraft:oak_stairs[facing=east]"` or `"minecraft:air"`.
+pub fn resolve_state_str(t: blocks.Table, s: str) -> u16 {
+    if t.id(s) is .Some(exact) { return exact }
+    let br = s.find("[") catch { _ => return blocks.AIR }
+    let base_name = s[..br].clone()
+    let base = t.id(base_name) ?? return blocks.AIR
+    let tail = s[br + 1..].clone()
+    let inner = if tail.ends_with("]") { tail[..tail.len() - 1].clone() } else { tail }
+    let cur = base
+    for part in inner.split(",") {
+        if (try part.find("=")) is .Ok(eq) {
+            let k = part[..eq].trim()
+            let v = part[eq + 1..].trim()
+            cur = t.with(cur, k, v)
+        }
+    }
+    cur
+}
+
+/// Checks whether a creature short name (without `minecraft:`) exists in `roster.ALL`.
+pub fn in_roster(short: str) -> bool {
+    for one in roster.ALL {
+        if one.0 == short { return true }
+    }
+    false
+}
+
+/// Parses a single palette list from a template's NBT.
+priv fn parse_palette(t: blocks.Table, list: Vec<nbt.Tag>) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(list.len())
+    for item in list { out.push(resolve_nbt_state(t, item)) }
+    out
+}
+
+/// Reads and parses a gzipped `.nbt` structure template from `path`.
+pub fn read_template(path: str, name: str, t: blocks.Table) -> Option<Template> needs { std.sys.Fs } {
+    let packed = std.sys.Fs.read(path) catch { _ => return .None }
+    let raw = std.compress.gzip.decompress(packed, MAX_TEMPLATE_BYTES) catch { _ => packed }
+    let root = nbt.read(raw) catch { _ => return .None }
+    let size = (root.at("size") ?? .List([])).list()
+    if size.len() != 3 { return .None }
+    let sx = (size[0].whole() ?? 0).to_i32()
+    let sy = (size[1].whole() ?? 0).to_i32()
+    let sz = (size[2].whole() ?? 0).to_i32()
+
+    let palettes: Vec<Vec<u16>> = []
+    if root.at("palettes") is .Some(plist) {
+        for pal in plist.list() { palettes.push(parse_palette(t, pal.list())) }
+    } else if root.at("palette") is .Some(pal) {
+        palettes.push(parse_palette(t, pal.list()))
+    }
+    if palettes.is_empty() { return .None }
+    let pal0 = palettes[0]
+    let jigsaw_block = t.block(t.id("minecraft:jigsaw") ?? blocks.AIR)
+
+    let blocks_out: Vec<PlanBlock> = []
+    let jigsaws: Vec<JigsawInfo> = []
+    for btag in (root.at("blocks") ?? .List([])).list() {
+        let pos = (btag.at("pos") ?? .List([])).list()
+        if pos.len() != 3 { continue }
+        let bx = (pos[0].whole() ?? 0).to_i32()
+        let by = (pos[1].whole() ?? 0).to_i32()
+        let bz = (pos[2].whole() ?? 0).to_i32()
+        let sidx = ((btag.at("state") ?? .Int(0)).whole() ?? 0).to_u16()
+        let be = btag.at("nbt")
+        if sidx.to_u64() < pal0.len() && t.block(pal0[sidx.to_u64()]) == jigsaw_block {
+            if be is .Some(jnbt) {
+                let ori = t.value(pal0[sidx.to_u64()], "orientation")
+                let parts = ori.split("_")
+                let front = if parts.len() >= 1 { parts[0].clone() } else { "north" }
+                let top = if parts.len() >= 2 { parts[1].clone() } else { "up" }
+                let fs_str = (jnbt.at("final_state") ?? .Text("minecraft:air")).text()
+                jigsaws.push(JigsawInfo {
+                    x: bx,
+                    y: by,
+                    z: bz,
+                    front: move front,
+                    top: move top,
+                    name: (jnbt.at("name") ?? .Text("minecraft:empty")).text(),
+                    target: (jnbt.at("target") ?? .Text("minecraft:empty")).text(),
+                    pool: (jnbt.at("pool") ?? .Text("minecraft:empty")).text(),
+                    final_state: resolve_state_str(t, fs_str),
+                    rollable: (jnbt.at("joint") ?? .Text("rollable")).text() == "rollable",
+                    sel_prio: ((jnbt.at("selection_priority") ?? .Int(0)).whole() ?? 0).to_i32(),
+                    place_prio: ((jnbt.at("placement_priority") ?? .Int(0)).whole() ?? 0).to_i32(),
+                })
+            }
+        }
+        blocks_out.push(PlanBlock { x: bx, y: by, z: bz, state_idx: sidx, nbt: move be })
+    }
+
+    let ents_out: Vec<PlanEntity> = []
+    for etag in (root.at("entities") ?? .List([])).list() {
+        let pos = (etag.at("pos") ?? .List([])).list()
+        let .Some(enbt) = etag.at("nbt") else { continue }
+        if pos.len() != 3 { continue }
+        let id = (enbt.at("id") ?? .Text("")).text()
+        let short = (id.strip_prefix("minecraft:") ?? id).clone()
+        if !in_roster(short) { continue }
+        ents_out.push(PlanEntity {
+            x: pos[0].real_or(0.0),
+            y: pos[1].real_or(0.0),
+            z: pos[2].real_or(0.0),
+            kind: move short,
+            nbt: move enbt,
+        })
+    }
+
+    .Some(Template {
+        name: name.clone(),
+        sx,
+        sy,
+        sz,
+        palettes: move palettes,
+        blocks: move blocks_out,
+        jigsaws: move jigsaws,
+        entities: move ents_out,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Processors (`worldgen/processor_list/*.json`)
+// ---------------------------------------------------------------------------
+
+pub enum RulePred {
+    Always
+    BlockMatch { block: u16 }
+    BlockStateMatch { state: u16 }
+    RandomBlockMatch { block: u16, prob: f32 }
+    TagMatch { tag: str }
+}
+
+pub struct Rule {
+    pub input: RulePred
+    pub location: RulePred
+    pub output_state: u16
+    pub append_loot: str
+}
+
+pub enum Processor {
+    Rules { rules: Vec<Rule> }
+    BlockRot { integrity: f32, rottable: Vec<u16>, tag: str }
+    ProtectedBlocks { tag: str }
+    Capped { limit: u32, rules: Vec<Rule> }
+}
+
+pub struct ProcessorList {
+    pub items: Vec<Processor>
+}
+
+pub fn empty_processors() -> ProcessorList { ProcessorList { items: [] } }
+
+priv fn jpart(v: std.json.Value, key: str) -> std.json.Value { v.get(key) catch { _ => .Null } }
+
+priv fn jlist(v: std.json.Value) -> Vec<std.json.Value> {
+    if v.is_null() { return [] }
+    if !v.is_array() { return [v.clone()] }
+    let out: Vec<std.json.Value> = []
+    for i in 0..v.len() { out.push(v.at(i) catch { _ => .Null }) }
+    out
+}
+
+priv fn parse_json_state(v: std.json.Value, t: blocks.Table) -> u16 {
+    if v.as_str() is .Some(s) { return resolve_state_str(t, s) }
+    let name = jpart(v, "id").as_str() ?? jpart(v, "Name").as_str() ?? "minecraft:air"
+    let cur = t.id(name) ?? blocks.AIR
+    let props = jpart(v, "properties")
+    if props.is_null() { props = jpart(v, "Properties") }
+    if props.is_object() {
+        for key in ["facing", "axis", "half", "type", "lit", "powered", "waterlogged", "age", "level", "layers", "part", "open", "hinge", "shape", "orientation", "north", "south", "east", "west", "up", "down", "hanging", "dusted", "cracked", "trial_spawner_state", "ominous", "vault_state", "stage", "persistent", "distance"] {
+            if props.get_view(key) is .Some(val) {
+                if val.as_str() is .Some(vs) { cur = t.with(cur, key, vs) }
+            }
+        }
+    }
+    cur
+}
+
+priv fn parse_pred(v: std.json.Value, t: blocks.Table) -> RulePred {
+    match jpart(v, "predicate_type").as_str() ?? "" {
+        "minecraft:block_match" => {
+            let st = t.id(jpart(v, "block").as_str() ?? "") ?? blocks.AIR
+            .BlockMatch { block: t.block(st) }
+        },
+        "minecraft:blockstate_match" => .BlockStateMatch { state: parse_json_state(jpart(v, "block_state"), t) },
+        "minecraft:random_block_match" => {
+            let st = t.id(jpart(v, "block").as_str() ?? "") ?? blocks.AIR
+            .RandomBlockMatch { block: t.block(st), prob: (jpart(v, "probability").as_f64() ?? 1.0).to_f32() }
+        },
+        "minecraft:tag_match" => {
+            let raw = jpart(v, "tag").as_str() ?? ""
+            let short = (raw.strip_prefix("#minecraft:") ?? raw.strip_prefix("minecraft:") ?? raw.strip_prefix("#") ?? raw).clone()
+            .TagMatch { tag: move short }
+        },
+        _ => .Always,
+    }
+}
+
+priv fn parse_rules(v: std.json.Value, t: blocks.Table) -> Vec<Rule> {
+    let out: Vec<Rule> = []
+    for r in jlist(v) {
+        let input = parse_pred(jpart(r, "input_predicate"), t)
+        let location = parse_pred(jpart(r, "location_predicate"), t)
+        let output_state = parse_json_state(jpart(r, "output_state"), t)
+        let bem = jpart(r, "block_entity_modifier")
+        let append_loot = if (jpart(bem, "type").as_str() ?? "") == "minecraft:append_loot" {
+            (jpart(bem, "loot_table").as_str() ?? "").clone()
+        } else {
+            ""
+        }
+        out.push(Rule { input: move input, location: move location, output_state, append_loot: move append_loot })
+    }
+    out
+}
+
+priv fn parse_processor(v: std.json.Value, t: blocks.Table) -> Option<Processor> {
+    match jpart(v, "processor_type").as_str() ?? "" {
+        "minecraft:rule" => .Some(.Rules { rules: parse_rules(jpart(v, "rules"), t) }),
+        "minecraft:block_rot" => {
+            let integrity = (jpart(v, "integrity").as_f64() ?? 1.0).to_f32()
+            let rottable: Vec<u16> = []
+            let tag = ""
+            let rb = jpart(v, "rottable_blocks")
+            if rb.as_str() is .Some(s) {
+                if s.starts_with("#") {
+                    tag = (s.strip_prefix("#minecraft:") ?? s.strip_prefix("#") ?? s).clone()
+                } else if t.id(s) is .Some(st) {
+                    rottable.push(t.block(st))
+                }
+            } else if rb.is_array() {
+                for one in jlist(rb) {
+                    if one.as_str() is .Some(s) {
+                        if t.id(s) is .Some(st) { rottable.push(t.block(st)) }
+                    }
+                }
+            }
+            .Some(.BlockRot { integrity, rottable: move rottable, tag: move tag })
+        },
+        "minecraft:protected_blocks" => {
+            let raw = jpart(v, "value").as_str() ?? ""
+            let short = (raw.strip_prefix("#minecraft:") ?? raw.strip_prefix("minecraft:") ?? raw.strip_prefix("#") ?? raw).clone()
+            .Some(.ProtectedBlocks { tag: move short })
+        },
+        "minecraft:capped" => {
+            let lim = (jpart(v, "limit").as_f64() ?? jpart(jpart(v, "limit"), "value").as_f64() ?? 1.0).to_u32()
+            let del = jpart(v, "delegate")
+            let rules = parse_rules(jpart(del, "rules"), t)
+            .Some(.Capped { limit: lim, rules: move rules })
+        },
+        _ => .None,
+    }
+}
+
+priv fn pred_matches(p: RulePred, state: u16, t: blocks.Table, mut r: rng.Old) -> bool {
+    match p {
+        .Always => true,
+        .BlockMatch { block } => t.block(state) == block,
+        .BlockStateMatch { state: want } => state == want,
+        .RandomBlockMatch { block, prob } => t.block(state) == block && r.part() < prob,
+        .TagMatch { tag } => t.is(state, tag),
+    }
+}
+
+/// Shared immutable registry of processor lists and template folder path.
+pub struct Store {
+    pub struct_dir: str
+    pub has_templates: bool
+    pub processors: Map<str, ProcessorList>
+    pub structure_void: u16
+    pub jigsaw_block: u16
+    pub structure_block: u16
+}
+
+pub fn Store.empty() -> Store {
+    Store {
+        struct_dir: "",
+        has_templates: false,
+        processors: Map.new(),
+        structure_void: 0,
+        jigsaw_block: 0,
+        structure_block: 0,
+    }
+}
+
+/// Loads all `processor_list/*.json` files and checks whether `structure/` exists under `--data`.
+pub fn load_store(data: str, t: blocks.Table) -> Store needs { std.sys.Fs } {
+    let struct_dir = "$data/generated/data/minecraft/structure"
+    let has_templates = std.sys.Fs.exists(struct_dir) catch { _ => false }
+    let procs: Map<str, ProcessorList> = Map.new()
+    let pdir = "$data/generated/data/minecraft/worldgen/processor_list"
+    let entries = std.sys.Fs.list(pdir) catch { _ => [] }
+    for entry in entries {
+        if !entry.name.ends_with(".json") { continue }
+        let short = (entry.name.strip_suffix(".json") ?? "").clone()
+        let raw = registry.read("$pdir/${entry.name}") catch { _ => continue }
+        let val = std.json.Value.parse_bytes(raw) catch { _ => continue }
+        let items: Vec<Processor> = []
+        for p in jlist(jpart(val, "processors")) {
+            if parse_processor(p, t) is .Some(pr) { items.push(move pr) }
+        }
+        procs.insert("minecraft:$short", ProcessorList { items: move items })
+    }
+    Store {
+        struct_dir: move struct_dir,
+        has_templates,
+        processors: move procs,
+        structure_void: t.block(t.id("minecraft:structure_void") ?? blocks.AIR),
+        jigsaw_block: t.block(t.id("minecraft:jigsaw") ?? blocks.AIR),
+        structure_block: t.block(t.id("minecraft:structure_block") ?? blocks.AIR),
+    }
+}
+
+/// Lightweight metadata of a `.nbt` template (size + jigsaw sockets) for fast jigsaw assembly
+/// without cloning all blocks, palettes, or entities on every candidate check.
+pub struct TemplateMeta {
+    pub sx: i32
+    pub sy: i32
+    pub sz: i32
+    pub jigsaws: Vec<JigsawInfo>
+}
+
+/// Per-worker lazy cache of loaded `.nbt` templates and their lightweight jigsaw metadata.
+pub struct Cache {
+    loaded: Map<str, Option<Template>>
+    meta: Map<str, Option<TemplateMeta>>
+}
+
+pub fn Cache.new() -> Cache { Cache { loaded: Map.new(), meta: Map.new() } }
+
+/// Returns lightweight `(sx, sy, sz, jigsaws)` metadata for `name` without cloning blocks/NBT.
+pub fn Cache.get_meta(mut cache: Cache, store: Store, name: str, t: blocks.Table) -> Option<TemplateMeta> needs { std.sys.Fs } {
+    if !store.has_templates || name.is_empty() || name == "minecraft:empty" { return .None }
+    if cache.meta.get_view(name) is .Some(hit) { return hit.to_owned() }
+    let short = name.strip_prefix("minecraft:") ?? name
+    let path = "${store.struct_dir}/$short.nbt"
+    let tpl = read_template(path, name, t)
+    let m: Option<TemplateMeta> = match tpl {
+        .Some(ref_t) => .Some(TemplateMeta { sx: ref_t.sx, sy: ref_t.sy, sz: ref_t.sz, jigsaws: ref_t.jigsaws.clone() }),
+        .None => .None,
+    }
+    cache.loaded.insert(name.clone(), move tpl)
+    cache.meta.insert(name.clone(), m.clone())
+    m
+}
+
+/// Returns the parsed template for `name` (e.g. `"minecraft:village/plains/houses/plains_small_house_1"`),
+/// loading and caching it on first access.
+pub fn Cache.get(mut cache: Cache, store: Store, name: str, t: blocks.Table) -> Option<Template> needs { std.sys.Fs } {
+    if !store.has_templates || name.is_empty() || name == "minecraft:empty" { return .None }
+    if cache.loaded.get_view(name) is .Some(hit) { return hit.to_owned() }
+    let short = name.strip_prefix("minecraft:") ?? name
+    let path = "${store.struct_dir}/$short.nbt"
+    let tpl = read_template(path, name, t)
+    let m: Option<TemplateMeta> = match tpl {
+        .Some(ref_t) => .Some(TemplateMeta { sx: ref_t.sx, sy: ref_t.sy, sz: ref_t.sz, jigsaws: ref_t.jigsaws.clone() }),
+        .None => .None,
+    }
+    cache.meta.insert(name.clone(), move m)
+    cache.loaded.insert(name.clone(), tpl.clone())
+    tpl
+}
+
+/// Placement options for placing a template into a chunk.
+pub struct PlaceOpts {
+    pub ox: i32
+    pub oy: i32
+    pub oz: i32
+    pub mirror: Mirror
+    pub rot: Rotation
+    pub palette_idx: u64
+    pub proc_name: str
+    pub ignore_waterlogging: bool
+    pub keep_air: bool
+    pub seed: i64
+    pub integrity: f32 = 1.0
+    pub chest_loot: str = ""
+}
+
+/// Replaces any existing block entity tag at `(wx, wy, wz)` in `c.tags` with `new_tag`.
+pub fn set_block_entity(mut c: chunk.Chunk, wx: i32, wy: i32, wz: i32, move new_tag: nbt.Tag) {
+    let i = 0u64
+    while i < c.tags.len() {
+        let tx = ((c.tags[i].at("x") ?? .Int(0)).whole() ?? 0).to_i32()
+        let ty = ((c.tags[i].at("y") ?? .Int(0)).whole() ?? 0).to_i32()
+        let tz = ((c.tags[i].at("z") ?? .Int(0)).whole() ?? 0).to_i32()
+        if tx == wx && ty == wy && tz == wz {
+            c.tags[i] = move new_tag
+            return
+        }
+        i += 1
+    }
+    c.tags.push(move new_tag)
+}
+
+/// Removes any block entity tag at `(wx, wy, wz)` in `c.tags`.
+pub fn clear_block_entity(mut c: chunk.Chunk, wx: i32, wy: i32, wz: i32) {
+    let i = 0u64
+    while i < c.tags.len() {
+        let tx = ((c.tags[i].at("x") ?? .Int(0)).whole() ?? 0).to_i32()
+        let ty = ((c.tags[i].at("y") ?? .Int(0)).whole() ?? 0).to_i32()
+        let tz = ((c.tags[i].at("z") ?? .Int(0)).whole() ?? 0).to_i32()
+        if tx == wx && ty == wy && tz == wz {
+            let _ = try c.tags.remove(i)
+            return
+        }
+        i += 1
+    }
+}
+
+/// Places a template into `c` (strictly clipped to `c`'s 16x16 XZ footprint).
+/// Applies rotation/mirroring, processors, waterlogging, block entities, loot seeds and roster entities.
+pub fn place_into_chunk(mut c: chunk.Chunk, store: Store, tpl: Template, opts: PlaceOpts, t: blocks.Table) {
+    let x0 = c.x * 16
+    let z0 = c.z * 16
+    let x1 = x0 + 15
+    let z1 = z0 + 15
+    let bbox = Box3.from_size(opts.ox, opts.oy, opts.oz, tpl.sx, tpl.sy, tpl.sz, opts.mirror, opts.rot)
+    if !bbox.intersects_xz(x0, z0, x1, z1) { return }
+
+    let pidx = if opts.palette_idx < tpl.palettes.len() { opts.palette_idx } else { 0u64 }
+    let palette = tpl.palettes[pidx]
+    let procs = store.processors.lookup(opts.proc_name) ?? empty_processors()
+
+    // Pre-compute deterministic capped rule targets across the whole template so chunk boundaries agree.
+    let capped_out: Map<u64, (u16, str)> = Map.new()
+    for p in procs.items {
+        if p is .Capped { limit, rules } {
+            if limit == 0 || rules.is_empty() { continue }
+            let cands: Vec<u64> = []
+            for bi in 0..tpl.blocks.len() {
+                let pb = tpl.blocks[bi]
+                if pb.state_idx.to_u64() >= palette.len() { continue }
+                let st = palette[pb.state_idx.to_u64()]
+                for rule in rules {
+                    let dummy = rng.old(opts.seed ^ bi.to_i64())
+                    if pred_matches(rule.input, st, t, mut dummy) {
+                        cands.push(bi)
+                        break
+                    }
+                }
+            }
+            // Fisher-Yates shuffle with deterministic placement seed.
+            let sr = rng.old(opts.seed ^ 0x517C_C1B7)
+            let n = cands.len()
+            let k = n
+            while k > 1 {
+                let j = sr.below(k.to_u32()).to_u64()
+                k -= 1
+                let tmp = cands[k]
+                cands[k] = cands[j]
+                cands[j] = tmp
+            }
+            let applied = 0u32
+            for bi in cands {
+                if applied >= limit { break }
+                let pb = tpl.blocks[bi]
+                let st = palette[pb.state_idx.to_u64()]
+                for rule in rules {
+                    let rr = rng.old(opts.seed ^ (bi.to_i64().wrapping_mul(31)))
+                    if pred_matches(rule.input, st, t, mut rr) {
+                        capped_out.insert(bi, (rule.output_state, rule.append_loot.clone()))
+                        applied += 1
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    // Place blocks clipped to this chunk.
+    let markers: Vec<(i32, i32, i32, str)> = []
+    for bi in 0..tpl.blocks.len() {
+        let pb = tpl.blocks[bi]
+        if pb.state_idx.to_u64() >= palette.len() { continue }
+        let raw_st = palette[pb.state_idx.to_u64()]
+        if t.block(raw_st) == store.structure_void { continue }
+        if !opts.keep_air && raw_st == blocks.AIR { continue }
+
+        let (dx, dy, dz) = transform_pos(pb.x, pb.y, pb.z, opts.mirror, opts.rot)
+        let wx = opts.ox + dx
+        let wy = opts.oy + dy
+        let wz = opts.oz + dz
+        if wx < x0 || wx > x1 || wz < z0 || wz > z1 || !c.in_height(wy) { continue }
+
+        // Resolve jigsaw -> final_state; structure_block -> data marker + air.
+        let place_st = raw_st
+        let be_tag = pb.nbt.clone()
+        let bnum = t.block(raw_st)
+        if bnum == store.jigsaw_block {
+            let fs_str = if be_tag is .Some(jnbt) { (jnbt.at("final_state") ?? .Text("minecraft:air")).text() } else { "minecraft:air" }
+            if fs_str == "minecraft:structure_void" { continue }
+            place_st = resolve_state_str(t, fs_str)
+            be_tag = .None
+        } else if bnum == store.structure_block {
+            if be_tag is .Some(snbt) {
+                let meta = (snbt.at("metadata") ?? .Text("")).text()
+                if !meta.is_empty() { markers.push((wx, wy, wz, move meta)) }
+            }
+            place_st = blocks.AIR
+            be_tag = .None
+        }
+
+        // Transform block state by mirror and rotation.
+        place_st = transform_state(t, place_st, opts.mirror, opts.rot)
+        let existing = c.get(wx, wy, wz)
+
+        // Each place has its own luck, the same one whichever chunk asks.
+        let br = rng.old(rng.mth_seed(wx, wy, wz) ^ opts.seed)
+        if opts.integrity < 1.0 && br.part() >= opts.integrity { continue }
+        let skip = false
+        let extra_loot = ""
+        for p in procs.items {
+            match p {
+                .ProtectedBlocks { tag } => {
+                    if !tag.is_empty() && t.is(existing, tag) { skip = true; break }
+                },
+                .BlockRot { integrity, rottable, tag } => {
+                    let can_rot = if !tag.is_empty() {
+                        t.is(place_st, tag)
+                    } else if !rottable.is_empty() {
+                        rottable.contains(t.block(place_st))
+                    } else {
+                        true
+                    }
+                    if can_rot && integrity < 1.0 && br.part() >= integrity { skip = true; break }
+                },
+                .Rules { rules } => {
+                    for rule in rules {
+                        if pred_matches(rule.input, place_st, t, mut br) && pred_matches(rule.location, existing, t, mut br) {
+                            place_st = transform_state(t, rule.output_state, opts.mirror, opts.rot)
+                            if !rule.append_loot.is_empty() { extra_loot = rule.append_loot.clone() }
+                            break
+                        }
+                    }
+                },
+                .Capped { .. } => {
+                    if capped_out.lookup(bi) is .Some((cst, cloot)) {
+                        place_st = transform_state(t, cst, opts.mirror, opts.rot)
+                        if !cloot.is_empty() { extra_loot = cloot }
+                    }
+                },
+            }
+        }
+        if skip { continue }
+
+        // Waterlogging: if existing block has water and we allow waterlogging, set waterlogged=true.
+        if !opts.ignore_waterlogging && t.has(existing, blocks.HAS_WATER) && t.value(place_st, "waterlogged") == "false" {
+            place_st = t.with(place_st, "waterlogged", "true")
+        }
+
+        c.set(wx, wy, wz, place_st)
+
+        // Block entity & loot table handling.
+        if !extra_loot.is_empty() {
+            let tag = be_tag ?? .Group([nbt.field("id", .Text("minecraft:brushable_block"))])
+            tag = tag.put("x", .Int(wx)).put("y", .Int(wy)).put("z", .Int(wz)).put("keepPacked", .Byte(0))
+            tag = tag.put("LootTable", .Text(extra_loot)).put("LootTableSeed", .Long(br.long().cast_unsigned()))
+            set_block_entity(mut c, wx, wy, wz, move tag)
+        } else if be_tag is .Some(raw_be) {
+            let tag = raw_be.put("x", .Int(wx)).put("y", .Int(wy)).put("z", .Int(wz)).put("keepPacked", .Byte(0))
+            if tag.at("LootTable") is .Some(_) {
+                let cur_seed = (tag.at("LootTableSeed") ?? .Long(0)).whole() ?? 0
+                if cur_seed == 0 { tag = tag.put("LootTableSeed", .Long(br.long().cast_unsigned())) }
+            }
+            set_block_entity(mut c, wx, wy, wz, move tag)
+        } else {
+            clear_block_entity(mut c, wx, wy, wz)
+        }
+    }
+
+    // Resolve structure_block data markers (chests, loot tables, drowned spawns).
+    let chest_default = t.id("minecraft:chest") ?? blocks.AIR
+    let chest_block = t.block(chest_default)
+    for m in markers {
+        let (mx, my, mz, meta) = m
+        let mr = rng.old(rng.mth_seed(mx, my, mz) ^ opts.seed)
+        if meta == "drowned" {
+            let dtag = nbt.Tag.Group([
+                nbt.field("id", .Text("minecraft:drowned")),
+                nbt.field("Pos", .List([.Double(mx.to_f64() + 0.5), .Double(my.to_f64()), .Double(mz.to_f64() + 0.5)])),
+                nbt.field("Rotation", .List([.Float(0.0), .Float(0.0)])),
+                nbt.field("PersistenceRequired", .Byte(1)),
+            ])
+            c.mobs.push(move dtag)
+            continue
+        }
+        let table = match meta {
+            "supply_chest" => "minecraft:chests/shipwreck_supply",
+            "map_chest" => "minecraft:chests/shipwreck_map",
+            "treasure_chest" => "minecraft:chests/shipwreck_treasure",
+            "Chest" => "minecraft:chests/end_city_treasure",
+            "chest" => opts.chest_loot,
+            _ => "",
+        }
+        if table.is_empty() { continue }
+        // If a chest exists at (mx, my - 1, mz) (igloo/shipwreck/end_city), attach LootTable there;
+        // otherwise place a chest directly at (mx, my, mz) (ocean ruins).
+        if my - 1 >= c.min_y && t.block(c.get(mx, my - 1, mz)) == chest_block {
+            let tag = nbt.Tag.Group([
+                nbt.field("id", .Text("minecraft:chest")),
+                nbt.field("x", .Int(mx)),
+                nbt.field("y", .Int(my - 1)),
+                nbt.field("z", .Int(mz)),
+                nbt.field("keepPacked", .Byte(0)),
+                nbt.field("LootTable", .Text(table.clone())),
+                nbt.field("LootTableSeed", .Long(mr.long().cast_unsigned())),
+            ])
+            set_block_entity(mut c, mx, my - 1, mz, move tag)
+        } else if chest_default != blocks.AIR {
+            let ex = c.get(mx, my, mz)
+            let cst = if !opts.ignore_waterlogging && t.has(ex, blocks.HAS_WATER) {
+                t.with(chest_default, "waterlogged", "true")
+            } else {
+                chest_default
+            }
+            c.set(mx, my, mz, cst)
+            let tag = nbt.Tag.Group([
+                nbt.field("id", .Text("minecraft:chest")),
+                nbt.field("x", .Int(mx)),
+                nbt.field("y", .Int(my)),
+                nbt.field("z", .Int(mz)),
+                nbt.field("keepPacked", .Byte(0)),
+                nbt.field("LootTable", .Text(table.clone())),
+                nbt.field("LootTableSeed", .Long(mr.long().cast_unsigned())),
+            ])
+            set_block_entity(mut c, mx, my, mz, move tag)
+        }
+    }
+
+    // Place entities from the template whose kind is in `roster.ALL` and position lies in this chunk.
+    for ent in tpl.entities {
+        let (dx, dy, dz) = transform_pos_f(ent.x, ent.y, ent.z, opts.mirror, opts.rot)
+        let wx = opts.ox.to_f64() + dx
+        let wy = opts.oy.to_f64() + dy
+        let wz = opts.oz.to_f64() + dz
+        let bx = wx.floor().to_i32()
+        let bz = wz.floor().to_i32()
+        if bx < x0 || bx > x1 || bz < z0 || bz > z1 { continue }
+        let yaw = 0.0f32
+        let pitch = 0.0f32
+        if ent.nbt.at("Rotation") is .Some(rlist) {
+            let arr = rlist.list()
+            if arr.len() >= 2 {
+                yaw = arr[0].real_or(0.0).to_f32()
+                pitch = arr[1].real_or(0.0).to_f32()
+            }
+        }
+        let nyaw = transform_yaw(yaw, opts.mirror, opts.rot)
+        let tag = ent.nbt.clone()
+        tag = tag.put("Pos", .List([.Double(wx), .Double(wy), .Double(wz)]))
+        tag = tag.put("Rotation", .List([.Float(nyaw), .Float(pitch)]))
+        tag = tag.put("PersistenceRequired", .Byte(1))
+        c.mobs.push(move tag)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ground Fitting (Vanilla Beardifier: `beard_thin`, `beard_box`, `bury`, `encapsulate`)
+// ---------------------------------------------------------------------------
+
+/// One structure piece's terrain-adaptation box for the beardifier.
+@derive(Copy, Eq)
+pub struct BeardBox {
+    pub box3: Box3
+    pub ground_delta: i32
+    pub mode: structures.Adaptation
+}
+
+/// Vanilla beardifier kernel contribution at integer offset `(dx, dy, dz)` within `[-12..11]`.
+pub fn beard_kernel(dx: i32, dy: i32, dz: i32) -> f32 {
+    if dx < -BEARD_RAD || dx >= BEARD_RAD || dy < -BEARD_RAD || dy >= BEARD_RAD || dz < -BEARD_RAD || dz >= BEARD_RAD {
+        return 0.0
+    }
+    let fx = dx.to_f64()
+    let fy = dy.to_f64() + 0.5
+    let fz = dz.to_f64()
+    let d2 = fx * fx + fz * fz + fy * fy
+    let denom = fx * fx + fz * fz + fy * fy * 0.5
+    if denom < 1.0e-6 { return 0.0 }
+    (-fy / denom * (-d2 / 16.0).exp()).to_f32()
+}
+
+/// Computes total beardifier density contribution at world block `(x, y, z)` from `boxes`.
+pub fn beard_density(boxes: [BeardBox], x: i32, y: i32, z: i32) -> f32 {
+    if boxes.len == 0 { return 0.0 }
+    let sum = 0.0f32
+    for b in boxes {
+        let bx = b.box3
+        let dx = if x < bx.min_x { bx.min_x - x } else if x > bx.max_x { x - bx.max_x } else { 0 }
+        let dz = if z < bx.min_z { bx.min_z - z } else if z > bx.max_z { z - bx.max_z } else { 0 }
+        if dx >= BEARD_RAD || dz >= BEARD_RAD { continue }
+        match b.mode {
+            .None => (),
+            .BeardThin => {
+                let dy = y - (bx.min_y + b.ground_delta)
+                if dy >= -BEARD_RAD && dy < BEARD_RAD {
+                    sum += beard_kernel(dx, dy, dz) * 0.8
+                }
+            },
+            .BeardBox => {
+                let gy = bx.min_y + b.ground_delta
+                let dy = if y < gy { y - gy } else if y > bx.max_y { y - bx.max_y } else { 0 }
+                if dy >= -BEARD_RAD && dy < BEARD_RAD {
+                    let k = if y >= gy && y <= bx.max_y && dx == 0 && dz == 0 { -1.0f32 } else { beard_kernel(dx, dy, dz) }
+                    sum += k * 0.8
+                }
+            },
+            .Bury => {
+                let dy = if y < bx.min_y { bx.min_y - y } else if y > bx.max_y { y - bx.max_y } else { 0 }
+                let d = (dx * dx + dy * dy + dz * dz).to_f64().sqrt()
+                let v = 1.0 - d / 6.0
+                if v > 0.0 { sum += v.to_f32() }
+            },
+            .Encapsulate => {
+                let dy = if y < bx.min_y { bx.min_y - y } else if y > bx.max_y { y - bx.max_y } else { 0 }
+                let d = (dx * dx + dy * dy + dz * dz).to_f64().sqrt()
+                let v = 1.0 - d / 6.0
+                if v > 0.0 { sum += v.to_f32() * 0.8 }
+            },
+        }
+    }
+    sum
+}

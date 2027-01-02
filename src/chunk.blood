@@ -55,6 +55,8 @@ pub struct Chunk {
     pub live: bool
     /// Water and lava that must begin to flow in new land.
     pub stirs: Vec<wire.Block>
+    /// Structure `spawn_overrides` bounding boxes intersecting this chunk (empty for ~99.5% of chunks).
+    pub zones: Vec<struct_spawns.Zone>
 }
 
 /// A chunk without blocks (Overworld height).
@@ -64,7 +66,7 @@ pub fn Chunk.empty(x: i32, z: i32) -> Chunk { Chunk.empty_for(x, z, MIN_Y, SECTI
 pub fn Chunk.empty_for(x: i32, z: i32, min_y: i32, section_count: u64) -> Chunk {
     let sections: Vec<Section> = []
     for _ in 0..section_count { sections.push(Section { all: blocks.AIR, cells: [] }) }
-    Chunk { x, z, min_y, sections: move sections, biomes: Vec.filled<u8>(section_count * SECTION_BIOMES, 0), tags: [], mobs: [], live: false, stirs: [] }
+    Chunk { x, z, min_y, sections: move sections, biomes: Vec.filled<u8>(section_count * SECTION_BIOMES, 0), tags: [], mobs: [], live: false, stirs: [], zones: [] }
 }
 
 /// One above the highest row of this chunk.

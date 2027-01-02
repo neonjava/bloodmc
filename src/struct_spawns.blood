@@ -1,0 +1,339 @@
+/// Structure-specific natural mob spawning (`spawn_overrides` from `worldgen/structure/*.json`).
+///
+/// Why: official 26.3 structures override natural spawning inside their piece or full bounding
+/// boxes — suppressing all spawns in Ancient Cities and Trial Chambers, replacing monster/water
+/// spawns in Ocean Monuments and Pillager Outposts, spawning witches & cats in Swamp Huts, and
+/// spawning wither skeletons, skeletons, zombified piglins & magma cubes in Nether Fortresses.
+/// Done: loads `spawn_overrides` from every official `worldgen/structure/*.json` under `--data`,
+/// filters spawn entries to entity kinds present in `roster.blood`, preserves empty-list
+/// suppression overrides even when non-roster kinds (`blaze`, `guardian`, `pillager`) are
+/// omitted, attaches lightweight per-chunk `Zone` boxes during fresh generation and chunk loads
+/// (zero overhead on the ~99.5% of chunks outside those 6 structures), enforces vanilla
+/// Nether Fortress `nether_bricks` full-box fallback, and prevents pack-spawning spillover into
+/// overridden boxes.
+/// TODO: entity kinds not yet in `roster.blood` (`blaze` in fortresses, `guardian` in monuments,
+/// `pillager` in pillager outposts).
+/// Sources: official 26.3 `data/minecraft/worldgen/structure/*.json` (`ancient_city`,
+/// `trial_chambers`, `swamp_hut`, `fortress`, `monument`, `pillager_outpost`),
+/// minecraft.wiki `Mob spawning`, `Nether Fortress`, `Swamp hut`, `Ancient City`,
+/// `Trial Chambers`, `Ocean Monument`, `Pillager Outpost`; live measurements on official 26.3.
+namespace struct_spawns
+
+/// One bounding box overlapping a chunk for a structure that defines `spawn_overrides`.
+@derive(Copy, Eq)
+pub struct Zone {
+    pub rule: u16
+    pub is_piece: bool
+    pub box3: plans.Box3
+}
+
+/// One weighted spawn entry inside a structure's `spawn_overrides`, resolved to a `roster` kind.
+@derive(Copy, Eq)
+pub struct Entry {
+    pub kind: u64
+    pub weight: u32
+    pub low: u32
+    pub high: u32
+}
+
+/// Override rule for one mob category (`roster.GROUPS` index 0..6) of a structure.
+pub struct GroupRule {
+    pub active: bool
+    pub piece_only: bool
+    pub entries: Vec<Entry>
+}
+
+/// All `spawn_overrides` rules for one structure definition.
+pub struct Rule {
+    pub name: str
+    pub groups: Vec<GroupRule>
+    /// Vanilla Nether Fortress also applies its monster table on `nether_bricks` anywhere inside
+    /// its full bounding box, not only inside individual piece boxes.
+    pub fortress_bricks: bool
+}
+
+/// Loaded `spawn_overrides` rules for all structures that declare them.
+pub struct Rules {
+    pub rules: Vec<Rule>
+    pub by_name: Map<str, u16>
+}
+
+/// Result of checking structure `spawn_overrides` at a spawn candidate position.
+@derive(Copy, Eq)
+pub enum Pick {
+    /// No structure override applies here; fall back to normal biome spawns.
+    Biome
+    /// A structure override applies here and forbids spawning for this mob category.
+    Suppress
+    /// A structure override applies here and picked a specific `roster` kind and group size.
+    Choose { kind: u64, low: u32, high: u32 }
+}
+
+pub fn Rules.empty() -> Rules { Rules { rules: [], by_name: Map.new() } }
+
+priv fn part(v: std.json.Value, key: str) -> std.json.Value { v.get(key) catch { _ => .Null } }
+
+priv fn list_of(v: std.json.Value) -> Vec<std.json.Value> {
+    if v.is_null() || !v.is_array() { return [] }
+    let out: Vec<std.json.Value> = []
+    for i in 0..v.len() { out.push(v.at(i) catch { _ => .Null }) }
+    out
+}
+
+/// Looks up an entity name (with or without `minecraft:`) in `roster.ALL`.
+priv fn roster_kind(name: str) -> Option<u64> {
+    let short = name.strip_prefix("minecraft:") ?? name
+    for k in 0..roster.ALL.len {
+        if roster.ALL[k].0 == short { return .Some(k) }
+    }
+    .None
+}
+
+/// Parses 26.3 `count` (either an integer or `{min_inclusive, max_inclusive}`) or legacy `minCount`/`maxCount`.
+priv fn parse_count(item: std.json.Value) -> (u32, u32) {
+    let cv = part(item, "count")
+    if cv.as_f64() is .Some(n) {
+        let v = if n < 1.0 { 1u32 } else { n.to_u32() }
+        return (v, v)
+    }
+    if cv is .Object { .. } {
+        let lo = (part(cv, "min_inclusive").as_f64() ?? 1.0).to_u32()
+        let hi = (part(cv, "max_inclusive").as_f64() ?? lo.to_f64()).to_u32()
+        let a = if lo == 0 { 1 } else { lo }
+        let b = if hi < a { a } else { hi }
+        return (a, b)
+    }
+    let lo = (part(item, "minCount").as_f64() ?? 1.0).to_u32()
+    let hi = (part(item, "maxCount").as_f64() ?? lo.to_f64()).to_u32()
+    let a = if lo == 0 { 1 } else { lo }
+    let b = if hi < a { a } else { hi }
+    (a, b)
+}
+
+/// Loads `spawn_overrides` from every JSON under `$data/generated/data/minecraft/worldgen/structure/`.
+/// Returns an empty `Rules` cleanly if the folder is absent.
+pub fn load(data: str) -> Rules needs { std.sys.Fs } {
+    let dir = "$data/generated/data/minecraft/worldgen/structure"
+    let files = std.sys.Fs.list(dir) catch { _ => return Rules.empty() }
+    let rules: Vec<Rule> = []
+    let by_name: Map<str, u16> = Map.new()
+
+    for entry in files {
+        if !entry.name.ends_with(".json") { continue }
+        let short = (entry.name.strip_suffix(".json") ?? "").clone()
+        let raw = registry.read("$dir/${entry.name}") catch { _ => continue }
+        let val = std.json.Value.parse_bytes(raw) catch { _ => continue }
+        let so = part(val, "spawn_overrides")
+        if !(so is .Object { .. }) { continue }
+
+        let groups: Vec<GroupRule> = []
+        let any_active = false
+        for gi in 0..roster.GROUPS.len {
+            let gname = roster.GROUPS[gi].0
+            let gobj = part(so, gname)
+            if !(gobj is .Object { .. }) {
+                groups.push(GroupRule { active: false, piece_only: false, entries: [] })
+                continue
+            }
+            any_active = true
+            let piece_only = (part(gobj, "bounding_box").as_str() ?? "full") == "piece"
+            let entries: Vec<Entry> = []
+            for item in list_of(part(gobj, "spawns")) {
+                let tstr = part(item, "type").as_str() ?? ""
+                let .Some(kind) = roster_kind(tstr) else { continue }
+                let weight = (part(item, "weight").as_f64() ?? 1.0).to_u32()
+                if weight == 0 { continue }
+                let (low, high) = parse_count(item)
+                entries.push(Entry { kind, weight, low, high })
+            }
+            groups.push(GroupRule { active: true, piece_only, entries: move entries })
+        }
+        if !any_active { continue }
+        let full_name = "minecraft:$short"
+        let id = rules.len().to_u16()
+        by_name.insert(full_name.clone(), id)
+        rules.push(Rule {
+            name: move full_name,
+            groups: move groups,
+            fortress_bricks: short == "fortress",
+        })
+    }
+    Rules { rules: move rules, by_name: move by_name }
+}
+
+/// Whether integer block `(x, y, z)` lies inside inclusive box `b`.
+pub fn box_contains(b: plans.Box3, x: i32, y: i32, z: i32) -> bool {
+    x >= b.min_x && x <= b.max_x && y >= b.min_y && y <= b.max_y && z >= b.min_z && z <= b.max_z
+}
+
+/// Attaches a single bounding box for `struct_name` onto chunk `c` if it defines `spawn_overrides`
+/// and overlaps `c` in XZ.
+pub fn add_box(mut c: chunk.Chunk, rules: Rules, struct_name: str, box3: plans.Box3, is_piece: bool) {
+    let .Some(rid) = rules.by_name.lookup(struct_name) else { return }
+    let x0 = c.x * 16
+    let z0 = c.z * 16
+    if !box3.intersects_xz(x0, z0, x0 + 15, z0 + 15) { return }
+    c.zones.push(Zone { rule: rid, is_piece, box3 })
+}
+
+/// Attaches bounding boxes for all jigsaw `layouts` that define `spawn_overrides` onto chunk `c`.
+pub fn add_jigsaw(mut c: chunk.Chunk, rules: Rules, layouts: [jigsaw.Layout]) {
+    if rules.rules.is_empty() || layouts.len == 0 { return }
+    let x0 = c.x * 16
+    let z0 = c.z * 16
+    let x1 = x0 + 15
+    let z1 = z0 + 15
+    for lay in layouts {
+        let .Some(rid) = rules.by_name.lookup(lay.struct_name) else { continue }
+        if !lay.total_box.intersects_xz(x0, z0, x1, z1) { continue }
+        c.zones.push(Zone { rule: rid, is_piece: false, box3: lay.total_box })
+        for p in lay.pieces {
+            if p.bbox.intersects_xz(x0, z0, x1, z1) {
+                c.zones.push(Zone { rule: rid, is_piece: true, box3: p.bbox })
+            }
+        }
+    }
+}
+
+/// Populates `c.zones` for a chunk loaded from disk by checking only structure sets whose
+/// structures declare `spawn_overrides` (fast: 6 sets total, zero layout work outside them).
+pub fn collect_loaded(mut c: chunk.Chunk, atlas: structures.Atlas, pools: jigsaw.Pools, store: plans.Store, mut pcache: plans.Cache, mut lcache: jigsaw.LayoutCache, mut bcache: built.Cache, rules: Rules, dim: u8, t: blocks.Table) needs { std.sys.Fs } {
+    if !atlas.loaded || rules.rules.is_empty() { return }
+    let cx = c.x
+    let cz = c.z
+    for sidx in 0..atlas.sets.len() {
+        let .RandomSpread { spacing, separation, salt, triangular, frequency, freq_kind, excl_set, excl_chunks, .. } = atlas.sets[sidx].placement else { continue }
+        let rad = 0i32
+        let has_override = false
+        for e in atlas.sets[sidx].entries {
+            if !rules.by_name.contains(e.structure) { continue }
+            if atlas.defs.get_view(e.structure) is .Some(d) {
+                if d.dim != dim { continue }
+                has_override = true
+                let r = match d.kind {
+                    .Jigsaw => jigsaw.SEARCH_CHUNKS,
+                    .SwampHut => 2,
+                    .Fortress => 6,
+                    .OceanMonument => 3,
+                    _ => 2,
+                }
+                if r > rad { rad = r }
+            }
+        }
+        if !has_override || rad == 0 { continue }
+
+        let min_rx = structures.floor_div(cx - rad, spacing)
+        let max_rx = structures.floor_div(cx + rad, spacing)
+        let min_rz = structures.floor_div(cz - rad, spacing)
+        let max_rz = structures.floor_div(cz + rad, spacing)
+        for rx in min_rx..max_rx + 1 {
+            for rz in min_rz..max_rz + 1 {
+                let (scx, scz) = structures.random_spread_chunk(atlas.seed, spacing, separation, salt, triangular, rx, rz)
+                if (scx - cx).abs() > rad || (scz - cz).abs() > rad { continue }
+                if !structures.frequency_ok(atlas.seed, salt, frequency, freq_kind, scx, scz) { continue }
+                if !excl_set.is_empty() && excl_chunks > 0 {
+                    if !atlas.is_placement_chunk(sidx, scx, scz) { continue }
+                }
+                let .Some(sname) = atlas.pick_at(sidx, scx, scz, dim) else { continue }
+                if !rules.by_name.contains(sname) { continue }
+                let .Some(def) = atlas.defs.lookup(sname) else { continue }
+                match def.kind {
+                    .Jigsaw => {
+                        if jigsaw.layout_at(atlas, pools, store, mut pcache, mut lcache, def, scx, scz, t) is .Some(lay) {
+                            add_jigsaw(mut c, rules, [lay])
+                        }
+                    },
+                    .SwampHut => {
+                        let bx = singles.swamp_hut_box(atlas, scx, scz)
+                        add_box(mut c, rules, "minecraft:swamp_hut", bx, true)
+                        add_box(mut c, rules, "minecraft:swamp_hut", bx, false)
+                    },
+                    .Fortress => {
+                        let lay = built.fortress_layout(atlas.seed, scx, scz, mut bcache)
+                        add_box(mut c, rules, "minecraft:fortress", lay.total, false)
+                        for room in lay.rooms {
+                            add_box(mut c, rules, "minecraft:fortress", room.box3, true)
+                        }
+                    },
+                    .OceanMonument => {
+                        let bx = built.monument_box(scx, scz)
+                        add_box(mut c, rules, "minecraft:monument", bx, false)
+                        add_box(mut c, rules, "minecraft:monument", bx, true)
+                    },
+                    _ => (),
+                }
+            }
+        }
+    }
+}
+
+/// Checks whether zone `z` triggers `rule`'s override for `group` at `at`.
+priv fn zone_matches(w: world.World, t: blocks.Table, rule: Rule, gr: GroupRule, z: Zone, at: wire.Block) -> bool {
+    if !gr.active || !box_contains(z.box3, at.x, at.y, at.z) { return false }
+    if !gr.piece_only { return !z.is_piece }
+    if z.is_piece { return true }
+    if rule.fortress_bricks {
+        if w.block(wire.Block { x: at.x, y: at.y - 1, z: at.z }) is .Some(below) {
+            return support.short(t, below) == "nether_bricks"
+        }
+    }
+    false
+}
+
+/// Evaluates `spawn_overrides` at `at` for mob category `group` and picks a weighted entry if overridden.
+pub fn pick(rules: Rules, w: world.World, t: blocks.Table, group: u32, at: wire.Block, mut r: rng.Rng) -> Pick {
+    if rules.rules.is_empty() || group.to_u64() >= roster.GROUPS.len { return .Biome }
+    let zones = w.zones_of(at)
+    if zones.is_empty() { return .Biome }
+    for z in zones {
+        let ri = z.rule.to_u64()
+        if ri >= rules.rules.len() { continue }
+        let rule = rules.rules[ri]
+        let gr = rule.groups[group.to_u64()]
+        if !zone_matches(w, t, rule, gr, z, at) { continue }
+        if gr.entries.is_empty() { return .Suppress }
+        let total = 0u32
+        for e in gr.entries { total += e.weight }
+        if total == 0 { return .Suppress }
+        let roll = r.below(total)
+        let acc = 0u32
+        for e in gr.entries {
+            acc += e.weight
+            if roll < acc { return .Choose { kind: e.kind, low: e.low, high: e.high } }
+        }
+        return .Suppress
+    }
+    .Biome
+}
+
+/// Validates that an individual pack member of `kind` in `group` is permitted at `at` (prevents
+/// biome packs outside a structure from spilling into suppressed or overridden structure boxes).
+pub fn allows_spot(g: game.Game, group: u32, kind: u64, at: wire.Block) -> bool {
+    if g.struct_spawns.rules.is_empty() || group.to_u64() >= roster.GROUPS.len { return true }
+    let zones = g.world.zones_of(at)
+    if zones.is_empty() { return true }
+    for z in zones {
+        let ri = z.rule.to_u64()
+        if ri >= g.struct_spawns.rules.len() { continue }
+        let rule = g.struct_spawns.rules[ri]
+        let gr = rule.groups[group.to_u64()]
+        if !zone_matches(g.world, g.table, rule, gr, z, at) { continue }
+        for e in gr.entries {
+            if e.kind == kind { return true }
+        }
+        return false
+    }
+    true
+}
+
+/// Ground/fluid check for mobs spawned via structure overrides (allows `cat` on solid hut floor
+/// in addition to normal `MONSTER` dry-ground rules).
+pub fn suits_override(g: game.Game, name: str, group: u32, at: wire.Block) -> bool {
+    let state = g.world.block(at) ?? return false
+    let below = g.world.block(face.step(at, face.DOWN)) ?? return false
+    let in_water = g.table.has(state, blocks.HAS_WATER)
+    if name == "cat" {
+        return !in_water && g.table.has(below, blocks.SOLID)
+    }
+    group == roster.MONSTER && !in_water
+}

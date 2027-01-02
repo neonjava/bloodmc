@@ -11,6 +11,16 @@ const PARTS: f32 = 10_000.0
 
 const KEYS: [str; 6] = ["temperature", "humidity", "continentalness", "erosion", "weirdness", "depth"]
 
+/// One BVH node over 7 coordinates: 5 horizontal climate axes, depth, and offset (target 0).
+priv struct BvhNode {
+    lo: [i64; 7]
+    hi: [i64; 7]
+    /// If `count > 0`, leaf covering `order[first..first + count]`; else internal with children `first`, `second`.
+    first: u32
+    second: u32
+    count: u32
+}
+
 pub struct Climate {
     /// For each entry five ranges, and which range of depths it has.
     ranges: Vec<i64>
@@ -18,6 +28,9 @@ pub struct Climate {
     biomes: Vec<u8>
     of_depth: Vec<u8>
     depths: Vec<(i64, i64)>
+    /// Exact 7D BVH for fast single-point biome lookup.
+    bvh: Vec<BvhNode>
+    order: Vec<u32>
 }
 
 /// The best entry for each range of depths at one column.
@@ -28,10 +41,12 @@ pub struct Column {
 
 priv fn whole(v: std.json.Value) -> i64 { ((v.as_f64() ?? 0.0) * PARTS.to_f64()).round().to_i64() }
 
+pub fn empty() -> Climate { Climate { ranges: [], offsets: [], biomes: [], of_depth: [], depths: [], bvh: [], order: [] } }
+
 pub fn parse(text: [u8], r: registry.Registries) -> Climate fails { registry.Problem } {
     let file = std.json.Value.parse_bytes(text) catch { _ => fail registry.Problem { what: "the report about biomes is not JSON" } }
     let list = density.part(file, "biomes")?
-    let c = Climate { ranges: [], offsets: [], biomes: [], of_depth: [], depths: [] }
+    let c = Climate { ranges: [], offsets: [], biomes: [], of_depth: [], depths: [], bvh: [], order: [] }
     for i in 0..list.len() {
         let entry = list.at(i) catch { _ => .Null }
         let places = density.part(entry, "parameters")?
@@ -53,7 +68,155 @@ pub fn parse(text: [u8], r: registry.Registries) -> Climate fails { registry.Pro
         }
     }
     if c.biomes.is_empty() { fail registry.Problem { what: "the report about biomes is empty" } }
+    c.build_bvh()
     c
+}
+
+priv fn Climate.entry_lo(c: Climate, idx: u64, axis: u64) -> i64 {
+    if axis < 5 { c.ranges[idx * 10 + axis * 2] }
+    else if axis == 5 { c.depths[c.of_depth[idx].to_u64()].0 }
+    else { c.offsets[idx] }
+}
+
+priv fn Climate.entry_hi(c: Climate, idx: u64, axis: u64) -> i64 {
+    if axis < 5 { c.ranges[idx * 10 + axis * 2 + 1] }
+    else if axis == 5 { c.depths[c.of_depth[idx].to_u64()].1 }
+    else { c.offsets[idx] }
+}
+
+priv fn Climate.build_bvh(mut c: Climate) {
+    let n = c.biomes.len()
+    c.order = Vec.with_capacity(n)
+    for i in 0..n { c.order.push(i.to_u32()) }
+    if n > 0 { let _ = c.build_node(0, n) }
+}
+
+priv fn Climate.build_node(mut c: Climate, start: u64, end: u64) -> u32 {
+    let lo: [i64; 7] = [std.i64.MAX; 7]
+    let hi: [i64; 7] = [std.i64.MIN; 7]
+    let mid_lo: [i64; 7] = [std.i64.MAX; 7]
+    let mid_hi: [i64; 7] = [std.i64.MIN; 7]
+    for pos in start..end {
+        let idx = c.order[pos].to_u64()
+        for ax in 0..7u64 {
+            let a = c.entry_lo(idx, ax)
+            let b = c.entry_hi(idx, ax)
+            if a < lo[ax] { lo[ax] = a }
+            if b > hi[ax] { hi[ax] = b }
+            let m = a + b
+            if m < mid_lo[ax] { mid_lo[ax] = m }
+            if m > mid_hi[ax] { mid_hi[ax] = m }
+        }
+    }
+    let cnt = end - start
+    let my_id = c.bvh.len().to_u32()
+    if cnt <= 8 {
+        c.bvh.push(BvhNode { lo, hi, first: start.to_u32(), second: 0, count: cnt.to_u32() })
+        return my_id
+    }
+    // Split along the axis with the largest midpoint span.
+    let best_ax = 0u64
+    let best_span = -1i64
+    for ax in 0..7u64 {
+        let span = mid_hi[ax] - mid_lo[ax]
+        if span > best_span {
+            best_span = span
+            best_ax = ax
+        }
+    }
+    if best_span <= 0 {
+        c.bvh.push(BvhNode { lo, hi, first: start.to_u32(), second: 0, count: cnt.to_u32() })
+        return my_id
+    }
+    let pivot = mid_lo[best_ax] + best_span / 2
+    // Partition c.order[start..end] around pivot on best_ax.
+    let i = start
+    let j = end
+    while i < j {
+        let idx = c.order[i].to_u64()
+        let m = c.entry_lo(idx, best_ax) + c.entry_hi(idx, best_ax)
+        if m <= pivot {
+            i += 1
+        } else {
+            j -= 1
+            let tmp = c.order[i]
+            c.order[i] = c.order[j]
+            c.order[j] = tmp
+        }
+    }
+    let mid = i
+    if mid == start || mid == end { mid = start + cnt / 2 }
+    c.bvh.push(BvhNode { lo, hi, first: 0, second: 0, count: 0 })
+    let left = c.build_node(start, mid)
+    let right = c.build_node(mid, end)
+    c.bvh[my_id.to_u64()].first = left
+    c.bvh[my_id.to_u64()].second = right
+    my_id
+}
+
+priv fn node_dist(n: BvhNode, pt: [i64; 7]) -> i64 {
+    far(pt[0], n.lo[0], n.hi[0])
+        + far(pt[1], n.lo[1], n.hi[1])
+        + far(pt[2], n.lo[2], n.hi[2])
+        + far(pt[3], n.lo[3], n.hi[3])
+        + far(pt[4], n.lo[4], n.hi[4])
+        + far(pt[5], n.lo[5], n.hi[5])
+        + far(pt[6], n.lo[6], n.hi[6])
+}
+
+/// Fast exact single-point biome lookup using the 7D BVH (bit-for-bit identical to `column`+`biome`).
+pub fn Climate.biome_fast(c: Climate, at: [f32; 5], depth: f32) -> u8 {
+    if c.bvh.is_empty() { return c.biome(c.column(at), depth) }
+    let pt: [i64; 7] = [
+        quantized(at[0]),
+        quantized(at[1]),
+        quantized(at[2]),
+        quantized(at[3]),
+        quantized(at[4]),
+        quantized(depth),
+        0,
+    ]
+    let best_cost = std.i64.MAX
+    let best_entry = std.u32.MAX
+    let stack: Vec<(u32, i64)> = Vec.with_capacity(64)
+    stack.push((0, node_dist(c.bvh[0], pt)))
+    while !stack.is_empty() {
+        let (nid, lb) = stack.pop() catch { _ => break }
+        if lb > best_cost { continue }
+        let node = c.bvh[nid.to_u64()]
+        if node.count > 0 {
+            let start = node.first.to_u64()
+            let end = start + node.count.to_u64()
+            for pos in start..end {
+                let idx = c.order[pos].to_u64()
+                let k = idx * 10
+                let dpair = c.depths[c.of_depth[idx].to_u64()]
+                let cost = c.offsets[idx] * c.offsets[idx]
+                    + far(pt[0], c.ranges[k], c.ranges[k + 1])
+                    + far(pt[1], c.ranges[k + 2], c.ranges[k + 3])
+                    + far(pt[2], c.ranges[k + 4], c.ranges[k + 5])
+                    + far(pt[3], c.ranges[k + 6], c.ranges[k + 7])
+                    + far(pt[4], c.ranges[k + 8], c.ranges[k + 9])
+                    + far(pt[5], dpair.0, dpair.1)
+                if cost < best_cost || (cost == best_cost && idx.to_u32() < best_entry) {
+                    best_cost = cost
+                    best_entry = idx.to_u32()
+                }
+            }
+        } else {
+            let dl = node_dist(c.bvh[node.first.to_u64()], pt)
+            let dr = node_dist(c.bvh[node.second.to_u64()], pt)
+            // Push farther child first so nearer child is popped first.
+            if dl < dr {
+                if dr <= best_cost { stack.push((node.second, dr)) }
+                if dl <= best_cost { stack.push((node.first, dl)) }
+            } else {
+                if dl <= best_cost { stack.push((node.first, dl)) }
+                if dr <= best_cost { stack.push((node.second, dr)) }
+            }
+        }
+    }
+    c.biomes[best_entry.to_u64()]
 }
 
 fn far(v: i64, from: i64, to: i64) -> i64 {

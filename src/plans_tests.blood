@@ -1,0 +1,58 @@
+/// Unit tests for template coordinate transforms, block state rotation/mirroring,
+/// roster entity filtering, and beardifier density math.
+namespace plans_tests
+
+test "coordinate transforms match vanilla mirror-then-rotate" {
+    // Rot90: (x, z) -> (-z, x)
+    assert plans.transform_pos(3, 5, 2, .None, .Rot90) == (-2, 5, 3)
+    // Rot180: (x, z) -> (-x, -z)
+    assert plans.transform_pos(3, 5, 2, .None, .Rot180) == (-3, 5, -2)
+    // Rot270: (x, z) -> (z, -x)
+    assert plans.transform_pos(3, 5, 2, .None, .Rot270) == (2, 5, -3)
+    // Mirror LeftRight flips Z then rotates
+    assert plans.transform_pos(3, 5, 2, .LeftRight, .Rot0) == (3, 5, -2)
+    assert plans.transform_pos(3, 5, 2, .LeftRight, .Rot90) == (2, 5, 3)
+    // Mirror FrontBack flips X
+    assert plans.transform_pos(3, 5, 2, .FrontBack, .Rot0) == (-3, 5, 2)
+}
+
+test "direction and bounding box transforms" {
+    assert plans.transform_dir("north", .None, .Rot90) == "east"
+    assert plans.transform_dir("east", .None, .Rot90) == "south"
+    assert plans.transform_dir("north", .LeftRight, .Rot0) == "south"
+    assert plans.transform_dir("east", .FrontBack, .Rot0) == "west"
+    let b = plans.Box3.from_size(10, 64, 20, 5, 4, 3, .None, .Rot90)
+    // (0,0,0) -> (10,64,20); (4,3,2) -> (-2, 3, 4) -> (8, 67, 24)
+    assert b.min_x == 8 && b.max_x == 10 && b.min_y == 64 && b.max_y == 67 && b.min_z == 20 && b.max_z == 24
+}
+
+test "roster filter accepts roster mobs and rejects unknown mobs" {
+    assert plans.in_roster("villager")
+    assert plans.in_roster("cat")
+    assert plans.in_roster("hoglin")
+    assert plans.in_roster("iron_golem")
+    assert plans.in_roster("shulker")
+    assert plans.in_roster("allay")
+    assert !plans.in_roster("item_frame")
+}
+
+test "beardifier builds support below ground_y and carves air above" {
+    let b = plans.BeardBox {
+        box3: plans.Box3 { min_x: 0, min_y: 64, min_z: 0, max_x: 8, max_y: 70, max_z: 8 },
+        ground_delta: 0,
+        mode: .BeardThin,
+    }
+    // Below floor (y = 62): positive density (adds ground support)
+    assert plans.beard_density([b], 4, 62, 4) > 0.0
+    // Above floor (y = 65): negative density (carves hill above piece)
+    assert plans.beard_density([b], 4, 65, 4) < 0.0
+    // Far away: zero density
+    assert plans.beard_density([b], 50, 64, 50) == 0.0
+    // Bury mode adds positive density around box
+    let bury = plans.BeardBox {
+        box3: plans.Box3 { min_x: 0, min_y: 30, min_z: 0, max_x: 8, max_y: 36, max_z: 8 },
+        ground_delta: 0,
+        mode: .Bury,
+    }
+    assert plans.beard_density([bury], 4, 33, 4) > 0.5
+}

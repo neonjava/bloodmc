@@ -239,7 +239,23 @@ pub const BARTER: str = "piglin_bartering"
 /// What sniffers dig out, kept there too.
 pub const DIGGING: str = "sniffer_digging"
 
-/// Reads the tables of all blocks.
+priv fn load_chest_dir(mut out: Map<str, Table>, root: str, rel: str, r: registry.Registries) needs { std.sys.Fs } {
+    let dir = if rel.is_empty() { root.clone() } else { "$root/$rel" }
+    let entries = std.sys.Fs.list(dir) catch { _ => return }
+    for entry in entries {
+        let next = if rel.is_empty() { entry.name.clone() } else { "$rel/${entry.name}" }
+        if entry.name.ends_with(".json") {
+            let short = (next.strip_suffix(".json") ?? "").clone()
+            let raw = registry.read("$dir/${entry.name}") catch { _ => continue }
+            let file = std.json.Value.parse_bytes(raw) catch { _ => continue }
+            out.insert(move short, parse(file, r))
+        } else {
+            load_chest_dir(mut out, root, next, r)
+        }
+    }
+}
+
+/// Reads the tables of all blocks, entities and chests (including nested village/trial/archaeology folders).
 pub fn load(data: str, r: registry.Registries) -> Loot needs { std.sys.Fs } fails { registry.Problem } {
     let l = Loot { of_block: Map.new(), of_beast: Map.new(), of_chest: Map.new() }
     for name in r.names("minecraft:block") {
@@ -255,13 +271,7 @@ pub fn load(data: str, r: registry.Registries) -> Loot needs { std.sys.Fs } fail
         let file = std.json.Value.parse_bytes(text) catch { _ => fail registry.Problem { what: "the drops of $short are not JSON" } }
         l.of_beast.insert(short.clone(), parse(file, r))
     }
-    let dir = "$data/generated/data/minecraft/loot_table/chests"
-    for entry in std.sys.Fs.list(dir) catch { _ => fail registry.Problem { what: "$dir cannot be read" } } {
-        let short = entry.name.strip_suffix(".json") ?? ""
-        if short.is_empty() { continue }
-        let file = std.json.Value.parse_bytes(registry.read("$dir/$short.json")?) catch { _ => fail registry.Problem { what: "the loot of $short is not JSON" } }
-        l.of_chest.insert(short.clone(), parse(file, r))
-    }
+    load_chest_dir(mut l.of_chest, "$data/generated/data/minecraft/loot_table/chests", "", r)
     for name in [BARTER, DIGGING] {
         let gives = std.json.Value.parse_bytes(registry.read("$data/generated/data/minecraft/loot_table/gameplay/$name.json")?) catch { _ => fail registry.Problem { what: "the loot of $name is not JSON" } }
         l.of_chest.insert(name.clone(), parse(gives, r))

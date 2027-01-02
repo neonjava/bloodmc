@@ -1,0 +1,26 @@
+/// Unit tests for structure `spawn_overrides` (`struct_spawns.blood`).
+///
+/// Why: verify bounding-box membership, empty-data fallback, and roster filtering rules without
+/// requiring external files.
+/// Done: box containment and empty rules behaviour tests.
+/// Sources: official 26.3 `worldgen/structure/*.json` schema.
+namespace struct_spawns_tests
+
+test "box_contains checks inclusive 3D bounds" {
+    let b = plans.Box3 { min_x: -10, min_y: 40, min_z: 20, max_x: 10, max_y: 65, max_z: 40 }
+    assert struct_spawns.box_contains(b, -10, 40, 20)
+    assert struct_spawns.box_contains(b, 10, 65, 40)
+    assert struct_spawns.box_contains(b, 0, 50, 30)
+    assert !struct_spawns.box_contains(b, -11, 50, 30)
+    assert !struct_spawns.box_contains(b, 11, 50, 30)
+    assert !struct_spawns.box_contains(b, 0, 39, 30)
+    assert !struct_spawns.box_contains(b, 0, 66, 30)
+    assert !struct_spawns.box_contains(b, 0, 50, 19)
+    assert !struct_spawns.box_contains(b, 0, 50, 41)
+}
+
+test "Rules.empty starts cleanly with no overrides" {
+    let r = struct_spawns.Rules.empty()
+    assert r.rules.is_empty()
+    assert !r.by_name.contains("minecraft:fortress")
+}

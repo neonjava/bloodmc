@@ -1,0 +1,25 @@
+/// Unit tests for structure placement formulas, frequency checks and math helpers.
+namespace structures_tests
+
+test "random spread and frequency reduction match official 26.3 seed 2026" {
+    let (vx, vz) = structures.random_spread_chunk(2026, 34, 8, 10_387_312, false, -2, -2)
+    assert vx == -58 && vz == -67
+    let (ex, ez) = structures.random_spread_chunk(2026, 20, 11, 10_387_313, true, 3, -2)
+    assert ex == 64 && ez == -34
+    let (px, pz) = structures.random_spread_chunk(2026, 32, 8, 165_745_296, false, 0, 0)
+    assert px == 10 && pz == 1
+    assert structures.frequency_ok(2026, 165_745_296, 0.2, .Legacy1, px, pz)
+    assert structures.frequency_ok(2026, 0, 0.01, .Legacy2, 9, -14)
+    assert structures.frequency_ok(2026, 0, 0.004, .Legacy3, -3, -7)
+}
+
+test "dividing rounds down and halves go up" {
+    assert structures.floor_div(-1, 32) == -1
+    assert structures.floor_div(-32, 32) == -1
+    assert structures.floor_div(-33, 32) == -2
+    assert structures.floor_div(31, 32) == 0
+    assert structures.floor_div(32, 32) == 1
+    assert structures.rounded(1.5) == 2
+    assert structures.rounded(-0.5) == 0
+    assert structures.rounded(-1.5) == -1
+}

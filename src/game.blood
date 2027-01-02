@@ -121,6 +121,9 @@ pub struct Player {
     /// Nether portal wait ticks and post-travel cooldown.
     pub portal_ticks: u32
     pub portal_cooldown: u32
+    /// Whether the player has already seen the End credits, and whether they are currently on the credits screen.
+    pub seen_credits: bool
+    pub won_end: bool
     /// Their file as it was, for the tags that are not known here.
     file: nbt.Tag
 }
@@ -238,6 +241,10 @@ pub struct Game {
     pub seed: i64
     /// Biome natural spawn costs (charge & energy_budget) for Soul Sand Valley and Warped Forest.
     pub spawn_costs: dim_spawns.Costs
+    /// Structure placement sets, definitions, biome rules and `/locate` engine.
+    pub structs: structures.Atlas
+    /// Structure-specific natural mob spawn overrides (`worldgen/structure/*.json`).
+    pub struct_spawns: struct_spawns.Rules
 }
 
 /// The armor in a player's window and in their file.
@@ -282,6 +289,7 @@ pub fn Game.file_of(g: Game, p: Player) -> nbt.Tag {
         t = t.put("respawn", .Group([nbt.field("pos", .Ints([bed.x.cast_unsigned(), bed.y.cast_unsigned(), bed.z.cast_unsigned()])), nbt.field("yaw", .Float(p.yaw)), nbt.field("pitch", .Float(0.0)), nbt.field("dimension", .Text(dims.name(p.home_dim)))]))
     }
     t = t.put("Inventory", .List(move carried))
+    t = t.put("seenCredits", .Byte(if p.seen_credits { 1u8 } else { 0u8 }))
     t.put("equipment", .Group(move worn))
 }
 
@@ -338,6 +346,7 @@ priv fn restore(mut p: Player, kinds: items.Items, move file: nbt.Tag) -> u8 {
     }
     p.cx = chunk_of(p.x)
     p.cz = chunk_of(p.z)
+    p.seen_credits = ((file.at("seenCredits") ?? .Byte(0)).whole() ?? 0) != 0
     p.file = move file
     dim
 }
@@ -425,6 +434,8 @@ pub fn Game.new(move info: join.Info, mode: u8, player_type: u32, table: blocks.
         eye_type: 51,
         seed,
         spawn_costs: dim_spawns.Costs.empty(),
+        structs: structures.empty(),
+        struct_spawns: struct_spawns.Rules.empty(),
     }
 }
 
@@ -645,6 +656,8 @@ pub fn Game.join(mut g: Game, fd: i32, move file: Option<nbt.Tag>) {
         dig: .None,
         portal_ticks: 0,
         portal_cooldown: 0,
+        seen_credits: false,
+        won_end: false,
         file: .Group([]),
     }
     let join_dim = dims.OVERWORLD
@@ -841,7 +854,11 @@ pub fn Game.packet(mut g: Game, fd: i32, packet: framing.Packet) fails { wire.Ma
         ids.PLAY_IN_INTERACT => beasts.interact(mut g, fd, mut r)?,
         ids.PLAY_IN_PUNCH => fight.swing(mut g, fd),
         ids.PLAY_IN_USE_ITEM => health.use_item(mut g, fd, mut r)?,
-        ids.PLAY_IN_CLIENT_COMMAND => { if wire.varint(mut r)? == 0 { health.respawn(mut g, fd) } },
+        ids.PLAY_IN_CLIENT_COMMAND => {
+            if wire.varint(mut r)? == 0 {
+                if !end_portal.finish_credits(mut g, fd) { health.respawn(mut g, fd) }
+            }
+        },
         ids.PLAY_IN_PLAYER_COMMAND => {
             let _ = wire.varint(mut r)?
             let what = wire.varint(mut r)?

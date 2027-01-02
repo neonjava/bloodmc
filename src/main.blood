@@ -22,6 +22,7 @@ usage: bloodmc-server [options]
   --view N       how far players see, in chunks (default: 10)
   --seed N       number the land is made from
   --land NAME    normal or flat (default: normal)
+  --structures X on or off: villages and all other buildings (default: on)
   --world DIR    folder of the world, made if missing (default: world)
   --mode NAME    survival or creative (default: survival)
   --op NAME      player who may use all commands; may be given more than once
@@ -35,6 +36,7 @@ priv struct Options {
     view: u64 = DEFAULT_VIEW
     seed: i64 = 0
     flat: bool = false
+    structures: bool = true
     world: str = "world"
     mode: u8 = join.SURVIVAL
     ops: Vec<str> = []
@@ -63,6 +65,13 @@ priv fn options(args: Vec<str>) -> Options fails { BadOption } {
                     "normal" => false,
                     "flat" => true,
                     _ => fail BadOption { what: "--land $value" },
+                }
+            },
+            "--structures" => {
+                o.structures = match value {
+                    "on" => true,
+                    "off" => false,
+                    _ => fail BadOption { what: "--structures $value" },
                 }
             },
             "--mode" => {
@@ -107,11 +116,16 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Poll
         let nether_gen = nether.Nether.new(o.data, level.seed, table, registries)?
         let end_gen = end_land.End.new(o.data, level.seed, table, registries)?
         for kind in ground.missing() { std.sys.Stdio.eprintln("not grown yet: $kind") }
+        // TODO: the villages and strongholds of flat worlds.
+        let struct_atlas = if o.structures && !o.flat { structures.load(o.data, level.seed, registries, ground.sampler(), nether_gen.sampler(), end_gen.sampler()) } else { structures.empty() }
+        let plan_store = plans.load_store(o.data, table)
+        let pool_book = jigsaw.load_pools(o.data)
+        let srules = struct_spawns.load(o.data)
         let info = join.info(registries, level.seed, o.players, o.view.to_u32(), o.view.to_u32(), ground.spawn(), o.flat)?
         let .Some(player_type) = registries.number("minecraft:entity_type", "minecraft:player") else { fail registry.Problem { what: "there is no player" } }
         let .Some(item_type) = registries.number("minecraft:entity_type", "minecraft:item") else { fail registry.Problem { what: "there is no item" } }
         let eye_type = registries.number("minecraft:entity_type", "minecraft:eye_of_ender") ?? 51
-        let known = workers.Known { table: move table, land: move ground, nether: move nether_gen, end: move end_gen, biomes: registries.count("minecraft:worldgen/biome"), threshold: .Some(DEFAULT_THRESHOLD), root: o.world.clone(), names: registries.names("minecraft:worldgen/biome") }
+        let known = workers.Known { table: move table, land: move ground, nether: move nether_gen, end: move end_gen, structs: struct_atlas.clone(), plans: move plan_store, pools: move pool_book, struct_spawns: srules.clone(), biomes: registries.count("minecraft:worldgen/biome"), threshold: .Some(DEFAULT_THRESHOLD), root: o.world.clone(), names: registries.names("minecraft:worldgen/biome") }
         let s = server.Server.new(
             server.Settings { port: o.port.to_u16(), motd: o.motd.clone(), max_players: o.players, threshold: .Some(DEFAULT_THRESHOLD), root: o.world.clone() },
             move registries,
@@ -120,6 +134,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Poll
         s.g.eye_type = eye_type
         s.g.seed = level.seed
         s.g.spawn_costs = move spawn_costs
+        s.g.structs = move struct_atlas
+        s.g.struct_spawns = move srules
         s.set_clock(level.age, level.time, level.end_time, level.sky)
         s.g.hard = level.hard
         s.g.rules = rules.read(.Group(level.rules.clone()))

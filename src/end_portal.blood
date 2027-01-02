@@ -6,11 +6,12 @@
 /// gateways between main and outer islands, return to Overworld spawn through exit End portals,
 /// and break chorus plants with upward cascading drops.
 /// Done: End portal frame eye insertion + 12-frame 3x3 portal activation + global sound, throwing
-/// Eye of Ender with 80-tick flight and 80%/20% drop/shatter, obsidian platform building at
-/// (100, 48, 0), End portal travel (Overworld <-> End) for players/mobs/items/carts, End gateway
-/// teleportation (main <-> outer islands), and chorus plant cascade breaking.
-/// TODO: stronghold structure generation (thrown eyes aim at deterministic vanilla-ring coordinates
-/// derived from world seed); End credits screen packet on first exit from the End.
+/// Eye of Ender toward real generated strongholds with 80-tick flight and 80%/20% drop/shatter,
+/// obsidian platform building at (100, 48, 0), End portal travel (Overworld <-> End) for
+/// players/mobs/items/carts, first-exit End credits (`game_event` 4, `perform_respawn`,
+/// `seenCredits` persistence), End gateway teleportation (main <-> outer islands), and chorus
+/// plant cascade breaking.
+/// TODO: lighting the exit podium portal basin upon Ender Dragon defeat (`ender_dragon` not in `roster.blood`).
 /// Sources: minecraft.wiki `End portal`, `Eye of Ender`, `End gateway`, `Obsidian platform`,
 /// `Chorus Plant`; measurements of the official 26.3 server.
 namespace end_portal
@@ -20,6 +21,7 @@ const PLATFORM_Y: i32 = 48
 const PLATFORM_Z: i32 = 0
 const END_PORTAL_SPAWN_EVENT: u32 = 1038
 const EYE_SHATTER_EVENT: u32 = 2003
+const WIN_GAME_EVENT: u8 = 4
 const EYE_LIFE: u32 = 80
 const GATEWAY_COOLDOWN: u32 = 20
 const ENTITY_COOLDOWN: u64 = 300
@@ -142,7 +144,7 @@ pub fn throw_eye(mut g: game.Game, fd: i32, slot: u64) -> bool {
     if stack.is_empty() || g.items.kind(stack).name != "minecraft:ender_eye" { return false }
     if g.dim != dims.OVERWORLD { return true }
 
-    let (sx, sz) = nearest_stronghold(g.seed, p.x, p.z)
+    let (sx, sz) = g.structs.nearest_stronghold(p.x, p.z) ?? nearest_stronghold(g.seed, p.x, p.z)
     let dx = sx - p.x
     let dz = sz - p.z
     let dist = (dx * dx + dz * dz).sqrt()
@@ -351,6 +353,36 @@ priv fn find_gateway_landing(mut g: game.Game, tx: i32, tz: i32, to_outer: bool)
     body.Place { x: tx.to_f64() + 0.5, y: 65.0, z: tz.to_f64() + 0.5 }
 }
 
+/// Sends a player home from the End to their Overworld spawn or bed/respawn point.
+priv fn return_home(mut g: game.Game, fd: i32, from_dim: u8) -> bool {
+    let dest = body.Place { x: g.info.spawn.x.to_f64() + 0.5, y: g.info.spawn.y.to_f64(), z: g.info.spawn.z.to_f64() + 0.5 }
+    let dest_dim = dims.OVERWORLD
+    if g.players.get_view(fd) is .Some(p) {
+        if p.home is .Some(b) {
+            dest = body.Place { x: b.x.to_f64() + 0.5, y: b.y.to_f64() + 1.0, z: b.z.to_f64() + 0.5 }
+            dest_dim = p.home_dim
+        }
+    }
+    if !ensure_area(mut g, dest_dim, dest.x.floor().to_i32(), dest.z.floor().to_i32()) { return false }
+    if g.players.index_of_opt(fd) is .Some(pi) {
+        g.players.with_value_mut(pi) { mut p => p.portal_cooldown = 10 }
+    }
+    g.transfer(fd, dest_dim, dest.x, dest.y, dest.z, 0.0, 0.0)
+    g.focus(from_dim)
+    true
+}
+
+/// Handles `client_command` action 0 (`perform_respawn`) when a player finishes the End credits.
+/// Returns `true` if the player was returning from the End credits, `false` for normal death respawn.
+pub fn finish_credits(mut g: game.Game, fd: i32) -> bool {
+    let .Some(i) = g.players.index_of_opt(fd) else { return false }
+    if !g.players.values_view()[i].won_end { return false }
+    g.players.with_value_mut(i) { mut p => p.won_end = false }
+    let from_dim = g.dim
+    let _ = return_home(mut g, fd, from_dim)
+    true
+}
+
 /// Ticks flying Eyes of Ender, `end_portal` transfers and `end_gateway` teleports.
 pub fn tick(mut g: game.Game) {
     tick_eyes(mut g)
@@ -362,7 +394,8 @@ pub fn tick(mut g: game.Game) {
         let .Some(i) = g.players.index_of_opt(fd) else { continue }
         let alive = g.players.values_view()[i].alive()
         let mode = g.players.values_view()[i].mode
-        if !alive || mode == join.SPECTATOR { continue }
+        let won = g.players.values_view()[i].won_end
+        if !alive || mode == join.SPECTATOR || won { continue }
         let px = g.players.values_view()[i].x
         let py = g.players.values_view()[i].y
         let pz = g.players.values_view()[i].z
@@ -384,16 +417,20 @@ pub fn tick(mut g: game.Game) {
                 g.transfer(m.0, dims.END, PLATFORM_X.to_f64() + 0.5, (PLATFORM_Y + 1).to_f64(), PLATFORM_Z.to_f64() + 0.5, 90.0, 0.0)
                 g.focus(from_dim)
             } else {
-                // Return to Overworld spawn (or player's Overworld respawn point).
-                let dest = body.Place { x: g.info.spawn.x.to_f64() + 0.5, y: g.info.spawn.y.to_f64(), z: g.info.spawn.z.to_f64() + 0.5 }
-                if g.players.get_view(m.0) is .Some(p) {
-                    if p.home is .Some(b) && p.home_dim == dims.OVERWORLD {
-                        dest = body.Place { x: b.x.to_f64() + 0.5, y: b.y.to_f64() + 1.0, z: b.z.to_f64() + 0.5 }
+                // First exit from the End: mark `seenCredits = true`, send `game_event` (4, 0.0)
+                // (measured on official 26.3), and wait for client `perform_respawn` (action 0).
+                // Subsequent exits return directly to the Overworld without `game_event` 4.
+                let .Some(pi) = g.players.index_of_opt(m.0) else { continue }
+                let seen = g.players.values_view()[pi].seen_credits
+                if !seen {
+                    g.players.with_value_mut(pi) { mut p =>
+                        p.seen_credits = true
+                        p.won_end = true
                     }
+                    g.send(m.0, ids.PLAY_OUT_GAME_EVENT, join.event(WIN_GAME_EVENT, 0.0))
+                } else {
+                    let _ = return_home(mut g, m.0, from_dim)
                 }
-                if !ensure_area(mut g, dims.OVERWORLD, dest.x.floor().to_i32(), dest.z.floor().to_i32()) { continue }
-                g.transfer(m.0, dims.OVERWORLD, dest.x, dest.y, dest.z, 0.0, 0.0)
-                g.focus(from_dim)
             }
         } else {
             let (tx, tz, to_outer) = gateway_target(m.2, m.4)

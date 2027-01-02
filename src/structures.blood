@@ -1,0 +1,1010 @@
+/// Where structures stand: structure sets, placement formulas, biome rules, strongholds in rings
+/// and `/locate structure`.
+///
+/// Why: every structure of the Overworld, Nether and End begins from the official 26.3
+/// `worldgen/structure_set`, `worldgen/structure` and biome/structure tag files under `--data`.
+/// Done: loading all structure sets, structures, biome tags and structure tags; linear and
+/// triangular `random_spread`, all four frequency reduction methods, `exclusion_zone`,
+/// `locate_offset`, `concentric_rings` strongholds with biome snapping, weighted multi-structure
+/// selection, dimension/biome/height validity checks, and `/locate structure`.
+/// TODO: exact jigsaw start piece height/box check for edge-case biome boundaries.
+/// Sources: minecraft.wiki `Structure set`, `Stronghold`, `Commands/locate`; official 26.3
+/// `data/minecraft/worldgen/structure_set/*.json`, `worldgen/structure/*.json`,
+/// `tags/worldgen/biome/**/*.json`, `tags/worldgen/structure/*.json`; live `/locate` measurements
+/// against the official 26.3 server across 3 seeds.
+namespace structures
+
+const PI: f64 = 3.141592653589793
+/// Vanilla `/locate structure` search radius in structure-set grid cells.
+pub const LOCATE_RADIUS: i32 = 100
+/// Vanilla stronghold biome snapping radius in blocks.
+const STRONGHOLD_SNAP_RADIUS: i32 = 112
+
+/// Frequency reduction method for `random_spread` structure sets.
+@derive(Copy, Eq)
+pub enum FreqKind {
+    Default
+    Legacy1
+    Legacy2
+    Legacy3
+}
+
+/// Structure placement rule from `worldgen/structure_set/*.json`.
+pub enum Placement {
+    RandomSpread {
+        spacing: i32
+        separation: i32
+        salt: i32
+        triangular: bool
+        frequency: f32
+        freq_kind: FreqKind
+        excl_set: str
+        excl_chunks: i32
+        locate_ox: i32
+        locate_oy: i32
+        locate_oz: i32
+    }
+    ConcentricRings {
+        distance: i32
+        spread: i32
+        count: i32
+        salt: i32
+        preferred: Vec<bool>
+    }
+}
+
+/// One weighted entry inside a structure set.
+pub struct SetEntry {
+    pub structure: str
+    pub weight: u32
+}
+
+/// One structure set (`worldgen/structure_set/*.json`).
+pub struct StructSet {
+    pub name: str
+    pub placement: Placement
+    pub entries: Vec<SetEntry>
+}
+
+/// Height provider kind used by jigsaw/fossil structures.
+@derive(Copy, Eq)
+pub enum StartY {
+    Fixed { y: i32 }
+    Uniform { min_y: i32, max_y: i32 }
+}
+
+/// Structure type parsed from `worldgen/structure/*.json`.
+@derive(Copy, Eq)
+pub enum StructKind {
+    Jigsaw
+    BuriedTreasure
+    DesertPyramid
+    EndCity
+    Fortress
+    Igloo
+    JungleTemple
+    Mineshaft
+    NetherFossil
+    OceanMonument
+    OceanRuin
+    RuinedPortal
+    Shipwreck
+    Stronghold
+    SwampHut
+    WoodlandMansion
+    Other
+}
+
+/// Terrain adaptation mode (`beard_thin`, `beard_box`, `bury`, `encapsulate`, `none`).
+@derive(Copy, Eq)
+pub enum Adaptation {
+    None
+    BeardThin
+    BeardBox
+    Bury
+    Encapsulate
+}
+
+/// Pool alias rule from `worldgen/structure/*.json` (used by `trial_chambers`).
+pub enum PoolAlias {
+    Direct { alias: str, target: str }
+    Random { alias: str, targets: Vec<(str, u32)> }
+    RandomGroup { groups: Vec<(Vec<(str, str)>, u32)> }
+}
+
+/// One structure definition (`worldgen/structure/*.json`).
+pub struct StructDef {
+    pub name: str
+    pub kind: StructKind
+    pub dim: u8
+    /// Indexed by protocol biome ID.
+    pub biomes: Vec<bool>
+    pub adaptation: Adaptation
+    pub start_pool: str
+    pub start_jigsaw: str
+    pub start_y: StartY
+    pub project_heightmap: str
+    pub size: i32
+    pub max_dist: i32
+    pub dim_padding: i32
+    pub ignore_waterlogging: bool
+    pub expansion_hack: bool
+    pub aliases: Vec<PoolAlias>
+    pub is_mesa: bool
+    pub is_beached: bool
+    pub is_warm: bool
+    pub large_prob: f32
+    pub cluster_prob: f32
+}
+
+/// Result of locating a structure.
+@derive(Copy, Eq)
+pub struct Found {
+    pub x: i32
+    pub z: i32
+    pub cx: i32
+    pub cz: i32
+    pub dist: i32
+}
+
+/// Holds all structure sets, definitions, tags, biome/height samplers and cached strongholds.
+pub struct Atlas {
+    pub seed: i64
+    pub loaded: bool
+    pub sets: Vec<StructSet>
+    pub set_index: Map<str, u64>
+    pub defs: Map<str, StructDef>
+    pub tags: Map<str, Vec<str>>
+    /// Biome ID lookup for `#minecraft:required_ocean_monument_surrounding`.
+    pub monument_surround: Vec<bool>
+    pub overworld: land.Sampler
+    pub nether: nether.Sampler
+    pub end: end_land.Sampler
+    /// Cached stronghold chunks `(cx, cz)` for this seed (computed on first use).
+    pub strongholds: Vec<(i32, i32)>
+    /// Where they are meant to be before they look for a good biome.
+    rings: Vec<Meant>
+    pub strongholds_ready: bool
+}
+
+pub fn empty() -> Atlas {
+    Atlas {
+        seed: 0,
+        loaded: false,
+        sets: [],
+        set_index: Map.new(),
+        defs: Map.new(),
+        tags: Map.new(),
+        monument_surround: [],
+        overworld: land.Sampler.empty(),
+        nether: nether.Sampler.empty(),
+        end: end_land.Sampler.empty(),
+        strongholds: [],
+        rings: [],
+        strongholds_ready: false,
+    }
+}
+
+priv fn part(v: std.json.Value, key: str) -> std.json.Value { v.get(key) catch { _ => .Null } }
+
+priv fn list_of(v: std.json.Value) -> Vec<std.json.Value> {
+    if v.is_null() { return [] }
+    if !v.is_array() { return [v.clone()] }
+    let out: Vec<std.json.Value> = []
+    for i in 0..v.len() { out.push(v.at(i) catch { _ => .Null }) }
+    out
+}
+
+/// Divides and rounds down, also below zero.
+pub fn floor_div(a: i32, b: i32) -> i32 {
+    let q = a / b
+    if (a ^ b) < 0 && q * b != a { q - 1 } else { q }
+}
+
+/// The nearest whole number; halves go up.
+fn rounded(v: f64) -> i32 { (v + 0.5).floor().to_i32() }
+
+/// Resolves a biome tag (`#minecraft:...`) or single biome name into a `Vec<bool>` indexed by biome ID.
+priv fn read_biome_mask(tags_root: str, spec: std.json.Value, r: registry.Registries, count: u64, depth: u32) -> Vec<bool> needs { std.sys.Fs } {
+    let mask = Vec.filled<bool>(count, false)
+    if depth > 8 { return mask }
+    if spec.as_str() is .Some(s) {
+        add_biome_ref(mut mask, tags_root, s, r, count, depth)
+    } else if spec.is_array() {
+        for one in list_of(spec) {
+            if one.as_str() is .Some(s) { add_biome_ref(mut mask, tags_root, s, r, count, depth) }
+        }
+    }
+    mask
+}
+
+priv fn add_biome_ref(mut mask: Vec<bool>, tags_root: str, ref_str: str, r: registry.Registries, count: u64, depth: u32) needs { std.sys.Fs } {
+    if depth > 8 { return }
+    if ref_str.starts_with("#") {
+        let short = ref_str.strip_prefix("#minecraft:") ?? ref_str.strip_prefix("#") ?? return
+        let raw = registry.read("$tags_root/$short.json") catch { _ => return }
+        let val = std.json.Value.parse_bytes(raw) catch { _ => return }
+        for one in list_of(part(val, "values")) {
+            let s = one.as_str() ?? part(one, "id").as_str() ?? ""
+            if !s.is_empty() { add_biome_ref(mut mask, tags_root, s, r, count, depth + 1) }
+        }
+    } else {
+        if (try r.id("minecraft:worldgen/biome", ref_str)) is .Ok(id) {
+            let idx = id.to_u64()
+            if idx < count { mask[idx] = true }
+        }
+    }
+}
+
+priv fn read_struct_tag(tags_root: str, name: str, depth: u32) -> Vec<str> needs { std.sys.Fs } {
+    if depth > 8 { return [] }
+    let short = name.strip_prefix("#minecraft:") ?? name.strip_prefix("minecraft:") ?? name.strip_prefix("#") ?? name
+    let raw = registry.read("$tags_root/$short.json") catch { _ => return [] }
+    let val = std.json.Value.parse_bytes(raw) catch { _ => return [] }
+    let out: Vec<str> = []
+    for one in list_of(part(val, "values")) {
+        let s = one.as_str() ?? part(one, "id").as_str() ?? ""
+        if s.is_empty() { continue }
+        if s.starts_with("#") {
+            for sub in read_struct_tag(tags_root, s, depth + 1) {
+                if !out.contains(sub) { out.push(sub.clone()) }
+            }
+        } else {
+            let full = if s.starts_with("minecraft:") { s.clone() } else { "minecraft:$s" }
+            if !out.contains(full) { out.push(move full) }
+        }
+    }
+    out
+}
+
+priv fn parse_kind(s: str) -> StructKind {
+    match s {
+        "minecraft:jigsaw" => .Jigsaw,
+        "minecraft:buried_treasure" => .BuriedTreasure,
+        "minecraft:desert_pyramid" => .DesertPyramid,
+        "minecraft:end_city" => .EndCity,
+        "minecraft:fortress" => .Fortress,
+        "minecraft:igloo" => .Igloo,
+        "minecraft:jungle_temple" => .JungleTemple,
+        "minecraft:mineshaft" => .Mineshaft,
+        "minecraft:nether_fossil" => .NetherFossil,
+        "minecraft:ocean_monument" => .OceanMonument,
+        "minecraft:ocean_ruin" => .OceanRuin,
+        "minecraft:ruined_portal" => .RuinedPortal,
+        "minecraft:shipwreck" => .Shipwreck,
+        "minecraft:stronghold" => .Stronghold,
+        "minecraft:swamp_hut" => .SwampHut,
+        "minecraft:woodland_mansion" => .WoodlandMansion,
+        _ => .Other,
+    }
+}
+
+priv fn parse_adaptation(s: str) -> Adaptation {
+    match s {
+        "beard_thin" => .BeardThin,
+        "beard_box" => .BeardBox,
+        "bury" => .Bury,
+        "encapsulate" => .Encapsulate,
+        _ => .None,
+    }
+}
+
+priv fn parse_vertical_anchor(v: std.json.Value, dim: u8) -> i32 {
+    if part(v, "absolute").as_f64() is .Some(n) { return n.to_i32() }
+    if part(v, "above_bottom").as_f64() is .Some(n) { return dims.min_y(dim) + n.to_i32() }
+    if part(v, "below_top").as_f64() is .Some(n) {
+        let top = if dim == dims.NETHER { 128i32 } else { dims.max_y(dim) }
+        return top - 1 - n.to_i32()
+    }
+    0
+}
+
+priv fn parse_start_y(v: std.json.Value, dim: u8) -> StartY {
+    if v.is_null() { return .Fixed { y: 0 } }
+    if part(v, "type").as_str() is .Some(t) {
+        if t == "minecraft:uniform" {
+            let lo = parse_vertical_anchor(part(v, "min_inclusive"), dim)
+            let hi = parse_vertical_anchor(part(v, "max_inclusive"), dim)
+            return .Uniform { min_y: lo, max_y: hi }
+        }
+    }
+    .Fixed { y: parse_vertical_anchor(v, dim) }
+}
+
+priv fn parse_aliases(v: std.json.Value) -> Vec<PoolAlias> {
+    let out: Vec<PoolAlias> = []
+    for one in list_of(v) {
+        match part(one, "type").as_str() ?? "" {
+            "minecraft:direct" => {
+                out.push(.Direct {
+                    alias: (part(one, "alias").as_str() ?? "").clone(),
+                    target: (part(one, "target").as_str() ?? "").clone(),
+                })
+            },
+            "minecraft:random" => {
+                let targets: Vec<(str, u32)> = []
+                for t in list_of(part(one, "targets")) {
+                    let data = (part(t, "data").as_str() ?? "").clone()
+                    let w = (part(t, "weight").as_f64() ?? 1.0).to_u32()
+                    if !data.is_empty() && w > 0 { targets.push((move data, w)) }
+                }
+                out.push(.Random { alias: (part(one, "alias").as_str() ?? "").clone(), targets: move targets })
+            },
+            "minecraft:random_group" => {
+                let groups: Vec<(Vec<(str, str)>, u32)> = []
+                for g in list_of(part(one, "groups")) {
+                    let pairs: Vec<(str, str)> = []
+                    for d in list_of(part(g, "data")) {
+                        let al = (part(d, "alias").as_str() ?? "").clone()
+                        let tg = (part(d, "target").as_str() ?? "").clone()
+                        if !al.is_empty() && !tg.is_empty() { pairs.push((move al, move tg)) }
+                    }
+                    let w = (part(g, "weight").as_f64() ?? 1.0).to_u32()
+                    if w > 0 { groups.push((move pairs, w)) }
+                }
+                out.push(.RandomGroup { groups: move groups })
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+/// Loads all structure sets, structure definitions and tags from `$data/generated/data/minecraft/`.
+/// If the folders are absent, returns an empty Atlas so the server starts cleanly without structures.
+pub fn load(data: str, seed: i64, r: registry.Registries, overworld: land.Sampler, nether_s: nether.Sampler, end_s: end_land.Sampler) -> Atlas needs { std.sys.Fs } {
+    let a = Atlas {
+        seed,
+        loaded: false,
+        sets: [],
+        set_index: Map.new(),
+        defs: Map.new(),
+        tags: Map.new(),
+        monument_surround: [],
+        overworld: overworld.clone(),
+        nether: nether_s.clone(),
+        end: end_s.clone(),
+        strongholds: [],
+        rings: [],
+        strongholds_ready: false,
+    }
+    let wg_dir = "$data/generated/data/minecraft/worldgen"
+    let sets_dir = "$wg_dir/structure_set"
+    let structs_dir = "$wg_dir/structure"
+    let btag_dir = "$data/generated/data/minecraft/tags/worldgen/biome"
+    let stag_dir = "$data/generated/data/minecraft/tags/worldgen/structure"
+    let set_files = std.sys.Fs.list(sets_dir) catch { _ => return a }
+    let struct_files = std.sys.Fs.list(structs_dir) catch { _ => return a }
+    let bcount = r.count("minecraft:worldgen/biome")
+    if bcount == 0 { return a }
+
+    let is_nether = Vec.filled<bool>(bcount, false)
+    let is_end = Vec.filled<bool>(bcount, false)
+    add_biome_ref(mut is_nether, btag_dir, "#minecraft:is_nether", r, bcount, 0)
+    add_biome_ref(mut is_end, btag_dir, "#minecraft:is_end", r, bcount, 0)
+    a.monument_surround = Vec.filled<bool>(bcount, false)
+    add_biome_ref(mut a.monument_surround, btag_dir, "#minecraft:required_ocean_monument_surrounding", r, bcount, 0)
+
+    // 1. Load structure definitions.
+    for entry in struct_files {
+        if !entry.name.ends_with(".json") { continue }
+        let short = (entry.name.strip_suffix(".json") ?? "").clone()
+        let raw = registry.read("$structs_dir/${entry.name}") catch { _ => continue }
+        let val = std.json.Value.parse_bytes(raw) catch { _ => continue }
+        let kind = parse_kind(part(val, "type").as_str() ?? "")
+        let biomes = read_biome_mask(btag_dir, part(val, "biomes"), r, bcount, 0)
+        let dim = dims.OVERWORLD
+        for i in 0..bcount {
+            if biomes[i] && is_nether[i] { dim = dims.NETHER; break }
+            if biomes[i] && is_end[i] { dim = dims.END; break }
+        }
+        let start_y = if kind is .NetherFossil {
+            parse_start_y(part(val, "height"), dim)
+        } else {
+            parse_start_y(part(val, "start_height"), dim)
+        }
+        let name = "minecraft:$short"
+        let def = StructDef {
+            name: name.clone(),
+            kind,
+            dim,
+            biomes: move biomes,
+            adaptation: parse_adaptation(part(val, "terrain_adaptation").as_str() ?? ""),
+            start_pool: (part(val, "start_pool").as_str() ?? "").clone(),
+            start_jigsaw: (part(val, "start_jigsaw_name").as_str() ?? "").clone(),
+            start_y,
+            project_heightmap: (part(val, "project_start_to_heightmap").as_str() ?? "").clone(),
+            size: (part(val, "size").as_f64() ?? 0.0).to_i32(),
+            max_dist: (part(val, "max_distance_from_center").as_f64() ?? 80.0).to_i32(),
+            dim_padding: (part(val, "dimension_padding").as_f64() ?? 0.0).to_i32(),
+            ignore_waterlogging: (part(val, "liquid_settings").as_str() ?? "") == "ignore_waterlogging",
+            expansion_hack: part(val, "use_expansion_hack").as_bool() ?? false,
+            aliases: parse_aliases(part(val, "pool_aliases")),
+            is_mesa: (part(val, "mineshaft_type").as_str() ?? "") == "mesa",
+            is_beached: part(val, "is_beached").as_bool() ?? false,
+            is_warm: (part(val, "biome_temp").as_str() ?? "") == "warm",
+            large_prob: (part(val, "large_probability").as_f64() ?? 0.3).to_f32(),
+            cluster_prob: (part(val, "cluster_probability").as_f64() ?? 0.9).to_f32(),
+        }
+        a.defs.insert(move name, move def)
+    }
+
+    // 2. Load structure sets.
+    for entry in set_files {
+        if !entry.name.ends_with(".json") { continue }
+        let short = (entry.name.strip_suffix(".json") ?? "").clone()
+        let raw = registry.read("$sets_dir/${entry.name}") catch { _ => continue }
+        let val = std.json.Value.parse_bytes(raw) catch { _ => continue }
+        let pl = part(val, "placement")
+        let ptype = part(pl, "type").as_str() ?? ""
+        let placement: Placement = if ptype == "minecraft:concentric_rings" {
+            let pref = read_biome_mask(btag_dir, part(pl, "preferred_biomes"), r, bcount, 0)
+            .ConcentricRings {
+                distance: (part(pl, "distance").as_f64() ?? 32.0).to_i32(),
+                spread: (part(pl, "spread").as_f64() ?? 3.0).to_i32(),
+                count: (part(pl, "count").as_f64() ?? 128.0).to_i32(),
+                salt: (part(pl, "salt").as_f64() ?? 0.0).to_i32(),
+                preferred: move pref,
+            }
+        } else {
+            let freq = (part(pl, "frequency").as_f64() ?? 1.0).to_f32()
+            let fkind: FreqKind = match part(pl, "frequency_reduction_method").as_str() ?? "default" {
+                "legacy_type_1" => .Legacy1,
+                "legacy_type_2" => .Legacy2,
+                "legacy_type_3" => .Legacy3,
+                _ => .Default,
+            }
+            let ez = part(pl, "exclusion_zone")
+            let excl_set = (part(ez, "other_set").as_str() ?? "").clone()
+            let excl_chunks = (part(ez, "chunk_count").as_f64() ?? 0.0).to_i32()
+            let loff = list_of(part(pl, "locate_offset"))
+            let ox = if loff.len() > 0 { (loff[0].as_f64() ?? 0.0).to_i32() } else { 0 }
+            let oy = if loff.len() > 1 { (loff[1].as_f64() ?? 0.0).to_i32() } else { 0 }
+            let oz = if loff.len() > 2 { (loff[2].as_f64() ?? 0.0).to_i32() } else { 0 }
+            .RandomSpread {
+                spacing: (part(pl, "spacing").as_f64() ?? 32.0).to_i32(),
+                separation: (part(pl, "separation").as_f64() ?? 8.0).to_i32(),
+                salt: (part(pl, "salt").as_f64() ?? 0.0).to_i32(),
+                triangular: (part(pl, "spread_type").as_str() ?? "linear") == "triangular",
+                frequency: freq,
+                freq_kind: fkind,
+                excl_set: move excl_set,
+                excl_chunks,
+                locate_ox: ox,
+                locate_oy: oy,
+                locate_oz: oz,
+            }
+        }
+        let entries: Vec<SetEntry> = []
+        for one in list_of(part(val, "structures")) {
+            let sname = part(one, "structure").as_str() ?? ""
+            let w = (part(one, "weight").as_f64() ?? 1.0).to_u32()
+            if !sname.is_empty() && w > 0 { entries.push(SetEntry { structure: sname.clone(), weight: w }) }
+        }
+        let full = "minecraft:$short"
+        a.set_index.insert(full.clone(), a.sets.len())
+        a.sets.push(StructSet { name: move full, placement: move placement, entries: move entries })
+    }
+
+    // 3. Load structure tags (`#minecraft:village`, etc.).
+    let stag_files = std.sys.Fs.list(stag_dir) catch { _ => [] }
+    for entry in stag_files {
+        if !entry.name.ends_with(".json") { continue }
+        let short = (entry.name.strip_suffix(".json") ?? "").clone()
+        let members = read_struct_tag(stag_dir, short, 0)
+        a.tags.insert("#minecraft:$short", move members)
+    }
+
+    a.loaded = !a.sets.is_empty()
+    a.rings = meant(a)
+    a
+}
+
+/// Computes the unique candidate chunk `(cx, cz)` inside random-spread grid cell `(rx, rz)`.
+pub fn random_spread_chunk(seed: i64, spacing: i32, separation: i32, salt: i32, triangular: bool, rx: i32, rz: i32) -> (i32, i32) {
+    let bound = (spacing - separation).to_u32()
+    if bound <= 1 { return (rx * spacing, rz * spacing) }
+    let s = rx.to_i64().wrapping_mul(341_873_128_712).wrapping_add(rz.to_i64().wrapping_mul(132_897_987_541)).wrapping_add(seed).wrapping_add(salt.to_i64())
+    let r = rng.old(s)
+    let ox = if triangular { ((r.below(bound) + r.below(bound)) / 2).to_i32() } else { r.below(bound).to_i32() }
+    let oz = if triangular { ((r.below(bound) + r.below(bound)) / 2).to_i32() } else { r.below(bound).to_i32() }
+    (rx * spacing + ox, rz * spacing + oz)
+}
+
+/// Whether luck lets a building stand here. The four ways were found by trying them against `/locate`.
+pub fn frequency_ok(seed: i64, salt: i32, freq: f32, kind: FreqKind, cx: i32, cz: i32) -> bool {
+    if freq >= 1.0 { return true }
+    if freq <= 0.0 { return false }
+    match kind {
+        .Legacy1 => {
+            // Chunks of one square of 16 by 16 share their luck.
+            let s1 = (((cx >> 4) ^ ((cz >> 4) << 4)).to_i64()) ^ seed
+            let r = rng.old(s1)
+            let _ = r.int()
+            let inv = (1.0 / freq).to_u32()
+            inv > 0 && r.below(inv) == 0
+        },
+        .Legacy2 => {
+            // As below, but always with the salt 10387320.
+            let s2 = cx.to_i64().wrapping_mul(341_873_128_712).wrapping_add(cz.to_i64().wrapping_mul(132_897_987_541)).wrapping_add(seed).wrapping_add(10_387_320)
+            let r = rng.old(s2)
+            r.part() < freq
+        },
+        .Legacy3 => {
+            // Only the seed and the place count.
+            let r = rng.of_large(seed, cx, cz)
+            r.real() < freq.to_f64()
+        },
+        .Default => {
+            let s0 = seed ^ salt.to_i64() ^ cx.to_i64().wrapping_mul(341_873_128_712).wrapping_add(cz.to_i64().wrapping_mul(132_897_987_541))
+            let r = rng.old(s0)
+            r.part() < freq
+        },
+    }
+}
+
+/// Returns whether chunk `(cx, cz)` passes placement + frequency + exclusion for `set`.
+pub fn Atlas.is_placement_chunk(a: Atlas, set_idx: u64, cx: i32, cz: i32) -> bool {
+    match a.sets[set_idx].placement {
+        .RandomSpread { spacing, separation, salt, triangular, frequency, freq_kind, excl_set, excl_chunks, .. } => {
+            let rx = floor_div(cx, spacing)
+            let rz = floor_div(cz, spacing)
+            let (pcx, pcz) = random_spread_chunk(a.seed, spacing, separation, salt, triangular, rx, rz)
+            if pcx != cx || pcz != cz { return false }
+            if !frequency_ok(a.seed, salt, frequency, freq_kind, cx, cz) { return false }
+            if !excl_set.is_empty() && excl_chunks > 0 {
+                if a.set_index.lookup(excl_set) is .Some(other_idx) {
+                    if a.has_placement_in_range(other_idx, cx, cz, excl_chunks) { return false }
+                }
+            }
+            true
+        },
+        .ConcentricRings { .. } => false,
+    }
+}
+
+/// Checks if `set_idx` has any placement chunk within `±radius` chunks of `(cx, cz)`.
+priv fn Atlas.has_placement_in_range(a: Atlas, set_idx: u64, cx: i32, cz: i32, radius: i32) -> bool {
+    match a.sets[set_idx].placement {
+        .RandomSpread { spacing, separation, salt, triangular, frequency, freq_kind, .. } => {
+            let min_rx = floor_div(cx - radius, spacing)
+            let max_rx = floor_div(cx + radius, spacing)
+            let min_rz = floor_div(cz - radius, spacing)
+            let max_rz = floor_div(cz + radius, spacing)
+            for rx in min_rx..max_rx + 1 {
+                for rz in min_rz..max_rz + 1 {
+                    let (ox, oz) = random_spread_chunk(a.seed, spacing, separation, salt, triangular, rx, rz)
+                    if (ox - cx).abs() <= radius && (oz - cz).abs() <= radius {
+                        if frequency_ok(a.seed, salt, frequency, freq_kind, ox, oz) { return true }
+                    }
+                }
+            }
+            false
+        },
+        .ConcentricRings { .. } => false,
+    }
+}
+
+/// A place that a stronghold is meant for, before it moves to a biome that it likes.
+priv struct Meant {
+    x: i32
+    z: i32
+    seed: i64
+}
+
+/// The places of all strongholds on their rings. The first ring has `spread` of them at even angles;
+/// ring n has (n + 2) / n times as many as the one inside of it, until all are placed. Each stands up
+/// to 1.25 times the ring distance before or behind the middle of its ring.
+priv fn meant(a: Atlas) -> Vec<Meant> {
+    let out: Vec<Meant> = []
+    let .Some(set) = a.set_index.lookup("minecraft:strongholds") else { return out }
+    let .ConcentricRings { distance, spread, count, .. } = a.sets[set].placement else { return out }
+    if count <= 0 || spread <= 0 || distance <= 0 { return out }
+    let wide = distance.to_f64()
+    let r = rng.old(a.seed)
+    let turn = r.real() * 2.0 * PI
+    let on_ring = spread
+    for ring in 0..count {
+        if out.len().to_i32() >= count { break }
+        if ring > 0 {
+            on_ring += 2 * on_ring / (ring + 1)
+            // The last ring is spaced for one more than it gets.
+            let left = count - out.len().to_i32() + 1
+            if on_ring > left { on_ring = left }
+            turn += r.real() * 2.0 * PI
+        }
+        for _ in 0..on_ring {
+            if out.len().to_i32() >= count { break }
+            let far = wide * (4 + 6 * ring).to_f64() + wide * 2.5 * (r.real() - 0.5)
+            out.push(Meant { x: rounded(turn.cos() * far), z: rounded(turn.sin() * far), seed: r.long() })
+            turn += 2.0 * PI / on_ring.to_f64()
+        }
+    }
+    out
+}
+
+/// Looks through the square of 112 blocks around a place, one spot in each 4 by 4 blocks, and takes one
+/// of those in a biome that strongholds like. Each of them has the same chance.
+priv fn moved(s: land.Sampler, mut g: density.Grid, m: Meant, likes: [bool]) -> (i32, i32) {
+    let r = rng.old(m.seed)
+    let steps = STRONGHOLD_SNAP_RADIUS / 4
+    let at = (m.x, m.z)
+    let found = 0u32
+    for dz in -steps..steps + 1 {
+        for dx in -steps..steps + 1 {
+            let qx = m.x * 4 + 2 + dx
+            let qz = m.z * 4 + 2 + dz
+            let b = s.biome_quart_with(mut g, qx, 0, qz).to_u64()
+            if b >= likes.len || !likes[b] { continue }
+            found += 1
+            if found == 1 || r.below(found) == 0 { at = (qx >> 2, qz >> 2) }
+        }
+    }
+    at
+}
+
+priv fn Atlas.likes(a: Atlas) -> Vec<bool> {
+    let .Some(set) = a.set_index.lookup("minecraft:strongholds") else { return [] }
+    let .ConcentricRings { preferred, .. } = a.sets[set].placement else { return [] }
+    preferred.clone()
+}
+
+/// Finds the chunks of all strongholds. This takes a while, so it is done only when somebody asks.
+pub fn Atlas.ensure_strongholds(mut a: Atlas) {
+    if a.strongholds_ready { return }
+    a.strongholds_ready = true
+    let g = a.overworld.spot()
+    let likes = a.likes()
+    for m in a.rings { a.strongholds.push(moved(a.overworld, mut g, m, likes)) }
+}
+
+/// The strongholds that begin within `rad` chunks of a chunk. Only those that can be near are looked at.
+pub fn Atlas.strongholds_near(a: Atlas, x: i32, z: i32, rad: i32) -> Vec<(i32, i32)> {
+    let out: Vec<(i32, i32)> = []
+    let far = rad + STRONGHOLD_SNAP_RADIUS / 16 + 2
+    for m in a.rings {
+        if (m.x - x).abs() > far || (m.z - z).abs() > far { continue }
+        let g = a.overworld.spot()
+        let at = moved(a.overworld, mut g, m, a.likes())
+        if (at.0 - x).abs() <= rad && (at.1 - z).abs() <= rad { out.push(at) }
+    }
+    out
+}
+
+/// To which side the 5 by 5 blocks reach that a mansion or an End city must have ground under.
+priv fn rot_offsets(rot: u32) -> (i32, i32) {
+    match rot & 3 {
+        1 => (-5, 5),
+        2 => (-5, -5),
+        3 => (5, -5),
+        _ => (5, 5),
+    }
+}
+
+/// Minimum `first_occupied` height across the 4 corners `(x, z)`..`(x+w, z+d)` in the Overworld.
+priv fn min_occupied_ow(s: land.Sampler, x: i32, z: i32, dx: i32, dz: i32, with_sea: bool) -> i32 {
+    let h0 = s.height_at(x, z, with_sea) - 1
+    let h1 = s.height_at(x, z + dz, with_sea) - 1
+    let h2 = s.height_at(x + dx, z, with_sea) - 1
+    let h3 = s.height_at(x + dx, z + dz, with_sea) - 1
+    let lo = h0
+    if h1 < lo { lo = h1 }
+    if h2 < lo { lo = h2 }
+    if h3 < lo { lo = h3 }
+    lo
+}
+
+/// Checks whether `def` is valid to generate in chunk `(cx, cz)` (biome + structure height/radius rules).
+pub fn Atlas.can_generate(a: Atlas, def: StructDef, cx: i32, cz: i32) -> bool {
+    if def.dim == dims.END {
+        let b = a.end.biome_at(cx, cz).to_u64()
+        if b >= def.biomes.len() || !def.biomes[b] { return false }
+        if def.kind is .EndCity {
+            let r = rng.of_large(a.seed, cx, cz)
+            let (dx, dz) = rot_offsets(r.below(4))
+            let x0 = cx * 16 + 7
+            let z0 = cz * 16 + 7
+            let h0 = a.end.height_at(x0, z0) - 1
+            let h1 = a.end.height_at(x0, z0 + dz) - 1
+            let h2 = a.end.height_at(x0 + dx, z0) - 1
+            let h3 = a.end.height_at(x0 + dx, z0 + dz) - 1
+            let lo = h0
+            if h1 < lo { lo = h1 }
+            if h2 < lo { lo = h2 }
+            if h3 < lo { lo = h3 }
+            return lo >= 60
+        }
+        return true
+    }
+    if def.dim == dims.NETHER {
+        if def.kind is .NetherFossil {
+            let r = rng.of_large(a.seed, cx, cz)
+            let bx = cx * 16 + r.below(16).to_i32()
+            let bz = cz * 16 + r.below(16).to_i32()
+            let b = a.nether.biome_at(bx, bz).to_u64()
+            if b >= def.biomes.len() || !def.biomes[b] { return false }
+            let (min_y, max_y) = match def.start_y {
+                .Uniform { min_y, max_y } => (min_y, max_y),
+                .Fixed { y } => (y, y),
+            }
+            let span = if max_y >= min_y { (max_y - min_y + 1).to_u32() } else { 1u32 }
+            let y = min_y + r.below(span).to_i32()
+            let col = a.nether.column(bx, bz)
+            if col.len() < 128 { return false }
+            while y > 32 {
+                if y < 128 && col[y.to_u64()] <= 0.0 && col[(y - 1).to_u64()] > 0.0 { return true }
+                y -= 1
+            }
+            return false
+        }
+        if def.kind is .Jigsaw {
+            // Bastion start templates are ~46x46; check center of the start piece footprint.
+            let b = a.nether.biome_at(cx * 16 + 22, cz * 16 + 22).to_u64()
+            return b < def.biomes.len() && def.biomes[b]
+        }
+        let b = a.nether.biome_at(cx * 16 + 8, cz * 16 + 8).to_u64()
+        return b < def.biomes.len() && def.biomes[b]
+    }
+    // Overworld structures.
+    match def.kind {
+        .OceanMonument => {
+            let x = cx * 16 + 9
+            let z = cz * 16 + 9
+            let cb = a.overworld.biome_at(x, 64, z).to_u64()
+            if cb >= def.biomes.len() || !def.biomes[cb] { return false }
+            let g = a.overworld.spot()
+            let qx0 = (x - 29) >> 2
+            let qx1 = (x + 29) >> 2
+            let qz0 = (z - 29) >> 2
+            let qz1 = (z + 29) >> 2
+            let qy = 64 >> 2
+            for qx in qx0..qx1 + 1 {
+                for qz in qz0..qz1 + 1 {
+                    let mb = a.overworld.biome_quart_with(mut g, qx, qy, qz).to_u64()
+                    if mb >= a.monument_surround.len() || !a.monument_surround[mb] { return false }
+                }
+            }
+            true
+        },
+        .WoodlandMansion => {
+            let x0 = cx * 16 + 7
+            let z0 = cz * 16 + 7
+            let h0 = a.overworld.height_at(x0, z0, true)
+            let b = a.overworld.biome_at(x0, h0, z0).to_u64()
+            if b >= def.biomes.len() || !def.biomes[b] { return false }
+            let r = rng.of_large(a.seed, cx, cz)
+            let (dx, dz) = rot_offsets(r.below(4))
+            min_occupied_ow(a.overworld, x0, z0, dx, dz, true) >= 60
+        },
+        .DesertPyramid => {
+            let x0 = cx * 16
+            let z0 = cz * 16
+            let b = a.overworld.biome_at(x0 + 10, 64, z0 + 10).to_u64()
+            if b >= def.biomes.len() || !def.biomes[b] { return false }
+            min_occupied_ow(a.overworld, x0, z0, 21, 21, false) >= 63
+        },
+        .JungleTemple => {
+            let x0 = cx * 16
+            let z0 = cz * 16
+            let b = a.overworld.biome_at(x0 + 6, 64, z0 + 7).to_u64()
+            if b >= def.biomes.len() || !def.biomes[b] { return false }
+            min_occupied_ow(a.overworld, x0, z0, 12, 15, false) >= 63
+        },
+        .BuriedTreasure => {
+            let x = cx * 16 + 9
+            let z = cz * 16 + 9
+            let b = a.overworld.biome_at(x, 64, z).to_u64()
+            b < def.biomes.len() && def.biomes[b]
+        },
+        .Mineshaft => {
+            let x = cx * 16 + 8
+            let z = cz * 16 + 8
+            let h = a.overworld.height_at(x, z, true)
+            let b = a.overworld.biome_at(x, h, z).to_u64()
+            b < def.biomes.len() && def.biomes[b]
+        },
+        .Jigsaw => {
+            let x = cx * 16
+            let z = cz * 16
+            let y = match def.start_y {
+                .Fixed { y } => y,
+                .Uniform { min_y, max_y } => {
+                    let r = rng.of_large(a.seed, cx, cz)
+                    let span = if max_y >= min_y { (max_y - min_y + 1).to_u32() } else { 1u32 }
+                    min_y + r.below(span).to_i32()
+                },
+            }
+            if !def.project_heightmap.is_empty() {
+                let with_sea = def.project_heightmap != "OCEAN_FLOOR_WG"
+                y = a.overworld.height_at(x, z, with_sea) + y
+            }
+            let b = a.overworld.biome_at(x, y, z).to_u64()
+            b < def.biomes.len() && def.biomes[b]
+        },
+        .OceanRuin | .RuinedPortal | .Igloo | .SwampHut => {
+            let x = cx * 16 + 8
+            let z = cz * 16 + 8
+            let h = a.overworld.height_at(x, z, !(def.kind is .OceanRuin))
+            let b = a.overworld.biome_at(x, h, z).to_u64()
+            b < def.biomes.len() && def.biomes[b]
+        },
+        .Shipwreck => {
+            let x = cx * 16 + 8
+            let z = cz * 16 + 8
+            let h = a.overworld.height_at(x, z, def.is_beached)
+            let b = a.overworld.biome_at(x, h, z).to_u64()
+            b < def.biomes.len() && def.biomes[b]
+        },
+        _ => {
+            let x = cx * 16 + 8
+            let z = cz * 16 + 8
+            let h = a.overworld.height_at(x, z, true)
+            let b = a.overworld.biome_at(x, h, z).to_u64()
+            b < def.biomes.len() && def.biomes[b]
+        },
+    }
+}
+
+/// Resolves which structure (if any) from `set_idx` actually generates at placement chunk `(cx, cz)`,
+/// using vanilla weighted random selection when a set has multiple entries.
+pub fn Atlas.pick_at(a: Atlas, set_idx: u64, cx: i32, cz: i32, dim: u8) -> Option<str> {
+    let entries = a.sets[set_idx].entries
+    if entries.is_empty() { return .None }
+    if entries.len() == 1 {
+        let name = entries[0].structure
+        if a.defs.get_view(name) is .Some(def) {
+            if def.dim == dim && a.can_generate(def.to_owned(), cx, cz) { return .Some(name.clone()) }
+        }
+        return .None
+    }
+    // Multi-entry weighted selection using vanilla carver RNG (of_large).
+    let pool: Vec<(u64, u32)> = []
+    let total = 0u32
+    for i in 0..entries.len() {
+        pool.push((i, entries[i].weight))
+        total += entries[i].weight
+    }
+    let r = rng.of_large(a.seed, cx, cz)
+    while !pool.is_empty() && total > 0 {
+        let roll = r.below(total)
+        let chosen = 0u64
+        let acc = 0u32
+        for k in 0..pool.len() {
+            acc += pool[k].1
+            if roll < acc {
+                chosen = k
+                break
+            }
+        }
+        let idx = pool[chosen].0
+        let w = pool[chosen].1
+        let name = entries[idx].structure
+        if a.defs.get_view(name) is .Some(def) {
+            if def.dim == dim && a.can_generate(def.to_owned(), cx, cz) { return .Some(name.clone()) }
+        }
+        let _ = try pool.remove(chosen)
+        total -= w
+    }
+    .None
+}
+
+/// Resolves a `/locate structure` target (`minecraft:village_plains`, `village_plains`, or `#minecraft:village`)
+/// into the set of matching structure IDs.
+pub fn Atlas.resolve_target(a: Atlas, target: str) -> Vec<str> {
+    if target.starts_with("#") {
+        let key = if target.starts_with("#minecraft:") { target.clone() } else { "#minecraft:${target.strip_prefix("#") ?? target}" }
+        if a.tags.lookup(key) is .Some(list) { return list }
+        return []
+    }
+    let full = if target.starts_with("minecraft:") { target.clone() } else { "minecraft:$target" }
+    if a.defs.contains(full) { [move full] } else { [] }
+}
+
+/// Locates the nearest structure matching `targets` in dimension `dim` from block `(px, pz)`.
+pub fn Atlas.locate(mut a: Atlas, dim: u8, px: i32, pz: i32, targets: [str]) -> Option<(str, Found)> {
+    if !a.loaded || targets.is_empty() { return .None }
+    let wanted = std.Set.new<str>()
+    for t in targets {
+        if a.defs.get_view(t) is .Some(def) {
+            if def.dim == dim { let _ = wanted.insert(t.clone()) }
+        }
+    }
+    if wanted.is_empty() { return .None }
+
+    let best_d2 = std.i64.MAX
+    let best_name = ""
+    let best = Found { x: 0, z: 0, cx: 0, cz: 0, dist: 0 }
+    let any = false
+    let pcx = px >> 4
+    let pcz = pz >> 4
+
+    for sidx in 0..a.sets.len() {
+        let has_match = false
+        for e in a.sets[sidx].entries {
+            if wanted.contains(e.structure) { has_match = true; break }
+        }
+        if !has_match { continue }
+
+        match a.sets[sidx].placement {
+            .ConcentricRings { .. } => {
+                a.ensure_strongholds()
+                for sh in a.strongholds {
+                    let bx = sh.0 * 16
+                    let bz = sh.1 * 16
+                    let dx = (bx - px).to_i64()
+                    let dz = (bz - pz).to_i64()
+                    let d2 = dx * dx + dz * dz
+                    if d2 < best_d2 {
+                        best_d2 = d2
+                        best_name = "minecraft:stronghold"
+                        best = Found { x: bx, z: bz, cx: sh.0, cz: sh.1, dist: (d2.to_f64().sqrt() + 0.5).floor().to_i32() }
+                        any = true
+                    }
+                }
+            },
+            .RandomSpread { spacing, separation, salt, triangular, frequency, freq_kind, excl_set, excl_chunks, locate_ox, locate_oy, locate_oz } => {
+                let _ = locate_oy
+                let rx0 = floor_div(pcx, spacing)
+                let rz0 = floor_div(pcz, spacing)
+                let set_found = false
+                for ring in 0..LOCATE_RADIUS + 1 {
+                    for drx in -ring..ring + 1 {
+                        let x_edge = drx == -ring || drx == ring
+                        for drz in -ring..ring + 1 {
+                            if !x_edge && drz != -ring && drz != ring { continue }
+                            let (cx, cz) = random_spread_chunk(a.seed, spacing, separation, salt, triangular, rx0 + drx, rz0 + drz)
+                            if !frequency_ok(a.seed, salt, frequency, freq_kind, cx, cz) { continue }
+                            if !excl_set.is_empty() && excl_chunks > 0 {
+                                if a.set_index.lookup(excl_set) is .Some(other_idx) {
+                                    if a.has_placement_in_range(other_idx, cx, cz, excl_chunks) { continue }
+                                }
+                            }
+                            if a.pick_at(sidx, cx, cz, dim) is .Some(sname) {
+                                if !wanted.contains(sname) { continue }
+                                let bx = cx * 16 + locate_ox
+                                let bz = cz * 16 + locate_oz
+                                let dx = (bx - px).to_i64()
+                                let dz = (bz - pz).to_i64()
+                                let d2 = dx * dx + dz * dz
+                                if d2 < best_d2 {
+                                    best_d2 = d2
+                                    best_name = move sname
+                                    best = Found { x: bx, z: bz, cx, cz, dist: (d2.to_f64().sqrt() + 0.5).floor().to_i32() }
+                                    any = true
+                                }
+                                set_found = true
+                                break
+                            }
+                        }
+                        if set_found { break }
+                    }
+                    if set_found { break }
+                }
+            },
+        }
+    }
+    if any { .Some((move best_name, best)) } else { .None }
+}
+
+/// Returns the nearest stronghold center `(x, z)` in blocks, or fallback ring estimate if unloaded.
+pub fn Atlas.nearest_stronghold(mut a: Atlas, x: f64, z: f64) -> Option<(f64, f64)> {
+    if !a.loaded { return .None }
+    a.ensure_strongholds()
+    if a.strongholds.is_empty() { return .None }
+    let best_d2 = 1.0e30f64
+    let best_x = 0.0f64
+    let best_z = 0.0f64
+    for sh in a.strongholds {
+        let sx = (sh.0 * 16 + 4).to_f64() + 0.5
+        let sz = (sh.1 * 16 + 4).to_f64() + 0.5
+        let dx = sx - x
+        let dz = sz - z
+        let d2 = dx * dx + dz * dz
+        if d2 < best_d2 {
+            best_d2 = d2
+            best_x = sx
+            best_z = sz
+        }
+    }
+    .Some((best_x, best_z))
+}

@@ -244,6 +244,8 @@ pub fn Old.below(mut r: Old, bound: u32) -> u32 {
     drawn % bound
 }
 
+pub fn Old.int(mut r: Old) -> i32 { r.bits(32).cast_signed() }
+
 pub fn Old.long(mut r: Old) -> i64 {
     let high = r.bits(32).cast_signed().to_i64() << 32
     high.wrapping_add(r.bits(32).cast_signed().to_i64())

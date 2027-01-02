@@ -1,0 +1,19 @@
+/// Unit tests for Piece 5 procedural layouts (mineshafts, strongholds, Nether fortresses).
+namespace built_tests
+
+test "stronghold always includes a start room and a guaranteed End Portal room" {
+    let lay = built.build_stronghold(2026, -21, 90)
+    assert lay.rooms.len() >= 2
+    let has_portal = false
+    for rm in lay.rooms {
+        if rm.kind == 5 { has_portal = true }
+    }
+    assert has_portal
+}
+
+test "mineshaft and Nether fortress generate non-empty multi-room networks" {
+    let ms = built.build_mineshaft(2026, -3, -7, false)
+    assert ms.rooms.len() >= 4
+    let nf = built.build_fortress(2026, 16, 11)
+    assert nf.rooms.len() >= 4
+}

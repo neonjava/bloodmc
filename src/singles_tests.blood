@@ -1,0 +1,15 @@
+/// Unit tests for Piece 4 single-plan structure search radii and helper invariants.
+namespace singles_tests
+
+test "search radii cover every single-plan structure footprint" {
+    assert singles.search_radius(.BuriedTreasure) == 0
+    assert singles.search_radius(.Igloo) == 2
+    assert singles.search_radius(.SwampHut) == 2
+    assert singles.search_radius(.NetherFossil) == 2
+    assert singles.search_radius(.DesertPyramid) == 3
+    assert singles.search_radius(.JungleTemple) == 3
+    assert singles.search_radius(.Shipwreck) == 3
+    assert singles.search_radius(.RuinedPortal) == 3
+    assert singles.search_radius(.OceanRuin) == 4
+    assert singles.search_radius(.EndCity) == 7
+}

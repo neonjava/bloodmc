@@ -497,6 +497,54 @@ priv fn grid(n: Net, x0: i32, z0: i32, side: u64, step: i32, rows: u64, high: i3
 /// A grid of one column that can be moved, for single places.
 pub fn spot(n: Net) -> Grid { grid(n, 0, 0, 1, 1, 0, 1) }
 
+/// Returns the full interpolated density column (length `n.height`, index `y - min_y`) at `(x, z)`.
+pub fn Net.column_values(n: Net, ground: u32, x: i32, z: i32) -> Vec<f32> {
+    let cxz = n.cell_xz
+    let cy = n.cell_y
+    let cell_x = if x >= 0 { x / cxz } else { (x - cxz + 1) / cxz }
+    let cell_z = if z >= 0 { z / cxz } else { (z - cxz + 1) / cxz }
+    let x0 = cell_x * cxz
+    let z0 = cell_z * cxz
+    let rows = n.height / cy.to_u64() + 1
+    let c = grid(n, x0, z0, 2, cxz, rows, cy)
+    let all_c: Vec<u32> = Vec.with_capacity(c.y.len())
+    for i in 0..c.y.len() { all_c.push(i.to_u32()) }
+    let g = grid(n, x, z, 1, 1, n.height, 1)
+    let tx = (x - x0).to_f32() / cxz.to_f32()
+    let tz = (z - z0).to_f32() / cxz.to_f32()
+    for id in n.mixed {
+        let raw = n.work(mut c, n.nodes[id.to_u64()].a, all_c)
+        let vals: Vec<f32> = Vec.with_capacity(n.height)
+        for row in 0..n.height {
+            let cy_i = row / cy.to_u64()
+            let ty = (row % cy.to_u64()).to_f32() / cy.to_f32()
+            let c00 = lerp(ty, raw[cy_i], raw[cy_i + 1])
+            let c10 = lerp(ty, raw[rows + cy_i], raw[rows + cy_i + 1])
+            let c01 = lerp(ty, raw[2 * rows + cy_i], raw[2 * rows + cy_i + 1])
+            let c11 = lerp(ty, raw[3 * rows + cy_i], raw[3 * rows + cy_i + 1])
+            vals.push(lerp(tz, lerp(tx, c00, c10), lerp(tx, c01, c11)))
+        }
+        g.wholes[id.to_u64()] = move vals
+    }
+    let all_g: Vec<u32> = Vec.with_capacity(n.height)
+    for i in 0..n.height { all_g.push(i.to_u32()) }
+    n.work(mut g, ground, all_g)
+}
+
+/// How high the ground of one column is, without making the chunk.
+/// Returns the Y of the first air block above the highest solid block (or `sea` if `with_sea`
+/// is true and terrain is below `sea`).
+pub fn Net.column_height(n: Net, ground: u32, x: i32, z: i32, sea: i32, with_sea: bool) -> i32 {
+    let solid = n.column_values(ground, x, z)
+    let row = n.height
+    while row > 0 {
+        row -= 1
+        let y = n.min_y + row.to_i32()
+        if solid[row] > 0.0 || (with_sea && y < sea) { return y + 1 }
+    }
+    n.min_y
+}
+
 /// The value of a function at one place.
 pub fn Net.at(n: Net, mut g: Grid, id: u32, x: i32, y: i32, z: i32) -> f32 {
     if g.xs[0] != x || g.zs[0] != z {
@@ -711,8 +759,13 @@ pub fn Net.work(n: Net, mut g: Grid, id: u32, at: [u32]) -> Vec<f32> {
             for k in at { out.push(g.wholes[i][k.to_u64()]) }
         },
         .Mixed => {
-            if g.corners[i].is_empty() { return n.work(mut g, a, at) }
-            for k in at { out.push(between(g.corners[i], g.col[k.to_u64()].to_u64(), g.y[k.to_u64()], g.min_y, g.cell_xz, g.cell_y, g.edge, g.cell_rows)) }
+            if !g.wholes[i].is_empty() {
+                for k in at { out.push(g.wholes[i][k.to_u64()]) }
+            } else if g.corners[i].is_empty() {
+                return n.work(mut g, a, at)
+            } else {
+                for k in at { out.push(between(g.corners[i], g.col[k.to_u64()].to_u64(), g.y[k.to_u64()], g.min_y, g.cell_xz, g.cell_y, g.edge, g.cell_rows)) }
+            }
         },
         .Add | .Sub | .Mul | .Div | .Min | .Max => {
             let left = n.work(mut g, a, at)

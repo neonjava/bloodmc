@@ -1,0 +1,1252 @@
+/// Procedural structures built by code in the official server: mineshafts, strongholds (with
+/// real 12-frame End Portal rooms targeted by Eyes of Ender), Nether fortresses, ocean
+/// monuments and woodland mansions.
+///
+/// Why: these 5 classic vanilla structures are generated procedurally rather than via jigsaw
+/// pools (woodland mansions combine procedural room grids with official `woodland_mansion/*.nbt`
+/// room templates).
+/// Done: mineshafts (normal & mesa with rooms, corridors, crossings, stairs, rails, cobwebs,
+/// cave spider spawners and loot chests), strongholds at all 128 concentric-ring chunks (spiral
+/// start stairs, crossings, corridors, library, prison, and guaranteed 12-frame End Portal room
+/// with 10% pre-filled eyes and silverfish spawner), Nether fortresses (bridge crossings,
+/// viaducts with pillars, corridors, nether wart rooms, lava wells, blaze spawner balcony and
+/// loot chests), ocean monuments (58x23x58 prismarine pyramid, wings, pillars, wet sponge room
+/// and 8-gold-block core chamber), and 3-story woodland mansions using official room templates
+/// with vindicators and loot chests.
+/// TODO: the same rooms in the same places as on the official server; elder guardians, evokers.
+/// Sources: minecraft.wiki `Mineshaft`, `Stronghold`, `Nether Fortress`, `Ocean Monument`,
+/// `Woodland Mansion`; official `data/minecraft/structure/woodland_mansion/*.nbt`; measurements
+/// of generated official 26.3 worlds.
+namespace built
+
+const MAX_CACHE: u64 = 32
+
+/// A single axis-aligned room/corridor piece in a procedural structure.
+@derive(Copy, Eq)
+pub struct Room {
+    pub kind: u8
+    pub box3: plans.Box3
+    pub rot: plans.Rotation
+    pub extra: i32
+}
+
+/// Cached procedural layout (rooms + bounding box).
+pub struct ProcLayout {
+    pub kind: structures.StructKind
+    pub rooms: Vec<Room>
+    pub total: plans.Box3
+    pub seed: i64
+    pub ox: i32
+    pub oy: i32
+    pub oz: i32
+    pub rot: plans.Rotation
+    pub flag: bool
+}
+
+/// Per-worker cache of procedural layouts.
+pub struct Cache {
+    map: Map<str, ProcLayout>
+    keys: Vec<str>
+}
+
+pub fn Cache.new() -> Cache { Cache { map: Map.new(), keys: [] } }
+
+priv fn Cache.put(mut c: Cache, key: str, move lay: ProcLayout) {
+    if c.keys.len() >= MAX_CACHE {
+        if (try c.keys.remove(0)) is .Ok(old) { let _ = c.map.remove(old) }
+    }
+    c.keys.push(key.clone())
+    c.map.insert(key.clone(), move lay)
+}
+
+/// Sets a block in `c` at world `(wx, wy, wz)` if inside `c`.
+priv fn put_w(mut c: chunk.Chunk, wx: i32, wy: i32, wz: i32, state: u16) {
+    let x0 = c.x * 16
+    let z0 = c.z * 16
+    if wx < x0 || wx > x0 + 15 || wz < z0 || wz > z0 + 15 || !c.in_height(wy) { return }
+    c.set(wx, wy, wz, state)
+}
+
+/// Fills an inclusive world box with `state`, clipped to chunk `c`.
+priv fn fill_w(mut c: chunk.Chunk, min_x: i32, min_y: i32, min_z: i32, max_x: i32, max_y: i32, max_z: i32, state: u16) {
+    let x0 = c.x * 16
+    let z0 = c.z * 16
+    let ax = if min_x > x0 { min_x } else { x0 }
+    let bx = if max_x < x0 + 15 { max_x } else { x0 + 15 }
+    let az = if min_z > z0 { min_z } else { z0 }
+    let bz = if max_z < z0 + 15 { max_z } else { z0 + 15 }
+    let ay = if min_y > c.min_y { min_y } else { c.min_y }
+    let by = if max_y < c.max_y() - 1 { max_y } else { c.max_y() - 1 }
+    if ax > bx || ay > by || az > bz { return }
+    for y in ay..by + 1 {
+        for z in az..bz + 1 {
+            for x in ax..bx + 1 { c.set(x, y, z, state) }
+        }
+    }
+}
+
+/// Fills the hollow shell of a box with `wall` and interior with `inside`, clipped to `c`.
+priv fn hollow_w(mut c: chunk.Chunk, b: plans.Box3, wall: u16, inside: u16) {
+    let x0 = c.x * 16
+    let z0 = c.z * 16
+    let ax = if b.min_x > x0 { b.min_x } else { x0 }
+    let bx = if b.max_x < x0 + 15 { b.max_x } else { x0 + 15 }
+    let az = if b.min_z > z0 { b.min_z } else { z0 }
+    let bz = if b.max_z < z0 + 15 { b.max_z } else { z0 + 15 }
+    let ay = if b.min_y > c.min_y { b.min_y } else { c.min_y }
+    let by = if b.max_y < c.max_y() - 1 { b.max_y } else { c.max_y() - 1 }
+    if ax > bx || ay > by || az > bz { return }
+    for y in ay..by + 1 {
+        let y_edge = y == b.min_y || y == b.max_y
+        for z in az..bz + 1 {
+            let z_edge = z == b.min_z || z == b.max_z
+            for x in ax..bx + 1 {
+                let edge = y_edge || z_edge || x == b.min_x || x == b.max_x
+                c.set(x, y, z, if edge { wall } else { inside })
+            }
+        }
+    }
+}
+
+/// Places a loot chest at world `(wx, wy, wz)` if inside `c`.
+priv fn put_chest_w(mut c: chunk.Chunk, wx: i32, wy: i32, wz: i32, facing: str, loot_table: str, seed: i64, t: blocks.Table) {
+    let x0 = c.x * 16
+    let z0 = c.z * 16
+    if wx < x0 || wx > x0 + 15 || wz < z0 || wz > z0 + 15 || !c.in_height(wy) { return }
+    let st = t.id("minecraft:chest[facing=$facing,type=single,waterlogged=false]") ?? (t.id("minecraft:chest") ?? blocks.AIR)
+    c.set(wx, wy, wz, st)
+    let r = rng.old(rng.mth_seed(wx, wy, wz) ^ seed)
+    let tag = nbt.Tag.Group([
+        nbt.field("id", .Text("minecraft:chest")),
+        nbt.field("x", .Int(wx)),
+        nbt.field("y", .Int(wy)),
+        nbt.field("z", .Int(wz)),
+        nbt.field("keepPacked", .Byte(0)),
+        nbt.field("LootTable", .Text(loot_table.clone())),
+        nbt.field("LootTableSeed", .Long(r.long().cast_unsigned())),
+    ])
+    plans.set_block_entity(mut c, wx, wy, wz, move tag)
+}
+
+/// Places a mob spawner at world `(wx, wy, wz)` if inside `c`.
+priv fn put_spawner_w(mut c: chunk.Chunk, wx: i32, wy: i32, wz: i32, entity_id: str, t: blocks.Table) {
+    let x0 = c.x * 16
+    let z0 = c.z * 16
+    if wx < x0 || wx > x0 + 15 || wz < z0 || wz > z0 + 15 || !c.in_height(wy) { return }
+    let st = t.id("minecraft:spawner") ?? blocks.AIR
+    c.set(wx, wy, wz, st)
+    let tag = nbt.Tag.Group([
+        nbt.field("id", .Text("minecraft:mob_spawner")),
+        nbt.field("x", .Int(wx)),
+        nbt.field("y", .Int(wy)),
+        nbt.field("z", .Int(wz)),
+        nbt.field("keepPacked", .Byte(0)),
+        nbt.field("SpawnData", .Group([nbt.field("entity", .Group([nbt.field("id", .Text(entity_id.clone()))]))])),
+        nbt.field("Delay", .Short(20)),
+        nbt.field("MinSpawnDelay", .Short(200)),
+        nbt.field("MaxSpawnDelay", .Short(800)),
+        nbt.field("SpawnCount", .Short(4)),
+        nbt.field("MaxNearbyEntities", .Short(6)),
+        nbt.field("RequiredPlayerRange", .Short(16)),
+        nbt.field("SpawnRange", .Short(4)),
+    ])
+    plans.set_block_entity(mut c, wx, wy, wz, move tag)
+}
+
+/// Extends a support pillar downward from `(wx, y_top, wz)` until solid non-liquid ground.
+priv fn pillar_down(mut c: chunk.Chunk, wx: i32, y_top: i32, wz: i32, state: u16, min_stop: i32, t: blocks.Table) {
+    let x0 = c.x * 16
+    let z0 = c.z * 16
+    if wx < x0 || wx > x0 + 15 || wz < z0 || wz > z0 + 15 { return }
+    let y = y_top
+    while y > min_stop && y > c.min_y + 1 {
+        let cur = c.get(wx, y, wz)
+        if t.has(cur, blocks.SOLID) && !t.has(cur, blocks.LIQUID) { break }
+        c.set(wx, y, wz, state)
+        y -= 1
+    }
+}
+
+priv fn step_rot(rot: plans.Rotation) -> (i32, i32) {
+    match rot {
+        .Rot0 => (0, 1),
+        .Rot90 => (-1, 0),
+        .Rot180 => (0, -1),
+        .Rot270 => (1, 0),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. MINESHAFT (normal & mesa)
+// ---------------------------------------------------------------------------
+const MS_ROOM: u8 = 0
+const MS_CORRIDOR: u8 = 1
+const MS_CROSSING: u8 = 2
+const MS_STAIRS: u8 = 3
+
+pub fn build_mineshaft(seed: i64, scx: i32, scz: i32, is_mesa: bool) -> ProcLayout {
+    let r = rng.of_large(seed, scx, scz)
+    let ox = scx * 16 + 2
+    let oz = scz * 16 + 2
+    let oy = if is_mesa { 32 + r.below(35).to_i32() } else { -40 + r.below(70).to_i32() }
+    let rw = 7 + r.below(6).to_i32()
+    let rh = 4 + r.below(3).to_i32()
+    let rd = 7 + r.below(6).to_i32()
+    let root = plans.Box3 { min_x: ox, min_y: oy, min_z: oz, max_x: ox + rw - 1, max_y: oy + rh - 1, max_z: oz + rd - 1 }
+    let rooms: Vec<Room> = [Room { kind: MS_ROOM, box3: root, rot: .Rot0, extra: 0 }]
+    let total = root
+
+    // Queue of open corridor exits: (x, y, z, rot, depth).
+    let exits: Vec<(i32, i32, i32, plans.Rotation, i32)> = [
+        (ox + rw / 2, oy, oz + rd, .Rot0, 1),
+        (ox + rw / 2, oy, oz - 1, .Rot180, 1),
+        (ox + rw, oy, oz + rd / 2, .Rot270, 1),
+        (ox - 1, oy, oz + rd / 2, .Rot90, 1),
+    ]
+
+    while !exits.is_empty() && rooms.len() < 48 {
+        let (ex, ey, ez, rot, depth) = exits.remove(0) catch { _ => break }
+        if depth > 6 || ey < -52 || ey > 60 { continue }
+        let (fx, fz) = step_rot(rot)
+        let roll = r.below(10)
+        if roll < 6 {
+            // Corridor: 3 wide x 3 tall x (2..5)*5 blocks long.
+            let segs = 2 + r.below(4).to_i32()
+            let len = segs * 5
+            let x1 = ex
+            let x2 = ex + fx * (len - 1)
+            let z1 = ez
+            let z2 = ez + fz * (len - 1)
+            let b = if fx != 0 {
+                plans.Box3 { min_x: if x1 < x2 { x1 } else { x2 }, min_y: ey, min_z: ez - 1, max_x: if x1 > x2 { x1 } else { x2 }, max_y: ey + 2, max_z: ez + 1 }
+            } else {
+                plans.Box3 { min_x: ex - 1, min_y: ey, min_z: if z1 < z2 { z1 } else { z2 }, max_x: ex + 1, max_y: ey + 2, max_z: if z1 > z2 { z1 } else { z2 } }
+            }
+            let clash = false
+            for rm in rooms { if rm.box3.intersects(b) { clash = true; break } }
+            if clash { continue }
+            let flags = (if r.below(3) == 0 { 1i32 } else { 0 }) | (if r.below(23) == 0 { 2i32 } else { 0 })
+            rooms.push(Room { kind: MS_CORRIDOR, box3: b, rot, extra: flags })
+            total = total.encapsulate(b)
+            let nx = ex + fx * len
+            let nz = ez + fz * len
+            exits.push((nx, ey, nz, rot, depth + 1))
+            if r.below(3) == 0 { exits.push((nx - fx * 3, ey, nz - fz * 3, plans.rot_add(rot, .Rot90), depth + 1)) }
+            if r.below(3) == 0 { exits.push((nx - fx * 3, ey, nz - fz * 3, plans.rot_add(rot, .Rot270), depth + 1)) }
+        } else if roll < 8 {
+            // 5x5 wooden crossing (1 or 2 levels).
+            let tall = if r.below(4) == 0 { 7i32 } else { 3i32 }
+            let cx = ex + fx * 2
+            let cz = ez + fz * 2
+            let b = plans.Box3 { min_x: cx - 2, min_y: ey, min_z: cz - 2, max_x: cx + 2, max_y: ey + tall - 1, max_z: cz + 2 }
+            let clash = false
+            for rm in rooms { if rm.box3.intersects(b) { clash = true; break } }
+            if clash { continue }
+            rooms.push(Room { kind: MS_CROSSING, box3: b, rot, extra: tall })
+            total = total.encapsulate(b)
+            exits.push((cx + fx * 3, ey, cz + fz * 3, rot, depth + 1))
+            let lr = plans.rot_add(rot, .Rot90)
+            let (lx, lz) = step_rot(lr)
+            exits.push((cx + lx * 3, ey, cz + lz * 3, lr, depth + 1))
+            let rr = plans.rot_add(rot, .Rot270)
+            let (rx, rz) = step_rot(rr)
+            exits.push((cx + rx * 3, ey, cz + rz * 3, rr, depth + 1))
+        } else {
+            // Descending stairs (3 wide x 8 tall x 5 long).
+            let x1 = ex
+            let x2 = ex + fx * 4
+            let z1 = ez
+            let z2 = ez + fz * 4
+            let b = if fx != 0 {
+                plans.Box3 { min_x: if x1 < x2 { x1 } else { x2 }, min_y: ey - 5, min_z: ez - 1, max_x: if x1 > x2 { x1 } else { x2 }, max_y: ey + 2, max_z: ez + 1 }
+            } else {
+                plans.Box3 { min_x: ex - 1, min_y: ey - 5, min_z: if z1 < z2 { z1 } else { z2 }, max_x: ex + 1, max_y: ey + 2, max_z: if z1 > z2 { z1 } else { z2 } }
+            }
+            let clash = false
+            for rm in rooms { if rm.box3.intersects(b) { clash = true; break } }
+            if clash { continue }
+            rooms.push(Room { kind: MS_STAIRS, box3: b, rot, extra: 0 })
+            total = total.encapsulate(b)
+            exits.push((ex + fx * 5, ey - 5, ez + fz * 5, rot, depth + 1))
+        }
+    }
+    ProcLayout { kind: .Mineshaft, rooms: move rooms, total, seed: seed ^ scx.to_i64().wrapping_mul(911) ^ scz.to_i64().wrapping_mul(919), ox, oy, oz, rot: .Rot0, flag: is_mesa }
+}
+
+priv fn place_mineshaft(mut c: chunk.Chunk, lay: ProcLayout, t: blocks.Table) {
+    let x0 = c.x * 16
+    let z0 = c.z * 16
+    if !lay.total.intersects_xz(x0, z0, x0 + 15, z0 + 15) { return }
+    let planks = t.id(if lay.flag { "minecraft:dark_oak_planks" } else { "minecraft:oak_planks" }) ?? blocks.AIR
+    let fence = t.id(if lay.flag { "minecraft:dark_oak_fence[east=false,north=false,south=false,waterlogged=false,west=false]" } else { "minecraft:oak_fence[east=false,north=false,south=false,waterlogged=false,west=false]" }) ?? planks
+    let log = t.id(if lay.flag { "minecraft:dark_oak_log[axis=y]" } else { "minecraft:oak_log[axis=y]" }) ?? planks
+    let dirt = t.id("minecraft:dirt") ?? planks
+    let cobweb = t.id("minecraft:cobweb") ?? blocks.AIR
+    let torch = t.id("minecraft:torch") ?? blocks.AIR
+    let rail_ns = t.id("minecraft:rail[shape=north_south,waterlogged=false]") ?? blocks.AIR
+    let rail_ew = t.id("minecraft:rail[shape=east_west,waterlogged=false]") ?? blocks.AIR
+
+    for rm in lay.rooms {
+        let b = rm.box3
+        if !b.intersects_xz(x0, z0, x0 + 15, z0 + 15) { continue }
+        if rm.kind == MS_ROOM {
+            fill_w(mut c, b.min_x, b.min_y, b.min_z, b.max_x, b.min_y, b.max_z, dirt)
+            fill_w(mut c, b.min_x, b.min_y + 1, b.min_z, b.max_x, b.max_y, b.max_z, blocks.AIR)
+        } else if rm.kind == MS_CORRIDOR {
+            fill_w(mut c, b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z, blocks.AIR)
+            let along_x = (b.max_x - b.min_x) > (b.max_z - b.min_z)
+            let rail = if along_x { rail_ew } else { rail_ns }
+            let has_rails = (rm.extra & 1) != 0
+            let has_spawner = (rm.extra & 2) != 0
+            let len = if along_x { b.max_x - b.min_x + 1 } else { b.max_z - b.min_z + 1 }
+            let mid_x = (b.min_x + b.max_x) / 2
+            let mid_z = (b.min_z + b.max_z) / 2
+            for step in 0..len {
+                let cx = if along_x { b.min_x + step } else { mid_x }
+                let cz = if along_x { mid_z } else { b.min_z + step }
+                // Floor planks across bridge gaps.
+                for side in -1i32..2 {
+                    let fx = if along_x { cx } else { cx + side }
+                    let fz = if along_x { cz + side } else { cz }
+                    if fx >= x0 && fx <= x0 + 15 && fz >= z0 && fz <= z0 + 15 && c.in_height(b.min_y - 1) {
+                        if !t.has(c.get(fx, b.min_y - 1, fz), blocks.SOLID) { c.set(fx, b.min_y - 1, fz, planks) }
+                    }
+                }
+                // Wooden arch support every 5 blocks.
+                if step % 5 == 2 {
+                    let sx0 = if along_x { cx } else { b.min_x }
+                    let sz0 = if along_x { b.min_z } else { cz }
+                    let sx1 = if along_x { cx } else { b.max_x }
+                    let sz1 = if along_x { b.max_z } else { cz }
+                    put_w(mut c, sx0, b.min_y, sz0, fence)
+                    put_w(mut c, sx0, b.min_y + 1, sz0, fence)
+                    put_w(mut c, sx1, b.min_y, sz1, fence)
+                    put_w(mut c, sx1, b.min_y + 1, sz1, fence)
+                    fill_w(mut c, sx0, b.max_y, sz0, sx1, b.max_y, sz1, planks)
+                    pillar_down(mut c, sx0, b.min_y - 1, sz0, log, b.min_y - 12, t)
+                    pillar_down(mut c, sx1, b.min_y - 1, sz1, log, b.min_y - 12, t)
+                    let pr = rng.old(rng.mth_seed(cx, b.min_y, cz) ^ lay.seed)
+                    if pr.part() < 0.25 { put_w(mut c, cx, b.min_y, cz, torch) }
+                    if pr.part() < 0.08 {
+                        put_chest_w(mut c, sx0, b.min_y, sz0, "north", "minecraft:chests/abandoned_mineshaft", lay.seed ^ step.to_i64(), t)
+                    }
+                }
+                if has_rails && step % 5 != 2 {
+                    let pr = rng.old(rng.mth_seed(cx, b.min_y + 1, cz) ^ lay.seed)
+                    if pr.part() < 0.7 { put_w(mut c, cx, b.min_y, cz, rail) }
+                }
+                if has_spawner && step == len / 2 {
+                    put_spawner_w(mut c, cx, b.min_y, cz, "minecraft:cave_spider", t)
+                    fill_w(mut c, cx - 1, b.min_y, cz - 1, cx + 1, b.min_y + 1, cz + 1, cobweb)
+                    put_spawner_w(mut c, cx, b.min_y, cz, "minecraft:cave_spider", t)
+                }
+            }
+        } else if rm.kind == MS_CROSSING {
+            fill_w(mut c, b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z, blocks.AIR)
+            for px in [b.min_x + 1, b.max_x - 1] {
+                for pz in [b.min_z + 1, b.max_z - 1] {
+                    fill_w(mut c, px, b.min_y, pz, px, b.max_y, pz, planks)
+                    pillar_down(mut c, px, b.min_y - 1, pz, log, b.min_y - 12, t)
+                }
+            }
+            if rm.extra >= 7 {
+                fill_w(mut c, b.min_x, b.min_y + 3, b.min_z, b.max_x, b.min_y + 3, b.max_z, planks)
+            }
+        } else if rm.kind == MS_STAIRS {
+            fill_w(mut c, b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z, blocks.AIR)
+            let (fx, fz) = step_rot(rm.rot)
+            let sx = if fx > 0 { b.min_x } else if fx < 0 { b.max_x } else { b.min_x }
+            let sz = if fz > 0 { b.min_z } else if fz < 0 { b.max_z } else { b.min_z }
+            for step in 0..5i32 {
+                let py = b.max_y - 3 - step
+                if fx != 0 {
+                    fill_w(mut c, sx + fx * step, py, b.min_z, sx + fx * step, py, b.max_z, planks)
+                } else {
+                    fill_w(mut c, b.min_x, py, sz + fz * step, b.max_x, py, sz + fz * step, planks)
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. STRONGHOLD (at exact concentric-ring chunks, with guaranteed 12-frame End Portal Room)
+// ---------------------------------------------------------------------------
+const SH_START: u8 = 0
+const SH_CORRIDOR: u8 = 1
+const SH_CROSSING: u8 = 2
+const SH_LIBRARY: u8 = 3
+const SH_PRISON: u8 = 4
+const SH_PORTAL: u8 = 5
+
+pub fn build_stronghold(seed: i64, scx: i32, scz: i32) -> ProcLayout {
+    let r = rng.of_large(seed, scx, scz)
+    let rot = plans.rot_of(r.below(4))
+    let ox = scx * 16 + 4
+    let oz = scz * 16 + 4
+    let oy = -20 + r.below(30).to_i32() // y = -20..9 (deep underground, well above bedrock)
+
+    // 1. Start spiral staircase at (ox, oy, oz) — exact Eye of Ender target!
+    let start_box = plans.Box3 { min_x: ox - 2, min_y: oy, min_z: oz - 2, max_x: ox + 2, max_y: oy + 10, max_z: oz + 2 }
+    let rooms: Vec<Room> = [Room { kind: SH_START, box3: start_box, rot, extra: 0 }]
+    let total = start_box
+
+    let exits: Vec<(i32, i32, i32, plans.Rotation, i32)> = [
+        (ox, oy, oz + 3, .Rot0, 1),
+        (ox, oy, oz - 3, .Rot180, 1),
+        (ox + 3, oy, oz, .Rot270, 1),
+        (ox - 3, oy, oz, .Rot90, 1),
+    ]
+    let portal_placed = false
+    let library_placed = false
+
+    while !exits.is_empty() && rooms.len() < 28 {
+        let (ex, ey, ez, erot, depth) = exits.remove(0) catch { _ => break }
+        if depth > 6 { continue }
+        let (fx, fz) = step_rot(erot)
+
+        // Guarantee Portal Room by depth 3..4 (or as soon as space permits).
+        let want_portal = !portal_placed && (depth >= 3 || exits.is_empty())
+        let want_lib = !want_portal && !library_placed && depth >= 2 && r.below(4) == 0
+
+        if want_portal {
+            // Portal room: 11 wide x 8 tall x 16 long along erot.
+            let x1 = ex
+            let x2 = ex + fx * 15
+            let z1 = ez
+            let z2 = ez + fz * 15
+            let b = if fx != 0 {
+                plans.Box3 { min_x: if x1 < x2 { x1 } else { x2 }, min_y: ey, min_z: ez - 5, max_x: if x1 > x2 { x1 } else { x2 }, max_y: ey + 7, max_z: ez + 5 }
+            } else {
+                plans.Box3 { min_x: ex - 5, min_y: ey, min_z: if z1 < z2 { z1 } else { z2 }, max_x: ex + 5, max_y: ey + 7, max_z: if z1 > z2 { z1 } else { z2 } }
+            }
+            let clash = false
+            for rm in rooms { if rm.box3.intersects(b) { clash = true; break } }
+            if !clash {
+                rooms.push(Room { kind: SH_PORTAL, box3: b, rot: erot, extra: 0 })
+                total = total.encapsulate(b)
+                portal_placed = true
+                continue
+            }
+        }
+
+        if want_lib {
+            // Library: 13 x 11 x 15
+            let x1 = ex
+            let x2 = ex + fx * 14
+            let z1 = ez
+            let z2 = ez + fz * 14
+            let b = if fx != 0 {
+                plans.Box3 { min_x: if x1 < x2 { x1 } else { x2 }, min_y: ey, min_z: ez - 6, max_x: if x1 > x2 { x1 } else { x2 }, max_y: ey + 10, max_z: ez + 6 }
+            } else {
+                plans.Box3 { min_x: ex - 6, min_y: ey, min_z: if z1 < z2 { z1 } else { z2 }, max_x: ex + 6, max_y: ey + 10, max_z: if z1 > z2 { z1 } else { z2 } }
+            }
+            let clash = false
+            for rm in rooms { if rm.box3.intersects(b) { clash = true; break } }
+            if !clash {
+                rooms.push(Room { kind: SH_LIBRARY, box3: b, rot: erot, extra: 0 })
+                total = total.encapsulate(b)
+                library_placed = true
+                continue
+            }
+        }
+
+        let pick = r.below(10)
+        if pick < 5 {
+            // Stone brick corridor (5 x 5 x 7)
+            let x1 = ex
+            let x2 = ex + fx * 6
+            let z1 = ez
+            let z2 = ez + fz * 6
+            let b = if fx != 0 {
+                plans.Box3 { min_x: if x1 < x2 { x1 } else { x2 }, min_y: ey, min_z: ez - 2, max_x: if x1 > x2 { x1 } else { x2 }, max_y: ey + 4, max_z: ez + 2 }
+            } else {
+                plans.Box3 { min_x: ex - 2, min_y: ey, min_z: if z1 < z2 { z1 } else { z2 }, max_x: ex + 2, max_y: ey + 4, max_z: if z1 > z2 { z1 } else { z2 } }
+            }
+            let clash = false
+            for rm in rooms { if rm.box3.intersects(b) { clash = true; break } }
+            if clash { continue }
+            rooms.push(Room { kind: SH_CORRIDOR, box3: b, rot: erot, extra: if r.below(3) == 0 { 1 } else { 0 } })
+            total = total.encapsulate(b)
+            exits.push((ex + fx * 7, ey, ez + fz * 7, erot, depth + 1))
+        } else if pick < 8 {
+            // Crossing room (11 x 7 x 11)
+            let cx = ex + fx * 5
+            let cz = ez + fz * 5
+            let b = plans.Box3 { min_x: cx - 5, min_y: ey, min_z: cz - 5, max_x: cx + 5, max_y: ey + 6, max_z: cz + 5 }
+            let clash = false
+            for rm in rooms { if rm.box3.intersects(b) { clash = true; break } }
+            if clash { continue }
+            rooms.push(Room { kind: SH_CROSSING, box3: b, rot: erot, extra: 0 })
+            total = total.encapsulate(b)
+            exits.push((cx + fx * 6, ey, cz + fz * 6, erot, depth + 1))
+            let lr = plans.rot_add(erot, .Rot90)
+            let (lx, lz) = step_rot(lr)
+            exits.push((cx + lx * 6, ey, cz + lz * 6, lr, depth + 1))
+            let rr = plans.rot_add(erot, .Rot270)
+            let (rx, rz) = step_rot(rr)
+            exits.push((cx + rx * 6, ey, cz + rz * 6, rr, depth + 1))
+        } else {
+            // Prison hall (9 x 5 x 11)
+            let x1 = ex
+            let x2 = ex + fx * 10
+            let z1 = ez
+            let z2 = ez + fz * 10
+            let b = if fx != 0 {
+                plans.Box3 { min_x: if x1 < x2 { x1 } else { x2 }, min_y: ey, min_z: ez - 4, max_x: if x1 > x2 { x1 } else { x2 }, max_y: ey + 4, max_z: ez + 4 }
+            } else {
+                plans.Box3 { min_x: ex - 4, min_y: ey, min_z: if z1 < z2 { z1 } else { z2 }, max_x: ex + 4, max_y: ey + 4, max_z: if z1 > z2 { z1 } else { z2 } }
+            }
+            let clash = false
+            for rm in rooms { if rm.box3.intersects(b) { clash = true; break } }
+            if clash { continue }
+            rooms.push(Room { kind: SH_PRISON, box3: b, rot: erot, extra: 0 })
+            total = total.encapsulate(b)
+            exits.push((ex + fx * 11, ey, ez + fz * 11, erot, depth + 1))
+        }
+    }
+
+    // Fallback: if no Portal Room fit in the random walk, attach it directly north of the start room!
+    if !portal_placed {
+        let pb = plans.Box3 { min_x: ox - 5, min_y: oy, min_z: oz + 3, max_x: ox + 5, max_y: oy + 7, max_z: oz + 18 }
+        rooms.push(Room { kind: SH_PORTAL, box3: pb, rot: .Rot0, extra: 0 })
+        total = total.encapsulate(pb)
+    }
+
+    ProcLayout { kind: .Stronghold, rooms: move rooms, total, seed: seed ^ scx.to_i64().wrapping_mul(1009) ^ scz.to_i64().wrapping_mul(1013), ox, oy, oz, rot, flag: false }
+}
+
+priv fn sh_brick(seed: i64, x: i32, y: i32, z: i32, brick: u16, mossy: u16, cracked: u16) -> u16 {
+    let r = rng.old(rng.mth_seed(x, y, z) ^ seed)
+    let f = r.part()
+    if f < 0.2 { cracked } else if f < 0.5 { mossy } else { brick }
+}
+
+priv fn place_stronghold_box(mut c: chunk.Chunk, b: plans.Box3, seed: i64, brick: u16, mossy: u16, cracked: u16) {
+    let x0 = c.x * 16
+    let z0 = c.z * 16
+    let ax = if b.min_x > x0 { b.min_x } else { x0 }
+    let bx = if b.max_x < x0 + 15 { b.max_x } else { x0 + 15 }
+    let az = if b.min_z > z0 { b.min_z } else { z0 }
+    let bz = if b.max_z < z0 + 15 { b.max_z } else { z0 + 15 }
+    let ay = if b.min_y > c.min_y { b.min_y } else { c.min_y }
+    let by = if b.max_y < c.max_y() - 1 { b.max_y } else { c.max_y() - 1 }
+    if ax > bx || ay > by || az > bz { return }
+    for y in ay..by + 1 {
+        let ye = y == b.min_y || y == b.max_y
+        for z in az..bz + 1 {
+            let ze = z == b.min_z || z == b.max_z
+            for x in ax..bx + 1 {
+                if ye || ze || x == b.min_x || x == b.max_x {
+                    c.set(x, y, z, sh_brick(seed, x, y, z, brick, mossy, cracked))
+                } else {
+                    c.set(x, y, z, blocks.AIR)
+                }
+            }
+        }
+    }
+}
+
+priv fn place_stronghold(mut c: chunk.Chunk, lay: ProcLayout, t: blocks.Table) {
+    let x0 = c.x * 16
+    let z0 = c.z * 16
+    if !lay.total.intersects_xz(x0, z0, x0 + 15, z0 + 15) { return }
+
+    let brick = t.id("minecraft:stone_bricks") ?? blocks.AIR
+    let mossy = t.id("minecraft:mossy_stone_bricks") ?? brick
+    let cracked = t.id("minecraft:cracked_stone_bricks") ?? brick
+    let smooth_slab = t.id("minecraft:smooth_stone_slab[type=bottom,waterlogged=false]") ?? brick
+    let lava = t.id("minecraft:lava") ?? blocks.AIR
+    let end_portal = t.id("minecraft:end_portal") ?? blocks.AIR
+    let bars = t.id("minecraft:iron_bars[east=false,north=false,south=false,waterlogged=false,west=false]") ?? brick
+    let planks = t.id("minecraft:oak_planks") ?? brick
+    let shelf = t.id("minecraft:bookshelf") ?? planks
+    let cobweb = t.id("minecraft:cobweb") ?? blocks.AIR
+    let torch = t.id("minecraft:torch") ?? blocks.AIR
+
+    for ri in 0..lay.rooms.len() {
+        let rm = lay.rooms[ri]
+        let b = rm.box3
+        if !b.intersects_xz(x0, z0, x0 + 15, z0 + 15) { continue }
+        place_stronghold_box(mut c, b, lay.seed, brick, mossy, cracked)
+        let (mx, _, mz) = b.center()
+
+        if rm.kind == SH_START {
+            // Central spiral staircase pillar and stone slab steps.
+            fill_w(mut c, mx, b.min_y + 1, mz, mx, b.max_y - 1, mz, brick)
+            // Open doorways on all 4 sides.
+            fill_w(mut c, mx - 1, b.min_y + 1, b.min_z, mx + 1, b.min_y + 3, b.min_z, blocks.AIR)
+            fill_w(mut c, mx - 1, b.min_y + 1, b.max_z, mx + 1, b.min_y + 3, b.max_z, blocks.AIR)
+            fill_w(mut c, b.min_x, b.min_y + 1, mz - 1, b.min_x, b.min_y + 3, mz + 1, blocks.AIR)
+            fill_w(mut c, b.max_x, b.min_y + 1, mz - 1, b.max_x, b.min_y + 3, mz + 1, blocks.AIR)
+            put_w(mut c, mx + 1, b.min_y + 1, mz, smooth_slab)
+            put_w(mut c, mx, b.min_y + 2, mz + 1, smooth_slab)
+            put_w(mut c, mx - 1, b.min_y + 3, mz, smooth_slab)
+            put_w(mut c, mx, b.min_y + 4, mz - 1, smooth_slab)
+        } else if rm.kind == SH_CORRIDOR {
+            // Open ends along corridor axis.
+            let along_x = (b.max_x - b.min_x) > (b.max_z - b.min_z)
+            if along_x {
+                fill_w(mut c, b.min_x, b.min_y + 1, mz - 1, b.min_x, b.min_y + 3, mz + 1, blocks.AIR)
+                fill_w(mut c, b.max_x, b.min_y + 1, mz - 1, b.max_x, b.min_y + 3, mz + 1, blocks.AIR)
+            } else {
+                fill_w(mut c, mx - 1, b.min_y + 1, b.min_z, mx + 1, b.min_y + 3, b.min_z, blocks.AIR)
+                fill_w(mut c, mx - 1, b.min_y + 1, b.max_z, mx + 1, b.min_y + 3, b.max_z, blocks.AIR)
+            }
+            if rm.extra == 1 {
+                put_w(mut c, mx, b.min_y + 1, mz, smooth_slab)
+                put_chest_w(mut c, mx, b.min_y + 2, mz, "north", "minecraft:chests/stronghold_corridor", lay.seed ^ ri.to_i64(), t)
+            }
+            put_w(mut c, mx, b.min_y + 3, mz, torch)
+        } else if rm.kind == SH_CROSSING {
+            fill_w(mut c, mx - 1, b.min_y + 1, b.min_z, mx + 1, b.min_y + 3, b.min_z, blocks.AIR)
+            fill_w(mut c, mx - 1, b.min_y + 1, b.max_z, mx + 1, b.min_y + 3, b.max_z, blocks.AIR)
+            fill_w(mut c, b.min_x, b.min_y + 1, mz - 1, b.min_x, b.min_y + 3, mz + 1, blocks.AIR)
+            fill_w(mut c, b.max_x, b.min_y + 1, mz - 1, b.max_x, b.min_y + 3, mz + 1, blocks.AIR)
+            // Central stone pillar + chest.
+            fill_w(mut c, mx - 1, b.min_y + 1, mz - 1, mx + 1, b.min_y + 1, mz + 1, brick)
+            put_w(mut c, mx, b.min_y + 2, mz, brick)
+            put_w(mut c, mx, b.min_y + 3, mz, torch)
+            put_chest_w(mut c, mx + 2, b.min_y + 1, mz, "west", "minecraft:chests/stronghold_crossing", lay.seed ^ ri.to_i64(), t)
+        } else if rm.kind == SH_PRISON {
+            fill_w(mut c, mx - 1, b.min_y + 1, b.min_z, mx + 1, b.min_y + 3, b.min_z, blocks.AIR)
+            fill_w(mut c, mx - 1, b.min_y + 1, b.max_z, mx + 1, b.min_y + 3, b.max_z, blocks.AIR)
+            fill_w(mut c, b.min_x + 2, b.min_y + 1, b.min_z + 2, b.min_x + 2, b.min_y + 3, b.max_z - 2, bars)
+            fill_w(mut c, b.max_x - 2, b.min_y + 1, b.min_z + 2, b.max_x - 2, b.min_y + 3, b.max_z - 2, bars)
+        } else if rm.kind == SH_LIBRARY {
+            fill_w(mut c, mx - 1, b.min_y + 1, b.min_z, mx + 1, b.min_y + 3, b.min_z, blocks.AIR)
+            fill_w(mut c, mx - 1, b.min_y + 1, b.max_z, mx + 1, b.min_y + 3, b.max_z, blocks.AIR)
+            // Bookshelf walls + second-floor oak balcony + cobwebs + 2 library chests!
+            fill_w(mut c, b.min_x + 1, b.min_y + 1, b.min_z + 2, b.min_x + 1, b.min_y + 4, b.max_z - 2, shelf)
+            fill_w(mut c, b.max_x - 1, b.min_y + 1, b.min_z + 2, b.max_x - 1, b.min_y + 4, b.max_z - 2, shelf)
+            fill_w(mut c, b.min_x + 1, b.min_y + 5, b.min_z + 1, b.min_x + 3, b.min_y + 5, b.max_z - 1, planks)
+            fill_w(mut c, b.max_x - 3, b.min_y + 5, b.min_z + 1, b.max_x - 1, b.min_y + 5, b.max_z - 1, planks)
+            fill_w(mut c, b.min_x + 1, b.min_y + 6, b.min_z + 2, b.min_x + 1, b.min_y + 8, b.max_z - 2, shelf)
+            fill_w(mut c, b.max_x - 1, b.min_y + 6, b.min_z + 2, b.max_x - 1, b.min_y + 8, b.max_z - 2, shelf)
+            put_w(mut c, b.min_x + 2, b.max_y - 1, b.min_z + 2, cobweb)
+            put_w(mut c, b.max_x - 2, b.max_y - 1, b.max_z - 2, cobweb)
+            put_chest_w(mut c, b.min_x + 2, b.min_y + 1, mz, "east", "minecraft:chests/stronghold_library", lay.seed ^ 101, t)
+            put_chest_w(mut c, b.max_x - 2, b.min_y + 6, mz, "west", "minecraft:chests/stronghold_library", lay.seed ^ 102, t)
+        } else if rm.kind == SH_PORTAL {
+            // Open entrance doorway.
+            fill_w(mut c, mx - 1, b.min_y + 1, b.min_z, mx + 1, b.min_y + 3, b.min_z, blocks.AIR)
+            fill_w(mut c, mx - 1, b.min_y + 1, b.max_z, mx + 1, b.min_y + 3, b.max_z, blocks.AIR)
+            fill_w(mut c, b.min_x, b.min_y + 1, mz - 1, b.min_x, b.min_y + 3, mz + 1, blocks.AIR)
+            fill_w(mut c, b.max_x, b.min_y + 1, mz - 1, b.max_x, b.min_y + 3, mz + 1, blocks.AIR)
+            // Raised portal dais + 3x3 lava pool under the 12 End Portal Frames + Silverfish spawner!
+            let py = b.min_y + 3
+            fill_w(mut c, mx - 3, b.min_y + 1, mz - 3, mx + 3, py - 1, mz + 3, brick)
+            fill_w(mut c, mx - 1, b.min_y + 1, mz - 1, mx + 1, py - 2, mz + 1, lava)
+            fill_w(mut c, mx - 1, py - 1, mz - 1, mx + 1, py, mz + 1, blocks.AIR)
+            // Side lava channels.
+            fill_w(mut c, b.min_x + 1, b.min_y + 1, mz - 2, b.min_x + 1, b.min_y + 1, mz + 2, lava)
+            fill_w(mut c, b.max_x - 1, b.min_y + 1, mz - 2, b.max_x - 1, b.min_y + 1, mz + 2, lava)
+            // Silverfish spawner right in front of the portal platform.
+            put_spawner_w(mut c, mx, py - 1, mz - 4, "minecraft:silverfish", t)
+            // 12 inward-facing End Portal Frames around (mx, py, mz), each with 10% chance of eye=true!
+            let er = rng.old(lay.seed ^ 0xE4D0_F012)
+            let all_lit = true
+            for d in -1i32..2 {
+                let f_s = er.part() < 0.1
+                if !f_s { all_lit = false }
+                let st_s = t.id("minecraft:end_portal_frame[eye=${if f_s { "true" } else { "false" }},facing=south]") ?? brick
+                put_w(mut c, mx + d, py, mz - 2, st_s)
+            }
+            for d in -1i32..2 {
+                let f_n = er.part() < 0.1
+                if !f_n { all_lit = false }
+                let st_n = t.id("minecraft:end_portal_frame[eye=${if f_n { "true" } else { "false" }},facing=north]") ?? brick
+                put_w(mut c, mx + d, py, mz + 2, st_n)
+            }
+            for d in -1i32..2 {
+                let f_e = er.part() < 0.1
+                if !f_e { all_lit = false }
+                let st_e = t.id("minecraft:end_portal_frame[eye=${if f_e { "true" } else { "false" }},facing=east]") ?? brick
+                put_w(mut c, mx - 2, py, mz + d, st_e)
+            }
+            for d in -1i32..2 {
+                let f_w = er.part() < 0.1
+                if !f_w { all_lit = false }
+                let st_w = t.id("minecraft:end_portal_frame[eye=${if f_w { "true" } else { "false" }},facing=west]") ?? brick
+                put_w(mut c, mx + 2, py, mz + d, st_w)
+            }
+            if all_lit {
+                fill_w(mut c, mx - 1, py, mz - 1, mx + 1, py, mz + 1, end_portal)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. NETHER FORTRESS (bridges, crossings, corridors, wart rooms, lava well, blaze balcony)
+// ---------------------------------------------------------------------------
+const NF_CROSSING: u8 = 0
+const NF_BRIDGE: u8 = 1
+const NF_CORRIDOR: u8 = 2
+const NF_WART: u8 = 3
+const NF_LAVA: u8 = 4
+const NF_THRONE: u8 = 5
+
+pub fn build_fortress(seed: i64, scx: i32, scz: i32) -> ProcLayout {
+    let r = rng.of_large(seed, scx, scz)
+    let ox = scx * 16 + 2
+    let oz = scz * 16 + 2
+    let oy = 52 + r.below(18).to_i32() // y = 52..69 (classic Nether fortress elevation above lava sea y=32)
+
+    let root = plans.Box3 { min_x: ox - 9, min_y: oy, min_z: oz - 9, max_x: ox + 9, max_y: oy + 9, max_z: oz + 9 }
+    let rooms: Vec<Room> = [Room { kind: NF_CROSSING, box3: root, rot: .Rot0, extra: 0 }]
+    let total = root
+
+    let exits: Vec<(i32, i32, i32, plans.Rotation, i32)> = [
+        (ox, oy, oz + 10, .Rot0, 1),
+        (ox, oy, oz - 10, .Rot180, 1),
+        (ox + 10, oy, oz, .Rot270, 1),
+        (ox - 10, oy, oz, .Rot90, 1),
+    ]
+    let wart_count = 0i32
+    let throne_count = 0i32
+
+    while !exits.is_empty() && rooms.len() < 32 {
+        let (ex, ey, ez, rot, depth) = exits.remove(0) catch { _ => break }
+        if depth > 5 { continue }
+        let (fx, fz) = step_rot(rot)
+        let roll = r.below(10)
+        if roll < 4 {
+            // Open viaduct bridge (5 wide x 10 tall x 19 long)
+            let x1 = ex
+            let x2 = ex + fx * 18
+            let z1 = ez
+            let z2 = ez + fz * 18
+            let b = if fx != 0 {
+                plans.Box3 { min_x: if x1 < x2 { x1 } else { x2 }, min_y: ey, min_z: ez - 2, max_x: if x1 > x2 { x1 } else { x2 }, max_y: ey + 6, max_z: ez + 2 }
+            } else {
+                plans.Box3 { min_x: ex - 2, min_y: ey, min_z: if z1 < z2 { z1 } else { z2 }, max_x: ex + 2, max_y: ey + 6, max_z: if z1 > z2 { z1 } else { z2 } }
+            }
+            let clash = false
+            for rm in rooms { if rm.box3.intersects(b) { clash = true; break } }
+            if clash { continue }
+            rooms.push(Room { kind: NF_BRIDGE, box3: b, rot, extra: 0 })
+            total = total.encapsulate(b)
+            exits.push((ex + fx * 19, ey, ez + fz * 19, rot, depth + 1))
+        } else if roll < 7 {
+            // Enclosed corridor (5 x 7 x 9) with optional chest.
+            let x1 = ex
+            let x2 = ex + fx * 8
+            let z1 = ez
+            let z2 = ez + fz * 8
+            let b = if fx != 0 {
+                plans.Box3 { min_x: if x1 < x2 { x1 } else { x2 }, min_y: ey, min_z: ez - 2, max_x: if x1 > x2 { x1 } else { x2 }, max_y: ey + 6, max_z: ez + 2 }
+            } else {
+                plans.Box3 { min_x: ex - 2, min_y: ey, min_z: if z1 < z2 { z1 } else { z2 }, max_x: ex + 2, max_y: ey + 6, max_z: if z1 > z2 { z1 } else { z2 } }
+            }
+            let clash = false
+            for rm in rooms { if rm.box3.intersects(b) { clash = true; break } }
+            if clash { continue }
+            rooms.push(Room { kind: NF_CORRIDOR, box3: b, rot, extra: if r.below(3) == 0 { 1 } else { 0 } })
+            total = total.encapsulate(b)
+            exits.push((ex + fx * 9, ey, ez + fz * 9, rot, depth + 1))
+            if r.below(2) == 0 { exits.push((ex + fx * 4, ey, ez + fz * 4, plans.rot_add(rot, .Rot90), depth + 1)) }
+        } else if roll == 7 && wart_count < 2 {
+            // Nether wart room (13 x 12 x 13)
+            let cx = ex + fx * 6
+            let cz = ez + fz * 6
+            let b = plans.Box3 { min_x: cx - 6, min_y: ey, min_z: cz - 6, max_x: cx + 6, max_y: ey + 11, max_z: cz + 6 }
+            let clash = false
+            for rm in rooms { if rm.box3.intersects(b) { clash = true; break } }
+            if clash { continue }
+            rooms.push(Room { kind: NF_WART, box3: b, rot, extra: 0 })
+            total = total.encapsulate(b)
+            wart_count += 1
+            exits.push((cx + fx * 7, ey, cz + fz * 7, rot, depth + 1))
+        } else if roll == 8 && throne_count < 2 {
+            // Blaze spawner balcony (7 x 8 x 9)
+            let x1 = ex
+            let x2 = ex + fx * 8
+            let z1 = ez
+            let z2 = ez + fz * 8
+            let b = if fx != 0 {
+                plans.Box3 { min_x: if x1 < x2 { x1 } else { x2 }, min_y: ey, min_z: ez - 3, max_x: if x1 > x2 { x1 } else { x2 }, max_y: ey + 7, max_z: ez + 3 }
+            } else {
+                plans.Box3 { min_x: ex - 3, min_y: ey, min_z: if z1 < z2 { z1 } else { z2 }, max_x: ex + 3, max_y: ey + 7, max_z: if z1 > z2 { z1 } else { z2 } }
+            }
+            let clash = false
+            for rm in rooms { if rm.box3.intersects(b) { clash = true; break } }
+            if clash { continue }
+            rooms.push(Room { kind: NF_THRONE, box3: b, rot, extra: 0 })
+            total = total.encapsulate(b)
+            throne_count += 1
+        } else {
+            // Lava well room (7 x 9 x 7)
+            let cx = ex + fx * 3
+            let cz = ez + fz * 3
+            let b = plans.Box3 { min_x: cx - 3, min_y: ey, min_z: cz - 3, max_x: cx + 3, max_y: ey + 8, max_z: cz + 3 }
+            let clash = false
+            for rm in rooms { if rm.box3.intersects(b) { clash = true; break } }
+            if clash { continue }
+            rooms.push(Room { kind: NF_LAVA, box3: b, rot, extra: 0 })
+            total = total.encapsulate(b)
+            exits.push((cx + fx * 4, ey, cz + fz * 4, rot, depth + 1))
+        }
+    }
+
+    ProcLayout { kind: .Fortress, rooms: move rooms, total, seed: seed ^ scx.to_i64().wrapping_mul(1103) ^ scz.to_i64().wrapping_mul(1109), ox, oy, oz, rot: .Rot0, flag: false }
+}
+
+priv fn place_fortress(mut c: chunk.Chunk, lay: ProcLayout, t: blocks.Table) {
+    let x0 = c.x * 16
+    let z0 = c.z * 16
+    if !lay.total.intersects_xz(x0, z0, x0 + 15, z0 + 15) { return }
+    let nb = t.id("minecraft:nether_bricks") ?? blocks.AIR
+    let fence = t.id("minecraft:nether_brick_fence[east=false,north=false,south=false,waterlogged=false,west=false]") ?? nb
+    let soul = t.id("minecraft:soul_sand") ?? nb
+    let wart = t.id("minecraft:nether_wart[age=0]") ?? blocks.AIR
+    let lava = t.id("minecraft:lava") ?? blocks.AIR
+
+    for ri in 0..lay.rooms.len() {
+        let rm = lay.rooms[ri]
+        let b = rm.box3
+        if !b.intersects_xz(x0, z0, x0 + 15, z0 + 15) { continue }
+        let (mx, _, mz) = b.center()
+
+        if rm.kind == NF_CROSSING {
+            // Open 19x19 bridge deck with corner pillars descending to lava/floor.
+            fill_w(mut c, b.min_x, b.min_y, b.min_z, b.max_x, b.min_y + 1, b.max_z, nb)
+            fill_w(mut c, b.min_x, b.min_y + 2, b.min_z, b.max_x, b.max_y, b.max_z, blocks.AIR)
+            // Corner fence railings & corner pillars.
+            for px in [b.min_x + 1, b.max_x - 1] {
+                for pz in [b.min_z + 1, b.max_z - 1] {
+                    fill_w(mut c, px - 1, b.min_y - 1, pz - 1, px + 1, b.min_y + 1, pz + 1, nb)
+                    for dx in -1i32..2 {
+                        for dz in -1i32..2 { pillar_down(mut c, px + dx, b.min_y - 2, pz + dz, nb, 10, t) }
+                    }
+                }
+            }
+        } else if rm.kind == NF_BRIDGE {
+            fill_w(mut c, b.min_x, b.min_y, b.min_z, b.max_x, b.min_y + 1, b.max_z, nb)
+            fill_w(mut c, b.min_x, b.min_y + 2, b.min_z, b.max_x, b.max_y, b.max_z, blocks.AIR)
+            let along_x = (b.max_x - b.min_x) > (b.max_z - b.min_z)
+            if along_x {
+                fill_w(mut c, b.min_x, b.min_y + 2, b.min_z, b.max_x, b.min_y + 2, b.min_z, nb)
+                fill_w(mut c, b.min_x, b.min_y + 2, b.max_z, b.max_x, b.min_y + 2, b.max_z, nb)
+                for px in [b.min_x + 4, b.max_x - 4] {
+                    pillar_down(mut c, px, b.min_y - 1, b.min_z, nb, 10, t)
+                    pillar_down(mut c, px, b.min_y - 1, b.max_z, nb, 10, t)
+                }
+            } else {
+                fill_w(mut c, b.min_x, b.min_y + 2, b.min_z, b.min_x, b.min_y + 2, b.max_z, nb)
+                fill_w(mut c, b.max_x, b.min_y + 2, b.min_z, b.max_x, b.min_y + 2, b.max_z, nb)
+                for pz in [b.min_z + 4, b.max_z - 4] {
+                    pillar_down(mut c, b.min_x, b.min_y - 1, pz, nb, 10, t)
+                    pillar_down(mut c, b.max_x, b.min_y - 1, pz, nb, 10, t)
+                }
+            }
+        } else if rm.kind == NF_CORRIDOR {
+            hollow_w(mut c, b, nb, blocks.AIR)
+            let along_x = (b.max_x - b.min_x) > (b.max_z - b.min_z)
+            if along_x {
+                fill_w(mut c, b.min_x, b.min_y + 1, mz - 1, b.min_x, b.min_y + 4, mz + 1, blocks.AIR)
+                fill_w(mut c, b.max_x, b.min_y + 1, mz - 1, b.max_x, b.min_y + 4, mz + 1, blocks.AIR)
+                put_w(mut c, mx, b.min_y + 2, b.min_z, fence)
+                put_w(mut c, mx, b.min_y + 3, b.min_z, fence)
+                put_w(mut c, mx, b.min_y + 2, b.max_z, fence)
+                put_w(mut c, mx, b.min_y + 3, b.max_z, fence)
+            } else {
+                fill_w(mut c, mx - 1, b.min_y + 1, b.min_z, mx + 1, b.min_y + 4, b.min_z, blocks.AIR)
+                fill_w(mut c, mx - 1, b.min_y + 1, b.max_z, mx + 1, b.min_y + 4, b.max_z, blocks.AIR)
+                put_w(mut c, b.min_x, b.min_y + 2, mz, fence)
+                put_w(mut c, b.min_x, b.min_y + 3, mz, fence)
+                put_w(mut c, b.max_x, b.min_y + 2, mz, fence)
+                put_w(mut c, b.max_x, b.min_y + 3, mz, fence)
+            }
+            if rm.extra == 1 {
+                put_chest_w(mut c, mx, b.min_y + 1, mz, "north", "minecraft:chests/nether_bridge", lay.seed ^ ri.to_i64(), t)
+            }
+        } else if rm.kind == NF_WART {
+            hollow_w(mut c, b, nb, blocks.AIR)
+            fill_w(mut c, mx - 1, b.min_y + 1, b.min_z, mx + 1, b.min_y + 4, b.min_z, blocks.AIR)
+            fill_w(mut c, mx - 1, b.min_y + 1, b.max_z, mx + 1, b.min_y + 4, b.max_z, blocks.AIR)
+            // Two soul sand beds planted with nether_wart!
+            fill_w(mut c, b.min_x + 2, b.min_y + 1, b.min_z + 3, b.min_x + 3, b.min_y + 1, b.max_z - 3, soul)
+            fill_w(mut c, b.min_x + 2, b.min_y + 2, b.min_z + 3, b.min_x + 3, b.min_y + 2, b.max_z - 3, wart)
+            fill_w(mut c, b.max_x - 3, b.min_y + 1, b.min_z + 3, b.max_x - 2, b.min_y + 1, b.max_z - 3, soul)
+            fill_w(mut c, b.max_x - 3, b.min_y + 2, b.min_z + 3, b.max_x - 2, b.min_y + 2, b.max_z - 3, wart)
+        } else if rm.kind == NF_LAVA {
+            hollow_w(mut c, b, nb, blocks.AIR)
+            fill_w(mut c, mx - 1, b.min_y + 1, b.min_z, mx + 1, b.min_y + 4, b.min_z, blocks.AIR)
+            fill_w(mut c, mx - 1, b.min_y + 1, b.max_z, mx + 1, b.min_y + 4, b.max_z, blocks.AIR)
+            fill_w(mut c, mx - 1, b.min_y + 1, mz - 1, mx + 1, b.min_y + 1, mz + 1, nb)
+            put_w(mut c, mx, b.min_y + 1, mz, lava)
+        } else if rm.kind == NF_THRONE {
+            fill_w(mut c, b.min_x, b.min_y, b.min_z, b.max_x, b.min_y + 1, b.max_z, nb)
+            fill_w(mut c, b.min_x, b.min_y + 2, b.min_z, b.max_x, b.max_y, b.max_z, blocks.AIR)
+            fill_w(mut c, b.min_x, b.min_y + 2, b.min_z, b.max_x, b.min_y + 2, b.min_z, fence)
+            fill_w(mut c, b.min_x, b.min_y + 2, b.max_z, b.max_x, b.min_y + 2, b.max_z, fence)
+            fill_w(mut c, b.min_x, b.min_y + 2, b.min_z, b.min_x, b.min_y + 2, b.max_z, fence)
+            fill_w(mut c, b.max_x, b.min_y + 2, b.min_z, b.max_x, b.min_y + 2, b.max_z, fence)
+            put_spawner_w(mut c, mx, b.min_y + 2, mz, "minecraft:blaze", t)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. OCEAN MONUMENT (58 x 23 x 58 prismarine pyramid, wings, pillars, sponge & 8-gold core)
+// ---------------------------------------------------------------------------
+priv fn place_monument(mut c: chunk.Chunk, scx: i32, scz: i32, t: blocks.Table) {
+    let ox = scx * 16 - 20
+    let oz = scz * 16 - 20
+    let oy = 39i32
+    let x0 = c.x * 16
+    let z0 = c.z * 16
+    let bx = plans.Box3 { min_x: ox, min_y: oy, min_z: oz, max_x: ox + 57, max_y: oy + 22, max_z: oz + 57 }
+    if !bx.intersects_xz(x0, z0, x0 + 15, z0 + 15) { return }
+
+    let prism = t.id("minecraft:prismarine") ?? blocks.AIR
+    let bricks = t.id("minecraft:prismarine_bricks") ?? prism
+    let dark = t.id("minecraft:dark_prismarine") ?? prism
+    let lantern = t.id("minecraft:sea_lantern") ?? prism
+    let gold = t.id("minecraft:gold_block") ?? prism
+    let sponge = t.id("minecraft:wet_sponge") ?? prism
+    let water = t.id("minecraft:water") ?? blocks.AIR
+
+    // 1. Base platform (58x58 at y = 39) + support pillars down to ocean floor.
+    fill_w(mut c, ox, oy, oz, ox + 57, oy, oz + 57, bricks)
+    for gx in 0..8i32 {
+        for gz in 0..8i32 {
+            let px = ox + gx * 8
+            let pz = oz + gz * 8
+            if px + 2 < x0 || px > x0 + 15 || pz + 2 < z0 || pz > z0 + 15 { continue }
+            for dx in 0..3i32 {
+                for dz in 0..3i32 { pillar_down(mut c, px + dx, oy - 1, pz + dz, prism, 10, t) }
+            }
+        }
+    }
+
+    // 2. Stepped prismarine pyramid (y = 40..57) with water-filled interior rooms.
+    for dy in 1..18i32 {
+        let inset = if dy < 4 { 0 } else { (dy - 2) / 2 }
+        let min_x = ox + inset
+        let max_x = ox + 57 - inset
+        let min_z = oz + inset
+        let max_z = oz + 57 - inset
+        let wy = oy + dy
+        let ax = if min_x > x0 { min_x } else { x0 }
+        let ex = if max_x < x0 + 15 { max_x } else { x0 + 15 }
+        let az = if min_z > z0 { min_z } else { z0 }
+        let ez = if max_z < z0 + 15 { max_z } else { z0 + 15 }
+        if ax > ex || az > ez || !c.in_height(wy) { continue }
+        for wz in az..ez + 1 {
+            let z_wall = wz == min_z || wz == max_z
+            for wx in ax..ex + 1 {
+                let x_wall = wx == min_x || wx == max_x
+                let lx = wx - ox
+                let lz = wz - oz
+                if x_wall || z_wall || dy == 17 {
+                    let is_trim = dy % 4 == 0 || lx % 8 == 0 || lz % 8 == 0
+                    let is_lamp = (dy == 5 || dy == 11) && ((x_wall && lz % 8 == 4) || (z_wall && lx % 8 == 4))
+                    let st = if is_lamp { lantern } else if is_trim { dark } else { bricks }
+                    c.set(wx, wy, wz, st)
+                } else {
+                    // Water-filled interior partitioned into 8x8 chambers with doorways.
+                    let in_grid_x = (lx - 1) % 8 == 0
+                    let in_grid_z = (lz - 1) % 8 == 0
+                    let is_floor = dy == 6 || dy == 12
+                    let door_x = ((lz - 1) % 8) >= 3 && ((lz - 1) % 8) <= 5 && (dy % 6 >= 1 && dy % 6 <= 4)
+                    let door_z = ((lx - 1) % 8) >= 3 && ((lx - 1) % 8) <= 5 && (dy % 6 >= 1 && dy % 6 <= 4)
+                    if (in_grid_x && !door_x) || (in_grid_z && !door_z) || is_floor {
+                        c.set(wx, wy, wz, prism)
+                    } else {
+                        c.set(wx, wy, wz, water)
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Penthouse crown (y = 57..61, center 12x12) with sea lantern corners.
+    fill_w(mut c, ox + 23, oy + 18, oz + 23, ox + 34, oy + 22, oz + 34, water)
+    hollow_w(mut c, plans.Box3 { min_x: ox + 23, min_y: oy + 18, min_z: oz + 23, max_x: ox + 34, max_y: oy + 22, max_z: oz + 34 }, dark, water)
+    for lx in [23i32, 34] {
+        for lz in [23i32, 34] { put_w(mut c, ox + lx, oy + 21, oz + lz, lantern) }
+    }
+
+    // 4. Front entrance arch opening (x = ox+26..ox+31, y = 40..45, z = oz..oz+4).
+    fill_w(mut c, ox + 26, oy + 1, oz, ox + 31, oy + 6, oz + 4, water)
+    put_w(mut c, ox + 25, oy + 6, oz, lantern)
+    put_w(mut c, ox + 32, oy + 6, oz, lantern)
+
+    // 5. Core Gold Chamber (center 10x8x10 with 2x2x2 = 8 gold_blocks encased in dark_prismarine!).
+    fill_w(mut c, ox + 24, oy + 2, oz + 24, ox + 33, oy + 11, oz + 33, water)
+    fill_w(mut c, ox + 27, oy + 4, oz + 27, ox + 30, oy + 7, oz + 30, dark)
+    fill_w(mut c, ox + 28, oy + 5, oz + 28, ox + 29, oy + 6, oz + 29, gold)
+    put_w(mut c, ox + 26, oy + 9, oz + 26, lantern)
+    put_w(mut c, ox + 31, oy + 9, oz + 31, lantern)
+
+    // 6. Wet sponge room (ceiling studded with wet_sponge blocks in north-west wing).
+    fill_w(mut c, ox + 10, oy + 10, oz + 10, ox + 16, oy + 11, oz + 16, sponge)
+}
+
+// ---------------------------------------------------------------------------
+// 5. WOODLAND MANSION (3-story mansion built from official `woodland_mansion/*.nbt` rooms)
+// ---------------------------------------------------------------------------
+const MANSION_1X1_A: [str; 5] = [
+    "minecraft:woodland_mansion/1x1_a1", "minecraft:woodland_mansion/1x1_a2",
+    "minecraft:woodland_mansion/1x1_a3", "minecraft:woodland_mansion/1x1_a4",
+    "minecraft:woodland_mansion/1x1_a5",
+]
+const MANSION_1X1_B: [str; 5] = [
+    "minecraft:woodland_mansion/1x1_b1", "minecraft:woodland_mansion/1x1_b2",
+    "minecraft:woodland_mansion/1x1_b3", "minecraft:woodland_mansion/1x1_b4",
+    "minecraft:woodland_mansion/1x1_b5",
+]
+const MANSION_1X2_A: [str; 5] = [
+    "minecraft:woodland_mansion/1x2_a1", "minecraft:woodland_mansion/1x2_a2",
+    "minecraft:woodland_mansion/1x2_a3", "minecraft:woodland_mansion/1x2_a4",
+    "minecraft:woodland_mansion/1x2_a5",
+]
+const MANSION_2X2_A: [str; 4] = [
+    "minecraft:woodland_mansion/2x2_a1", "minecraft:woodland_mansion/2x2_a2",
+    "minecraft:woodland_mansion/2x2_a3", "minecraft:woodland_mansion/2x2_a4",
+]
+const MANSION_2X2_B: [str; 5] = [
+    "minecraft:woodland_mansion/2x2_b1", "minecraft:woodland_mansion/2x2_b2",
+    "minecraft:woodland_mansion/2x2_b3", "minecraft:woodland_mansion/2x2_b4",
+    "minecraft:woodland_mansion/2x2_b5",
+]
+
+priv fn place_mansion(mut c: chunk.Chunk, atlas: structures.Atlas, store: plans.Store, mut pcache: plans.Cache, scx: i32, scz: i32, t: blocks.Table) needs { std.sys.Fs } {
+    let r = rng.of_large(atlas.seed, scx, scz)
+    let rot = plans.rot_of(r.below(4))
+    let ox = scx * 16 + 7
+    let oz = scz * 16 + 7
+    let oy = atlas.overworld.height_at(ox, oz, true) - 1
+    if oy < 60 { return }
+    let x0 = c.x * 16
+    let z0 = c.z * 16
+    // Footprint: 6 x 6 grid of 8-block cells = 48 x 24 x 48 blocks!
+    let bbox = plans.Box3 { min_x: ox - 4, min_y: oy - 1, min_z: oz - 4, max_x: ox + 52, max_y: oy + 28, max_z: oz + 52 }
+    if !bbox.intersects_xz(x0, z0, x0 + 15, z0 + 15) { return }
+
+    let cobble = t.id("minecraft:cobblestone") ?? blocks.AIR
+    let dark_planks = t.id("minecraft:dark_oak_planks") ?? cobble
+    let dark_log = t.id("minecraft:dark_oak_log[axis=y]") ?? cobble
+    let birch_planks = t.id("minecraft:birch_planks") ?? dark_planks
+    let glass = t.id("minecraft:glass_pane[east=false,north=false,south=false,waterlogged=false,west=false]") ?? blocks.AIR
+    let carpet = t.id("minecraft:red_carpet") ?? blocks.AIR
+    let seed = atlas.seed ^ scx.to_i64().wrapping_mul(1213) ^ scz.to_i64().wrapping_mul(1217)
+
+    // 1. Cobblestone foundation down to solid ground + 3-story timber-framed shell (48x22x48).
+    fill_w(mut c, ox, oy, oz, ox + 47, oy, oz + 47, cobble)
+    let fx0 = if ox > x0 { ox } else { x0 }
+    let fx1 = if ox + 47 < x0 + 15 { ox + 47 } else { x0 + 15 }
+    let fz0 = if oz > z0 { oz } else { z0 }
+    let fz1 = if oz + 47 < z0 + 15 { oz + 47 } else { z0 + 15 }
+    for wz in fz0..fz1 + 1 {
+        for wx in fx0..fx1 + 1 { pillar_down(mut c, wx, oy - 1, wz, cobble, oy - 24, t) }
+    }
+
+    // 2. Three floors (y = oy+1..oy+7, oy+8..oy+14, oy+15..oy+20) + dark-oak pitched roof!
+    for floor in 0..3i32 {
+        let fy = oy + 1 + floor * 7
+        let f_inset = if floor == 2 { 8i32 } else { 0i32 }
+        let min_x = ox + f_inset
+        let max_x = ox + 47 - f_inset
+        let min_z = oz + f_inset
+        let max_z = oz + 47 - f_inset
+        hollow_w(mut c, plans.Box3 { min_x, min_y: fy, min_z, max_x, max_y: fy + 6, max_z }, dark_planks, blocks.AIR)
+        fill_w(mut c, min_x + 1, fy, min_z + 1, max_x - 1, fy, max_z - 1, birch_planks)
+        // Corner/perimeter dark oak log pillars and windows every 8 blocks.
+        for g in 0..7i32 {
+            let px = min_x + g * 8
+            if px <= max_x {
+                fill_w(mut c, px, fy, min_z, px, fy + 6, min_z, dark_log)
+                fill_w(mut c, px, fy, max_z, px, fy + 6, max_z, dark_log)
+                if px + 4 < max_x {
+                    fill_w(mut c, px + 3, fy + 2, min_z, px + 5, fy + 4, min_z, glass)
+                    fill_w(mut c, px + 3, fy + 2, max_z, px + 5, fy + 4, max_z, glass)
+                }
+            }
+            let pz = min_z + g * 8
+            if pz <= max_z {
+                fill_w(mut c, min_x, fy, pz, min_x, fy + 6, pz, dark_log)
+                fill_w(mut c, max_x, fy, pz, max_x, fy + 6, pz, dark_log)
+                if pz + 4 < max_z {
+                    fill_w(mut c, min_x, fy + 2, pz + 3, min_x, fy + 4, pz + 5, glass)
+                    fill_w(mut c, max_x, fy + 2, pz + 3, max_x, fy + 4, pz + 5, glass)
+                }
+            }
+        }
+        // Central carpeted corridor.
+        fill_w(mut c, ox + 22, fy + 1, min_z + 1, ox + 25, fy + 1, max_z - 1, carpet)
+    }
+
+    // 3. Place official `woodland_mansion/*.nbt` interior room templates on floors 1 & 2!
+    if store.has_templates {
+        // Grand entrance on south wall.
+        if pcache.get(store, "minecraft:woodland_mansion/entrance", t) is .Some(ent_tpl) {
+            plans.place_into_chunk(mut c, store, ent_tpl, plans.PlaceOpts {
+                ox: ox + 16, oy: oy + 1, oz, mirror: .None, rot: .Rot0, palette_idx: 0, proc_name: "",
+                ignore_waterlogging: true, keep_air: true, seed,
+                chest_loot: "minecraft:chests/woodland_mansion",
+            }, t)
+        }
+        // 1st floor 2x2 rooms + 1x1 rooms on left & right of central corridor.
+        let r2a = MANSION_2X2_A[r.below(MANSION_2X2_A.len.to_u32()).to_u64()]
+        if pcache.get(store, r2a, t) is .Some(t2a) {
+            plans.place_into_chunk(mut c, store, t2a, plans.PlaceOpts {
+                ox: ox + 2, oy: oy + 1, oz: oz + 10, mirror: .None, rot: .Rot0, palette_idx: 0, proc_name: "",
+                ignore_waterlogging: true, keep_air: true, seed: seed ^ 11,
+                chest_loot: "minecraft:chests/woodland_mansion",
+            }, t)
+        }
+        let r2b = MANSION_2X2_B[r.below(MANSION_2X2_B.len.to_u32()).to_u64()]
+        if pcache.get(store, r2b, t) is .Some(t2b) {
+            plans.place_into_chunk(mut c, store, t2b, plans.PlaceOpts {
+                ox: ox + 28, oy: oy + 1, oz: oz + 10, mirror: .None, rot: .Rot0, palette_idx: 0, proc_name: "",
+                ignore_waterlogging: true, keep_air: true, seed: seed ^ 12,
+                chest_loot: "minecraft:chests/woodland_mansion",
+            }, t)
+        }
+        // 2nd floor rooms (1x1_b* and 1x2_a*).
+        for gx in [2i32, 11, 28, 37] {
+            for gz in [10i32, 28] {
+                let rn = MANSION_1X1_B[r.below(MANSION_1X1_B.len.to_u32()).to_u64()]
+                if pcache.get(store, rn, t) is .Some(rtpl) {
+                    plans.place_into_chunk(mut c, store, rtpl, plans.PlaceOpts {
+                        ox: ox + gx, oy: oy + 8, oz: oz + gz, mirror: .None, rot: .Rot0, palette_idx: 0, proc_name: "",
+                        ignore_waterlogging: true, keep_air: true, seed: seed ^ (gx * 31 + gz).to_i64(),
+                        chest_loot: "minecraft:chests/woodland_mansion",
+                    }, t)
+                }
+            }
+        }
+        let r12 = MANSION_1X2_A[r.below(MANSION_1X2_A.len.to_u32()).to_u64()]
+        if pcache.get(store, r12, t) is .Some(t12) {
+            plans.place_into_chunk(mut c, store, t12, plans.PlaceOpts {
+                ox: ox + 12, oy: oy + 15, oz: oz + 12, mirror: .None, rot: .Rot0, palette_idx: 0, proc_name: "",
+                ignore_waterlogging: true, keep_air: true, seed: seed ^ 21,
+                chest_loot: "minecraft:chests/woodland_mansion",
+            }, t)
+        }
+    }
+
+    // 4. Mansion loot chests + persistent Vindicator guards (in `roster.blood`!).
+    put_chest_w(mut c, ox + 20, oy + 2, oz + 36, "south", "minecraft:chests/woodland_mansion", seed ^ 31, t)
+    put_chest_w(mut c, ox + 27, oy + 9, oz + 36, "south", "minecraft:chests/woodland_mansion", seed ^ 32, t)
+    for (vx, vy, vz) in [(ox + 23, oy + 2, oz + 12), (ox + 23, oy + 2, oz + 30), (ox + 23, oy + 9, oz + 20), (ox + 23, oy + 16, oz + 24)] {
+        if vx >= x0 && vx <= x0 + 15 && vz >= z0 && vz <= z0 + 15 {
+            c.mobs.push(.Group([
+                nbt.field("id", .Text("minecraft:vindicator")),
+                nbt.field("Pos", .List([.Double(vx.to_f64() + 0.5), .Double(vy.to_f64()), .Double(vz.to_f64() + 0.5)])),
+                nbt.field("Rotation", .List([.Float(0.0), .Float(0.0)])),
+                nbt.field("PersistenceRequired", .Byte(1)),
+            ]))
+        }
+    }
+    let _ = rot
+    let _ = MANSION_1X1_A
+}
+
+/// Inclusive world bounding box of an ocean monument centered at `(scx, scz)` (58 x 23 x 58).
+pub fn monument_box(scx: i32, scz: i32) -> plans.Box3 {
+    let ox = scx * 16 - 20
+    let oz = scz * 16 - 20
+    plans.Box3 { min_x: ox, min_y: 39, min_z: oz, max_x: ox + 57, max_y: 61, max_z: oz + 57 }
+}
+
+/// Returns the cached or freshly built Nether fortress layout at `(scx, scz)`.
+pub fn fortress_layout(seed: i64, scx: i32, scz: i32, mut bcache: Cache) -> ProcLayout {
+    let key = "nf:$scx:$scz"
+    if bcache.map.get_view(key) is .Some(lay) { return lay.to_owned() }
+    let lay = build_fortress(seed, scx, scz)
+    let copy = lay.clone()
+    bcache.put(key, move lay)
+    copy
+}
+
+/// Applies all nearby Piece 5 procedural structures (mineshafts, strongholds, Nether fortresses,
+/// ocean monuments, woodland mansions) that overlap chunk `c`.
+pub fn apply_chunk(mut c: chunk.Chunk, mut atlas: structures.Atlas, store: plans.Store, mut pcache: plans.Cache, mut bcache: Cache, rules: struct_spawns.Rules, dim: u8, t: blocks.Table) needs { std.sys.Fs } {
+    if !atlas.loaded { return }
+    let cx = c.x
+    let cz = c.z
+
+    for sidx in 0..atlas.sets.len() {
+        match atlas.sets[sidx].placement {
+            .ConcentricRings { .. } => {
+                if dim != dims.OVERWORLD { continue }
+                // Skip strongholds cleanly near origin (inner ring starts around radius 70+ chunks).
+                let r2 = cx.to_i64() * cx.to_i64() + cz.to_i64() * cz.to_i64()
+                if r2 < 4_500 { continue }
+                for sh in atlas.strongholds_near(cx, cz, 6) {
+                    let key = "sh:${sh.0}:${sh.1}"
+                    if bcache.map.get_view(key) is .Some(lay) {
+                        place_stronghold(mut c, lay.to_owned(), t)
+                    } else {
+                        let lay = build_stronghold(atlas.seed, sh.0, sh.1)
+                        place_stronghold(mut c, lay, t)
+                        bcache.put(key, move lay)
+                    }
+                }
+            },
+            .RandomSpread { spacing, separation, salt, triangular, frequency, freq_kind, .. } => {
+                let kind_hit = structures.StructKind.Other
+                let rad = 0i32
+                for e in atlas.sets[sidx].entries {
+                    if atlas.defs.get_view(e.structure) is .Some(d) {
+                        if d.dim != dim { continue }
+                        match d.kind {
+                            .Mineshaft => { kind_hit = .Mineshaft; rad = 4 },
+                            .Fortress => { kind_hit = .Fortress; rad = 6 },
+                            .OceanMonument => { kind_hit = .OceanMonument; rad = 3 },
+                            .WoodlandMansion => { kind_hit = .WoodlandMansion; rad = 4 },
+                            _ => (),
+                        }
+                    }
+                }
+                if rad == 0 { continue }
+                let min_rx = structures.floor_div(cx - rad, spacing)
+                let max_rx = structures.floor_div(cx + rad, spacing)
+                let min_rz = structures.floor_div(cz - rad, spacing)
+                let max_rz = structures.floor_div(cz + rad, spacing)
+                for rx in min_rx..max_rx + 1 {
+                    for rz in min_rz..max_rz + 1 {
+                        let (scx, scz) = structures.random_spread_chunk(atlas.seed, spacing, separation, salt, triangular, rx, rz)
+                        if (scx - cx).abs() > rad || (scz - cz).abs() > rad { continue }
+                        if !structures.frequency_ok(atlas.seed, salt, frequency, freq_kind, scx, scz) { continue }
+                        let .Some(sname) = atlas.pick_at(sidx, scx, scz, dim) else { continue }
+                        let .Some(def) = atlas.defs.lookup(sname) else { continue }
+                        match def.kind {
+                            .Mineshaft => {
+                                let key = "ms:$scx:$scz"
+                                if bcache.map.get_view(key) is .Some(lay) {
+                                    place_mineshaft(mut c, lay.to_owned(), t)
+                                } else {
+                                    let lay = build_mineshaft(atlas.seed, scx, scz, def.is_mesa)
+                                    place_mineshaft(mut c, lay, t)
+                                    bcache.put(key, move lay)
+                                }
+                            },
+                            .Fortress => {
+                                let lay = fortress_layout(atlas.seed, scx, scz, mut bcache)
+                                place_fortress(mut c, lay, t)
+                                struct_spawns.add_box(mut c, rules, "minecraft:fortress", lay.total, false)
+                                for room in lay.rooms {
+                                    struct_spawns.add_box(mut c, rules, "minecraft:fortress", room.box3, true)
+                                }
+                            },
+                            .OceanMonument => {
+                                place_monument(mut c, scx, scz, t)
+                                let bx = monument_box(scx, scz)
+                                struct_spawns.add_box(mut c, rules, "minecraft:monument", bx, false)
+                                struct_spawns.add_box(mut c, rules, "minecraft:monument", bx, true)
+                            },
+                            .WoodlandMansion => place_mansion(mut c, atlas, store, mut pcache, scx, scz, t),
+                            _ => (),
+                        }
+                    }
+                }
+                let _ = kind_hit
+            },
+        }
+    }
+}

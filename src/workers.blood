@@ -51,6 +51,10 @@ pub struct Known {
     pub land: land.Land
     pub nether: nether.Nether
     pub end: end_land.End
+    pub structs: structures.Atlas
+    pub plans: plans.Store
+    pub pools: jigsaw.Pools
+    pub struct_spawns: struct_spawns.Rules
     pub biomes: u64
     pub threshold: Option<u64>
     /// The world's folder, and the names of the biomes by their numbers.
@@ -58,11 +62,41 @@ pub struct Known {
     pub names: Vec<str>
 }
 
+/// What a worker keeps between chunks.
+priv struct Tools {
+    memory: caves.Memory
+    plans: plans.Cache
+    layouts: jigsaw.LayoutCache
+    built: built.Cache
+    atlas: structures.Atlas
+}
+
+/// Bare land with the buildings on it. The heights are those before the buildings came, as the
+/// official game keeps them, and plants and ores come later, so that they go around the walls.
+priv fn raise(k: Known, mut w: Tools, dim: u8, x: i32, z: i32) -> area.Raw needs { std.sys.Fs } {
+    let lays = jigsaw.nearby_layouts(w.atlas, k.pools, k.plans, mut w.plans, mut w.layouts, dim, x, z, k.table)
+    let beards = jigsaw.chunk_beards(lays, x, z)
+    let c = if dim == dims.NETHER { k.nether.make_bearded(x, z, k.table, beards) } else { k.land.make_bearded(x, z, k.table, mut w.memory, beards) }
+    let raw = area.Raw.new(move c, k.table)
+    build(k, mut w, mut raw.c, dim, lays)
+    raw
+}
+
+/// Puts the parts of all buildings into a chunk.
+priv fn build(k: Known, mut w: Tools, mut c: chunk.Chunk, dim: u8, lays: [jigsaw.Layout]) needs { std.sys.Fs } {
+    if !lays.is_empty() {
+        jigsaw.place_layouts(mut c, k.plans, mut w.plans, lays, k.table)
+        struct_spawns.add_jigsaw(mut c, k.struct_spawns, lays)
+    }
+    singles.apply_chunk(mut c, w.atlas, k.plans, mut w.plans, k.struct_spawns, dim, k.table)
+    built.apply_chunk(mut c, mut w.atlas, k.plans, mut w.plans, mut w.built, k.struct_spawns, dim, k.table)
+}
+
 /// Does jobs until there are no more to come. `over` and `under` keep bare land of the Overworld and
 /// the Nether.
 pub fn work(k: Known, over: std.sync.Mutex<area.Store>, under: std.sync.Mutex<area.Store>, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let scratch = chunk.Scratch.new(k.table.count(), k.biomes)
-    let memory = caves.Memory.new()
+    let tools = Tools { memory: caves.Memory.new(), plans: plans.Cache.new(), layouts: jigsaw.LayoutCache.new(), built: built.Cache.new(), atlas: k.structs.clone() }
     loop {
         let job = jobs.recv() catch { _ => break }
         let result: Done = match move job {
@@ -74,14 +108,23 @@ pub fn work(k: Known, over: std.sync.Mutex<area.Store>, under: std.sync.Mutex<ar
                     .None
                 } }
                 let fresh = old.is_none()
-                let (made, spill) = if dim == dims.OVERWORLD {
-                    k.land.grown(x, z, k.table, mut memory, over)
+                let (made, spill): (chunk.Chunk, Vec<growth.Spill>) = if old.is_some() {
+                    (chunk.Chunk.empty_for(x, z, dims.min_y(dim), dims.sections(dim)), [])
+                } else if dim == dims.OVERWORLD {
+                    k.land.grown(x, z, k.table, over) { a, b => raise(k, mut tools, dim, a, b) }
                 } else if dim == dims.NETHER {
-                    k.nether.grown(x, z, k.table, under)
+                    k.nether.grown(x, z, k.table, under) { a, b => raise(k, mut tools, dim, a, b) }
                 } else {
-                    k.end.grown(x, z, k.table)
+                    // Nothing of the End grows over a border but chorus, which stands clear of the cities.
+                    let (c, more) = k.end.grown(x, z, k.table)
+                    build(k, mut tools, mut c, dim, [])
+                    c.compact()
+                    (move c, move more)
                 }
                 let one = move old ?? made
+                if !fresh {
+                    struct_spawns.collect_loaded(mut one, tools.atlas, k.pools, k.plans, mut tools.plans, mut tools.layouts, mut tools.built, k.struct_spawns, dim, k.table)
+                }
                 let shade = light.Shade.of_dim(one, k.table, dims.has_sky(dim))
                 .Made { dim, one: move one, shade: move shade, spill: move spill, fresh, broken }
             },

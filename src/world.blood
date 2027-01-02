@@ -217,6 +217,13 @@ pub fn World.block(w: World, at: wire.Block) -> Option<u16> {
     .Some(c.one.get(at.x, at.y, at.z))
 }
 
+/// Structure `spawn_overrides` zones overlapping the chunk at `at` (empty without allocating for most chunks).
+pub fn World.zones_of(w: World, at: wire.Block) -> Vec<struct_spawns.Zone> {
+    let .Some(c) = w.chunks.get_view(key(at.x >> 4, at.z >> 4)) else { return [] }
+    if c.one.zones.is_empty() { return [] }
+    c.one.zones.clone()
+}
+
 /// Finds all blocks within `radius` (horizontally) and `y_radius` (vertically) of `at` that
 /// satisfy `want`, skipping single-block sections that do not match. Caps output at `limit`.
 pub fn World.scan_blocks(w: World, at: wire.Block, radius: i32, y_radius: i32, limit: u64, want: u16 -> bool) -> Vec<wire.Block> {

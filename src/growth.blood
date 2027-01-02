@@ -820,7 +820,7 @@ pub fn Growth.decorate(g: Growth, move c: area.Area, t: blocks.Table) -> (chunk.
 
 /// A chunk with all that grows in it after the neighbours that have an earlier turn, and what reaches
 /// into those. Neighbours with a later turn find the rest themselves.
-pub fn Growth.grown(g: Growth, store: std.sync.Mutex<area.Store>, x: i32, z: i32, t: blocks.Table, make: (i32, i32) -> chunk.Chunk) -> (chunk.Chunk, Vec<Spill>) needs { std.sys.Clock } {
+pub fn Growth.grown(g: Growth, store: std.sync.Mutex<area.Store>, x: i32, z: i32, t: blocks.Table, make: (i32, i32) -> area.Raw) -> (chunk.Chunk, Vec<Spill>) needs { std.sys.Clock } {
     let one = g.settled(store, x, z, t, make)
     let own = area.turn(x, z)
     let spill: Vec<Spill> = []
@@ -828,7 +828,7 @@ pub fn Growth.grown(g: Growth, store: std.sync.Mutex<area.Store>, x: i32, z: i32
     (one.c.clone(), move spill)
 }
 
-priv fn Growth.settled(g: Growth, store: std.sync.Mutex<area.Store>, x: i32, z: i32, t: blocks.Table, make: (i32, i32) -> chunk.Chunk) -> area.Grown needs { std.sys.Clock } {
+priv fn Growth.settled(g: Growth, store: std.sync.Mutex<area.Store>, x: i32, z: i32, t: blocks.Table, make: (i32, i32) -> area.Raw) -> area.Grown needs { std.sys.Clock } {
     let (known, mine) = store.with { mut s => s.ask_grown(x, z) }
     if known is .Some(one) { return one }
     if !mine { if area.wait_grown(store, x, z) is .Some(one) { return one } }

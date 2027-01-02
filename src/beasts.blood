@@ -1955,14 +1955,25 @@ priv fn appear_of(mut g: game.Game, group: u32) {
     }
     let most = roster.GROUPS[group.to_u64()].1 * near.len() / FULL_VIEW
     let looks = 0u32
-    for k in near.items_view().to_vec() {
+    let ks = near.items_view().to_vec()
+    let start = if ks.is_empty() { 0u64 } else { g.dice.below(ks.len().to_u32()).to_u64() }
+    for ki in 0..ks.len() {
+        let k = ks[(start + ki) % ks.len()]
         if monsters >= most || looks > 3 { return }
         let x = world.x_of(k) * 16 + g.dice.below(16).to_i32()
         let z = world.z_of(k) * 16 + g.dice.below(16).to_i32()
         let .Some(high) = top(g, x, z) else { continue }
         let y = g.world.min_y() + g.dice.below((high - g.world.min_y() + 2).to_u32()).to_i32()
         if g.table.has(g.world.block(wire.Block { x, y, z }) ?? continue, blocks.OPAQUE) { continue }
-        let .Some(c) = draw(g.herd.wild[g.world.biome(wire.Block { x, y, z }).to_u64()][group.to_u64()], mut g.dice) else { continue }
+        let from_struct = false
+        let c = match struct_spawns.pick(g.struct_spawns, g.world, g.table, group, wire.Block { x, y, z }, mut g.dice) {
+            .Suppress => continue,
+            .Choose { kind, low, high } => { from_struct = true; Chance { kind, weight: 1, low, high } },
+            .Biome => {
+                let .Some(bc) = draw(g.herd.wild[g.world.biome(wire.Block { x, y, z }).to_u64()][group.to_u64()], mut g.dice) else { continue }
+                bc
+            },
+        }
         let bx = x
         let bz = z
         for _ in 0..c.low + g.dice.below(c.high - c.low + 1) {
@@ -1974,7 +1985,9 @@ priv fn appear_of(mut g: game.Game, group: u32) {
             let name = g.herd.kinds[c.kind].name.clone()
             let swims = g.herd.kinds[c.kind].gait == .Swims || name == "drowned"
             if close is .Some(_) || !swims && name != striders.NAME && !paths.stands(g, bx, y, bz, 2) { continue }
-            if !roster.suits(g, name, group, place, mut g.dice) || !dim_spawns.allows_spot(g, name, place) { continue }
+            if !struct_spawns.allows_spot(g, group, c.kind, place) { continue }
+            let ok_suit = if from_struct { struct_spawns.suits_override(g, name, group, place) } else { roster.suits(g, name, group, place, mut g.dice) }
+            if !ok_suit || !dim_spawns.allows_spot(g, name, place) { continue }
             if !dim_spawns.allows_cost(g, g.world.biome(place), c.kind, at) { continue }
             let half = g.herd.kinds[c.kind].half
             let tall = g.herd.kinds[c.kind].tall
