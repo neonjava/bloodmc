@@ -39,6 +39,8 @@ priv enum Step {
     Biome
     Shallow { most: i32 }
     Offset { x: Number, y: Number, z: Number }
+    /// Every block of a box whose corner is here: its sides, and its edges or its inside if asked for.
+    Box { wide: Number, high: Number, edges: bool, inside: bool }
     Asks { of: hidden.Ask }
     /// As many as a noise says: its scale, what is added and how many for each whole.
     Noisy { wide: f64, more: f64, count: f64 }
@@ -92,6 +94,8 @@ priv enum Kind {
     Huge { mushroom: huge.Mushroom }
     Ice { spike: spikes.Spike }
     Fossil { of: fossils.Fossil }
+    /// A coral with arms, made of another feature block by block.
+    Coral { claw: bool, of: u32 }
     /// A tree at the top of a column of roots.
     Rooted { of: roots.Column, plant: u32 }
     /// Snow and ice for the whole chunk.
@@ -288,6 +292,28 @@ pub fn state_of(v: std.json.Value, t: blocks.Table) -> Option<u16> {
 pub fn states(v: std.json.Value, t: blocks.Table) -> Vec<(u16, u32)> {
     if state_of(v, t) is .Some(one) { return [(one, 1)] }
     let out: Vec<(u16, u32)> = []
+    match view_or(v, "type").as_str() ?? "" {
+        "minecraft:random_block" => {
+            let name = view_or(v, "blocks").as_str() ?? ""
+            let tag = (name.strip_prefix("#minecraft:") ?? "").clone()
+            for state in t.members(tag) { out.push((state, 1)) }
+            return out
+        },
+        "minecraft:rotated" => {
+            let way = view_or(v, "direction").as_str() ?? "north"
+            for one in states(view_or(v, "state"), t) { out.push((t.with(one.0, "facing", way), one.1)) }
+            return out
+        },
+        "minecraft:randomized_int" => {
+            let values = view_or(v, "values")
+            let key = (view_or(v, "property").as_str() ?? "").clone()
+            for one in states(view_or(v, "source"), t) {
+                for n in whole(values, "min_inclusive", 0)..whole(values, "max_inclusive", 0) + 1 { out.push((t.with(one.0, key, "$n"), one.1)) }
+            }
+            return out
+        },
+        _ => {},
+    }
     for key in ["entries", "states", "source", "fallback", "default_state"] {
         let inner = view_or(v, key)
         if inner.is_null() { continue }
@@ -470,6 +496,7 @@ priv fn Growth.place(mut g: Growth, v: std.json.Value, name: str, t: blocks.Tabl
             "minecraft:biome" => .Biome,
             "minecraft:surface_water_depth_filter" => .Shallow(whole(s, "max_water_depth", 0)),
             "minecraft:offset" => .Offset { x: number_for(view_or(s, "x"), g.min_y, g.max_y), y: number_for(view_or(s, "y"), g.min_y, g.max_y), z: number_for(view_or(s, "z"), g.min_y, g.max_y) },
+            "minecraft:cuboid" => .Box { wide: number_for(view_or(s, "xz_size"), g.min_y, g.max_y), high: number_for(view_or(s, "y_size"), g.min_y, g.max_y), edges: view_or(s, "include_edges").as_bool() ?? true, inside: view_or(s, "include_interior").as_bool() ?? true },
             "minecraft:block_predicate_filter" => .Asks(hidden.ask(view_or(s, "predicate"), t)),
             "minecraft:noise_threshold_count" => .Split { from: view_or(s, "noise_level").as_f64() ?? 0.0, below: whole(s, "below_noise", 0), above: whole(s, "above_noise", 0) },
             "minecraft:noise_based_count" => .Noisy { wide: view_or(s, "noise_factor").as_f64() ?? 1.0, more: view_or(s, "noise_offset").as_f64() ?? 0.0, count: view_or(s, "noise_to_count_ratio").as_f64() ?? 0.0 },
@@ -516,6 +543,7 @@ priv fn Growth.feature(mut g: Growth, v: std.json.Value, name: str, t: blocks.Ta
                 .Nothing
             },
         },
+        "minecraft:coral_tree" | "minecraft:coral_claw" => .Coral { claw: kind == "minecraft:coral_claw", of: g.place(density.part(v, "feature")?, "$name block", t)? },
         "minecraft:fossil" => match fossils.read(v, g.dir, t) {
             .Some(of) => .Fossil { of: move of },
             .None => .Nothing,
@@ -857,6 +885,11 @@ fn Site.stands(s: Site, t: blocks.Table, x: i32, y: i32, z: i32, state: u16) -> 
     if name == "brown_mushroom" || name == "red_mushroom" {
         return t.is(below, "overrides_mushroom_light_requirement") || t.has(below, blocks.OPAQUE) && !s.bright(t, x, y, z)
     }
+    if name.ends_with("_wall_fan") {
+        let way = face.named(t.value(state, "facing")) ?? face.NORTH
+        let behind = face.step(wire.Block { x, y, z }, face.opposite(way))
+        return s.inside(behind.x, behind.z) && support.holds(t, s.look(behind), way, .Whole)
+    }
     if name == "spore_blossom" { return support.holds(t, s.c.get(x, y + 1, z), face.DOWN, .Middle) }
     let ground = support.ground_of(t, state, name)
     if support.floats(name) { if support.is_still(t, below) { return !t.has(s.c.get(x, y, z), blocks.LIQUID | blocks.HAS_WATER) } }
@@ -976,7 +1009,7 @@ pub fn Growth.alone(g: Growth, move c: chunk.Chunk, t: blocks.Table, name: str, 
 
 /// Goes through the steps of a feature from `from` on, then puts it down. `root` is the feature
 /// that the biome names.
-priv fn Growth.run(g: Growth, mut s: Site, t: blocks.Table, id: u32, root: u32, from: u64, start: wire.Block, mut r: rng.Rng, step: u64) {
+pub fn Growth.run(g: Growth, mut s: Site, t: blocks.Table, id: u32, root: u32, from: u64, start: wire.Block, mut r: rng.Rng, step: u64) {
     let i = id.to_u64()
     let at = start
     for k in from..g.placed[i].steps.len() {
@@ -1011,6 +1044,21 @@ priv fn Growth.run(g: Growth, mut s: Site, t: blocks.Table, id: u32, root: u32, 
                 let dy = draw(y, mut r)
                 let dz = draw(z, mut r)
                 at = wire.Block { x: at.x + dx, y: at.y + dy, z: at.z + dz }
+            },
+            .Box { wide, high, edges, inside } => {
+                let up = draw(high, mut r)
+                let east = draw(wide, mut r)
+                let south = draw(wide, mut r)
+                for x in 0..east + 1 {
+                    for y in 0..up + 1 {
+                        for z in 0..south + 1 {
+                            let sides: i32 = (if x == 0 || x == east { 1i32 } else { 0i32 }) + (if y == 0 || y == up { 1i32 } else { 0i32 }) + (if z == 0 || z == south { 1i32 } else { 0i32 })
+                            if sides == 0 && !inside || sides > 1 && !edges { continue }
+                            g.run(mut s, t, id, root, k + 1, wire.Block { x: at.x + x, y: at.y + y, z: at.z + z }, mut r, step)
+                        }
+                    }
+                }
+                return
             },
             .Asks(of) => { if !s.inside(at.x, at.z) || !of.holds(s, t, at) { return } },
             .Noisy { wide, more, count } => {
@@ -1147,6 +1195,7 @@ priv fn Growth.run(g: Growth, mut s: Site, t: blocks.Table, id: u32, root: u32, 
                 for x in at.x..at.x + 16 { g.frost.column(mut s.c, t, x, s.top(t, x, z, false), z) }
             }
         },
+        .Coral { claw, of } => { if claw { corals.claw(g, mut s, t, of, at, mut r, step) } else { corals.tree(g, mut s, t, of, at, mut r, step) } },
         .Rooted { of, plant } => {
             if !s.inside(at.x, at.z) || !t.has(s.look(at), blocks.IS_AIR) { return }
             for y in at.y..at.y + of.highest {

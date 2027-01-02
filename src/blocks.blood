@@ -125,6 +125,14 @@ pub fn Table.is(t: Table, state: u16, tag: str) -> bool {
     members[t.owner[state.to_u64()].to_u64()]
 }
 
+/// The usual state of each block in a tag, in the order of the blocks.
+pub fn Table.members(t: Table, tag: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let .Some(list) = t.tags.get_view_str(tag) else { return out }
+    for i in 0..list.len() { if list[i] { out.push(t.defaults[i]) } }
+    out
+}
+
 pub fn Table.hardness(t: Table, state: u16) -> f32 { t.hardness[t.owner[state.to_u64()].to_u64()].0 }
 
 /// Whether it drops nothing without the right tool.

@@ -1,0 +1,85 @@
+/// Corals with arms: trees and claws.
+///
+/// Why: a warm ocean has three shapes of coral. The box is a placement in the data files; these two
+/// have rules of their own. Each block of them is another feature, which adds the fans and sea pickles.
+/// Done: both shapes. Measured on official flat worlds where the block is plain gold: 54 of 54 trees
+/// and 76 of 76 claws are the same.
+/// An arm ends where a block has no room.
+/// Sources: the official data files; minecraft.wiki `Coral`; measurements.
+namespace corals
+
+/// The sides in the order of the draws: north, east, south, west.
+const SIDE_X: [i32; 4] = [0, 1, 0, -1]
+const SIDE_Z: [i32; 4] = [-1, 0, 1, 0]
+/// The chance that an arm turns aside, or climbs.
+const TURN: f32 = 0.25
+
+priv fn shuffle(mut sides: Vec<u64>, mut r: rng.Rng) {
+    let end = sides.len()
+    while end > 1 {
+        end -= 1
+        sides.swap(end, r.below(end.to_u32() + 1).to_u64())
+    }
+}
+
+/// Puts one block with what grows on it. False if there is no room.
+priv fn put(g: growth.Growth, mut s: growth.Site, t: blocks.Table, of: u32, at: wire.Block, mut r: rng.Rng, step: u64) -> bool {
+    let before = s.look(at)
+    g.run(mut s, t, of, of, 0, at, mut r, step)
+    s.look(at) != before
+}
+
+/// A trunk, and two to four arms that go up and step away from it now and then.
+pub fn tree(g: growth.Growth, mut s: growth.Site, t: blocks.Table, of: u32, at: wire.Block, mut r: rng.Rng, step: u64) {
+    let top = at.y + 1 + r.below(3).to_i32()
+    for y in at.y..top { if !put(g, mut s, t, of, wire.Block { x: at.x, y, z: at.z }, mut r, step) { return } }
+    let count = 2 + r.below(3).to_u64()
+    let sides: Vec<u64> = [0, 1, 2, 3]
+    shuffle(mut sides, mut r)
+    for side in sides[0..count] {
+        let here = wire.Block { x: at.x + SIDE_X[side], y: top, z: at.z + SIDE_Z[side] }
+        let straight = 0i32
+        for i in 0..2 + r.below(5) {
+            if !put(g, mut s, t, of, here, mut r, step) { break }
+            here.y += 1
+            straight += 1
+            // After a step aside one block always goes straight up.
+            if i == 0 || straight >= 2 && r.part() < TURN {
+                here.x += SIDE_X[side]
+                here.z += SIDE_Z[side]
+                straight = 0
+            }
+        }
+    }
+}
+
+/// Two or three fingers: they start to one side, or to both sides of it, and all go on to that side.
+pub fn claw(g: growth.Growth, mut s: growth.Site, t: blocks.Table, of: u32, at: wire.Block, mut r: rng.Rng, step: u64) {
+    if !put(g, mut s, t, of, at, mut r, step) { return }
+    let way = r.below(4).to_u64()
+    let count = 2 + r.below(2).to_u64()
+    let sides: Vec<u64> = [way, (way + 1) % 4, (way + 3) % 4]
+    shuffle(mut sides, mut r)
+    for side in sides[0..count] {
+        let ahead = side == way
+        let first = 1 + r.below(2).to_i32()
+        let here = wire.Block { x: at.x + SIDE_X[side], y: if ahead { at.y } else { at.y + 1 }, z: at.z + SIDE_Z[side] }
+        // A finger from the side may begin with a step up in place of a step out.
+        let climbs = !ahead && r.coin()
+        let long = (if ahead { 2 } else { 3 }) + r.below(3).to_i32()
+        let on = if climbs { wire.Block { x: 0, y: 1, z: 0 } } else { wire.Block { x: SIDE_X[side], y: 0, z: SIDE_Z[side] } }
+        for i in 0..first {
+            if i > 0 { here = wire.Block { x: here.x + on.x, y: here.y + on.y, z: here.z + on.z } }
+            if put(g, mut s, t, of, here, mut r, step) { continue }
+            // Without room it goes on from one step back.
+            here = wire.Block { x: here.x - on.x, y: here.y - on.y, z: here.z - on.z }
+            break
+        }
+        here.y += 1
+        for _ in 0..long {
+            here = wire.Block { x: here.x + SIDE_X[way], y: here.y, z: here.z + SIDE_Z[way] }
+            if !put(g, mut s, t, of, here, mut r, step) { break }
+            if r.part() < TURN { here.y += 1 }
+        }
+    }
+}
