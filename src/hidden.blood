@@ -620,10 +620,8 @@ pub fn Kind.put(k: Kind, mut s: growth.Site, t: blocks.Table, at: wire.Block, mu
         .Cone(c) => columns(mut s, t, c, at, mut r),
         .Boulder { state, onto } => {
             let place = at
-            while place.y > chunk.MIN_Y + 3 && !onto.holds(s, t, at_up(place, -1)) {
-                if t.has(s.look(at_up(place, -1)), blocks.SOLID) || at.y - place.y > 8 { return [] }
-                place = at_up(place, -1)
-            }
+            while place.y > chunk.MIN_Y + 3 && !onto.holds(s, t, at_up(place, -1)) { place = at_up(place, -1) }
+            if place.y <= chunk.MIN_Y + 3 { return [] }
             for _ in 0..3 {
                 let x = r.below(2).to_i32()
                 let y = r.below(2).to_i32()
