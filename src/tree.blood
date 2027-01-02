@@ -2,10 +2,9 @@
 ///
 /// Why: each kind of tree has a trunk and a crown shape, both named in the data files, and the
 /// order of the random draws decides where every leaf is.
-/// Done: straight, fancy, forking, giant, jungle, dark oak, cherry and poplar trunks; the crowns that go
+/// Done: straight, fancy, forking, giant, jungle, dark oak, cherry, poplar and mangrove trunks; the crowns that go
 /// with them; fallen trees; bee nests, vines, cocoa, leaf litter, podzol, pale moss, creaking hearts
 /// and shelf mushrooms.
-/// Nearly: mangroves. Height and start are right, the turns of roots and branches are not yet.
 /// TODO: bending azaleas with their roots.
 /// Sources: minecraft.wiki `Tree`; the official data files; RustMC, which was compared with the
 /// official server.
@@ -403,41 +402,48 @@ pub fn hashed(list: Vec<wire.Block>, rows: bool) -> Vec<u64> {
     out
 }
 
-/// Lets roots down from a trunk to the ground, one to each side and one below. None if one is too long.
-/// The draws follow the file; the turns of each root are not exactly the official ones.
+/// Lets roots down from a trunk to the ground, one to each side and one below. False if a side has too many.
+/// Measured on lone trees: the order of the draws and of the blocks fits all of them.
 priv fn stand(mut s: growth.Site, t: blocks.Table, legs: Roots, trunk: wire.Block, mut r: rng.Rng) -> bool {
-    let top = over(trunk, 0, -1, 0)
-    let all: Vec<wire.Block> = [top]
+    let all: Vec<wire.Block> = [over(trunk, 0, -1, 0)]
     for side in 0..4u64 {
-        let here = over(top, SIDE_X[side], 0, SIDE_Z[side])
-        let long = 0i32
-        while sinks(s, t, here) {
-            all.push(here)
-            long += 1
-            if long > legs.long { return false }
-            let down = over(here, 0, -1, 0)
-            let out = over(here, SIDE_X[side], 0, SIDE_Z[side])
-            let far = (here.x - trunk.x).abs() + (here.z - trunk.z).abs()
-            if far > legs.wide {
-                here = down
-            } else if r.part() < legs.skew {
-                // A step down and one out at once.
-                if sinks(s, t, down) { all.push(down) }
-                here = over(out, 0, -1, 0)
-            } else if r.coin() && sinks(s, t, out) {
-                here = out
-            } else {
-                here = down
-            }
-        }
+        let first = over(trunk, SIDE_X[side], 0, SIDE_Z[side])
+        let one: Vec<wire.Block> = []
+        if !sinks(s, t, first) || !sink(s, t, legs, trunk, first, side, mut one, mut r) { return false }
+        // Its first block comes last. A block that two turns reach is there twice and draws twice.
+        for at in one { all.push(at) }
+        all.push(first)
     }
     for at in all {
         let there = s.look(at)
         if t.is(there, "logs") { continue }
         let mud = t.name(there) == "minecraft:mud" || t.name(there) == "minecraft:muddy_mangrove_roots"
         s.put(at, if mud { legs.muddy } else if t.has(there, blocks.HAS_WATER) { t.with(legs.root, "waterlogged", "true") } else { legs.root })
+        // Nothing lies on roots in mud, and no draw is made for them.
+        if mud { continue }
         let above = over(at, 0, 1, 0)
         if r.part() < legs.above && airy(s, t, above) { s.put(above, legs.carpet) }
+    }
+    true
+}
+
+/// Follows one root on from a block: down, out, or both at once when it is skewed far from the trunk.
+priv fn sink(s: growth.Site, t: blocks.Table, legs: Roots, trunk: wire.Block, here: wire.Block, side: u64, mut one: Vec<wire.Block>, mut r: rng.Rng) -> bool {
+    if one.len().to_i32() > legs.long { return false }
+    let down = over(here, 0, -1, 0)
+    let out = over(here, SIDE_X[side], 0, SIDE_Z[side])
+    let gone = far(here, trunk)
+    let next: Vec<wire.Block> = [down]
+    if gone <= legs.wide {
+        let skew = r.part() < legs.skew
+        if gone > legs.wide - 3 {
+            if skew { next.push(over(out, 0, -1, 0)) }
+        } else if !skew && r.coin() { next = [out] }
+    }
+    for at in next {
+        if !sinks(s, t, at) { continue }
+        one.push(at)
+        if !sink(s, t, legs, trunk, at, side, mut one, mut r) { return false }
     }
     true
 }
@@ -503,12 +509,23 @@ priv fn Tree.wood(k: Tree, mut s: growth.Site, mut m: Made, t: blocks.Table, hei
                 let reach = growth.draw(length, mut r)
                 let skip = reach - growth.draw(length, mut r) - 1
                 let left = growth.draw(steps, mut r)
-                let here = over(at, 0, up + (if skip < 0 { 0 } else { skip }), 0)
-                while left > 0 && here.y < at.y + height {
-                    here = over(here, SIDE_X[side], 1, SIDE_Z[side])
-                    let _ = k.put_log(mut s, mut m, t, here, "y", mut r)
-                    out.push(Bough { at: over(here, 0, 1, 0), radius: 0, wide: false })
+                let here = over(at, 0, up, 0)
+                let grown = false
+                // The first step is still in the trunk.
+                let i = if skip < 0 { 0 } else { skip }
+                while left > 0 && i < height {
+                    if i > 0 {
+                        here = wire.Block { x: here.x + SIDE_X[side], y: at.y + up + i, z: here.z + SIDE_Z[side] }
+                        let _ = k.put_log(mut s, mut m, t, here, "y", mut r)
+                        out.push(Bough { at: here, radius: 0, wide: false })
+                        grown = true
+                    }
+                    i += 1
                     left -= 1
+                }
+                if grown {
+                    out.push(Bough { at: over(here, 0, 1, 0), radius: 0, wide: false })
+                    out.push(Bough { at: over(here, 0, -1, 0), radius: 0, wide: false })
                 }
             }
             out
@@ -999,6 +1016,9 @@ priv fn strand(mut s: growth.Site, t: blocks.Table, from: wire.Block, state: u16
     s.put(at, t.with(state, "tip", "true"))
 }
 
+/// The order in which vines go around a block: west, east, north, south. Measured on lone trees.
+const VINE_SIDES: [u64; 4] = [3, 1, 0, 2]
+
 /// Adds one of the extras to a grown tree. Gives the place of a patch that has to be laid now.
 pub fn hang(mut s: growth.Site, m: Made, t: blocks.Table, extra: Extra, mut r: rng.Rng) -> Option<wire.Block> {
     if m.logs.is_empty() { return .None }
@@ -1027,7 +1047,7 @@ pub fn hang(mut s: growth.Site, m: Made, t: blocks.Table, extra: Extra, mut r: r
         },
         .LeafVines { chance, vine } => {
             for leaf in m.leaves {
-                for side in 0..4u64 {
+                for side in VINE_SIDES {
                     let at = over(leaf.0, SIDE_X[side], 0, SIDE_Z[side])
                     if r.part() >= chance || !airy(s, t, at) { continue }
                     let state = t.with(vine, SIDE_NAMES[(side + 2) % 4], "true")
@@ -1041,7 +1061,7 @@ pub fn hang(mut s: growth.Site, m: Made, t: blocks.Table, extra: Extra, mut r: r
         },
         .TrunkVines { vine } => {
             for log in m.logs {
-                for side in 0..4u64 {
+                for side in VINE_SIDES {
                     let at = over(log, SIDE_X[side], 0, SIDE_Z[side])
                     if r.below(3) > 0 && airy(s, t, at) { s.put(at, t.with(vine, SIDE_NAMES[(side + 2) % 4], "true")) }
                 }
@@ -1141,6 +1161,8 @@ pub fn hang(mut s: growth.Site, m: Made, t: blocks.Table, extra: Extra, mut r: r
             shuffle(mut order, mut r)
             let used: Vec<wire.Block> = []
             for leaf in order {
+                // The side is drawn even where only one may be used.
+                let _ = r.below(1)
                 let at = over(leaf, 0, -1, 0)
                 let near = false
                 for u in used { if u.y == at.y && (u.x - at.x).abs() <= apart && (u.z - at.z).abs() <= apart { near = true } }
