@@ -62,9 +62,11 @@ pub struct Pools {
     /// All plans that the parts name. Every worker reads them from here.
     pub plans: Vec<plans.Template>
     pub store: plans.Store
+    /// The plans of buildings that no pool names.
+    pub singles: plans.Cache
 }
 
-pub fn Pools.empty() -> Pools { Pools { pools: [], by_name: Map.new(), parts: [], plans: [], store: plans.Store.empty() } }
+pub fn Pools.empty() -> Pools { Pools { pools: [], by_name: Map.new(), parts: [], plans: [], store: plans.Store.empty(), singles: plans.Cache.new() } }
 
 /// A small copy with some of the pools, without the plans.
 pub fn Pools.only(p: Pools, names: Vec<str>) -> Pools {
@@ -223,6 +225,7 @@ pub fn load_pools(data: str, store: plans.Store, t: blocks.Table) -> Pools needs
     let out = Pools.empty()
     if !store.has_templates { return out }
     out.store = store.clone()
+    for name in singles.names() { let _ = out.singles.find(store, name, t) }
     let known: Map<str, u32> = Map.new()
     load_dir(mut out, mut known, t, "$data/generated/data/minecraft/worldgen/template_pool", "")
     out

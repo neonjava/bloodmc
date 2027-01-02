@@ -141,7 +141,77 @@ pub struct StructDef {
     pub is_warm: bool
     pub large_prob: f32
     pub cluster_prob: f32
+    /// The ways in which a ruined portal can stand.
+    pub portals: Vec<Setup>
 }
+
+/// Where a ruined portal stands.
+@derive(Copy, Eq)
+pub enum Stands {
+    Land
+    OceanFloor
+    Underground
+    Mountain
+    Buried
+    Nether
+}
+
+/// One way in which a ruined portal can stand.
+@derive(Copy)
+pub struct Setup {
+    pub weight: f32
+    pub stands: Stands
+    pub mossy: f32
+    /// Whether the air of its plan is put down too.
+    pub pocket: bool
+    pub can_be_cold: bool
+    pub overgrown: bool
+    /// Blackstone in place of stone.
+    pub black: bool
+}
+
+priv fn setups(v: std.json.Value) -> Vec<Setup> {
+    let out: Vec<Setup> = []
+    if !v.is_array() { return out }
+    for i in 0..v.len() {
+        let one = v.at(i) catch { _ => continue }
+        out.push(Setup {
+            weight: (part(one, "weight").as_f64() ?? 1.0).to_f32(),
+            stands: match part(one, "placement").as_str() ?? "" {
+                "on_ocean_floor" => .OceanFloor,
+                "underground" => .Underground,
+                "in_mountain" => .Mountain,
+                "partly_buried" => .Buried,
+                "in_nether" => .Nether,
+                _ => .Land,
+            },
+            mossy: (part(one, "mossiness").as_f64() ?? 0.0).to_f32(),
+            pocket: (part(one, "air_pocket_probability").as_f64() ?? 0.0) >= 0.5,
+            can_be_cold: part(one, "can_be_cold").as_bool() ?? false,
+            overgrown: part(one, "overgrown").as_bool() ?? false,
+            black: part(one, "replace_with_blackstone").as_bool() ?? false,
+        })
+    }
+    out
+}
+
+/// Below this warmth it snows.
+const FREEZES: f64 = 0.15
+
+priv fn cold_ones(data: str, r: registry.Registries) -> Vec<bool> needs { std.sys.Fs } {
+    let out: Vec<bool> = []
+    for name in r.names("minecraft:worldgen/biome") {
+        let warmth = 0.8f64
+        if (try registry.read("$data/generated/data/minecraft/worldgen/biome/${name.strip_prefix("minecraft:") ?? name}.json")) is .Ok(raw) {
+            let v = std.json.Value.parse_bytes(raw) catch { _ => .Null }
+            warmth = part(v, "temperature").as_f64() ?? 0.8
+        }
+        out.push(warmth < FREEZES)
+    }
+    out
+}
+
+pub fn Atlas.is_cold(a: Atlas, biome: u8) -> bool { biome.to_u64() < a.cold.len() && a.cold[biome.to_u64()] }
 
 /// Result of locating a structure.
 @derive(Copy, Eq)
@@ -166,6 +236,10 @@ pub struct Atlas {
     pub overworld: land.Sampler
     /// The pools that buildings begin with. With their first part the biome is asked.
     pub starts: jigsaw.Pools
+    /// The sizes of plans that no pool names.
+    pub sizes: Map<str, (i32, i32, i32)>
+    /// Which biomes have snow in place of rain, by their numbers.
+    cold: Vec<bool>
     pub nether: nether.Sampler
     pub end: end_land.Sampler
     /// Cached stronghold chunks `(cx, cz)` for this seed (computed on first use).
@@ -185,6 +259,8 @@ pub fn empty() -> Atlas {
         tags: Map.new(),
         monument_surround: [],
         overworld: land.Sampler.empty(),
+        cold: [],
+        sizes: Map.new(),
         starts: jigsaw.Pools.empty(),
         nether: nether.Sampler.empty(),
         end: end_land.Sampler.empty(),
@@ -380,6 +456,8 @@ pub fn load(data: str, seed: i64, r: registry.Registries, overworld: land.Sample
         tags: Map.new(),
         monument_surround: [],
         overworld: overworld.clone(),
+        cold: cold_ones(data, r),
+        sizes: Map.new(),
         starts: jigsaw.Pools.empty(),
         nether: nether_s.clone(),
         end: end_s.clone(),
@@ -455,6 +533,7 @@ pub fn load(data: str, seed: i64, r: registry.Registries, overworld: land.Sample
             is_warm: (part(val, "biome_temp").as_str() ?? "") == "warm",
             large_prob: (part(val, "large_probability").as_f64() ?? 0.3).to_f32(),
             cluster_prob: (part(val, "cluster_probability").as_f64() ?? 0.9).to_f32(),
+            portals: setups(part(val, "setups")),
         }
         a.defs.insert(move name, move def)
     }
@@ -695,6 +774,9 @@ pub fn Atlas.learn(mut a: Atlas, pools: jigsaw.Pools) {
         }
     }
     a.starts = pools.only(names)
+    for name in singles.names() {
+        if pools.singles.known(name) is .Some(n) { a.sizes.insert(name.clone(), (pools.singles.all[n].sx, pools.singles.all[n].sy, pools.singles.all[n].sz)) }
+    }
 }
 
 /// The first free row above the ground of a column.
@@ -859,6 +941,13 @@ pub fn Atlas.can_generate(a: Atlas, def: StructDef, cx: i32, cz: i32) -> bool {
         .Jigsaw => {
             let .Some(begin) = assembly.first(a, a.starts, def, cx, cz) else { return false }
             let b = a.overworld.biome_at(begin.middle.x, begin.middle.y, begin.middle.z).to_u64()
+            b < def.biomes.len() && def.biomes[b]
+        },
+        .RuinedPortal if def.dim == dims.OVERWORLD => {
+            let found = singles.stand(a, def, cx, cz) { _ => true }
+            let .Some(s) = found else { return false }
+            let at = s.asks(cx, cz)
+            let b = a.overworld.biome_at(at.x, at.y, at.z).to_u64()
             b < def.biomes.len() && def.biomes[b]
         },
         .OceanRuin | .RuinedPortal | .Igloo | .SwampHut => {

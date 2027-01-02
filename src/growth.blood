@@ -860,9 +860,15 @@ pub fn Growth.decorate(g: Growth, move c: area.Area, t: blocks.Table, pools: jig
     let seed = rng.growth_seed(g.seed, s.c.x * 16, s.c.z * 16)
     let start = wire.Block { x: s.c.x * 16, y: g.min_y, z: s.c.z * 16 }
     let homes = s.c.homes()
+    let others = s.c.singles()
     for step in 0..STEPS {
         for place in 0..MOST_BUILDINGS {
             for home in homes { if home.step.to_u64() == step && home.place == place { g.house(mut s, t, pools, home, seed) } }
+            for one in others {
+                if one.step.to_u64() != step || one.place != place { continue }
+                let r = rng.of_feature(seed, place, one.step)
+                s.c.put(pools, one, g.seed, mut r, t)
+            }
         }
         if step >= g.order.len() { continue }
         for place in 0..g.order[step].len() {
@@ -915,7 +921,7 @@ priv fn Growth.settled(g: Growth, store: std.sync.Mutex<area.Store>, x: i32, z: 
 pub fn Growth.alone(g: Growth, move c: chunk.Chunk, t: blocks.Table, name: str, at: wire.Block, seed: u64) -> Vec<(wire.Block, Option<u16>, u16)> {
     let .Some(id) = g.alone.lookup_str(name) else { return [] }
     let before = c.clone()
-    let s = Site { c: area.Area.new([area.Raw { c: move c, floor: Vec.filled<i32>(256, at.y), surface: Vec.filled<i32>(256, at.y), homes: [] }]) }
+    let s = Site { c: area.Area.new([area.Raw { c: move c, floor: Vec.filled<i32>(256, at.y), surface: Vec.filled<i32>(256, at.y), homes: [], singles: [] }]) }
     let r = rng.of_seed(seed.cast_signed())
     g.run(mut s, t, id, id, 0, at, mut r, 0)
     let out: Vec<(wire.Block, Option<u16>, u16)> = []

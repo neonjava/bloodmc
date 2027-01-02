@@ -18,6 +18,8 @@ pub struct Raw {
     pub surface: Vec<i32>
     /// Parts of buildings that come into it, in their order.
     pub homes: Vec<jigsaw.Home>
+    /// Other buildings that come into it.
+    pub singles: Vec<singles.Single>
 }
 
 pub struct Area {
@@ -44,7 +46,7 @@ pub fn Raw.new(move c: chunk.Chunk, t: blocks.Table) -> Raw {
             floor.push(y)
         }
     }
-    Raw { c: move c, floor: move floor, surface: move surface, homes: [] }
+    Raw { c: move c, floor: move floor, surface: move surface, homes: [], singles: [] }
 }
 
 /// `parts` are the nine chunks around the middle by z and x.
@@ -122,6 +124,17 @@ pub fn Area.lay(mut a: Area, pools: jigsaw.Pools, home: jigsaw.Home, p: assembly
     let mid = a.parts.len() / 2
     let tops = a.parts[mid].surface.clone()
     jigsaw.lay(mut a.parts[mid].c, pools, home, p, world, tops, mut r, t)
+}
+
+/// The other buildings of the chunk in the middle.
+pub fn Area.singles(a: Area) -> Vec<singles.Single> { a.parts[a.parts.len() / 2].singles.clone() }
+
+/// Puts one of those into the chunk in the middle.
+pub fn Area.put(mut a: Area, pools: jigsaw.Pools, one: singles.Single, world: i64, mut r: rng.Rng, t: blocks.Table) {
+    let mid = a.parts.len() / 2
+    let floor = a.parts[mid].floor.clone()
+    let surface = a.parts[mid].surface.clone()
+    singles.put(mut a.parts[mid].c, pools, one, world, floor, surface, mut r, t)
 }
 
 /// Gives a block that was just put here what it keeps inside.

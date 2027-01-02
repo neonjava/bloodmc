@@ -687,6 +687,17 @@ pub fn Store.empty() -> Store {
 }
 
 /// Loads all `processor_list/*.json` files and checks whether `structure/` exists under `--data`.
+/// How many tenths of an ocean ruin can still stand.
+const RUINS: [u32; 4] = [9, 8, 7, 5]
+
+/// No data file has the rules of ocean ruins. Measured on 87 official ones: a part of the blocks is gone,
+/// and five blocks of the ground in each plan hide something.
+priv fn of_ruin(name: str, ground: str, left: u32, t: blocks.Table) -> ProcessorList {
+    let found = t.id("minecraft:suspicious_$ground") ?? blocks.AIR
+    let rule = Rule { input: .BlockMatch { block: t.block(t.id("minecraft:$ground") ?? blocks.AIR) }, location: .Always, output_state: found, append_loot: "minecraft:archaeology/ocean_ruin_$name" }
+    ProcessorList { items: [.BlockRot { integrity: left.to_f32() / 10.0, rottable: [], tag: "" }, .Capped { limit: 5, rules: [rule] }] }
+}
+
 pub fn load_store(data: str, t: blocks.Table) -> Store needs { std.sys.Fs } {
     let struct_dir = "$data/generated/data/minecraft/structure"
     let has_templates = std.sys.Fs.exists(struct_dir) catch { _ => false }
@@ -703,6 +714,9 @@ pub fn load_store(data: str, t: blocks.Table) -> Store needs { std.sys.Fs } {
             if parse_processor(p, t) is .Some(pr) { items.push(move pr) }
         }
         procs.insert("minecraft:$short", ProcessorList { items: move items })
+    }
+    for (name, ground) in [("cold", "gravel"), ("warm", "sand")] {
+        for left in RUINS { procs.insert("bloodmc:ruin_${name}_$left", of_ruin(name, ground, left, t)) }
     }
     Store {
         struct_dir: move struct_dir,
@@ -741,6 +755,9 @@ pub fn Cache.find(mut cache: Cache, store: Store, name: str, t: blocks.Table) ->
     n
 }
 
+/// The number of a plan that was read before.
+pub fn Cache.known(c: Cache, name: str) -> Option<u64> { c.numbers.lookup_str(name) ?? .None }
+
 /// Placement options for placing a template into a chunk.
 pub struct PlaceOpts {
     pub ox: i32
@@ -757,6 +774,8 @@ pub struct PlaceOpts {
     pub chest_loot: str = ""
     /// The seed of the world, for rules with a limit.
     pub world: i64 = 0
+    /// How the plan is worn, for portals.
+    pub wear: Option<singles.Wear> = .None
 }
 
 /// Replaces any existing block entity tag at `(wx, wy, wz)` in `c.tags` with `new_tag`.
@@ -830,14 +849,21 @@ priv fn treated(procs: ProcessorList, count: u64, state: u16, at: wire.Block, th
 /// Draws the blocks for the rule lists that have a limit. They are drawn from the whole plan, so that
 /// all chunks that it stands in agree. Measured: this finds all 99 blocks that hide something in the
 /// trail ruins of an official world.
-priv fn draw_capped(procs: ProcessorList, tpl: Template, opts: PlaceOpts, t: blocks.Table) -> Vec<Map<u64, (u16, str)>> {
+priv fn draw_capped(store: Store, procs: ProcessorList, tpl: Template, opts: PlaceOpts, t: blocks.Table) -> Vec<Map<u64, (u16, str)>> {
     let out: Vec<Map<u64, (u16, str)>> = []
     for i in 0..procs.items.len() {
         out.push(Map.new())
         let .Capped { limit, rules } = procs.items[i] else { continue }
         let r = rng.legacy_forks(opts.world).at(opts.ox, opts.oy, opts.oz)
+        // Only what the rules before this one left takes part.
         let all: Vec<u32> = []
-        for k in 0..tpl.blocks.len() { all.push(k.to_u32()) }
+        for k in 0..tpl.blocks.len() {
+            let pb = tpl.blocks[k]
+            let state = tpl.palettes[0][pb.state_idx.to_u64()]
+            if !opts.keep_air && (state == blocks.AIR || t.block(state) == store.structure_block) { continue }
+            let (dx, dy, dz) = transform_pos(pb.x, pb.y, pb.z, opts.mirror, opts.rot)
+            if treated(procs, i, state, wire.Block { x: opts.ox + dx, y: opts.oy + dy, z: opts.oz + dz }, blocks.AIR, k, out, t).is_some() { all.push(k.to_u32()) }
+        }
         let k = all.len()
         while k > 1 {
             let other = r.below(k.to_u32()).to_u64()
@@ -886,7 +912,7 @@ pub fn lay(mut c: chunk.Chunk, store: Store, tpl: Template, opts: PlaceOpts, top
     let pidx = if opts.palette_idx < tpl.palettes.len() { opts.palette_idx } else { 0u64 }
     let palette = tpl.palettes[pidx]
     let procs = store.processors.lookup(opts.proc_name) ?? empty_processors()
-    let capped = draw_capped(procs, tpl, opts, t)
+    let capped = draw_capped(store, procs, tpl, opts, t)
     let turned: Vec<u16> = []
     for one in palette { turned.push(transform_state(t, one, opts.mirror, opts.rot)) }
 
@@ -924,6 +950,12 @@ pub fn lay(mut c: chunk.Chunk, store: Store, tpl: Template, opts: PlaceOpts, top
         let own = rng.old(rng.mth_seed(wx, wy, wz))
         if opts.integrity < 1.0 && own.part() > opts.integrity { continue }
         let .Some((place_st, extra_loot)) = treated(procs, procs.items.len(), state, here, there, bi, capped, t) else { continue }
+        if opts.wear is .Some(wear) {
+            let worn = wear.change(t, place_st, here)
+            // What was gold can be gone.
+            if worn == blocks.AIR && place_st != blocks.AIR && !opts.keep_air { continue }
+            place_st = worn
+        }
         place_st = if place_st == raw_st { turned[pb.state_idx.to_u64()] } else { transform_state(t, place_st, opts.mirror, opts.rot) }
 
         let y = if tops is .Some(free) { free[((wz - z0) * 16 + wx - x0).to_u64()] - 1 + dy } else { wy }
@@ -959,7 +991,6 @@ pub fn lay(mut c: chunk.Chunk, store: Store, tpl: Template, opts: PlaceOpts, top
     let chest_block = t.block(chest_default)
     for m in markers {
         let (mx, my, mz, meta) = m
-        let mr = rng.old(rng.mth_seed(mx, my, mz) ^ opts.seed)
         if meta == "drowned" {
             let dtag = nbt.Tag.Group([
                 nbt.field("id", .Text("minecraft:drowned")),
@@ -989,7 +1020,7 @@ pub fn lay(mut c: chunk.Chunk, store: Store, tpl: Template, opts: PlaceOpts, top
                 nbt.field("z", .Int(mz)),
                 nbt.field("keepPacked", .Byte(0)),
                 nbt.field("LootTable", .Text(table.clone())),
-                nbt.field("LootTableSeed", .Long(mr.long().cast_unsigned())),
+                nbt.field("LootTableSeed", .Long(r.wide().cast_unsigned())),
             ])
             set_block_entity(mut c, mx, my - 1, mz, move tag)
         } else if chest_default != blocks.AIR {
@@ -1007,7 +1038,7 @@ pub fn lay(mut c: chunk.Chunk, store: Store, tpl: Template, opts: PlaceOpts, top
                 nbt.field("z", .Int(mz)),
                 nbt.field("keepPacked", .Byte(0)),
                 nbt.field("LootTable", .Text(table.clone())),
-                nbt.field("LootTableSeed", .Long(mr.long().cast_unsigned())),
+                nbt.field("LootTableSeed", .Long(r.wide().cast_unsigned())),
             ])
             set_block_entity(mut c, mx, my, mz, move tag)
         }

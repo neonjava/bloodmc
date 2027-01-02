@@ -1,0 +1,312 @@
+/// The plans of desert temples, jungle temples and swamp huts.
+///
+/// Why: these three have no plan among the official data files, so theirs are drawn here.
+/// Done: every block of them, which way they turn, their chests, traps and the room full of sand.
+/// TODO: which cobblestone of a jungle temple is mossy has its own luck here, only the share is measured.
+/// Sources: read off 17 desert temples, 27 jungle temples and 21 swamp huts that the official 26.3
+/// server made, turned the same way and laid over each other. Only what they all share is drawn.
+namespace temples
+
+/// A drawing in layers from below, several beside each other with `|` between them. In a layer the lines
+/// go along z and the letters along x. A space is left as it is, a dot is air, `:` is cobblestone of which
+/// some is mossy, `_` is sand that can hide something, `~` is a ceiling that partly fell in.
+pub struct Plan {
+    pub wide: i32
+    pub long: i32
+    /// The lowest layer.
+    pub low: i32
+    pub layers: i32
+    /// How many layers stand beside each other.
+    pub beside: i32
+    pub keys: Vec<(str, str)>
+    pub lines: Vec<str>
+}
+
+const DESERT_KEYS: [(str, str); 17] = [
+    ("A", "minecraft:cut_sandstone"),
+    ("B", "minecraft:tnt[unstable=false]"),
+    ("C", "minecraft:chest[facing=south,type=single]"),
+    ("D", "minecraft:chest[facing=east,type=single]"),
+    ("E", "minecraft:stone_pressure_plate[powered=false]"),
+    ("F", "minecraft:chest[facing=west,type=single]"),
+    ("G", "minecraft:chest[facing=north,type=single]"),
+    ("H", "minecraft:chiseled_sandstone"),
+    ("I", "minecraft:sandstone"),
+    ("J", "minecraft:orange_terracotta"),
+    ("K", "minecraft:blue_terracotta"),
+    ("L", "minecraft:sandstone_stairs[facing=west,half=bottom,shape=straight]"),
+    ("M", "minecraft:sand"),
+    ("N", "minecraft:sandstone_stairs[facing=east,half=bottom,shape=straight]"),
+    ("O", "minecraft:sandstone_slab[type=bottom]"),
+    ("P", "minecraft:sandstone_stairs[facing=north,half=bottom,shape=straight]"),
+    ("Q", "minecraft:sandstone_stairs[facing=south,half=bottom,shape=straight]"),
+]
+
+const DESERT_LINES: [str; 147] = [
+    "                     |                     |                     |                     ",
+    "                     |                     |                     |                     ",
+    "                     |                     |                     |                     ",
+    "                     |                     |                     |                     ",
+    "                     |                     |                     |                     ",
+    "                     |                     |                     |                     ",
+    "                     |                     |                     |                     ",
+    "                     |                     |                     |          A          ",
+    "        AAAAA        |        AAAAA        |        AAAAA        |        AACAA        ",
+    "        AAAAA        |        ABBBA        |        AAAAA        |        A...A        ",
+    "        AAAAA        |        ABBBA        |        AAAAA        |       AD.E.FA       ",
+    "        AAAAA        |        ABBBA        |        AAAAA        |        A...A        ",
+    "        AAAAA        |        AAAAA        |        AAAAA        |        AAGAA        ",
+    "                     |                     |                     |          A          ",
+    "                     |                     |                     |                     ",
+    "                     |                     |                     |                     ",
+    "                     |                     |                     |                     ",
+    "                     |                     |                     |                     ",
+    "                     |                     |                     |                     ",
+    "                     |                     |                     |                     ",
+    "                     |                     |                     |                     ",
+    "                     |                     |                     |                     ",
+    "                     |                     |                     |                     ",
+    "                     |                     |                     |                     ",
+    "                     |                     |                     |                     ",
+    "                     |                     |                     |                     ",
+    "                     |                     |                     |                     ",
+    "                     |                     |                     |                     ",
+    "          H          |                     |                     |                     ",
+    "        HH.HH        |        AAAAA        |        IIIII        |        IIIII        ",
+    "        H...H        |        A...A        |        I...I        |        I...I        ",
+    "       H.....H       |        A...A        |        I...I        |        I...I        ",
+    "        H...H        |        A...A        |        I...I        |        I...I        ",
+    "        HH.HH        |        AAAAA        |        IIIII        |        IIIII        ",
+    "          H          |                     |                     |                     ",
+    "                     |                     |                     |                     ",
+    "                     |                     |                     |                     ",
+    "                     |                     |                     |                   I ",
+    "                     |                     |                     |                     ",
+    "                     |                     |                     |                     ",
+    "                     |                     |                     |                     ",
+    "                     |                     |                     |                     ",
+    "                     |IIII                 |IIIIIIIIIIIIIIIIIIIII|IIIIIIIIIIIIIIIIIIIII",
+    "                     |III                  |IIIIIIIIIIIIIIIIIIIII|IIIIIIIIIIIIIIIIIIIII",
+    "                     |II                   |IIIIIIIIIIIIIIIIIIIII|IIIIIIIIIIIIIIIIIIIII",
+    "                     |I                    |IIIIIIIIIIIIIIIIIIIII|IIIIIIIIIIIIIIIL_IIII",
+    "                     |                     |IIIIIIIIIIIIIIIIJIIII|IIIIIIIIIIIIIAAA_AAAI",
+    "                     |                     |IIIIIIIIIIIIIIIIJIIII|IIIIIIIIIIIIIA_____AI",
+    "                     |                     |IIIIIIIIIIIIIIIJIJIII|IIIIIIIIIIIIIA_____AI",
+    "                     |                     |IIIIIIIIIIIIIJJIKIJJI|IIIIIIIIIIIIA_______A",
+    "        IIIII        |        IIIII        |IIIIIIIIIIIIIIIJIJIII|IIIIIIIIIIIIIA_____AI",
+    "        I...I        |        I...I        |IIIIIIIII...IIIIJIIII|IIIIIIIII...IA_____AI",
+    "        I...I        |        I...I        |IIIIIIIII...IIIIJIIII|IIIIIIIII...IAAA_AAAI",
+    "        I...I        |        I...I        |IIIIIIIII...IIIIIIIII|IIIIIIIII...IIIIAIIII",
+    "        IIIII        |        IIIII        |IIIIIIIIIIIIIIIIIIIII|IIIIIIIIIIIIIIIIIIIII",
+    "                     |                     |IIIIIIIIIIIIIIIIIIIII|IIIIIIIIIIIIIIIIIIIII",
+    "                     |                   II|IIIIIIIIIIIIIIIIIIIII|IIIIIIIIIIIIIIIIIIIII",
+    "                     |                  II |IIIIIIIIIIIIIIIIIIIII|IIIIIIIIIIIIIIIIIIIII",
+    "                     |                     |IIIIIIIIIIIIIIIIIIIII|IIIIIIIIIIIIIIIIIIIII",
+    "                     |                     |IIIIIIIIIIIIIIIIIIIII|IIIIIIIIIIIIIIIIIIIII",
+    "                     |                     |IIIIIIIIIIIIIIIIIIIII|IIIIIIIIIIIIIIIIIIIII",
+    "                     |                     |IIIIIIIIIIIIIIIIIIIII|IIIIIIIIIIIIIIIIIIIII",
+    "                     |                     |IIIIIIIIIIIIIIIIIIIII|IIIIIIIIIIIIIIIIIIIII",
+    "IIIIIIIIIIIIIIIIIIIII|IIIIIIIIIIIIIIIIIIIII|IIIIIIIIIIIIIIIIIIIII|                     ",
+    "IIIIIIIIIIIIIIIIIIIII|IIIIIIIIIIIIIIIIIIIII|IIIIIIIIIIIIIIIIIIIII| IIIIIIIIIIIIIIIIIII ",
+    "IIIIIIIIIIIIIIIIIIIII|IIIIIIIIIIIIIIIIIIIII|IIIIIIIIIIIIIIIIIIIII| I.................I ",
+    "IIIIIIIIIIIIIIL_IIIII|IIIIIIIIIIIIIL_~~IIII|IIIIIIIIIIIIM____IIII| I..A...........A..I ",
+    "IIIIIIIIIIIIIHHH_HHHI|IIIIIIIIIIIIIAAAAAAAI|IIIIIIIIIIIIIIIIIIIII| I.................I ",
+    "IIIIIIIIIIIIIH_____HI|IIIIIIIIIIIIIA_____AI|IIIIIIIIIIIIII~~~~~II| I..A...........A..I ",
+    "IIIIIIIIIIIIIH_____HI|IIIIIIIIIIIIIA_____AI|IIIIIIIIIIIIII~~~~~II| I.................I ",
+    "IIIIIIIIIIIIH_______H|IIIIIIIIIIIIIA_____AI|IIIIIIIIIIJIII~~~~~II| I..A...........A..I ",
+    "IIIIIIIIIIIIIH_____HI|IIIIIIIIIIIIIA_____AI|IIIIIIIIIIJIII~~~~~II| I......A...A......I ",
+    "IIIIIIIII...IH_____HI|IIIIIIIII...IA_____AI|IIIIIIIIIJIJII~~~~~II| II.A...........AIII ",
+    "IIIIIIIII...IHHH_HHHI|IIIIIIIII...IAAAAAAAI|IIIIIIIJJIKIJJIIIIIII| II..............III ",
+    "IIIIIIIII...IIIIHIIII|IIIIIIIII...IIIIIIIII|IIIIIIIIIJIJIIIIIIIII| II.A...........AIII ",
+    "IIIIIIIIIIIIIIIIIIIII|IIIIIIIIIIIIIIIIIIIII|IIIIIIIIIIJIIIIIIIIII| II.....A...A....III ",
+    "IIIIIIIIIIIIIIIIIIIII|IIIIIIIIIIIIIIIIIIIII|IIIIIIIIIIJIIIIIIIIII| II.A...........AIII ",
+    "IIIIIIIIIIIIIIIIIIIII|IIIIIIIIIIIIIIIIIIIII|IIIIIIIIIIIIIIIIIIIII| II..............III ",
+    "IIIIIIIIIIIIIIIIIIIII|IIIIIIIIIIIIIIIIIIIII|IIIIIIIIIIIIIIIIIIIII| II.A...........AIII ",
+    "IIIIIIIIIIIIIIIIIIIII|IIIIIIIIIIIIIIIIIIIII|IIIIIIIIIIIIIIIIIIIII|IIIII...I...I...IIIII",
+    "IIIIIIIIIIIIIIIIIIIII|IIIIIIIIIIIIIIIIIIIII|IIIIIIIIIIIIIIIIIIIII|III.IIIII...IIIII.III",
+    "IIIIIIIIIIIIIIIIIIIII|IIIIIIIIIIIIIIIIIIIII|IIIIIIIIIIIIIIIIIIIII|IIL...............NII",
+    "IIIIIIIIIIIIIIIIIIIII|IIIIIIIIIIIIIIIIIIIII|IIIIIIIIIIIIIIIIIIIII|I...IIIIIA.AIIIII...I",
+    "IIIIIIIIIIIIIIIIIIIII|IIIIIIIIIIIIIIIIIIIII|IIIIIIIIIIIIIIIIIIIII|IIIII   I...I   IIIII",
+    "                     |                     |                     |                     ",
+    "                     |                     |                     |                     ",
+    "  IIIIIIIIIIIIIIIII  |                     |                     |                     ",
+    "  I.H...........H.I  |   IIIIIIIIIIIIIII   |                     |                     ",
+    "  I...............I  |   II...........II   |    IIIIIIIIIIIII    |                     ",
+    "  I.H...........H.I  |   II...........II   |    IIIIIIIIIIIII    |     IIIIIIIIIII     ",
+    "  I...............I  |   II...........II   |    IIIIIIIIIIIII    |     I.........I     ",
+    "  I.H...........H.I  |   II...........II   |    IIIIIIIIIIIII    |     I.........I     ",
+    "  I.....A...A.....I  |   II...A...A...II   |    IIIIIIIIIIIII    |     I.........I     ",
+    " II.H...........HIII | IIII...........IIII | IIIIIIII...IIIIIIII |     A.........A     ",
+    " II..............III | IIII...........IIII | IIIIIIII. .IIIIIIII |     ..... .....     ",
+    " II.H...........HIII | IIII...........IIII | IIIIIIII...IIIIIIII |     A.........A     ",
+    " II.....A...A....III | IIII...A...A...IIII | IIIIIIIIIIIIIIIIIII |     I.........I     ",
+    " II.H...........HIII | IIII...........IIII | IIIIIIIIIIIIIIIIIII |     I.........I     ",
+    " II..............III | IIII...........IIII | IIIIIIIIIIIIIIIIIII |     I.........I     ",
+    " II.H...........HIII | IIII...........IIII | IPIIIIIIIIIIIIIIIPI |     IIIIIIIIIII     ",
+    "IIIII...I...I...IIIII|IIPII...I...I...IIPII|II.IIIIIIIIIIIIIII.II|II.II           II.II",
+    "AII.IIIII...IIIII.IIA|A...IIIII...IIIII...A|J...I   IIIII   I...J|A...I           I...A",
+    "JO.................OJ|J...IIIII...IIIII...J|H...I   IIIII   I...H|J...I           I...J",
+    "A...IIIIIA.AIIIII...A|A...IIIIIAAAIIIII...A|J...I   IIIII   I...J|A...I           I...A",
+    "IAJAI   I...I   IAJAI|IAJAI   I...I   IAJAI|IJHJI   AAAAA   IJHJI|IAJAI   AJHJA   IAJAI",
+    "                     |                     |                     |                     ",
+    "                     |                     |                     |                     ",
+    "                     |                     |                     |                     ",
+    "                     |                     |                     |                     ",
+    "                     |                     |                     |                     ",
+    "                     |                     |                     |                     ",
+    "      IIIIIIIII      |                     |                     |                     ",
+    "      I.......I      |       IIIIIII       |                     |                     ",
+    "      I.......I      |       I.....I       |        IIIII        |                     ",
+    "     AI.......IA     |     AII.....IIA     |        I...I        |         III         ",
+    "     ..... .....     |     AII.. ..IIA     |        I. .I        |         I I         ",
+    "     AI.......IA     |     AII.....IIA     |        I...I        |         III         ",
+    "      I.......I      |       I.....I       |        IIIII        |                     ",
+    "      I.......I      |       IIIIIII       |                     |                     ",
+    "      IIIIIIIII      |                     |                     |                     ",
+    "                     |                     |                     |                     ",
+    "II.II           II.II|IIIII           IIIII|IIIII           IIIII|IIIII           IIIII",
+    "J...I           I...J|J...I           I...J|A...I           I...A|IIIII           IIIII",
+    "H...I           I...H|J...I           I...J|A...I           I...A|IIIII           IIIII",
+    "J...I           I...J|J...I           I...J|A...I           I...A|IIIII           IIIII",
+    "IJHJI    AAA    IJHJI|IJJJI           IJJJI|IAAAI           IAAAI|IIIII           IIIII",
+    "                     ",
+    "                     ",
+    "                     ",
+    "                     ",
+    "                     ",
+    "                     ",
+    "                     ",
+    "                     ",
+    "                     ",
+    "                     ",
+    "                     ",
+    "                     ",
+    "                     ",
+    "                     ",
+    "                     ",
+    "                     ",
+    "  Q               Q  ",
+    " III             III ",
+    "NIIIL           NIIIL",
+    " III             III ",
+    "  P               P  ",
+]
+
+const JUNGLE_KEYS: [(str, str); 28] = [
+    ("A", "minecraft:chest[facing=south,type=single]"),
+    ("B", "minecraft:cobblestone_stairs[facing=south,half=bottom,shape=straight]"),
+    ("C", "minecraft:tripwire_hook[attached=true,facing=east,powered=false]"),
+    ("D", "minecraft:tripwire[attached=true,disarmed=false,east=true,north=false,powered=false,south=false,west=true]"),
+    ("E", "minecraft:tripwire_hook[attached=true,facing=west,powered=false]"),
+    ("F", "minecraft:redstone_wire[east=none,north=side,south=side,west=none]"),
+    ("G", "minecraft:redstone_wire[east=side,north=none,south=none,west=side]"),
+    ("H", "minecraft:redstone_wire[east=none,north=none,south=side,west=side]"),
+    ("I", "minecraft:mossy_cobblestone"),
+    ("J", "minecraft:tripwire_hook[attached=true,facing=south,powered=false]"),
+    ("K", "minecraft:redstone_wire[east=none,north=side,south=up,west=none]"),
+    ("L", "minecraft:tripwire[attached=true,disarmed=false,east=false,north=true,powered=false,south=true,west=false]"),
+    ("M", "minecraft:chest[facing=west,type=single]"),
+    ("N", "minecraft:redstone_wire[east=none,north=side,south=none,west=side]"),
+    ("O", "minecraft:tripwire_hook[attached=true,facing=north,powered=false]"),
+    ("P", "minecraft:lever[face=wall,facing=north,powered=false]"),
+    ("Q", "minecraft:chiseled_stone_bricks"),
+    ("R", "minecraft:repeater[delay=1,facing=north,locked=false,powered=false]"),
+    ("S", "minecraft:sticky_piston[extended=false,facing=up]"),
+    ("T", "minecraft:sticky_piston[extended=false,facing=west]"),
+    ("U", "minecraft:vine[east=true,north=false,south=false,up=false,west=false]"),
+    ("V", "minecraft:dispenser[facing=west,triggered=false]"),
+    ("W", "minecraft:vine[east=false,north=false,south=true,up=false,west=false]"),
+    ("X", "minecraft:dispenser[facing=north,triggered=false]"),
+    ("Y", "minecraft:redstone_wire[east=side,north=side,south=side,west=side]"),
+    ("Z", "minecraft:cobblestone_stairs[facing=north,half=bottom,shape=straight]"),
+    ("a", "minecraft:cobblestone_stairs[facing=east,half=bottom,shape=straight]"),
+    ("b", "minecraft:cobblestone_stairs[facing=west,half=bottom,shape=straight]"),
+]
+
+const JUNGLE_LINES: [str; 30] = [
+    "::::::::::::|::::::::::::|::::::::::::|::::::::::::|::::::::::::|            |            ",
+    "::::::::::::|::.........:|::.........:|:..........:|::::::::::::|            |  .         ",
+    "::::::::::::|:..........:|:.......PPP:|::::.......:|::::::::::::|  ::::::::  |  :::..:::  ",
+    "::::::::::::|::..:..:::::|::..:..:QQQ:|:...::::::::|::::::::::::|  :......:  |  :......:  ",
+    "::::::::::::|:...:..::A::|:...:..:F.R:|:::::..:...:|::::::::::::|  :.::::.:  |  :.::::.:  ",
+    "::::::::::::|::..:BB::.::|::..:..:F.I:|:...:..:..Y:|:::::..:::::|  :.:..:.:  |  :.Z..Z.: .",
+    "::::::::::::|:CDDE::::.::|:...:BB:.ST:|:::::..:..T:|:::::..:::::|  :.Z..Z.:  |  :......:  ",
+    "::::::::::::|::..:F::::::|::..::::::::|:...:BB:::::|:::::..:::::|  :......:  | .:......:  ",
+    "::::::::::::|:...:F::GH::|:...::::::::|::::::::::::|:::::BB:::::|  :......:  | .:......:  ",
+    "::::::::::::|::..IFIJIK::|::...I.I..::|:....I.I.:::|::::::::::::|  :......:  |. :......:. ",
+    "::::::::::::|:....F.L.I::|:........F::|::::.....:::|::::::::::::|  :......:  | .:......:  ",
+    "::::::::::::|::...F.LM.::|::......UV::|:.......U:::|::::::::::::|  :......:  |  :......:  ",
+    "::::::::::::|:....F.L.I::|:..W......::|::::.....:::|::::::::::::|  :::..:::  |  :::..:::  ",
+    "::::::::::::|::.IGN:OI.::|:::X::.:::::|:.....:..:::|::::::::::::|            |            ",
+    "::::::::::::|::::::::::::|::::::::::::|::::::::::::|::::ZZZZ::::|            |            ",
+    "  . .       |  : :  : :  |  : :  : :  |            |            |            |            ",
+    " :::::::::: | :::::::::: | ::::..:::: | :::::::::: |            |            |            ",
+    " :::::::::: |::........::|::........::| :::::::::: |  :      :  |  :      :  |  :      :  ",
+    " :::::::::: | :........: | :........: | :::::::::: |   ::::::   |            |            ",
+    " :::Z::Z:::.|::........::|::........::| :::::::::: |   ::::::   |    ::::    |    :  :    ",
+    " :::....:::.| :........:.|............|::::....::::|   ::::::   |    ::::    |            ",
+    " :::....:::.|::........::|::........::| :::....::: |   ::..::   |    ::::    |     BB     ",
+    " :::....::: | :........: | :........: | :::....::: |   ::..::   |    ::::    |     ::     ",
+    " :::....:::.|::........::|::........::| :::....::: |   ::..::   |    ::::    |     ZZ     ",
+    " ::::::::::.|.:..a::b..:.|............|::::....::::|   ::::::   |    ::::    |            ",
+    ".::::::::::.|::........::|::........::| :::::::::: |   ::::::   |    ::::    |    :  :    ",
+    " :::::::::: | :........: | :........: | :::::::::: |   ::::::   |            |            ",
+    " ::::::::::.|::........::|::........::| :::::::::: |  :      :  |  :      :  |  :      :  ",
+    " :::::::::: | :::::::::: | ::::..:::: | :::::::::: |            |            |            ",
+    "            |  : :. : :  |  : :. : :  |     :      |            |            |            ",
+]
+
+const HUT_KEYS: [(str, str); 15] = [
+    ("A", "minecraft:oak_log[axis=y]"),
+    ("B", "minecraft:spruce_planks"),
+    ("C", "minecraft:crafting_table"),
+    ("D", "minecraft:cauldron"),
+    ("E", "minecraft:oak_fence[east=false,north=true,south=false,west=false]"),
+    ("F", "minecraft:oak_fence[east=true,north=false,south=false,west=true]"),
+    ("G", "minecraft:potted_red_mushroom"),
+    ("H", "minecraft:spruce_stairs[facing=south,half=bottom,shape=outer_left]"),
+    ("I", "minecraft:spruce_stairs[facing=south,half=bottom,shape=straight]"),
+    ("J", "minecraft:spruce_stairs[facing=south,half=bottom,shape=outer_right]"),
+    ("K", "minecraft:spruce_stairs[facing=east,half=bottom,shape=straight]"),
+    ("L", "minecraft:spruce_stairs[facing=west,half=bottom,shape=straight]"),
+    ("M", "minecraft:spruce_stairs[facing=north,half=bottom,shape=outer_right]"),
+    ("N", "minecraft:spruce_stairs[facing=north,half=bottom,shape=straight]"),
+    ("O", "minecraft:spruce_stairs[facing=north,half=bottom,shape=outer_left]"),
+]
+
+const HUT_LINES: [str; 9] = [
+    "   .   |.......|.......|.......|HIIIIIJ",
+    " A   A |.ABBBA.|.ABBBA.|.ABFBA.|KBBBBBL",
+    " .     |.BBBBB.|.B.CDB.|.B...B.|KBBBBBL",
+    "       |.BBBBB.|.B...B.|.G.....|KBBBBBL",
+    "       |.BBBBB.|.B...B.|.......|KBBBBBL",
+    ". ..   |.BBBBB.|.B...B.|.B...B.|KBBBBBL",
+    " A.. A |.ABBBA.|.ABB.A.|.AFB.A.|KBBBBBL",
+    " .     |.BBBBB.|.E...E.|.......|MNNNNNO",
+    "       |  BBB  |   ....|   ... |       ",
+]
+
+pub fn desert() -> Plan { Plan { wide: 21, long: 21, low: -14, layers: 25, beside: 4, keys: DESERT_KEYS.to_vec(), lines: DESERT_LINES.to_vec() } }
+
+pub fn jungle() -> Plan { Plan { wide: 12, long: 15, low: -4, layers: 14, beside: 7, keys: JUNGLE_KEYS.to_vec(), lines: JUNGLE_LINES.to_vec() } }
+
+pub fn hut() -> Plan { Plan { wide: 7, long: 9, low: 0, layers: 5, beside: 12, keys: HUT_KEYS.to_vec(), lines: HUT_LINES.to_vec() } }
+test "plans are whole and every letter has its block" {
+    for p in [desert(), jungle(), hut()] {
+        let groups = (p.layers + p.beside - 1) / p.beside
+        assert p.lines.len() == (groups * p.long).to_u64()
+        for i in 0..p.lines.len() {
+            let group = i.to_i32() / p.long
+            let here = if group == groups - 1 { p.layers - group * p.beside } else { p.beside }
+            let line = p.lines[i]
+            assert line.len() == (here * (p.wide + 1) - 1).to_u64()
+            for k in 0..line.len() {
+                let c = line[k..k + 1]
+                if c == "|" || c == " " || c == "." || c == ":" || c == "_" || c == "~" { continue }
+                let known = false
+                for (key, _) in p.keys { if key == c { known = true } }
+                assert known
+            }
+        }
+    }
+}

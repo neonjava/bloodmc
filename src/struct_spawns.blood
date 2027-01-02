@@ -238,7 +238,7 @@ pub fn collect_loaded(mut c: chunk.Chunk, atlas: structures.Atlas, pools: jigsaw
                         }
                     },
                     .SwampHut => {
-                        let bx = singles.swamp_hut_box(atlas, scx, scz)
+                        let bx = singles.hut_box(atlas, scx, scz)
                         add_box(mut c, rules, "minecraft:swamp_hut", bx, true)
                         add_box(mut c, rules, "minecraft:swamp_hut", bx, false)
                     },

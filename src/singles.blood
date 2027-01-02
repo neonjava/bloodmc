@@ -1,17 +1,15 @@
-/// Single-plan and themed structures: igloos, shipwrecks, ocean ruins, ruined portals,
-/// desert temples, jungle temples, swamp huts, buried treasure, Nether fossils and End cities
-/// with ships.
+/// Buildings of one plan or a few: igloos, shipwrecks, ocean ruins, ruined portals, desert temples,
+/// jungle temples, swamp huts, buried treasure, Nether fossils and End cities.
 ///
-/// Why: these 10 vanilla structure families either place official `.nbt` building plans with
-/// structure-specific layout rules (igloos, shipwrecks, ocean ruins, ruined portals, fossils,
-/// End cities) or build classic compact temples/huts/chests (desert/jungle temples, swamp huts,
-/// buried treasure).
-/// Done: all 10 structure families across Overworld, Nether and End with exact vanilla loot
-/// tables, rotations, waterlogging, template entities (villager/zombie villager in igloo
-/// basement, drowned in ocean ruins, witch + black cat in swamp hut), and End city ships.
+/// Why: each of these has own rules for its place, its turn and its height, unlike the buildings that are
+/// put together from pools.
+/// Done: kind, turn, mirror and place of igloos, wrecks, ruins, portals and fossils, the heights, the wear
+/// of portals, their netherrack, temples and huts block by block, and the luck of their chests.
+/// TODO: End cities are put together by a simple rule of our own, and only the kinds of parts are official.
+/// TODO: the height of portals in the Nether, vines on portals, the luck of chests in jungle temples.
 /// TODO: item-frame elytra entity in End ship (`item_frame` and `shulker` are not in `roster.blood`).
-/// Sources: minecraft.wiki `Igloo`, `Shipwreck`, `Ocean Ruins`, `Ruined Portal`, `Desert pyramid`,
-/// `Jungle pyramid`, `Swamp hut`, `Buried treasure`, `Nether fossil`, `End City`; official 26.3
+/// Sources: about 400 official buildings of seed 2026: what the official 26.3 server keeps of them in
+/// `structures.starts` and the blocks it made. Settings and plans: `worldgen/structure/*.json` and
 /// `structure/{igloo,shipwreck,underwater_ruin,ruined_portal,nether_fossils,end_city}/*.nbt`.
 namespace singles
 
@@ -52,66 +50,6 @@ const SHIP_OCEAN: [str; 20] = [
     "minecraft:shipwreck/rightsideup_backhalf_degraded",
 ]
 
-const RUIN_WARM_SMALL: [str; 8] = [
-    "minecraft:underwater_ruin/warm_1", "minecraft:underwater_ruin/warm_2",
-    "minecraft:underwater_ruin/warm_3", "minecraft:underwater_ruin/warm_4",
-    "minecraft:underwater_ruin/warm_5", "minecraft:underwater_ruin/warm_6",
-    "minecraft:underwater_ruin/warm_7", "minecraft:underwater_ruin/warm_8",
-]
-
-const RUIN_WARM_BIG: [str; 4] = [
-    "minecraft:underwater_ruin/big_warm_4", "minecraft:underwater_ruin/big_warm_5",
-    "minecraft:underwater_ruin/big_warm_6", "minecraft:underwater_ruin/big_warm_7",
-]
-
-const RUIN_COLD_SMALL: [str; 24] = [
-    "minecraft:underwater_ruin/brick_1", "minecraft:underwater_ruin/brick_2",
-    "minecraft:underwater_ruin/brick_3", "minecraft:underwater_ruin/brick_4",
-    "minecraft:underwater_ruin/brick_5", "minecraft:underwater_ruin/brick_6",
-    "minecraft:underwater_ruin/brick_7", "minecraft:underwater_ruin/brick_8",
-    "minecraft:underwater_ruin/cracked_1", "minecraft:underwater_ruin/cracked_2",
-    "minecraft:underwater_ruin/cracked_3", "minecraft:underwater_ruin/cracked_4",
-    "minecraft:underwater_ruin/cracked_5", "minecraft:underwater_ruin/cracked_6",
-    "minecraft:underwater_ruin/cracked_7", "minecraft:underwater_ruin/cracked_8",
-    "minecraft:underwater_ruin/mossy_1", "minecraft:underwater_ruin/mossy_2",
-    "minecraft:underwater_ruin/mossy_3", "minecraft:underwater_ruin/mossy_4",
-    "minecraft:underwater_ruin/mossy_5", "minecraft:underwater_ruin/mossy_6",
-    "minecraft:underwater_ruin/mossy_7", "minecraft:underwater_ruin/mossy_8",
-]
-
-const RUIN_COLD_BIG: [str; 12] = [
-    "minecraft:underwater_ruin/big_brick_1", "minecraft:underwater_ruin/big_brick_2",
-    "minecraft:underwater_ruin/big_brick_3", "minecraft:underwater_ruin/big_brick_8",
-    "minecraft:underwater_ruin/big_cracked_1", "minecraft:underwater_ruin/big_cracked_2",
-    "minecraft:underwater_ruin/big_cracked_3", "minecraft:underwater_ruin/big_cracked_8",
-    "minecraft:underwater_ruin/big_mossy_1", "minecraft:underwater_ruin/big_mossy_2",
-    "minecraft:underwater_ruin/big_mossy_3", "minecraft:underwater_ruin/big_mossy_8",
-]
-
-const PORTALS_NORMAL: [str; 10] = [
-    "minecraft:ruined_portal/portal_1", "minecraft:ruined_portal/portal_2",
-    "minecraft:ruined_portal/portal_3", "minecraft:ruined_portal/portal_4",
-    "minecraft:ruined_portal/portal_5", "minecraft:ruined_portal/portal_6",
-    "minecraft:ruined_portal/portal_7", "minecraft:ruined_portal/portal_8",
-    "minecraft:ruined_portal/portal_9", "minecraft:ruined_portal/portal_10",
-]
-
-const PORTALS_GIANT: [str; 3] = [
-    "minecraft:ruined_portal/giant_portal_1",
-    "minecraft:ruined_portal/giant_portal_2",
-    "minecraft:ruined_portal/giant_portal_3",
-]
-
-const FOSSILS: [str; 14] = [
-    "minecraft:nether_fossils/fossil_1", "minecraft:nether_fossils/fossil_2",
-    "minecraft:nether_fossils/fossil_3", "minecraft:nether_fossils/fossil_4",
-    "minecraft:nether_fossils/fossil_5", "minecraft:nether_fossils/fossil_6",
-    "minecraft:nether_fossils/fossil_7", "minecraft:nether_fossils/fossil_8",
-    "minecraft:nether_fossils/fossil_9", "minecraft:nether_fossils/fossil_10",
-    "minecraft:nether_fossils/fossil_11", "minecraft:nether_fossils/fossil_12",
-    "minecraft:nether_fossils/fossil_13", "minecraft:nether_fossils/fossil_14",
-]
-
 /// Search radius in chunks for each single-plan structure kind.
 pub fn search_radius(kind: structures.StructKind) -> i32 {
     match kind {
@@ -124,76 +62,677 @@ pub fn search_radius(kind: structures.StructKind) -> i32 {
     }
 }
 
-/// Sets a block in `c` at local `(lx, ly, lz)` rotated around `(ox, oy, oz)` if it falls inside `c`.
-priv fn put_rot(mut c: chunk.Chunk, ox: i32, oy: i32, oz: i32, rot: plans.Rotation, lx: i32, ly: i32, lz: i32, state: u16, t: blocks.Table) {
-    let (dx, dy, dz) = plans.transform_pos(lx, ly, lz, .None, rot)
-    let wx = ox + dx
-    let wy = oy + dy
-    let wz = oz + dz
-    let x0 = c.x * 16
-    let z0 = c.z * 16
-    if wx < x0 || wx > x0 + 15 || wz < z0 || wz > z0 + 15 || !c.in_height(wy) { return }
-    let st = plans.transform_state(t, state, .None, rot)
-    c.set(wx, wy, wz, st)
+/// How a plan is worn when it is put down. Only portals have it.
+@derive(Copy)
+pub struct Wear {
+    /// How much of the stone is mossy.
+    pub mossy: f32
+    /// Lava turns into netherrack, and nothing into magma.
+    pub cold: bool
+    /// Lava turns into magma.
+    pub drowned: bool
+    /// Stone is blackstone.
+    pub black: bool
+    /// Leaves grow on top.
+    pub overgrown: bool
 }
 
-/// Places a chest with a deterministic loot table at rotated local `(lx, ly, lz)`.
-priv fn put_chest_rot(mut c: chunk.Chunk, ox: i32, oy: i32, oz: i32, rot: plans.Rotation, lx: i32, ly: i32, lz: i32, facing: str, loot_table: str, seed: i64, t: blocks.Table) {
-    let (dx, dy, dz) = plans.transform_pos(lx, ly, lz, .None, rot)
-    let wx = ox + dx
-    let wy = oy + dy
-    let wz = oz + dz
-    let x0 = c.x * 16
-    let z0 = c.z * 16
-    if wx < x0 || wx > x0 + 15 || wz < z0 || wz > z0 + 15 || !c.in_height(wy) { return }
-    let base = t.id("minecraft:chest[facing=$facing]") ?? (t.id("minecraft:chest") ?? blocks.AIR)
-    let st = plans.transform_state(t, base, .None, rot)
-    c.set(wx, wy, wz, st)
-    let r = rng.old(rng.mth_seed(wx, wy, wz) ^ seed)
-    let tag = nbt.Tag.Group([
-        nbt.field("id", .Text("minecraft:chest")),
-        nbt.field("x", .Int(wx)),
-        nbt.field("y", .Int(wy)),
-        nbt.field("z", .Int(wz)),
+/// A plan at its place.
+pub struct One {
+    pub plan: u64
+    pub at: (i32, i32, i32)
+    pub turn: u32
+    pub flipped: bool
+    /// The name of the rules that change its blocks.
+    pub rules: str
+    pub loot: str
+    pub dry: bool
+    pub keep_air: bool
+}
+
+/// A building, as far as it is the same for all chunks that it stands in.
+pub struct Single {
+    pub kind: structures.StructKind
+    /// The chunk that it begins in.
+    pub x: i32
+    pub z: i32
+    pub step: u32
+    pub place: u32
+    /// Which way a temple or a hut looks.
+    pub turn: u32
+    pub around: plans.Box3
+    pub parts: Vec<One>
+    pub wear: Option<Wear>
+    /// How the ground makes room for it.
+    pub ground: Option<structures.Adaptation>
+    /// Whether the netherrack of a portal follows the ground, and that below the water.
+    pub follows: bool
+    pub under_water: bool
+}
+
+/// The heights of bare land in the chunks that were asked for last.
+pub struct Grounds { held: Vec<area.Raw> }
+
+/// More than any building covers.
+const MOST_GROUNDS: u64 = 16
+
+pub fn Grounds.new() -> Grounds { Grounds { held: [] } }
+
+/// The first free row of bare land, with or without its water.
+priv fn Grounds.at(mut g: Grounds, x: i32, z: i32, sea: bool, t: blocks.Table, make: (i32, i32) -> chunk.Chunk) -> i32 {
+    let i = ((z & 15) * 16 + (x & 15)).to_u64()
+    for one in g.held {
+        if one.c.x == x >> 4 && one.c.z == z >> 4 { return if sea { one.surface[i] } else { one.floor[i] } }
+    }
+    let fresh = area.Raw.new(make(x >> 4, z >> 4), t)
+    let y = if sea { fresh.surface[i] } else { fresh.floor[i] }
+    if g.held.len() >= MOST_GROUNDS { let _ = try g.held.remove(0) }
+    g.held.push(move fresh)
+    y
+}
+
+/// The middle and the lowest height in an area.
+priv fn Grounds.over(mut g: Grounds, b: plans.Box3, sea: bool, t: blocks.Table, make: (i32, i32) -> chunk.Chunk) -> (i32, i32) {
+    let sum = 0i32
+    let count = 0i32
+    let low = 4_096i32
+    for z in b.min_z..b.max_z + 1 {
+        for x in b.min_x..b.max_x + 1 {
+            let y = g.at(x, z, sea, t, make)
+            sum += y
+            count += 1
+            if y < low { low = y }
+        }
+    }
+    (structures.floor_div(sum, count), low)
+}
+
+/// The names of all plans that buildings of this file have.
+pub fn names() -> Vec<str> {
+    let out: Vec<str> = ["minecraft:igloo/top", "minecraft:igloo/middle", "minecraft:igloo/bottom"]
+    for one in SHIP_OCEAN { out.push(one.clone()) }
+    for kind in ["warm", "brick", "cracked", "mossy"] { for n in 1..9 { out.push("minecraft:underwater_ruin/${kind}_$n") } }
+    for n in RUINS_BIG_WARM { out.push("minecraft:underwater_ruin/big_warm_$n") }
+    for kind in ["brick", "cracked", "mossy"] { for n in RUINS_BIG_COLD { out.push("minecraft:underwater_ruin/big_${kind}_$n") } }
+    for n in 1..11 { out.push("minecraft:ruined_portal/portal_$n") }
+    for n in 1..4 { out.push("minecraft:ruined_portal/giant_portal_$n") }
+    for n in 1..15 { out.push("minecraft:nether_fossils/fossil_$n") }
+    out
+}
+
+const RUINS_BIG_WARM: [u32; 4] = [4, 5, 6, 7]
+const RUINS_BIG_COLD: [u32; 4] = [1, 2, 3, 8]
+
+/// Where a plan begins if it turns around one of its own places.
+priv fn turned_at(x: i32, z: i32, middle: (i32, i32), turn: u32) -> (i32, i32) {
+    let (dx, _, dz) = plans.transform_pos(middle.0, 0, middle.1, .None, plans.rot_of(turn))
+    (x + middle.0 - dx, z + middle.1 - dz)
+}
+
+priv fn box_of(t: plans.Template, at: (i32, i32, i32), turn: u32, flipped: bool) -> plans.Box3 {
+    plans.Box3.from_size(at.0, at.1, at.2, t.sx, t.sy, t.sz, if flipped { .FrontBack } else { .None }, plans.rot_of(turn))
+}
+
+/// A building that still has no parts.
+priv fn blank(def: structures.StructDef, x: i32, z: i32, around: plans.Box3) -> Single {
+    Single { kind: def.kind, x, z, step: def.step, place: def.place, turn: 0, around, parts: [], wear: .None, ground: if def.adaptation is .None { .None } else { .Some(def.adaptation) }, follows: false, under_water: false }
+}
+
+priv fn one(plan: u64, at: (i32, i32, i32), turn: u32) -> One {
+    One { plan, at, turn, flipped: false, rules: "", loot: "", dry: false, keep_air: false }
+}
+
+priv fn near(b: plans.Box3, x: i32, z: i32, more: i32) -> bool { b.intersects_xz(x * 16 - more, z * 16 - more, x * 16 + 15 + more, z * 16 + 15 + more) }
+
+/// The buildings that stand in a chunk. `make` gives bare land of the Overworld.
+pub fn around(atlas: structures.Atlas, pools: jigsaw.Pools, mut g: Grounds, dim: u8, x: i32, z: i32, t: blocks.Table, make: (i32, i32) -> chunk.Chunk) -> Vec<Single> {
+    let out: Vec<Single> = []
+    if !atlas.loaded || !pools.store.has_templates { return out }
+    each(atlas, dim, x, z) { def, sx, sz =>
+        let made: Option<Single> = match def.kind {
+            .Igloo => igloo(atlas, pools, mut g, def, sx, sz, x, z, t, make),
+            .Shipwreck => wreck(atlas, pools, mut g, def, sx, sz, x, z, t, make),
+            .OceanRuin => ruins(atlas, pools, mut g, def, sx, sz, x, z, t, make),
+            .RuinedPortal => portal(atlas, pools, def, sx, sz, x, z),
+            .DesertPyramid | .JungleTemple | .SwampHut => temple(atlas, mut g, def, sx, sz, x, z, t, make),
+            .BuriedTreasure => if sx == x && sz == z { Option<Single>.Some(blank(def, sx, sz, plans.Box3.from_size(x * 16 + 9, 0, z * 16 + 9, 1, 1, 1, .None, .Rot0))) } else { Option<Single>.None },
+            .NetherFossil => fossil(atlas, pools, def, sx, sz),
+            _ => .None,
+        }
+        if made is .Some(single) { out.push(single.clone()) }
+    }
+    out
+}
+
+/// Measured on 30 igloos: half of them have a cellar, with 3 to 10 pieces of ladder.
+priv fn igloo(atlas: structures.Atlas, pools: jigsaw.Pools, mut g: Grounds, def: structures.StructDef, sx: i32, sz: i32, x: i32, z: i32, t: blocks.Table, make: (i32, i32) -> chunk.Chunk) -> Option<Single> {
+    let r = rng.of_large(atlas.seed, sx, sz)
+    let turn = r.below(4)
+    let ladder = if r.real() < 0.5 { r.below(8).to_i32() + 4 } else { 0 }
+    let top = pools.singles.known("minecraft:igloo/top")?
+    let middle = pools.singles.known("minecraft:igloo/middle")?
+    let bottom = pools.singles.known("minecraft:igloo/bottom")?
+    let (wx, wz) = (sx * 16, sz * 16)
+    let (tx, tz) = turned_at(wx, wz, (3, 5), turn)
+    // It stands as high as the ground at one place beside its door.
+    let (hx, _, hz) = plans.transform_pos(3, 0, 0, .None, plans.rot_of(turn))
+    let out = blank(def, sx, sz, box_of(pools.singles.all[top], (tx, 0, tz), turn, false))
+    if !near(out.around, x, z, 16) { return .None }
+    let y = g.at(tx + hx, tz + hz, true, t, make) - 1
+    if ladder > 0 {
+        let (bx, bz) = turned_at(wx, wz - 2, (3, 7), turn)
+        out.parts.push(One { loot: "minecraft:chests/igloo_chest", keep_air: true, ..one(bottom, (bx, y - ladder * 3 - 3, bz), turn) })
+        let (mx, mz) = turned_at(wx + 2, wz + 4, (1, 1), turn)
+        for i in 0..ladder - 1 { out.parts.push(One { keep_air: true, ..one(middle, (mx, y - 3 - i * 3, mz), turn) }) }
+    }
+    out.parts.push(One { keep_air: true, ..one(top, (tx, y, tz), turn) })
+    .Some(out)
+}
+
+/// Measured on 70 wrecks: under water they lie on the middle height of the ground, on a beach half of
+/// them and up to two rows more stick in the lowest place of it.
+priv fn wreck(atlas: structures.Atlas, pools: jigsaw.Pools, mut g: Grounds, def: structures.StructDef, sx: i32, sz: i32, x: i32, z: i32, t: blocks.Table, make: (i32, i32) -> chunk.Chunk) -> Option<Single> {
+    let r = rng.of_large(atlas.seed, sx, sz)
+    let turn = r.below(4)
+    let name = if def.is_beached { SHIP_BEACHED[r.below(SHIP_BEACHED.len.to_u32()).to_u64()] } else { SHIP_OCEAN[r.below(SHIP_OCEAN.len.to_u32()).to_u64()] }
+    let plan = pools.singles.known(name)?
+    let tpl = pools.singles.all[plan]
+    let (wx, wz) = turned_at(sx * 16, sz * 16, (4, 15), turn)
+    let out = blank(def, sx, sz, box_of(tpl, (wx, 0, wz), turn, false))
+    if !near(out.around, x, z, 0) { return .None }
+    // The ground counts that the ship would cover if it were not turned.
+    let under = plans.Box3.from_size(sx * 16, 0, sz * 16, tpl.sx, tpl.sy, tpl.sz, .None, .Rot0)
+    let (middle, low) = g.over(under, def.is_beached, t, make)
+    let y = if def.is_beached {
+        let (cx, cz) = first_chunk(out.around)
+        let luck = rng.of_feature(rng.growth_seed(atlas.seed, cx * 16, cz * 16), def.place, def.step)
+        low - tpl.sy / 2 - luck.below(3).to_i32()
+    } else { middle }
+    out.parts.push(one(plan, (wx, y, wz), turn))
+    out.turn = if def.is_beached { 1 } else { 0 }
+    .Some(out)
+}
+
+/// Which chunk of a building comes first. Measured on 25 wrecks, where it explains 24 heights.
+priv fn first_chunk(b: plans.Box3) -> (i32, i32) { (b.min_x >> 4, b.min_z >> 4) }
+
+/// The eight places around a big ruin where small ones can stand: from the corner of the big one how far
+/// at least, and out of how many, along x and z.
+const BESIDE: [(i32, u32, i32, u32); 8] = [(-15, 8, 17, 7), (-15, 8, 1, 7), (-15, 8, -12, 5), (1, 7, 17, 7), (1, 7, -12, 3), (17, 7, 19, 6), (17, 7, 1, 7), (17, 7, -12, 5)]
+
+/// Measured on 87 groups of ruins.
+priv fn ruins(atlas: structures.Atlas, pools: jigsaw.Pools, mut g: Grounds, def: structures.StructDef, sx: i32, sz: i32, x: i32, z: i32, t: blocks.Table, make: (i32, i32) -> chunk.Chunk) -> Option<Single> {
+    let r = rng.of_large(atlas.seed, sx, sz)
+    let turn = r.below(4)
+    let big = r.part() <= def.large_prob
+    let (wx, wz) = (sx * 16, sz * 16)
+    let kind = if big { if def.is_warm { RUINS_BIG_WARM[r.below(4).to_u64()] } else { RUINS_BIG_COLD[r.below(4).to_u64()] } } else { r.below(8) + 1 }
+    let out = blank(def, sx, sz, plans.Box3.from_size(wx - 32, 0, wz - 32, 80, 1, 80, .None, .Rot0))
+    ruin(mut out, pools, mut g, def, kind, big, wx, wz, turn, x, z, t, make)
+    if big && r.part() <= def.cluster_prob {
+        let own = plans.Box3.from_size(wx, 0, wz, 16, 1, 16, .None, plans.rot_of(turn))
+        let places: Vec<(i32, i32)> = []
+        for (ax, mx, az, mz) in BESIDE {
+            let px = own.min_x + ax + r.below(mx).to_i32()
+            places.push((px, own.min_z + az + r.below(mz).to_i32()))
+        }
+        let count = r.below(5) + 4
+        for _ in 0..count {
+            if places.is_empty() { break }
+            let (px, pz) = places.remove(r.below(places.len().to_u32()).to_u64()) catch { _ => break }
+            let side = r.below(4)
+            let b = plans.Box3.from_size(px, 0, pz, 6, 1, 7, .None, plans.rot_of(side))
+            if b.intersects_xz(own.min_x, own.min_z, own.max_x, own.max_z) { continue }
+            ruin(mut out, pools, mut g, def, r.below(8) + 1, false, px, pz, side, x, z, t, make)
+        }
+    }
+    if out.parts.is_empty() { .None } else { .Some(out) }
+}
+
+/// One ruin. Cold ones are three plans in one another, each with more holes than the one before.
+priv fn ruin(mut out: Single, pools: jigsaw.Pools, mut g: Grounds, def: structures.StructDef, kind: u32, big: bool, wx: i32, wz: i32, turn: u32, x: i32, z: i32, t: blocks.Table, make: (i32, i32) -> chunk.Chunk) {
+    let size = if big { "big_" } else { "" }
+    let loot = if big { "minecraft:chests/underwater_ruin_big" } else { "minecraft:chests/underwater_ruin_small" }
+    let whole = if big { 9u32 } else { 8 }
+    let layers: Vec<(str, u32)> = if def.is_warm { [("warm", whole)].to_vec() } else { [("brick", whole), ("cracked", 7u32), ("mossy", 5u32)].to_vec() }
+    let y = Option<i32>.None
+    for (name, left) in layers {
+        let .Some(plan) = pools.singles.known("minecraft:underwater_ruin/$size${name}_$kind") else { continue }
+        let tpl = pools.singles.all[plan]
+        let b = box_of(tpl, (wx, 0, wz), turn, false)
+        if !near(b, x, z, 0) { return }
+        let row = y ?? ruin_height(mut g, b, wx, wz, tpl.sx, t, make)
+        y = .Some(row)
+        out.parts.push(One { rules: if def.is_warm { "bloodmc:ruin_warm_$left" } else { "bloodmc:ruin_cold_$left" }, loot: loot.clone(), ..one(plan, (wx, row, wz), turn) })
+    }
+}
+
+/// It stands on the ground at its corner. If too much of the ground around lies more than two rows lower,
+/// it goes down to the lowest place.
+priv fn ruin_height(mut g: Grounds, b: plans.Box3, wx: i32, wz: i32, wide: i32, t: blocks.Table, make: (i32, i32) -> chunk.Chunk) -> i32 {
+    let own = g.at(wx, wz, false, t, make)
+    let lower = 0i32
+    for z in b.min_z..b.max_z + 1 { for x in b.min_x..b.max_x + 1 { if g.at(x, z, false, t, make) < own - 2 { lower += 1 } } }
+    if lower > wide - 4 { g.over(b, false, t, make).1 } else { own }
+}
+
+/// How a ruined portal stands.
+pub struct Stand {
+    name: str
+    how: structures.Setup
+    turn: u32
+    flipped: bool
+    at: (i32, i32, i32)
+    around: plans.Box3
+}
+
+/// Measured on 137 portals. Where they stand comes with the settings of each kind. The height is left out
+/// if `near` says that the portal is too far away.
+pub fn stand(atlas: structures.Atlas, def: structures.StructDef, sx: i32, sz: i32, near: (plans.Box3) -> bool) -> Option<Stand> {
+    let r = rng.of_large(atlas.seed, sx, sz)
+    if def.portals.is_empty() { return .None }
+    let how = if def.portals.len() > 1 && r.part() >= def.portals[0].weight { def.portals[1] } else { def.portals[0] }
+    let name = if r.part() < 0.05 { "minecraft:ruined_portal/giant_portal_${r.below(3) + 1}" } else { "minecraft:ruined_portal/portal_${r.below(10) + 1}" }
+    let (wide, tall, long) = atlas.sizes.lookup_str(name)?
+    let turn = r.below(4)
+    let flipped = r.part() >= 0.5
+    let (wx, wz) = turned_at(sx * 16, sz * 16, (wide / 2, long / 2), turn)
+    let b = plans.Box3.from_size(wx, 0, wz, wide, tall, long, if flipped { .FrontBack } else { .None }, plans.rot_of(turn))
+    if !near(b) { return .None }
+    let under = how.stands is .OceanFloor
+    let y = if how.stands is .Nether {
+        let col = atlas.nether.column(sx * 16 + 4, sz * 16 + 4)
+        let row = 32 + r.below(68).to_i32()
+        if col.len() >= 128 { while row > 32 && !(col[row.to_u64()] <= 0.0 && col[(row - 1).to_u64()] > 0.0) { row -= 1 } }
+        row
+    } else {
+        let middle = atlas.overworld.height_at((b.min_x + b.max_x + 1) >> 1, (b.min_z + b.max_z + 1) >> 1, !under) - 1
+        // It goes down until three of its corners stand on ground.
+        let corners: Vec<i32> = []
+        for cx in [b.min_x, b.max_x] { for cz in [b.min_z, b.max_z] { corners.push(atlas.overworld.height_at(cx, cz, !under) - 1) } }
+        corners.sort()
+        let high = middle - tall
+        let row = match how.stands {
+            .Underground => if high > DEEPEST { DEEPEST + r.below((high - DEEPEST + 1).to_u32()).to_i32() } else { high },
+            .Mountain => if high > MOUNTAIN { MOUNTAIN + r.below((high - MOUNTAIN + 1).to_u32()).to_i32() } else { high },
+            .Buried => high + 2 + r.below(7).to_i32(),
+            _ => middle,
+        }
+        if corners[1] < row { corners[1] } else { row }
+    }
+    .Some(Stand { name, how, turn, flipped, at: (wx, y, wz), around: plans.Box3 { min_y: y, max_y: y + tall - 1, ..b } })
+}
+
+/// Where a portal asks for the biome.
+pub fn Stand.asks(s: Stand, sx: i32, sz: i32) -> wire.Block { wire.Block { x: sx * 16, y: s.at.1, z: sz * 16 } }
+
+priv fn portal(atlas: structures.Atlas, pools: jigsaw.Pools, def: structures.StructDef, sx: i32, sz: i32, x: i32, z: i32) -> Option<Single> {
+    let found = stand(atlas, def, sx, sz) { b => near(b, x, z, REACH) }
+    let s = found?
+    let plan = pools.singles.known(s.name)?
+    let how = s.how
+    let under = how.stands is .OceanFloor
+    let out = blank(def, sx, sz, s.around)
+    let asks = s.asks(sx, sz)
+    let cold = how.can_be_cold && atlas.is_cold(atlas.overworld.biome_at(asks.x, asks.y, asks.z))
+    out.wear = .Some(Wear { mossy: how.mossy, cold, drowned: under, black: how.black, overgrown: how.overgrown })
+    out.follows = how.stands is .Land | .OceanFloor
+    out.under_water = under
+    out.parts.push(One { flipped: s.flipped, keep_air: how.pocket, ..one(plan, s.at, s.turn) })
+    .Some(out)
+}
+
+/// The lowest row of portals under the ground and in mountains.
+const DEEPEST: i32 = -49
+const MOUNTAIN: i32 = 70
+/// How far netherrack goes from the middle of a portal, counted along x and z together.
+const REACH: i32 = 13
+
+/// Measured on 65 temples and huts. They fill their box whichever way they look.
+priv fn temple(atlas: structures.Atlas, mut g: Grounds, def: structures.StructDef, sx: i32, sz: i32, x: i32, z: i32, t: blocks.Table, make: (i32, i32) -> chunk.Chunk) -> Option<Single> {
+    let r = rng.of_large(atlas.seed, sx, sz)
+    let turn = r.below(4)
+    let (b, _) = temple_box(def.kind, sx, sz, turn)
+    if !near(b, x, z, 0) { return .None }
+    let (middle, low) = g.over(b, true, t, make)
+    let y = if def.kind is .DesertPyramid {
+        let luck = rng.of_feature(rng.growth_seed(atlas.seed, sx * 16, sz * 16), def.place, def.step)
+        low - luck.below(3).to_i32()
+    } else { middle }
+    let out = blank(def, sx, sz, plans.Box3 { min_y: y, max_y: y + b.max_y, ..b })
+    out.turn = turn
+    .Some(out)
+}
+
+priv fn temple_box(kind: structures.StructKind, sx: i32, sz: i32, turn: u32) -> (plans.Box3, temples.Plan) {
+    let p = match kind {
+        .DesertPyramid => temples.desert(),
+        .JungleTemple => temples.jungle(),
+        _ => temples.hut(),
+    }
+    let tall = if kind is .DesertPyramid { 15 } else if kind is .JungleTemple { 10 } else { 7 }
+    let (w, d) = if turn & 1 == 1 { (p.long, p.wide) } else { (p.wide, p.long) }
+    (plans.Box3 { min_x: sx * 16, min_y: 0, min_z: sz * 16, max_x: sx * 16 + w - 1, max_y: tall - 1, max_z: sz * 16 + d - 1 }, p)
+}
+
+/// The box of a swamp hut, where its witches and cats appear. Its height is that of the land by its formula.
+pub fn hut_box(atlas: structures.Atlas, sx: i32, sz: i32) -> plans.Box3 {
+    let r = rng.of_large(atlas.seed, sx, sz)
+    let (b, _) = temple_box(.SwampHut, sx, sz, r.below(4))
+    let sum = 0i32
+    for z in b.min_z..b.max_z + 1 { for x in b.min_x..b.max_x + 1 { sum += atlas.overworld.height_at(x, z, true) } }
+    let y = structures.floor_div(sum, (b.max_x - b.min_x + 1) * (b.max_z - b.min_z + 1))
+    plans.Box3 { min_y: y, max_y: y + b.max_y, ..b }
+}
+
+/// Measured on 51 fossils. They stand one row deep in the ground.
+priv fn fossil(atlas: structures.Atlas, pools: jigsaw.Pools, def: structures.StructDef, sx: i32, sz: i32) -> Option<Single> {
+    let r = rng.of_large(atlas.seed, sx, sz)
+    let wx = sx * 16 + r.below(16).to_i32()
+    let wz = sz * 16 + r.below(16).to_i32()
+    let (min_y, max_y) = match def.start_y {
+        .Uniform { min_y, max_y } => (min_y, max_y),
+        .Fixed { y } => (y, y),
+    }
+    let y = min_y + r.below(if max_y >= min_y { (max_y - min_y + 1).to_u32() } else { 1 }).to_i32()
+    let col = atlas.nether.column(wx, wz)
+    if col.len() < 128 { return .None }
+    while y > 32 && !(col[y.to_u64()] <= 0.0 && col[(y - 1).to_u64()] > 0.0) { y -= 1 }
+    if y <= 32 { return .None }
+    y -= 1
+    let turn = r.below(4)
+    let plan = pools.singles.known("minecraft:nether_fossils/fossil_${r.below(14) + 1}")?
+    let out = blank(def, sx, sz, box_of(pools.singles.all[plan], (wx, y, wz), turn, false))
+    out.parts.push(One { dry: true, ..one(plan, (wx, y, wz), turn) })
+    .Some(out)
+}
+
+/// Puts what of a building stands in a chunk into it. `floor` and `surface` are the heights of its bare
+/// land, `r` is the luck of this kind of building in this chunk.
+pub fn put(mut c: chunk.Chunk, pools: jigsaw.Pools, s: Single, world: i64, floor: [i32], surface: [i32], mut r: rng.Rng, t: blocks.Table) {
+    if s.kind is .BuriedTreasure { treasure(mut c, mut r, t); return }
+    if s.kind is .DesertPyramid | .JungleTemple | .SwampHut { build(mut c, s, mut r, t); return }
+    // The height of wrecks on a beach is drawn in the first chunk of them.
+    if s.kind is .Shipwreck && s.turn == 1 {
+        let (x, z) = first_chunk(s.around)
+        if x == c.x && z == c.z { let _ = r.below(3) }
+    }
+    for p in s.parts {
+        // The place of a wreck decides its wood.
+        let woods = pools.singles.all[p.plan].palettes.len().to_u32()
+        let luck = rng.old(rng.mth_seed(s.x * 16, p.at.1, s.z * 16))
+        let wood = if woods > 1 { luck.below(woods).to_u64() } else { 0u64 }
+        plans.lay(mut c, pools.store, pools.singles.all[p.plan], plans.PlaceOpts {
+            ox: p.at.0, oy: p.at.1, oz: p.at.2,
+            mirror: if p.flipped { .FrontBack } else { .None }, rot: plans.rot_of(p.turn), palette_idx: wood, proc_name: p.rules.clone(),
+            ignore_waterlogging: p.dry, keep_air: p.keep_air, seed: 0, chest_loot: p.loot.clone(), world, wear: s.wear,
+        }, .None, mut r, t)
+    }
+    // Without a cellar there is no way down.
+    if s.kind is .Igloo && s.parts.len() == 1 {
+        let (hatch, snow) = (t.block(t.id("minecraft:oak_trapdoor") ?? return), t.id("minecraft:snow_block") ?? return)
+        for z in 0i32..16 { for x in 0i32..16 { for y in s.parts[0].at.1..s.parts[0].at.1 + 2 {
+            let at = wire.Block { x: c.x * 16 + x, y, z: c.z * 16 + z }
+            if c.in_height(y) && s.around.contains_point(at.x, s.around.min_y, at.z) && t.block(c.get(at.x, y, at.z)) == hatch { c.set(at.x, y, at.z, snow) }
+        } } }
+    }
+    if s.wear is .Some(w) { spread(mut c, s, w, if s.under_water { floor } else { surface }, t) }
+}
+
+/// How many of a hundred columns have netherrack, by how far they are from the middle of the portal.
+const SPREAD: [u32; 14] = [100, 100, 100, 97, 95, 92, 86, 78, 69, 58, 45, 32, 17, 6]
+const SPREAD_GIANT: [u32; 14] = [100, 100, 100, 100, 100, 100, 100, 100, 96, 92, 78, 63, 48, 19]
+/// How deep it goes at most, and by which step of height it still follows the ground.
+const DEEP: i32 = 10
+const STEPS: i32 = 3
+
+/// The netherrack around a portal: in each column two rows, and each row below with half the luck of the
+/// one above. Counted on 137 official portals; the luck of single columns is our own.
+priv fn spread(mut c: chunk.Chunk, s: Single, w: Wear, tops: [i32], t: blocks.Table) {
+    let netherrack = t.id("minecraft:netherrack") ?? return
+    let magma = t.id("minecraft:magma_block") ?? return
+    let leaves = t.with(t.id("minecraft:jungle_leaves") ?? return, "persistent", "true")
+    let mx = (s.around.min_x + s.around.max_x + 1) >> 1
+    let mz = (s.around.min_z + s.around.max_z + 1) >> 1
+    let giant = s.around.max_x - s.around.min_x > 12 || s.around.max_z - s.around.min_z > 12
+    for z in 0i32..16 {
+        for x in 0i32..16 {
+            let wx = c.x * 16 + x
+            let wz = c.z * 16 + z
+            let far = (wx - mx).abs() + (wz - mz).abs()
+            if far > REACH { continue }
+            let luck = rng.old(rng.mth_seed(wx, s.around.min_y, wz) ^ 0x6E72)
+            if luck.below(100) >= (if giant { SPREAD_GIANT[far.to_u64()] } else { SPREAD[far.to_u64()] }) { continue }
+            let y = s.around.min_y
+            if s.follows {
+                let top = tops[(z * 16 + x).to_u64()] - 1
+                if (top - y).abs() > STEPS { continue }
+                y = top
+            }
+            let first = y
+            while y > first - DEEP && (y > first - 2 || luck.below(2) == 0) {
+                if !c.in_height(y) { break }
+                let old = c.get(wx, y, wz)
+                let name = support.short(t, old)
+                if t.has(old, blocks.SOLID) && name != "obsidian" && name != "crying_obsidian" && name != "chest" {
+                    c.set(wx, y, wz, if !w.cold && luck.part() < 0.07 { magma } else { netherrack })
+                }
+                y -= 1
+            }
+            if w.overgrown && c.in_height(first + 1) && c.get(wx, first, wz) == netherrack && c.get(wx, first + 1, wz) == blocks.AIR && luck.below(2) == 0 { c.set(wx, first + 1, wz, leaves) }
+        }
+    }
+}
+
+/// What a block of a portal has become. The luck of a place decides, and the same first number for every
+/// rule. Measured on 137 portals, where it explains each block.
+pub fn Wear.change(w: Wear, t: blocks.Table, state: u16, at: wire.Block) -> u16 {
+    let r = rng.old(rng.mth_seed(at.x, at.y, at.z))
+    let name = support.short(t, state)
+    let now = match name {
+        "gold_block" => if r.part() < 0.3 { blocks.AIR } else { state },
+        "lava" => if w.drowned { t.id("minecraft:magma_block") ?? state } else if w.cold { t.id("minecraft:netherrack") ?? state } else if r.part() < 0.2 { t.id("minecraft:magma_block") ?? state } else { state },
+        "netherrack" => if !w.cold && r.part() < 0.07 { t.id("minecraft:magma_block") ?? state } else { state },
+        "obsidian" => if r.part() < 0.15 { t.id("minecraft:crying_obsidian") ?? state } else { state },
+        "stone_bricks" | "stone" | "chiseled_stone_bricks" => w.stone(t, state, mut r),
+        "stone_brick_stairs" => {
+            if r.part() >= 0.5 { state } else {
+                let mossy = r.part() < w.mossy
+                let second = r.below(2) == 1
+                if mossy && !second { like(t, "minecraft:mossy_stone_brick_stairs", state) } else {
+                    t.id(if mossy { "minecraft:mossy_stone_brick_slab" } else if second { "minecraft:stone_brick_slab" } else { "minecraft:stone_slab" }) ?? state
+                }
+            }
+        },
+        "stone_slab" | "smooth_stone_slab" | "stone_brick_slab" => if r.part() < w.mossy { like(t, "minecraft:mossy_stone_brick_slab", state) } else { state },
+        "stone_brick_wall" => if r.part() < w.mossy { like(t, "minecraft:mossy_stone_brick_wall", state) } else { state },
+        _ => state,
+    }
+    if w.black { blacken(t, now) } else { now }
+}
+
+const SIDES: [str; 4] = ["north", "east", "south", "west"]
+
+/// Half of the bricks are cracked, mossy or broken to stairs.
+priv fn Wear.stone(w: Wear, t: blocks.Table, state: u16, mut r: rng.Old) -> u16 {
+    if r.part() >= 0.5 { return state }
+    let bare = stair(t, "minecraft:stone_brick_stairs", mut r)
+    let green = stair(t, "minecraft:mossy_stone_brick_stairs", mut r)
+    let mossy = r.part() < w.mossy
+    if r.below(2) == 1 { return if mossy { green } else { bare } }
+    t.id(if mossy { "minecraft:mossy_stone_bricks" } else { "minecraft:cracked_stone_bricks" }) ?? state
+}
+
+priv fn stair(t: blocks.Table, name: str, mut r: rng.Old) -> u16 {
+    let side = SIDES[r.below(4).to_u64()]
+    let half = if r.below(2) == 0 { "top" } else { "bottom" }
+    t.with(t.with(t.id(name) ?? return blocks.AIR, "facing", side), "half", half)
+}
+
+/// The same shape out of something else.
+priv fn like(t: blocks.Table, name: str, state: u16) -> u16 {
+    let out = t.id(name) ?? return state
+    for key in ["facing", "half", "shape", "type", "waterlogged", "up", "north", "east", "south", "west"] {
+        let value = t.value(state, key)
+        if !value.is_empty() { out = t.with(out, key, value) }
+    }
+    out
+}
+
+/// What portals in the Nether have in place of stone. Seen on an official one: slabs, stairs and slabs of
+/// bricks. TODO: the others are only the names that fit, and no official portal with them was looked at.
+const BLACK: [(str, str); 15] = [
+    ("stone", "blackstone"),
+    ("stone_slab", "polished_blackstone_slab"),
+    ("smooth_stone_slab", "polished_blackstone_slab"),
+    ("stone_bricks", "polished_blackstone_bricks"),
+    ("mossy_stone_bricks", "polished_blackstone_bricks"),
+    ("cracked_stone_bricks", "cracked_polished_blackstone_bricks"),
+    ("chiseled_stone_bricks", "chiseled_polished_blackstone"),
+    ("stone_brick_stairs", "polished_blackstone_brick_stairs"),
+    ("mossy_stone_brick_stairs", "polished_blackstone_brick_stairs"),
+    ("stone_brick_slab", "polished_blackstone_brick_slab"),
+    ("mossy_stone_brick_slab", "polished_blackstone_brick_slab"),
+    ("stone_brick_wall", "polished_blackstone_brick_wall"),
+    ("mossy_stone_brick_wall", "polished_blackstone_brick_wall"),
+    ("iron_bars", "iron_chain"),
+    ("stone_stairs", "blackstone_stairs"),
+]
+
+priv fn blacken(t: blocks.Table, state: u16) -> u16 {
+    let name = support.short(t, state)
+    for (from, to) in BLACK { if from == name { return like(t, "minecraft:$to", state) } }
+    state
+}
+
+/// Sand that hides something in the cellar of a desert temple: how many at least, and out of how many.
+const HIDDEN: i32 = 6
+const HIDDEN_MORE: u32 = 3
+
+/// Draws a temple or a hut from its plan.
+priv fn build(mut c: chunk.Chunk, s: Single, mut r: rng.Rng, t: blocks.Table) {
+    let (_, p) = temple_box(s.kind, s.x, s.z, s.turn)
+    let desert = s.kind is .DesertPyramid
+    // In the chunk where a desert temple begins its height is drawn first.
+    if desert && s.x == c.x && s.z == c.z { let _ = r.below(3) }
+    let (mirror, rot): (plans.Mirror, plans.Rotation) = match s.turn {
+        0 => (.None, .Rot0),
+        1 => (.None, .Rot90),
+        2 => (.LeftRight, .Rot0),
+        _ => (.LeftRight, .Rot90),
+    }
+    let states: Vec<u16> = Vec.filled<u16>(128, blocks.AIR)
+    for (key, name) in p.keys { states[key.byte(0).to_u64()] = plans.transform_state(t, plans.resolve_state_str(t, name), mirror, rot) }
+    let cobble = t.id("minecraft:cobblestone") ?? blocks.AIR
+    let mossy = t.id("minecraft:mossy_cobblestone") ?? cobble
+    let sand = t.id("minecraft:sand") ?? blocks.AIR
+    let sandstone = t.id("minecraft:sandstone") ?? blocks.AIR
+    let base = if desert { sandstone } else { t.id("minecraft:oak_log") ?? blocks.AIR }
+    let hidden = if desert { hiding(p, s) } else { [] }
+    for layer in 0..p.layers {
+        for z in 0..p.long {
+            let line = p.lines[(layer / p.beside * p.long + z).to_u64()]
+            for x in 0..p.wide {
+                let (wx, wz) = match s.turn {
+                    0 => (x, z),
+                    1 => (p.long - 1 - z, x),
+                    2 => (x, p.long - 1 - z),
+                    _ => (z, x),
+                }
+                let at = wire.Block { x: s.x * 16 + wx, y: s.around.min_y + p.low + layer, z: s.z * 16 + wz }
+                if at.x >> 4 != c.x || at.z >> 4 != c.z || !c.in_height(at.y) { continue }
+                let key = line.byte((layer % p.beside * (p.wide + 1) + x).to_u64())
+                let luck = rng.old(rng.mth_seed(at.x, at.y, at.z))
+                let state = match key {
+                    ' ' => continue,
+                    '.' => blocks.AIR,
+                    ':' => if luck.part() < 0.4 { cobble } else { mossy },
+                    '_' => sand,
+                    '~' => if luck.part() < 0.33 { sandstone } else { sand },
+                    _ => states[key.to_u64()],
+                }
+                c.set(at.x, at.y, at.z, state)
+                plans.clear_block_entity(mut c, at.x, at.y, at.z)
+                if hidden.contains((x, layer, z)) { hide(mut c, at, t) }
+                let name = support.short(t, state)
+                if name == "chest" { hold(mut c, at, "chest", if desert { "desert_pyramid" } else { "jungle_temple" }, mut r) }
+                if name == "dispenser" { hold(mut c, at, "dispenser", "jungle_temple_dispenser", mut r) }
+                // What stands on open ground gets feet.
+                let feet = if desert { layer + p.low == -4 } else { s.kind is .SwampHut && layer == 0 && name == "oak_log" }
+                if feet { down(mut c, at, base, t) }
+            }
+        }
+    }
+    if s.kind is .SwampHut {
+        let (ax, az) = match s.turn {
+            0 => (2i32, 5i32),
+            1 => (3i32, 2i32),
+            2 => (2i32, 3i32),
+            _ => (5i32, 2i32),
+        }
+        let at = wire.Block { x: s.x * 16 + ax, y: s.around.min_y + 2, z: s.z * 16 + az }
+        if at.x >> 4 == c.x && at.z >> 4 == c.z {
+            dweller(mut c, at, "minecraft:witch", [])
+            dweller(mut c, at, "minecraft:cat", [nbt.field("variant", .Text("minecraft:all_black"))])
+        }
+    }
+}
+
+/// Which places of the sand in a desert temple hide something. All chunks of the temple draw the same.
+priv fn hiding(p: temples.Plan, s: Single) -> Vec<(i32, i32, i32)> {
+    let all: Vec<(i32, i32, i32)> = []
+    for layer in 0..p.layers {
+        for z in 0..p.long {
+            let line = p.lines[(layer / p.beside * p.long + z).to_u64()]
+            for x in 0..p.wide { if line.byte((layer % p.beside * (p.wide + 1) + x).to_u64()) == '_' { all.push((x, layer, z)) } }
+        }
+    }
+    let r = rng.old(rng.mth_seed(s.x, s.around.min_y, s.z))
+    let count = HIDDEN + r.below(HIDDEN_MORE).to_i32()
+    let out: Vec<(i32, i32, i32)> = []
+    for _ in 0..count {
+        if all.is_empty() { break }
+        out.push(all.remove(r.below(all.len().to_u32()).to_u64()) catch { _ => break })
+    }
+    out
+}
+
+priv fn hide(mut c: chunk.Chunk, at: wire.Block, t: blocks.Table) {
+    c.set(at.x, at.y, at.z, t.id("minecraft:suspicious_sand") ?? return)
+    let luck = rng.old(rng.mth_seed(at.x, at.y, at.z))
+    plans.set_block_entity(mut c, at.x, at.y, at.z, .Group([
+        nbt.field("id", .Text("minecraft:brushable_block")),
+        nbt.field("x", .Int(at.x)), nbt.field("y", .Int(at.y)), nbt.field("z", .Int(at.z)),
         nbt.field("keepPacked", .Byte(0)),
-        nbt.field("LootTable", .Text(loot_table.clone())),
-        nbt.field("LootTableSeed", .Long(r.long().cast_unsigned())),
-    ])
-    plans.set_block_entity(mut c, wx, wy, wz, move tag)
+        nbt.field("LootTable", .Text("minecraft:archaeology/desert_pyramid")),
+        nbt.field("LootTableSeed", .Long(luck.long().cast_unsigned())),
+    ]))
 }
 
-/// Fills a downward column of `state` from `(lx, ly, lz)` until solid terrain is reached.
-priv fn fill_down_rot(mut c: chunk.Chunk, ox: i32, oy: i32, oz: i32, rot: plans.Rotation, lx: i32, ly: i32, lz: i32, state: u16, t: blocks.Table) {
-    let (dx, dy, dz) = plans.transform_pos(lx, ly, lz, .None, rot)
-    let wx = ox + dx
-    let wy = oy + dy
-    let wz = oz + dz
-    let x0 = c.x * 16
-    let z0 = c.z * 16
-    if wx < x0 || wx > x0 + 15 || wz < z0 || wz > z0 + 15 { return }
-    let y = wy
-    while y > c.min_y + 1 {
-        let cur = c.get(wx, y, wz)
-        if t.has(cur, blocks.SOLID) && !t.has(cur, blocks.LIQUID) { break }
-        c.set(wx, y, wz, state)
+/// Gives a chest or dispenser its loot.
+priv fn hold(mut c: chunk.Chunk, at: wire.Block, kind: str, loot: str, mut r: rng.Rng) {
+    plans.set_block_entity(mut c, at.x, at.y, at.z, .Group([
+        nbt.field("id", .Text("minecraft:$kind")),
+        nbt.field("x", .Int(at.x)), nbt.field("y", .Int(at.y)), nbt.field("z", .Int(at.z)),
+        nbt.field("keepPacked", .Byte(0)),
+        nbt.field("LootTable", .Text("minecraft:chests/$loot")),
+        nbt.field("LootTableSeed", .Long(r.wide().cast_unsigned())),
+    ]))
+}
+
+/// Fills what is open below a building, down to the ground.
+priv fn down(mut c: chunk.Chunk, at: wire.Block, state: u16, t: blocks.Table) {
+    let y = at.y - 1
+    while y > c.min_y + 1 && !t.has(c.get(at.x, y, at.z), blocks.SOLID) {
+        c.set(at.x, y, at.z, state)
         y -= 1
     }
 }
 
-/// Spawns a persistent roster entity at rotated local `(lx, ly, lz)` if it falls inside `c`.
-priv fn put_mob_rot(mut c: chunk.Chunk, ox: i32, oy: i32, oz: i32, rot: plans.Rotation, lx: f64, ly: f64, lz: f64, id: str, extra: [nbt.Field]) {
-    let (dx, dy, dz) = plans.transform_pos_f(lx, ly, lz, .None, rot)
-    let wx = ox.to_f64() + dx
-    let wy = oy.to_f64() + dy
-    let wz = oz.to_f64() + dz
-    let bx = wx.floor().to_i32()
-    let bz = wz.floor().to_i32()
-    let x0 = c.x * 16
-    let z0 = c.z * 16
-    if bx < x0 || bx > x0 + 15 || bz < z0 || bz > z0 + 15 { return }
+priv fn dweller(mut c: chunk.Chunk, at: wire.Block, id: str, extra: [nbt.Field]) {
     let fields: Vec<nbt.Field> = [
         nbt.field("id", .Text(id.clone())),
-        nbt.field("Pos", .List([.Double(wx), .Double(wy), .Double(wz)])),
+        nbt.field("Pos", .List([.Double(at.x.to_f64() + 0.5), .Double(at.y.to_f64()), .Double(at.z.to_f64() + 0.5)])),
         nbt.field("Rotation", .List([.Float(0.0), .Float(0.0)])),
         nbt.field("PersistenceRequired", .Byte(1)),
     ]
@@ -201,545 +740,61 @@ priv fn put_mob_rot(mut c: chunk.Chunk, ox: i32, oy: i32, oz: i32, rot: plans.Ro
     c.mobs.push(.Group(move fields))
 }
 
-// ---------------------------------------------------------------------------
-// 1. Igloo (`igloo/top` + 50% `igloo/middle` shaft + `igloo/bottom`)
-// ---------------------------------------------------------------------------
-priv fn place_igloo(mut c: chunk.Chunk, atlas: structures.Atlas, store: plans.Store, mut pcache: plans.Cache, scx: i32, scz: i32, t: blocks.Table) needs { std.sys.Fs } {
-    if !store.has_templates { return }
-    let r = rng.of_large(atlas.seed, scx, scz)
-    let rot = plans.rot_of(r.below(4))
-    let ox = scx * 16
-    let oz = scz * 16
-    let surf = atlas.overworld.height_at(ox + 3, oz + 4, true)
-    let oy = surf - 1
-    let seed = atlas.seed ^ scx.to_i64().wrapping_mul(31) ^ scz.to_i64().wrapping_mul(97)
+/// What the chest of a buried treasure lies on.
+const ROCKS: [str; 5] = ["stone", "andesite", "granite", "diorite", "sandstone"]
 
-    if pcache.find(store, "minecraft:igloo/top", t) is .Some(top_tpl) {
-        plans.place_into_chunk(mut c, store, pcache.all[top_tpl], plans.PlaceOpts {
-            ox, oy, oz, mirror: .None, rot, palette_idx: 0, proc_name: "",
-            ignore_waterlogging: false, keep_air: true, seed,
-        }, t)
-    }
-
-    // 50% chance of secret basement with ladder shaft, villager, zombie villager & igloo chest.
-    if r.real() < 0.5 {
-        let segs = (r.below(8) + 4).to_i32()
-        let depth = segs * 3
-        let (mdx, _, mdz) = plans.transform_pos(2, 0, 3, .None, rot)
-        if pcache.find(store, "minecraft:igloo/middle", t) is .Some(mid_tpl) {
-            for k in 0..segs {
-                let my = oy - 3 - k * 3
-                plans.place_into_chunk(mut c, store, pcache.all[mid_tpl], plans.PlaceOpts {
-                    ox: ox + mdx, oy: my, oz: oz + mdz, mirror: .None, rot, palette_idx: 0, proc_name: "",
-                    ignore_waterlogging: false, keep_air: true, seed: seed ^ k.to_i64(),
-                }, t)
-            }
-        }
-        // Remove the trapdoor-covering carpet/snow block at the top of the ladder shaft (3, 0, 4).
-        let trapdoor = t.id("minecraft:oak_trapdoor[facing=north,half=bottom,open=false,waterlogged=false]") ?? blocks.AIR
-        put_rot(mut c, ox, oy, oz, rot, 3, 0, 4, trapdoor, t)
-        if pcache.find(store, "minecraft:igloo/bottom", t) is .Some(bot_tpl) {
-            plans.place_into_chunk(mut c, store, pcache.all[bot_tpl], plans.PlaceOpts {
-                ox, oy: oy - depth - 6, oz, mirror: .None, rot, palette_idx: 0, proc_name: "",
-                ignore_waterlogging: false, keep_air: true, seed: seed ^ 77,
-                chest_loot: "minecraft:chests/igloo_chest",
-            }, t)
-        }
-    }
+priv fn is_rock(name: str) -> bool {
+    for one in ROCKS { if one == name { return true } }
+    false
 }
 
-// ---------------------------------------------------------------------------
-// 2. Shipwreck (`shipwreck/*.nbt`, beached or underwater)
-// ---------------------------------------------------------------------------
-priv fn place_shipwreck(mut c: chunk.Chunk, atlas: structures.Atlas, store: plans.Store, mut pcache: plans.Cache, def: structures.StructDef, scx: i32, scz: i32, t: blocks.Table) needs { std.sys.Fs } {
-    if !store.has_templates { return }
-    let r = rng.of_large(atlas.seed, scx, scz)
-    let rot = plans.rot_of(r.below(4))
-    let name = if def.is_beached {
-        SHIP_BEACHED[r.below(SHIP_BEACHED.len.to_u32()).to_u64()]
-    } else {
-        SHIP_OCEAN[r.below(SHIP_OCEAN.len.to_u32()).to_u64()]
-    }
-    let .Some(tpl) = pcache.find(store, name, t) else { return }
-    let pal_idx = if pcache.all[tpl].palettes.len() > 1 { r.below(pcache.all[tpl].palettes.len().to_u32()).to_u64() } else { 0u64 }
-    let ox = scx * 16
-    let oz = scz * 16
-    let h = atlas.overworld.height_at(ox + 8, oz + 8, def.is_beached)
-    let oy = if def.is_beached { h - 4 } else { h - 2 }
-    if oy < -50 { oy = -50 }
-    let seed = atlas.seed ^ scx.to_i64().wrapping_mul(131) ^ scz.to_i64().wrapping_mul(197)
-    plans.place_into_chunk(mut c, store, pcache.all[tpl], plans.PlaceOpts {
-        ox, oy, oz, mirror: .None, rot, palette_idx: pal_idx, proc_name: "",
-        ignore_waterlogging: false, keep_air: false, seed,
-    }, t)
+/// A chest in the middle of its chunk, under sand or gravel on the first rock. Measured on two of them.
+priv fn treasure(mut c: chunk.Chunk, mut r: rng.Rng, t: blocks.Table) {
+    let wx = c.x * 16 + 9
+    let wz = c.z * 16 + 9
+    let y = c.max_y() - 1
+    while y > c.min_y + 4 && !t.has(c.get(wx, y, wz), blocks.SOLID) { y -= 1 }
+    while y > c.min_y + 4 && !is_rock(support.short(t, c.get(wx, y - 1, wz))) { y -= 1 }
+    let chest = t.with(t.id("minecraft:chest") ?? return, "facing", "east")
+    c.set(wx, y, wz, if t.has(c.get(wx, y, wz), blocks.HAS_WATER) { t.with(chest, "waterlogged", "true") } else { chest })
+    hold(mut c, wire.Block { x: wx, y, z: wz }, "chest", "buried_treasure", mut r)
 }
 
-// ---------------------------------------------------------------------------
-// 3. Ocean Ruins (`underwater_ruin/*.nbt`, big/small + cluster)
-// ---------------------------------------------------------------------------
-priv fn place_ocean_ruin(mut c: chunk.Chunk, atlas: structures.Atlas, store: plans.Store, mut pcache: plans.Cache, def: structures.StructDef, scx: i32, scz: i32, t: blocks.Table) needs { std.sys.Fs } {
-    if !store.has_templates { return }
-    let r = rng.of_large(atlas.seed, scx, scz)
-    let rot = plans.rot_of(r.below(4))
-    let is_big = r.part() < def.large_prob
-    let main_name = if def.is_warm {
-        if is_big { RUIN_WARM_BIG[r.below(RUIN_WARM_BIG.len.to_u32()).to_u64()] } else { RUIN_WARM_SMALL[r.below(RUIN_WARM_SMALL.len.to_u32()).to_u64()] }
-    } else {
-        if is_big { RUIN_COLD_BIG[r.below(RUIN_COLD_BIG.len.to_u32()).to_u64()] } else { RUIN_COLD_SMALL[r.below(RUIN_COLD_SMALL.len.to_u32()).to_u64()] }
-    }
-    let ox = scx * 16
-    let oz = scz * 16
-    let oy = atlas.overworld.height_at(ox + 4, oz + 4, false) - 1
-    let seed = atlas.seed ^ scx.to_i64().wrapping_mul(257) ^ scz.to_i64().wrapping_mul(311)
-    let loot_main = if is_big { "minecraft:chests/underwater_ruin_big" } else { "minecraft:chests/underwater_ruin_small" }
-
-    if pcache.find(store, main_name, t) is .Some(tpl) {
-        plans.place_into_chunk(mut c, store, pcache.all[tpl], plans.PlaceOpts {
-            ox, oy, oz, mirror: .None, rot, palette_idx: 0, proc_name: "",
-            ignore_waterlogging: false, keep_air: false, seed,
-            integrity: if is_big { 0.9 } else { 0.8 },
-            chest_loot: loot_main,
-        }, t)
-    }
-
-    // Satellite cluster of 4..7 smaller ruins around the main ruin.
-    if is_big && r.part() < def.cluster_prob {
-        let count = 4 + r.below(4).to_i32()
-        for k in 0..count {
-            let srot = plans.rot_of(r.below(4))
-            let sx = ox + r.below(32).to_i32() - 16
-            let sz = oz + r.below(32).to_i32() - 16
-            let sy = atlas.overworld.height_at(sx + 3, sz + 3, false) - 1
-            let sname = if def.is_warm {
-                RUIN_WARM_SMALL[r.below(RUIN_WARM_SMALL.len.to_u32()).to_u64()]
-            } else {
-                RUIN_COLD_SMALL[r.below(RUIN_COLD_SMALL.len.to_u32()).to_u64()]
-            }
-            if pcache.find(store, sname, t) is .Some(stpl) {
-                plans.place_into_chunk(mut c, store, pcache.all[stpl], plans.PlaceOpts {
-                    ox: sx, oy: sy, oz: sz, mirror: .None, rot: srot, palette_idx: 0, proc_name: "",
-                    ignore_waterlogging: false, keep_air: false, seed: seed ^ (k.to_i64() + 1) * 17,
-                    integrity: 0.8,
-                    chest_loot: "minecraft:chests/underwater_ruin_small",
-                }, t)
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 4. Ruined Portal (`ruined_portal/*.nbt`, Overworld + Nether)
-// ---------------------------------------------------------------------------
-priv fn place_ruined_portal(mut c: chunk.Chunk, atlas: structures.Atlas, store: plans.Store, mut pcache: plans.Cache, def: structures.StructDef, scx: i32, scz: i32, t: blocks.Table) needs { std.sys.Fs } {
-    if !store.has_templates { return }
-    let r = rng.of_large(atlas.seed, scx, scz)
-    let is_giant = r.part() < 0.05
-    let name = if is_giant {
-        PORTALS_GIANT[r.below(PORTALS_GIANT.len.to_u32()).to_u64()]
-    } else {
-        PORTALS_NORMAL[r.below(PORTALS_NORMAL.len.to_u32()).to_u64()]
-    }
-    let .Some(tpl) = pcache.find(store, name, t) else { return }
-    let rot = plans.rot_of(r.below(4))
-    let mirror: plans.Mirror = if r.part() < 0.5 { .None } else { .LeftRight }
-    let ox = scx * 16
-    let oz = scz * 16
-    let oy = if def.dim == dims.NETHER {
-        let col = atlas.nether.column(ox + 4, oz + 4)
-        let y = 32 + r.below(68).to_i32()
-        if col.len() >= 128 {
-            while y > 32 && !(col[y.to_u64()] <= 0.0 && col[(y - 1).to_u64()] > 0.0) { y -= 1 }
-        }
-        y
-    } else if def.name == "minecraft:ruined_portal_ocean" {
-        atlas.overworld.height_at(ox + 4, oz + 4, false) - 1
-    } else if def.name == "minecraft:ruined_portal_desert" {
-        atlas.overworld.height_at(ox + 4, oz + 4, true) - 3
-    } else {
-        atlas.overworld.height_at(ox + 4, oz + 4, true) - 1
-    }
-    let seed = atlas.seed ^ scx.to_i64().wrapping_mul(389) ^ scz.to_i64().wrapping_mul(421)
-    plans.place_into_chunk(mut c, store, pcache.all[tpl], plans.PlaceOpts {
-        ox, oy, oz, mirror, rot, palette_idx: 0, proc_name: "",
-        ignore_waterlogging: false, keep_air: false, seed,
-    }, t)
-
-    // Scatter a netherrack / magma patch around the portal base (clipped to this chunk).
-    let netherrack = t.id("minecraft:netherrack") ?? blocks.AIR
-    let magma = t.id("minecraft:magma_block") ?? netherrack
-    let crying = t.id("minecraft:crying_obsidian") ?? blocks.AIR
-    let obsidian = t.id("minecraft:obsidian") ?? blocks.AIR
-    let bbox = plans.Box3.from_size(ox, oy, oz, pcache.all[tpl].sx, pcache.all[tpl].sy, pcache.all[tpl].sz, mirror, rot)
-    let x0 = c.x * 16
-    let z0 = c.z * 16
-    let min_x = if bbox.min_x - 4 > x0 { bbox.min_x - 4 } else { x0 }
-    let max_x = if bbox.max_x + 4 < x0 + 15 { bbox.max_x + 4 } else { x0 + 15 }
-    let min_z = if bbox.min_z - 4 > z0 { bbox.min_z - 4 } else { z0 }
-    let max_z = if bbox.max_z + 4 < z0 + 15 { bbox.max_z + 4 } else { z0 + 15 }
-    let mid_x = (bbox.min_x + bbox.max_x) / 2
-    let mid_z = (bbox.min_z + bbox.max_z) / 2
-    for wz in min_z..max_z + 1 {
-        for wx in min_x..max_x + 1 {
-            // Convert ~15% of placed obsidian to crying_obsidian.
-            for wy in bbox.min_y..bbox.max_y + 1 {
-                if !c.in_height(wy) { continue }
-                if c.get(wx, wy, wz) == obsidian {
-                    let pr = rng.old(rng.mth_seed(wx, wy, wz) ^ seed)
-                    if pr.part() < 0.15 { c.set(wx, wy, wz, crying) }
-                }
-            }
-            let d2 = (wx - mid_x) * (wx - mid_x) + (wz - mid_z) * (wz - mid_z)
-            if d2 > 64 { continue }
-            let pr = rng.old(rng.mth_seed(wx, oy, wz) ^ seed)
-            if pr.part() < 0.5 && c.in_height(oy - 1) {
-                let st = c.get(wx, oy - 1, wz)
-                if t.has(st, blocks.SOLID) && !t.has(st, blocks.LIQUID) {
-                    c.set(wx, oy - 1, wz, if pr.part() < 0.15 { magma } else { netherrack })
+/// Calls `found` for each building of this file that begins near a chunk.
+priv fn each(atlas: structures.Atlas, dim: u8, cx: i32, cz: i32, found: (structures.StructDef, i32, i32) -> ()) {
+    for sidx in 0..atlas.sets.len() {
+        let .RandomSpread { spacing, separation, salt, triangular, frequency, freq_kind, excl_set, excl_chunks, .. } = atlas.sets[sidx].placement else { continue }
+        let max_rad = -1i32
+        for e in atlas.sets[sidx].entries {
+            if atlas.defs.get_view(e.structure) is .Some(d) {
+                if d.dim == dim {
+                    let sr = search_radius(d.kind)
+                    if (d.kind is .BuriedTreasure || sr > 0) && sr > max_rad { max_rad = sr }
                 }
             }
         }
-    }
-}
+        if max_rad < 0 { continue }
 
-// ---------------------------------------------------------------------------
-// 5. Desert Temple (`desert_pyramid`: 21 x 15 x 21 + TNT trap + 4 loot chests)
-// ---------------------------------------------------------------------------
-priv fn place_desert_pyramid(mut c: chunk.Chunk, atlas: structures.Atlas, scx: i32, scz: i32, t: blocks.Table) {
-    let r = rng.of_large(atlas.seed, scx, scz)
-    let rot = plans.rot_of(r.below(4))
-    let ox = scx * 16
-    let oz = scz * 16
-    let oy = 64i32
-    let seed = atlas.seed ^ scx.to_i64().wrapping_mul(509) ^ scz.to_i64().wrapping_mul(521)
-
-    let ss = t.id("minecraft:sandstone") ?? blocks.AIR
-    let cut = t.id("minecraft:cut_sandstone") ?? ss
-    let chiseled = t.id("minecraft:chiseled_sandstone") ?? ss
-    let slab = t.id("minecraft:sandstone_slab[type=bottom,waterlogged=false]") ?? ss
-    let orange = t.id("minecraft:orange_terracotta") ?? ss
-    let blue = t.id("minecraft:blue_terracotta") ?? ss
-    let tnt_blk = t.id("minecraft:tnt") ?? ss
-    let plate = t.id("minecraft:stone_pressure_plate[powered=false]") ?? blocks.AIR
-    let st_n = t.id("minecraft:sandstone_stairs[facing=north,half=bottom,shape=straight,waterlogged=false]") ?? ss
-    let st_s = t.id("minecraft:sandstone_stairs[facing=south,half=bottom,shape=straight,waterlogged=false]") ?? ss
-    let st_e = t.id("minecraft:sandstone_stairs[facing=east,half=bottom,shape=straight,waterlogged=false]") ?? ss
-    let st_w = t.id("minecraft:sandstone_stairs[facing=west,half=bottom,shape=straight,waterlogged=false]") ?? ss
-
-    // 1. Stepped pyramid body (21x21 base narrowing 1 block per Y up to y=9).
-    for y in 0..10i32 {
-        for z in y..21 - y {
-            for x in y..21 - y {
-                let edge = x == y || x == 20 - y || z == y || z == 20 - y
-                let blk = if y == 0 || edge { ss } else { blocks.AIR }
-                put_rot(mut c, ox, oy, oz, rot, x, y, z, blk, t)
-            }
-        }
-    }
-    // Capstone & skylight opening.
-    put_rot(mut c, ox, oy, oz, rot, 10, 9, 10, blocks.AIR, t)
-    // Interior pillars at corners of the central chamber.
-    for px in [8i32, 12] {
-        for pz in [8i32, 12] {
-            for py in 1..6i32 { put_rot(mut c, ox, oy, oz, rot, px, py, pz, cut, t) }
-        }
-    }
-    // Central floor terracotta pattern at y = 0.
-    put_rot(mut c, ox, oy, oz, rot, 10, 0, 10, blue, t)
-    for d in [-2i32, -1, 1, 2] {
-        put_rot(mut c, ox, oy, oz, rot, 10 + d, 0, 10, orange, t)
-        put_rot(mut c, ox, oy, oz, rot, 10, 0, 10 + d, orange, t)
-    }
-    for dx in [-1i32, 1] {
-        for dz in [-1i32, 1] { put_rot(mut c, ox, oy, oz, rot, 10 + dx, 0, 10 + dz, orange, t) }
-    }
-
-    // 2. Two front towers (x = 0..4 and x = 16..20, z = 0..4, height 0..10).
-    for tx0 in [0i32, 16] {
-        for y in 0..11i32 {
-            for z in 0..5i32 {
-                for x in tx0..tx0 + 5 {
-                    let shell = x == tx0 || x == tx0 + 4 || z == 0 || z == 4 || y == 0 || y == 10
-                    let blk = if shell {
-                        if y == 4 || y == 6 { orange } else if y == 5 { chiseled } else { ss }
-                    } else {
-                        blocks.AIR
-                    }
-                    put_rot(mut c, ox, oy, oz, rot, x, y, z, blk, t)
+        let min_rx = structures.floor_div(cx - max_rad, spacing)
+        let max_rx = structures.floor_div(cx + max_rad, spacing)
+        let min_rz = structures.floor_div(cz - max_rad, spacing)
+        let max_rz = structures.floor_div(cz + max_rad, spacing)
+        for rx in min_rx..max_rx + 1 {
+            for rz in min_rz..max_rz + 1 {
+                let (scx, scz) = structures.random_spread_chunk(atlas.seed, spacing, separation, salt, triangular, rx, rz)
+                if (scx - cx).abs() > max_rad || (scz - cz).abs() > max_rad { continue }
+                if !structures.frequency_ok(atlas.seed, salt, frequency, freq_kind, scx, scz) { continue }
+                if !excl_set.is_empty() && excl_chunks > 0 {
+                    if !atlas.is_placement_chunk(sidx, scx, scz) { continue }
                 }
-            }
-        }
-        // Crenellations on tower roof (y = 11).
-        for x in [tx0, tx0 + 2, tx0 + 4] {
-            put_rot(mut c, ox, oy, oz, rot, x, 11, 0, slab, t)
-            put_rot(mut c, ox, oy, oz, rot, x, 11, 4, slab, t)
-        }
-        put_rot(mut c, ox, oy, oz, rot, tx0, 11, 2, slab, t)
-        put_rot(mut c, ox, oy, oz, rot, tx0 + 4, 11, 2, slab, t)
-    }
-    // Front entrance portal (x = 9..11, y = 1..3, z = 0..4).
-    for z in 0..5i32 {
-        for y in 1..4i32 {
-            for x in 9..12i32 { put_rot(mut c, ox, oy, oz, rot, x, y, z, blocks.AIR, t) }
-        }
-    }
-    // Entrance arch & stairs.
-    for x in 8..13i32 {
-        put_rot(mut c, ox, oy, oz, rot, x, 4, 0, cut, t)
-        put_rot(mut c, ox, oy, oz, rot, x, 5, 0, chiseled, t)
-    }
-    put_rot(mut c, ox, oy, oz, rot, 10, 1, 0, st_s, t)
-    let _ = st_n
-    let _ = st_e
-    let _ = st_w
-
-    // 3. Secret underground treasure pit (x = 8..12, z = 8..12, y = -14..-1).
-    for y in -14..0i32 {
-        for z in 8..13i32 {
-            for x in 8..13i32 {
-                let wall = x == 8 || x == 12 || z == 8 || z == 12 || y == -14
-                let inner = x >= 9 && x <= 11 && z >= 9 && z <= 11
-                let blk = if wall {
-                    if y == -11 || y == -9 { cut } else if y == -10 { chiseled } else { ss }
-                } else if y == -13 && inner {
-                    tnt_blk
-                } else if y == -12 && inner {
-                    ss
-                } else {
-                    blocks.AIR
-                }
-                put_rot(mut c, ox, oy, oz, rot, x, y, z, blk, t)
-            }
-        }
-    }
-    // Stone pressure plate on center of floor above 3x3 TNT.
-    put_rot(mut c, ox, oy, oz, rot, 10, -11, 10, plate, t)
-    // 4 treasure chests in side alcoves.
-    put_chest_rot(mut c, ox, oy, oz, rot, 10, -11, 8, "south", "minecraft:chests/desert_pyramid", seed ^ 1, t)
-    put_chest_rot(mut c, ox, oy, oz, rot, 10, -11, 12, "north", "minecraft:chests/desert_pyramid", seed ^ 2, t)
-    put_chest_rot(mut c, ox, oy, oz, rot, 8, -11, 10, "east", "minecraft:chests/desert_pyramid", seed ^ 3, t)
-    put_chest_rot(mut c, ox, oy, oz, rot, 12, -11, 10, "west", "minecraft:chests/desert_pyramid", seed ^ 4, t)
-
-    // 4. Sandstone foundation under perimeter down to solid ground.
-    for z in 0..21i32 {
-        for x in 0..21i32 {
-            if x == 0 || x == 20 || z == 0 || z == 20 {
-                fill_down_rot(mut c, ox, oy, oz, rot, x, -1, z, ss, t)
+                let .Some(sname) = atlas.pick_at(sidx, scx, scz, dim) else { continue }
+                let .Some(def) = atlas.defs.lookup(sname) else { continue }
+                found(def, scx, scz)
             }
         }
     }
 }
 
-// ---------------------------------------------------------------------------
-// 6. Jungle Temple (`jungle_pyramid`: 12 x 10 x 15 + traps + 2 loot chests)
-// ---------------------------------------------------------------------------
-priv fn place_jungle_pyramid(mut c: chunk.Chunk, atlas: structures.Atlas, scx: i32, scz: i32, t: blocks.Table) {
-    let r = rng.of_large(atlas.seed, scx, scz)
-    let rot = plans.rot_of(r.below(4))
-    let ox = scx * 16
-    let oz = scz * 16
-    let oy = atlas.overworld.height_at(ox + 6, oz + 7, false) - 4
-    let seed = atlas.seed ^ scx.to_i64().wrapping_mul(601) ^ scz.to_i64().wrapping_mul(613)
-
-    let cobble = t.id("minecraft:cobblestone") ?? blocks.AIR
-    let mossy = t.id("minecraft:mossy_cobblestone") ?? cobble
-    let chiseled = t.id("minecraft:chiseled_stone_bricks") ?? cobble
-    let stairs_n = t.id("minecraft:cobblestone_stairs[facing=north,half=bottom,shape=straight,waterlogged=false]") ?? cobble
-    let disp_e = t.id("minecraft:dispenser[facing=east,triggered=false]") ?? cobble
-    let lever_s = t.id("minecraft:lever[face=wall,facing=south,powered=false]") ?? blocks.AIR
-
-    // 3-tier mossy cobblestone temple: basement (y=0..3), main (y=4..6), top (y=7..9).
-    for y in 0..10i32 {
-        let inset = if y >= 7 { 2i32 } else { 0i32 }
-        for z in inset..15 - inset {
-            for x in inset..12 - inset {
-                let wall = x == inset || x == 11 - inset || z == inset || z == 14 - inset || y == 0 || y == 4 || y == 7 || y == 9
-                let br = rng.old(rng.mth_seed(x, y, z) ^ seed)
-                let blk = if wall {
-                    if br.part() < 0.4 { cobble } else { mossy }
-                } else {
-                    blocks.AIR
-                }
-                put_rot(mut c, ox, oy, oz, rot, x, y, z, blk, t)
-            }
-        }
-    }
-    // Front entrance opening (x=5..6, y=5..6, z=0) & staircase to basement (x=2, y=1..4, z=9..12).
-    for y in 5..7i32 {
-        put_rot(mut c, ox, oy, oz, rot, 5, y, 0, blocks.AIR, t)
-        put_rot(mut c, ox, oy, oz, rot, 6, y, 0, blocks.AIR, t)
-    }
-    for step in 0..4i32 {
-        put_rot(mut c, ox, oy, oz, rot, 2, 1 + step, 9 + step, stairs_n, t)
-        put_rot(mut c, ox, oy, oz, rot, 2, 4, 9 + step, blocks.AIR, t)
-    }
-    // Dispenser trap in basement hallway + lever puzzle wall (3 chiseled stone bricks + 3 levers).
-    put_rot(mut c, ox, oy, oz, rot, 3, 2, 7, disp_e, t)
-    put_rot(mut c, ox, oy, oz, rot, 8, 2, 12, chiseled, t)
-    put_rot(mut c, ox, oy, oz, rot, 9, 2, 12, chiseled, t)
-    put_rot(mut c, ox, oy, oz, rot, 10, 2, 12, chiseled, t)
-    put_rot(mut c, ox, oy, oz, rot, 8, 2, 11, lever_s, t)
-    put_rot(mut c, ox, oy, oz, rot, 9, 2, 11, lever_s, t)
-    put_rot(mut c, ox, oy, oz, rot, 10, 2, 11, lever_s, t)
-
-    // Two jungle temple treasure chests in the basement.
-    put_chest_rot(mut c, ox, oy, oz, rot, 8, 1, 3, "south", "minecraft:chests/jungle_temple", seed ^ 1, t)
-    put_chest_rot(mut c, ox, oy, oz, rot, 9, 1, 10, "west", "minecraft:chests/jungle_temple", seed ^ 2, t)
-
-    // Foundation stilts under base perimeter.
-    for z in 0..15i32 {
-        for x in 0..12i32 {
-            if x == 0 || x == 11 || z == 0 || z == 14 {
-                fill_down_rot(mut c, ox, oy, oz, rot, x, -1, z, mossy, t)
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 7. Swamp Hut (`swamp_hut`: 7 x 7 x 9 spruce cabin on oak stilts + witch & black cat)
-// ---------------------------------------------------------------------------
-priv fn place_swamp_hut(mut c: chunk.Chunk, atlas: structures.Atlas, scx: i32, scz: i32, t: blocks.Table) {
-    let r = rng.of_large(atlas.seed, scx, scz)
-    let rot = plans.rot_of(r.below(4))
-    let ox = scx * 16
-    let oz = scz * 16
-    let surf = atlas.overworld.height_at(ox + 3, oz + 4, true)
-    let oy = if surf < 64 { 64 } else { surf }
-
-    let planks = t.id("minecraft:spruce_planks") ?? blocks.AIR
-    let log = t.id("minecraft:oak_log[axis=y]") ?? planks
-    let fence = t.id("minecraft:oak_fence[east=false,north=false,south=false,waterlogged=false,west=false]") ?? planks
-    let table_blk = t.id("minecraft:crafting_table") ?? planks
-    let cauldron = t.id("minecraft:cauldron") ?? planks
-    let pot = t.id("minecraft:potted_red_mushroom") ?? blocks.AIR
-    let st_n = t.id("minecraft:spruce_stairs[facing=north,half=bottom,shape=straight,waterlogged=false]") ?? planks
-    let st_s = t.id("minecraft:spruce_stairs[facing=south,half=bottom,shape=straight,waterlogged=false]") ?? planks
-    let st_e = t.id("minecraft:spruce_stairs[facing=east,half=bottom,shape=straight,waterlogged=false]") ?? planks
-    let st_w = t.id("minecraft:spruce_stairs[facing=west,half=bottom,shape=straight,waterlogged=false]") ?? planks
-
-    // Cabin interior & walls (x = 1..5, z = 2..7, y = 1..4).
-    for y in 1..5i32 {
-        for z in 2..8i32 {
-            for x in 1..6i32 {
-                let is_floor = y == 1
-                let is_wall = x == 1 || x == 5 || z == 2 || z == 7
-                let blk = if is_floor || is_wall { planks } else { blocks.AIR }
-                put_rot(mut c, ox, oy, oz, rot, x, y, z, blk, t)
-            }
-        }
-    }
-    // Front porch (z = 0..1, y = 1).
-    for z in 0..2i32 {
-        for x in 1..6i32 { put_rot(mut c, ox, oy, oz, rot, x, 1, z, planks, t) }
-    }
-    // 4 oak log corner pillars & stilts down to solid ground.
-    for (px, pz) in [(1i32, 2i32), (5, 2), (1, 7), (5, 7)] {
-        for y in 0..5i32 { put_rot(mut c, ox, oy, oz, rot, px, y, pz, log, t) }
-        fill_down_rot(mut c, ox, oy, oz, rot, px, -1, pz, log, t)
-    }
-    // Doorway & windows.
-    put_rot(mut c, ox, oy, oz, rot, 2, 2, 2, blocks.AIR, t)
-    put_rot(mut c, ox, oy, oz, rot, 2, 3, 2, blocks.AIR, t)
-    put_rot(mut c, ox, oy, oz, rot, 4, 3, 2, blocks.AIR, t)
-    put_rot(mut c, ox, oy, oz, rot, 1, 3, 4, blocks.AIR, t)
-    put_rot(mut c, ox, oy, oz, rot, 5, 3, 4, blocks.AIR, t)
-    put_rot(mut c, ox, oy, oz, rot, 3, 3, 7, blocks.AIR, t)
-    // Porch railings.
-    put_rot(mut c, ox, oy, oz, rot, 1, 2, 0, fence, t)
-    put_rot(mut c, ox, oy, oz, rot, 5, 2, 0, fence, t)
-    put_rot(mut c, ox, oy, oz, rot, 4, 2, 0, fence, t)
-    put_rot(mut c, ox, oy, oz, rot, 3, 2, 0, fence, t)
-    // Interior furniture: crafting table, cauldron, potted red mushroom.
-    put_rot(mut c, ox, oy, oz, rot, 3, 2, 6, table_blk, t)
-    put_rot(mut c, ox, oy, oz, rot, 4, 2, 6, cauldron, t)
-    put_rot(mut c, ox, oy, oz, rot, 1, 3, 5, pot, t)
-    // Overhanging pitched roof (y = 5).
-    for z in 0..9i32 {
-        for x in 0..7i32 {
-            let blk = if z == 0 {
-                st_s
-            } else if z == 8 {
-                st_n
-            } else if x == 0 {
-                st_e
-            } else if x == 6 {
-                st_w
-            } else {
-                planks
-            }
-            put_rot(mut c, ox, oy, oz, rot, x, 5, z, blk, t)
-        }
-    }
-    // Spawn persistent witch + black cat inside the hut (both in `roster.blood`).
-    put_mob_rot(mut c, ox, oy, oz, rot, 2.5, 2.0, 4.5, "minecraft:witch", [])
-    put_mob_rot(mut c, ox, oy, oz, rot, 3.5, 2.0, 4.5, "minecraft:cat", [nbt.field("variant", .Text("minecraft:all_black"))])
-}
-
-// ---------------------------------------------------------------------------
-// 8. Buried Treasure (chest buried under beach/ocean floor at (cx*16+9, y, cz*16+9))
-// ---------------------------------------------------------------------------
-priv fn place_buried_treasure(mut c: chunk.Chunk, atlas: structures.Atlas, scx: i32, scz: i32, t: blocks.Table) {
-    if c.x != scx || c.z != scz { return }
-    let wx = scx * 16 + 9
-    let wz = scz * 16 + 9
-    let y = atlas.overworld.height_at(wx, wz, false) - 1
-    // Scan down past water/air to solid ground, then bury chest 1-2 blocks below sand/gravel.
-    while y > c.min_y + 1 {
-        let cur = c.get(wx, y, wz)
-        if t.has(cur, blocks.SOLID) && !t.has(cur, blocks.LIQUID) { break }
-        y -= 1
-    }
-    if y > c.min_y + 4 { y -= 1 }
-    let chest = t.id("minecraft:chest[facing=north,type=single,waterlogged=false]") ?? (t.id("minecraft:chest") ?? blocks.AIR)
-    if chest == blocks.AIR { return }
-    let ex = c.get(wx, y, wz)
-    let st = if t.has(ex, blocks.HAS_WATER) { t.with(chest, "waterlogged", "true") } else { chest }
-    c.set(wx, y, wz, st)
-    let r = rng.of_large(atlas.seed, scx, scz)
-    let tag = nbt.Tag.Group([
-        nbt.field("id", .Text("minecraft:chest")),
-        nbt.field("x", .Int(wx)),
-        nbt.field("y", .Int(y)),
-        nbt.field("z", .Int(wz)),
-        nbt.field("keepPacked", .Byte(0)),
-        nbt.field("LootTable", .Text("minecraft:chests/buried_treasure")),
-        nbt.field("LootTableSeed", .Long(r.long().cast_unsigned())),
-    ])
-    plans.set_block_entity(mut c, wx, y, wz, move tag)
-}
-
-// ---------------------------------------------------------------------------
-// 9. Nether Fossil (`nether_fossils/fossil_1..14` on Soul Sand Valley floor)
-// ---------------------------------------------------------------------------
-priv fn place_nether_fossil(mut c: chunk.Chunk, atlas: structures.Atlas, store: plans.Store, mut pcache: plans.Cache, def: structures.StructDef, scx: i32, scz: i32, t: blocks.Table) needs { std.sys.Fs } {
-    if !store.has_templates { return }
-    let r = rng.of_large(atlas.seed, scx, scz)
-    let bx = scx * 16 + r.below(16).to_i32()
-    let bz = scz * 16 + r.below(16).to_i32()
-    let (min_y, max_y) = match def.start_y {
-        .Uniform { min_y, max_y } => (min_y, max_y),
-        .Fixed { y } => (y, y),
-    }
-    let span = if max_y >= min_y { (max_y - min_y + 1).to_u32() } else { 1u32 }
-    let y = min_y + r.below(span).to_i32()
-    let col = atlas.nether.column(bx, bz)
-    if col.len() < 128 { return }
-    while y > 32 && !(col[y.to_u64()] <= 0.0 && col[(y - 1).to_u64()] > 0.0) { y -= 1 }
-    if y <= 32 { return }
-
-    let rot = plans.rot_of(r.below(4))
-    let name = FOSSILS[r.below(FOSSILS.len.to_u32()).to_u64()]
-    let .Some(tpl) = pcache.find(store, name, t) else { return }
-    let seed = atlas.seed ^ scx.to_i64().wrapping_mul(701) ^ scz.to_i64().wrapping_mul(709)
-    plans.place_into_chunk(mut c, store, pcache.all[tpl], plans.PlaceOpts {
-        ox: bx, oy: y, oz: bz, mirror: .None, rot, palette_idx: 0, proc_name: "",
-        ignore_waterlogging: true, keep_air: false, seed,
-    }, t)
-}
-
-// ---------------------------------------------------------------------------
-// 10. End City with Ships (`end_city/*.nbt`, multi-tower + bridges + ship)
-// ---------------------------------------------------------------------------
 priv struct EndPiece {
     name: str
     ox: i32
@@ -834,69 +889,10 @@ priv fn place_end_city(mut c: chunk.Chunk, atlas: structures.Atlas, store: plans
     }
 }
 
-/// Computes the inclusive world bounding box of a swamp hut at `(scx, scz)` (7 x 7 x 9 rotated).
-pub fn swamp_hut_box(atlas: structures.Atlas, scx: i32, scz: i32) -> plans.Box3 {
-    let r = rng.of_large(atlas.seed, scx, scz)
-    let rot = plans.rot_of(r.below(4))
-    let ox = scx * 16
-    let oz = scz * 16
-    let surf = atlas.overworld.height_at(ox + 3, oz + 4, true)
-    let oy = if surf < 64 { 64 } else { surf }
-    plans.Box3.from_size(ox, oy, oz, 7, 7, 9, .None, rot)
-}
-
-/// Places all nearby Piece 4 single-plan / themed structures that overlap chunk `c`.
-pub fn apply_chunk(mut c: chunk.Chunk, atlas: structures.Atlas, store: plans.Store, mut pcache: plans.Cache, rules: struct_spawns.Rules, dim: u8, t: blocks.Table) needs { std.sys.Fs } {
-    if !atlas.loaded { return }
-    let cx = c.x
-    let cz = c.z
-
-    for sidx in 0..atlas.sets.len() {
-        let .RandomSpread { spacing, separation, salt, triangular, frequency, freq_kind, excl_set, excl_chunks, .. } = atlas.sets[sidx].placement else { continue }
-        let max_rad = -1i32
-        for e in atlas.sets[sidx].entries {
-            if atlas.defs.get_view(e.structure) is .Some(d) {
-                if d.dim == dim {
-                    let sr = search_radius(d.kind)
-                    if (d.kind is .BuriedTreasure || sr > 0) && sr > max_rad { max_rad = sr }
-                }
-            }
-        }
-        if max_rad < 0 { continue }
-
-        let min_rx = structures.floor_div(cx - max_rad, spacing)
-        let max_rx = structures.floor_div(cx + max_rad, spacing)
-        let min_rz = structures.floor_div(cz - max_rad, spacing)
-        let max_rz = structures.floor_div(cz + max_rad, spacing)
-        for rx in min_rx..max_rx + 1 {
-            for rz in min_rz..max_rz + 1 {
-                let (scx, scz) = structures.random_spread_chunk(atlas.seed, spacing, separation, salt, triangular, rx, rz)
-                if (scx - cx).abs() > max_rad || (scz - cz).abs() > max_rad { continue }
-                if !structures.frequency_ok(atlas.seed, salt, frequency, freq_kind, scx, scz) { continue }
-                if !excl_set.is_empty() && excl_chunks > 0 {
-                    if !atlas.is_placement_chunk(sidx, scx, scz) { continue }
-                }
-                let .Some(sname) = atlas.pick_at(sidx, scx, scz, dim) else { continue }
-                let .Some(def) = atlas.defs.lookup(sname) else { continue }
-                match def.kind {
-                    .Igloo => place_igloo(mut c, atlas, store, mut pcache, scx, scz, t),
-                    .Shipwreck => place_shipwreck(mut c, atlas, store, mut pcache, def, scx, scz, t),
-                    .OceanRuin => place_ocean_ruin(mut c, atlas, store, mut pcache, def, scx, scz, t),
-                    .RuinedPortal => place_ruined_portal(mut c, atlas, store, mut pcache, def, scx, scz, t),
-                    .DesertPyramid => place_desert_pyramid(mut c, atlas, scx, scz, t),
-                    .JungleTemple => place_jungle_pyramid(mut c, atlas, scx, scz, t),
-                    .SwampHut => {
-                        place_swamp_hut(mut c, atlas, scx, scz, t)
-                        let bx = swamp_hut_box(atlas, scx, scz)
-                        struct_spawns.add_box(mut c, rules, "minecraft:swamp_hut", bx, true)
-                        struct_spawns.add_box(mut c, rules, "minecraft:swamp_hut", bx, false)
-                    },
-                    .BuriedTreasure => place_buried_treasure(mut c, atlas, scx, scz, t),
-                    .NetherFossil => place_nether_fossil(mut c, atlas, store, mut pcache, def, scx, scz, t),
-                    .EndCity => place_end_city(mut c, atlas, store, mut pcache, scx, scz, t),
-                    _ => (),
-                }
-            }
-        }
-    }
+/// Puts the End cities into a chunk. Nothing else of this file stands in the End.
+pub fn apply_chunk(mut c: chunk.Chunk, atlas: structures.Atlas, store: plans.Store, mut pcache: plans.Cache, dim: u8, t: blocks.Table) needs { std.sys.Fs } {
+    if !atlas.loaded || dim != dims.END { return }
+    let starts: Vec<(i32, i32)> = []
+    each(atlas, dim, c.x, c.z) { def, x, z => if def.kind is .EndCity { starts.push((x, z)) } }
+    for (x, z) in starts { place_end_city(mut c, atlas, store, mut pcache, x, z, t) }
 }

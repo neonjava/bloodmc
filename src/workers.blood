@@ -69,25 +69,37 @@ priv struct Tools {
     layouts: jigsaw.LayoutCache
     built: built.Cache
     atlas: structures.Atlas
+    grounds: singles.Grounds
 }
 
 /// Bare land, and which parts of buildings come into it later. The heights are those of the bare land,
 /// as the official game keeps them.
-/// TODO: buildings of one plan and those built by rules also have their turn among the plants.
+/// TODO: buildings that are built by rules also have their turn among the plants.
 priv fn raise(k: Known, mut w: Tools, dim: u8, x: i32, z: i32) -> area.Raw needs { std.sys.Fs } {
     let zones = chunk.Chunk.empty_for(x, z, dims.min_y(dim), 0)
     let near = jigsaw.around(w.atlas, k.pools, mut w.layouts, dim, x, z) { lay => struct_spawns.add_jigsaw(mut zones, k.struct_spawns, lay) }
+    let others = singles.around(w.atlas, k.pools, mut w.grounds, dim, x, z, k.table) { a, b =>
+        let own = caves.Memory.new()
+        k.land.make(a, b, k.table, mut own)
+    }
+    for one in others { if one.ground is .Some(mode) { near.fit.boxes.push(plans.BeardBox { box3: one.around, ground_delta: 0, mode }) } }
     let c = if dim == dims.NETHER { k.nether.make_bearded(x, z, k.table, near.fit) } else { k.land.make_bearded(x, z, k.table, mut w.memory, near.fit) }
     c.zones = zones.zones.clone()
     let raw = area.Raw.new(move c, k.table)
     raw.homes = near.homes.clone()
+    raw.singles = move others
+    for one in raw.singles {
+        if !(one.kind is .SwampHut) { continue }
+        struct_spawns.add_box(mut raw.c, k.struct_spawns, "minecraft:swamp_hut", one.around, true)
+        struct_spawns.add_box(mut raw.c, k.struct_spawns, "minecraft:swamp_hut", one.around, false)
+    }
     build(k, mut w, mut raw.c, dim)
     raw
 }
 
 /// Puts the other buildings into a chunk.
 priv fn build(k: Known, mut w: Tools, mut c: chunk.Chunk, dim: u8) needs { std.sys.Fs } {
-    singles.apply_chunk(mut c, w.atlas, k.plans, mut w.plans, k.struct_spawns, dim, k.table)
+    singles.apply_chunk(mut c, w.atlas, k.plans, mut w.plans, dim, k.table)
     built.apply_chunk(mut c, mut w.atlas, k.plans, mut w.plans, mut w.built, k.struct_spawns, dim, k.table)
 }
 
@@ -95,7 +107,7 @@ priv fn build(k: Known, mut w: Tools, mut c: chunk.Chunk, dim: u8) needs { std.s
 /// the Nether.
 pub fn work(k: Known, over: std.sync.Mutex<area.Store>, under: std.sync.Mutex<area.Store>, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let scratch = chunk.Scratch.new(k.table.count(), k.biomes)
-    let tools = Tools { memory: caves.Memory.new(), plans: plans.Cache.new(), layouts: jigsaw.LayoutCache.new(), built: built.Cache.new(), atlas: k.structs.clone() }
+    let tools = Tools { memory: caves.Memory.new(), plans: plans.Cache.new(), layouts: jigsaw.LayoutCache.new(), built: built.Cache.new(), atlas: k.structs.clone(), grounds: singles.Grounds.new() }
     loop {
         let job = jobs.recv() catch { _ => break }
         let result: Done = match move job {
