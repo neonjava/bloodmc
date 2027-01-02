@@ -16,7 +16,9 @@ pub enum Ask {
     Yes
     Blocks { of: Vec<u16>, by: wire.Block }
     Tag { tag: str, by: wire.Block }
-    Wet { by: wire.Block }
+    /// One of these fluids: still water, flowing water, lava, none.
+    Fluid { still: bool, flowing: bool, lava: bool, none: bool, by: wire.Block }
+    Replaceable { by: wire.Block }
     Solid { by: wire.Block }
     Survives { state: u16, by: wire.Block }
     All { of: Vec<Ask> }
@@ -212,7 +214,20 @@ pub fn ask(v: std.json.Value, t: blocks.Table) -> Ask {
         "minecraft:true" => .Yes,
         "minecraft:matching_blocks" => .Blocks { of: list_of(growth.view_or(v, "blocks"), t), by: by(v) },
         "minecraft:matching_block_tag" => .Tag { tag: tag_of(v, "tag"), by: by(v) },
-        "minecraft:matching_fluids" => .Wet(by(v)),
+        "minecraft:matching_fluids" => {
+            let names: Vec<str> = []
+            let list = growth.view_or(v, "fluids")
+            if list.as_str() is .Some(one) { names.push(one.clone()) }
+            for i in 0..list.len() { if (list.at(i) catch { _ => .Null }).as_str() is .Some(one) { names.push(one.clone()) } }
+            .Fluid {
+                still: names.contains("minecraft:water")
+                flowing: names.contains("minecraft:flowing_water")
+                lava: names.contains("minecraft:lava") || names.contains("minecraft:flowing_lava")
+                none: names.contains("minecraft:empty")
+                by: by(v)
+            }
+        },
+        "minecraft:replaceable" => .Replaceable(by(v)),
         "minecraft:solid" | "minecraft:has_sturdy_face" => .Solid(by(v)),
         "minecraft:would_survive" => match growth.state_of(growth.view_or(v, "state"), t) {
             .Some(state) => .Survives { state, by: by(v) },
@@ -235,7 +250,13 @@ pub fn Ask.holds(a: Ask, s: growth.Site, t: blocks.Table, at: wire.Block) -> boo
         .Yes => true,
         .Blocks { of, by } => of.contains(t.block(s.look(moved(at, by)))),
         .Tag { tag, by } => t.is(s.look(moved(at, by)), tag),
-        .Wet(by) => t.has(s.look(moved(at, by)), blocks.HAS_WATER),
+        .Fluid { still, flowing, lava, none, by } => {
+            let there = s.look(moved(at, by))
+            if t.has(there, blocks.HAS_WATER) {
+                if t.block(there) == t.block(t.id("minecraft:water") ?? AIR) && t.value(there, "level") != "0" { flowing } else { still }
+            } else if t.has(there, blocks.LIQUID) { lava } else { none }
+        },
+        .Replaceable(by) => t.has(s.look(moved(at, by)), blocks.REPLACEABLE),
         .Solid(by) => t.has(s.look(moved(at, by)), blocks.SOLID),
         .Survives { state, by } => {
             let place = moved(at, by)
@@ -662,7 +683,7 @@ pub fn Kind.put(k: Kind, mut s: growth.Site, t: blocks.Table, at: wire.Block, mu
                 }
             }
             let room = 0i32
-            while room < long && s.look(at_up(at, room)) == AIR { room += 1 }
+            while room <= long && s.look(at_up(at, room)) == AIR { room += 1 }
             let stem = t.with(t.with(t.with(state, "age", "1"), "leaves", "none"), "stage", "0")
             for i in 0..room {
                 let left = room - 1 - i
