@@ -91,6 +91,7 @@ priv enum Kind {
     Hidden { of: hidden.Kind }
     Huge { mushroom: huge.Mushroom }
     Ice { spike: spikes.Spike }
+    Fossil { of: fossils.Fossil }
     /// Snow and ice for the whole chunk.
     Freeze
     Nothing
@@ -486,6 +487,10 @@ priv fn Growth.feature(mut g: Growth, v: std.json.Value, name: str, t: blocks.Ta
         "minecraft:freeze_top_layer" => .Freeze,
         "minecraft:spike" => match spikes.read(v, t) {
             .Some(spike) => .Ice(move spike),
+            .None => .Nothing,
+        },
+        "minecraft:fossil" => match fossils.read(v, g.dir, t) {
+            .Some(of) => .Fossil { of: move of },
             .None => .Nothing,
         },
         "minecraft:huge_red_mushroom" | "minecraft:huge_brown_mushroom" => match huge.read(v, t, kind == "minecraft:huge_red_mushroom") {
@@ -1110,6 +1115,7 @@ priv fn Growth.run(g: Growth, mut s: Site, t: blocks.Table, id: u32, root: u32, 
                 for x in at.x..at.x + 16 { g.frost.column(mut s.c, t, x, s.top(t, x, z, false), z) }
             }
         },
+        .Fossil { of } => fossils.put(of, mut s, t, at, mut r),
         .Hidden(of) => {
             let places = of.put(mut s, t, at, mut r)
             if of is .Sculk(_) { s.failed = places.is_empty() }
