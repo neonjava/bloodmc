@@ -1,5 +1,5 @@
 /// Unit tests for template coordinate transforms, block state rotation/mirroring,
-/// roster entity filtering, and beardifier density math.
+/// roster entity filtering, and how the ground is fitted to buildings.
 namespace plans_tests
 
 test "coordinate transforms match vanilla mirror-then-rotate" {
@@ -36,23 +36,23 @@ test "roster filter accepts roster mobs and rejects unknown mobs" {
     assert !plans.in_roster("item_frame")
 }
 
-test "beardifier builds support below ground_y and carves air above" {
+test "the ground reaches up to a building and is taken away above its floor" {
     let b = plans.BeardBox {
         box3: plans.Box3 { min_x: 0, min_y: 64, min_z: 0, max_x: 8, max_y: 70, max_z: 8 },
         ground_delta: 0,
         mode: .BeardThin,
     }
     // Below floor (y = 62): positive density (adds ground support)
-    assert plans.beard_density([b], 4, 62, 4) > 0.0
+    assert plans.Fit { boxes: [b], meets: [] }.at(4, 62, 4) > 0.0
     // Above floor (y = 65): negative density (carves hill above piece)
-    assert plans.beard_density([b], 4, 65, 4) < 0.0
+    assert plans.Fit { boxes: [b], meets: [] }.at(4, 65, 4) < 0.0
     // Far away: zero density
-    assert plans.beard_density([b], 50, 64, 50) == 0.0
+    assert plans.Fit { boxes: [b], meets: [] }.at(50, 64, 50) == 0.0
     // Bury mode adds positive density around box
     let bury = plans.BeardBox {
         box3: plans.Box3 { min_x: 0, min_y: 30, min_z: 0, max_x: 8, max_y: 36, max_z: 8 },
         ground_delta: 0,
         mode: .Bury,
     }
-    assert plans.beard_density([bury], 4, 33, 4) > 0.5
+    assert plans.Fit { boxes: [bury], meets: [] }.at(4, 33, 4) > 0.5
 }

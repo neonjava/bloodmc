@@ -119,7 +119,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Poll
         // TODO: the villages and strongholds of flat worlds.
         let struct_atlas = if o.structures && !o.flat { structures.load(o.data, level.seed, registries, ground.sampler(), nether_gen.sampler(), end_gen.sampler()) } else { structures.empty() }
         let plan_store = plans.load_store(o.data, table)
-        let pool_book = jigsaw.load_pools(o.data)
+        let pool_book = jigsaw.load_pools(o.data, plan_store, table)
+        ground.learn(pool_book.plants(), table)?
+        if struct_atlas.loaded { struct_atlas.learn(pool_book) }
         let srules = struct_spawns.load(o.data)
         let info = join.info(registries, level.seed, o.players, o.view.to_u32(), o.view.to_u32(), ground.spawn(), o.flat)?
         let .Some(player_type) = registries.number("minecraft:entity_type", "minecraft:player") else { fail registry.Problem { what: "there is no player" } }

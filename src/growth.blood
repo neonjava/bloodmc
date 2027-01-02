@@ -73,6 +73,8 @@ priv enum Kind {
     Ore { size: u32, hidden: f32, targets: Vec<Ore> }
     ScatteredOre { size: u32, hidden: f32, targets: Vec<Ore> }
     Plant { states: Vec<(u16, u32)> }
+    /// A heap of hay, melons, snow and others in villages. `turned` lie in all directions.
+    Pile { states: Vec<(u16, u32)>, turned: bool }
     /// A plant whose kind depends on the place.
     Flower { chooser: flowers.Chooser }
     /// `rules` are asked first, the plain state is for what none of them takes.
@@ -495,6 +497,10 @@ priv fn Growth.feature(mut g: Growth, v: std.json.Value, name: str, t: blocks.Ta
             if from.as_str() is .Some(plain) { if state_of(from, t) is .None { from = density.json(g.dir, "block_state_provider", plain)? } }
             if flowers.read(from, t) is .Some(chooser) { .Flower(move chooser) } else { .Plant(states(from, t)) }
         },
+        "minecraft:block_pile" => {
+            let from = density.part(v, "state_provider")?
+            .Pile { states: states(if view_or(from, "type").as_str() == .Some("minecraft:rotated") { density.part(from, "state")? } else { from }, t), turned: view_or(from, "type").as_str() == .Some("minecraft:rotated") }
+        },
         "minecraft:block_column" => {
             let pieces: Vec<hidden.Piece> = []
             let layers = density.part(v, "layers")?
@@ -717,6 +723,36 @@ priv fn Site.plant(mut s: Site, t: blocks.Table, at: wire.Block, state: u16) {
     s.c.set(at.x, at.y, at.z, state)
 }
 
+/// Puts a heap down, 5 or 7 blocks long and wide and two rows high. What is further from the middle comes
+/// less often, and a few blocks lie anywhere. On paths only every second one stays.
+/// Measured on 1,600 heaps of the official server: the chance is 0.71 in the middle, and falls by 0.1
+/// for each block of the squared distance, down to 0.03. The order of draws is from heaps in official
+/// villages: of the six orders only this one gives the same blocks.
+priv fn Site.pile(mut s: Site, t: blocks.Table, at: wire.Block, list: Vec<(u16, u32)>, turned: bool, mut r: rng.Rng) {
+    // The lowest rows of the world stay free.
+    if at.y < s.c.min_y + 5 { return }
+    let wide = 2 + r.below(2).to_i32()
+    let long = 2 + r.below(2).to_i32()
+    for dz in -long..long + 1 {
+        for dy in 0i32..2 {
+            for dx in -wide..wide + 1 {
+                let far = (dx * dx + dz * dz).to_f32()
+                let more = r.part() * 10.0
+                if far > more - r.part() * 6.0 { if r.part() >= 0.031 { continue } }
+                let here = wire.Block { x: at.x + dx, y: at.y + dy, z: at.z + dz }
+                if !t.has(s.look(here), blocks.IS_AIR) { continue }
+                let below = s.look(wire.Block { x: here.x, y: here.y - 1, z: here.z })
+                if support.short(t, below) == "dirt_path" {
+                    if !r.coin() { continue }
+                } else if !t.has(below, blocks.OPAQUE) { continue }
+                let state = pick(list, mut r)
+                if turned { state = t.with(state, "axis", ["x", "y", "z"][r.below(3).to_u64()]) }
+                s.put(here, state)
+            }
+        }
+    }
+}
+
 /// A moss carpet goes up the walls beside it. Measured on 366 official sides with two blocks of wall
 /// and air above: 179 go up a second block.
 priv fn Site.climb(mut s: Site, t: blocks.Table, at: wire.Block, state: u16, mut r: rng.Rng) {
@@ -794,14 +830,42 @@ fn Site.stands(s: Site, t: blocks.Table, x: i32, y: i32, z: i32, state: u16) -> 
     if ground.is_empty() { t.has(below, blocks.SOLID) && !t.is(below, "leaves") } else { t.is(below, ground) }
 }
 
-/// Decorates the chunk in the middle. What belongs to its neighbours is returned.
-pub fn Growth.decorate(g: Growth, move c: area.Area, t: blocks.Table) -> (chunk.Chunk, Vec<Spill>) {
+/// Reads plants that buildings have, which no biome may name.
+pub fn Growth.learn(mut g: Growth, names: Vec<str>, t: blocks.Table) needs { std.sys.Fs } fails { registry.Problem } {
+    for name in names { let _ = g.named(name, t)? }
+}
+
+/// Puts a building into the chunk in the middle. Its plants and chests draw from one luck, in the order
+/// of its parts.
+priv fn Growth.house(g: Growth, mut s: Site, t: blocks.Table, pools: jigsaw.Pools, home: jigsaw.Home, seed: i64) {
+    let r = rng.of_feature(seed, home.place, home.step)
+    for p in home.pieces {
+        if pools.parts[p.part.to_u64()].elem is .Feature { feature } {
+            let .Some(id) = g.names.lookup_str(feature) else { continue }
+            g.run(mut s, t, id, id, 0, wire.Block { x: p.at.0, y: p.at.1, z: p.at.2 }, mut r, home.step.to_u64())
+        } else { s.c.lay(pools, home, p, g.seed, mut r, t) }
+    }
+}
+
+/// How many steps there are: all that the data files name.
+const STEPS: u64 = 11
+/// More than any step has kinds of buildings.
+const MOST_BUILDINGS: u32 = 64
+
+/// Decorates the chunk in the middle. In each step buildings come before plants and ores. What belongs
+/// to its neighbours is returned.
+pub fn Growth.decorate(g: Growth, move c: area.Area, t: blocks.Table, pools: jigsaw.Pools) -> (chunk.Chunk, Vec<Spill>) {
     let biomes = c.biomes()
     let present = biomes.items_view().to_vec()
     let s = Site { c: move c }
     let seed = rng.growth_seed(g.seed, s.c.x * 16, s.c.z * 16)
     let start = wire.Block { x: s.c.x * 16, y: g.min_y, z: s.c.z * 16 }
-    for step in 0..g.order.len() {
+    let homes = s.c.homes()
+    for step in 0..STEPS {
+        for place in 0..MOST_BUILDINGS {
+            for home in homes { if home.step.to_u64() == step && home.place == place { g.house(mut s, t, pools, home, seed) } }
+        }
+        if step >= g.order.len() { continue }
         for place in 0..g.order[step].len() {
             let id = g.order[step][place]
             let here = false
@@ -820,15 +884,15 @@ pub fn Growth.decorate(g: Growth, move c: area.Area, t: blocks.Table) -> (chunk.
 
 /// A chunk with all that grows in it after the neighbours that have an earlier turn, and what reaches
 /// into those. Neighbours with a later turn find the rest themselves.
-pub fn Growth.grown(g: Growth, store: std.sync.Mutex<area.Store>, x: i32, z: i32, t: blocks.Table, make: (i32, i32) -> area.Raw) -> (chunk.Chunk, Vec<Spill>) needs { std.sys.Clock } {
-    let one = g.settled(store, x, z, t, make)
+pub fn Growth.grown(g: Growth, store: std.sync.Mutex<area.Store>, x: i32, z: i32, t: blocks.Table, pools: jigsaw.Pools, make: (i32, i32) -> area.Raw) -> (chunk.Chunk, Vec<Spill>) needs { std.sys.Clock } {
+    let one = g.settled(store, x, z, t, pools, make)
     let own = area.turn(x, z)
     let spill: Vec<Spill> = []
     for s in one.spill { if area.turn(s.x >> 4, s.z >> 4) < own { spill.push(s.clone()) } }
     (one.c.clone(), move spill)
 }
 
-priv fn Growth.settled(g: Growth, store: std.sync.Mutex<area.Store>, x: i32, z: i32, t: blocks.Table, make: (i32, i32) -> area.Raw) -> area.Grown needs { std.sys.Clock } {
+priv fn Growth.settled(g: Growth, store: std.sync.Mutex<area.Store>, x: i32, z: i32, t: blocks.Table, pools: jigsaw.Pools, make: (i32, i32) -> area.Raw) -> area.Grown needs { std.sys.Clock } {
     let (known, mine) = store.with { mut s => s.ask_grown(x, z) }
     if known is .Some(one) { return one }
     if !mine { if area.wait_grown(store, x, z) is .Some(one) { return one } }
@@ -837,12 +901,12 @@ priv fn Growth.settled(g: Growth, store: std.sync.Mutex<area.Store>, x: i32, z: 
         for i in 0i32..9 {
             let cx = x + i % 3 - 1
             let cz = z + i / 3 - 1
-            if area.turn(cx, cz) == turn { early.push(g.settled(store, cx, cz, t, make)) }
+            if area.turn(cx, cz) == turn { early.push(g.settled(store, cx, cz, t, pools, make)) }
         }
     }
     let a = area.gather(store, x, z, t, make)
     a.join(move early, t)
-    let (c, spill) = g.decorate(move a, t)
+    let (c, spill) = g.decorate(move a, t, pools)
     let one = area.Grown { c: move c, spill: move spill }
     store.with { mut s => s.keep_grown(one.clone()) }
     one
@@ -852,7 +916,7 @@ priv fn Growth.settled(g: Growth, store: std.sync.Mutex<area.Store>, x: i32, z: 
 pub fn Growth.alone(g: Growth, move c: chunk.Chunk, t: blocks.Table, name: str, at: wire.Block, seed: u64) -> Vec<(wire.Block, Option<u16>, u16)> {
     let .Some(id) = g.alone.lookup_str(name) else { return [] }
     let before = c.clone()
-    let s = Site { c: area.Area.new([area.Raw { c: move c, floor: Vec.filled<i32>(256, at.y), surface: Vec.filled<i32>(256, at.y) }]) }
+    let s = Site { c: area.Area.new([area.Raw { c: move c, floor: Vec.filled<i32>(256, at.y), surface: Vec.filled<i32>(256, at.y), homes: [] }]) }
     let r = rng.of_seed(seed.cast_signed())
     g.run(mut s, t, id, id, 0, at, mut r, 0)
     let out: Vec<(wire.Block, Option<u16>, u16)> = []
@@ -972,6 +1036,7 @@ priv fn Growth.run(g: Growth, mut s: Site, t: blocks.Table, id: u32, root: u32, 
     match g.placed[i].kind {
         .Ore { size, hidden, targets } => vein(mut s, t, at, size, hidden, targets, mut r),
         .ScatteredOre { size, hidden, targets } => scattered_vein(mut s, t, at, size, hidden, targets, mut r),
+        .Pile { states, turned } => s.pile(t, at, states, turned, mut r),
         .Plant(list) => {
             let state = pick(list, mut r)
             s.plant(t, at, state)

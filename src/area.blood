@@ -16,6 +16,8 @@ pub struct Raw {
     pub floor: Vec<i32>
     /// The same with water and lava counted as ground.
     pub surface: Vec<i32>
+    /// Parts of buildings that come into it, in their order.
+    pub homes: Vec<jigsaw.Home>
 }
 
 pub struct Area {
@@ -42,7 +44,7 @@ pub fn Raw.new(move c: chunk.Chunk, t: blocks.Table) -> Raw {
             floor.push(y)
         }
     }
-    Raw { c: move c, floor: move floor, surface: move surface }
+    Raw { c: move c, floor: move floor, surface: move surface, homes: [] }
 }
 
 /// `parts` are the nine chunks around the middle by z and x.
@@ -110,6 +112,16 @@ pub fn Area.biomes(a: Area) -> std.Set<u8> {
     let out: std.Set<u8> = std.Set.new()
     for b in a.parts[a.parts.len() / 2].c.biomes { let _ = out.insert(b) }
     out
+}
+
+/// The buildings of the chunk in the middle.
+pub fn Area.homes(a: Area) -> Vec<jigsaw.Home> { a.parts[a.parts.len() / 2].homes.clone() }
+
+/// Puts a part of a building into the chunk in the middle. The others get theirs in their own turn.
+pub fn Area.lay(mut a: Area, pools: jigsaw.Pools, home: jigsaw.Home, p: assembly.Piece, world: i64, mut r: rng.Rng, t: blocks.Table) {
+    let mid = a.parts.len() / 2
+    let tops = a.parts[mid].surface.clone()
+    jigsaw.lay(mut a.parts[mid].c, pools, home, p, world, tops, mut r, t)
 }
 
 /// Gives a block that was just put here what it keeps inside.

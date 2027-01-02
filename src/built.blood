@@ -1082,8 +1082,8 @@ priv fn place_mansion(mut c: chunk.Chunk, atlas: structures.Atlas, store: plans.
     // 3. Place official `woodland_mansion/*.nbt` interior room templates on floors 1 & 2!
     if store.has_templates {
         // Grand entrance on south wall.
-        if pcache.get(store, "minecraft:woodland_mansion/entrance", t) is .Some(ent_tpl) {
-            plans.place_into_chunk(mut c, store, ent_tpl, plans.PlaceOpts {
+        if pcache.find(store, "minecraft:woodland_mansion/entrance", t) is .Some(ent_tpl) {
+            plans.place_into_chunk(mut c, store, pcache.all[ent_tpl], plans.PlaceOpts {
                 ox: ox + 16, oy: oy + 1, oz, mirror: .None, rot: .Rot0, palette_idx: 0, proc_name: "",
                 ignore_waterlogging: true, keep_air: true, seed,
                 chest_loot: "minecraft:chests/woodland_mansion",
@@ -1091,16 +1091,16 @@ priv fn place_mansion(mut c: chunk.Chunk, atlas: structures.Atlas, store: plans.
         }
         // 1st floor 2x2 rooms + 1x1 rooms on left & right of central corridor.
         let r2a = MANSION_2X2_A[r.below(MANSION_2X2_A.len.to_u32()).to_u64()]
-        if pcache.get(store, r2a, t) is .Some(t2a) {
-            plans.place_into_chunk(mut c, store, t2a, plans.PlaceOpts {
+        if pcache.find(store, r2a, t) is .Some(t2a) {
+            plans.place_into_chunk(mut c, store, pcache.all[t2a], plans.PlaceOpts {
                 ox: ox + 2, oy: oy + 1, oz: oz + 10, mirror: .None, rot: .Rot0, palette_idx: 0, proc_name: "",
                 ignore_waterlogging: true, keep_air: true, seed: seed ^ 11,
                 chest_loot: "minecraft:chests/woodland_mansion",
             }, t)
         }
         let r2b = MANSION_2X2_B[r.below(MANSION_2X2_B.len.to_u32()).to_u64()]
-        if pcache.get(store, r2b, t) is .Some(t2b) {
-            plans.place_into_chunk(mut c, store, t2b, plans.PlaceOpts {
+        if pcache.find(store, r2b, t) is .Some(t2b) {
+            plans.place_into_chunk(mut c, store, pcache.all[t2b], plans.PlaceOpts {
                 ox: ox + 28, oy: oy + 1, oz: oz + 10, mirror: .None, rot: .Rot0, palette_idx: 0, proc_name: "",
                 ignore_waterlogging: true, keep_air: true, seed: seed ^ 12,
                 chest_loot: "minecraft:chests/woodland_mansion",
@@ -1110,8 +1110,8 @@ priv fn place_mansion(mut c: chunk.Chunk, atlas: structures.Atlas, store: plans.
         for gx in [2i32, 11, 28, 37] {
             for gz in [10i32, 28] {
                 let rn = MANSION_1X1_B[r.below(MANSION_1X1_B.len.to_u32()).to_u64()]
-                if pcache.get(store, rn, t) is .Some(rtpl) {
-                    plans.place_into_chunk(mut c, store, rtpl, plans.PlaceOpts {
+                if pcache.find(store, rn, t) is .Some(rtpl) {
+                    plans.place_into_chunk(mut c, store, pcache.all[rtpl], plans.PlaceOpts {
                         ox: ox + gx, oy: oy + 8, oz: oz + gz, mirror: .None, rot: .Rot0, palette_idx: 0, proc_name: "",
                         ignore_waterlogging: true, keep_air: true, seed: seed ^ (gx * 31 + gz).to_i64(),
                         chest_loot: "minecraft:chests/woodland_mansion",
@@ -1120,8 +1120,8 @@ priv fn place_mansion(mut c: chunk.Chunk, atlas: structures.Atlas, store: plans.
             }
         }
         let r12 = MANSION_1X2_A[r.below(MANSION_1X2_A.len.to_u32()).to_u64()]
-        if pcache.get(store, r12, t) is .Some(t12) {
-            plans.place_into_chunk(mut c, store, t12, plans.PlaceOpts {
+        if pcache.find(store, r12, t) is .Some(t12) {
+            plans.place_into_chunk(mut c, store, pcache.all[t12], plans.PlaceOpts {
                 ox: ox + 12, oy: oy + 15, oz: oz + 12, mirror: .None, rot: .Rot0, palette_idx: 0, proc_name: "",
                 ignore_waterlogging: true, keep_air: true, seed: seed ^ 21,
                 chest_loot: "minecraft:chests/woodland_mansion",

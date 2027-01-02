@@ -177,27 +177,21 @@ pub fn add_box(mut c: chunk.Chunk, rules: Rules, struct_name: str, box3: plans.B
 }
 
 /// Attaches bounding boxes for all jigsaw `layouts` that define `spawn_overrides` onto chunk `c`.
-pub fn add_jigsaw(mut c: chunk.Chunk, rules: Rules, layouts: [jigsaw.Layout]) {
-    if rules.rules.is_empty() || layouts.len == 0 { return }
+pub fn add_jigsaw(mut c: chunk.Chunk, rules: Rules, lay: jigsaw.Layout) {
+    if rules.rules.is_empty() { return }
     let x0 = c.x * 16
     let z0 = c.z * 16
     let x1 = x0 + 15
     let z1 = z0 + 15
-    for lay in layouts {
-        let .Some(rid) = rules.by_name.lookup(lay.struct_name) else { continue }
-        if !lay.total_box.intersects_xz(x0, z0, x1, z1) { continue }
-        c.zones.push(Zone { rule: rid, is_piece: false, box3: lay.total_box })
-        for p in lay.pieces {
-            if p.bbox.intersects_xz(x0, z0, x1, z1) {
-                c.zones.push(Zone { rule: rid, is_piece: true, box3: p.bbox })
-            }
-        }
-    }
+    let .Some(rid) = rules.by_name.lookup(lay.struct_name) else { return }
+    if !lay.total_box.intersects_xz(x0, z0, x1, z1) { return }
+    c.zones.push(Zone { rule: rid, is_piece: false, box3: lay.total_box })
+    for p in lay.pieces { if p.space.intersects_xz(x0, z0, x1, z1) { c.zones.push(Zone { rule: rid, is_piece: true, box3: p.space }) } }
 }
 
 /// Populates `c.zones` for a chunk loaded from disk by checking only structure sets whose
 /// structures declare `spawn_overrides` (fast: 6 sets total, zero layout work outside them).
-pub fn collect_loaded(mut c: chunk.Chunk, atlas: structures.Atlas, pools: jigsaw.Pools, store: plans.Store, mut pcache: plans.Cache, mut lcache: jigsaw.LayoutCache, mut bcache: built.Cache, rules: Rules, dim: u8, t: blocks.Table) needs { std.sys.Fs } {
+pub fn collect_loaded(mut c: chunk.Chunk, atlas: structures.Atlas, pools: jigsaw.Pools, mut lcache: jigsaw.LayoutCache, mut bcache: built.Cache, rules: Rules, dim: u8, t: blocks.Table) needs { std.sys.Fs } {
     if !atlas.loaded || rules.rules.is_empty() { return }
     let cx = c.x
     let cz = c.z
@@ -239,8 +233,8 @@ pub fn collect_loaded(mut c: chunk.Chunk, atlas: structures.Atlas, pools: jigsaw
                 let .Some(def) = atlas.defs.lookup(sname) else { continue }
                 match def.kind {
                     .Jigsaw => {
-                        if jigsaw.layout_at(atlas, pools, store, mut pcache, mut lcache, def, scx, scz, t) is .Some(lay) {
-                            add_jigsaw(mut c, rules, [lay])
+                        if jigsaw.layout_at(atlas, pools, mut lcache, def, scx, scz) is .Some(lay) {
+                            add_jigsaw(mut c, rules, lay)
                         }
                     },
                     .SwampHut => {

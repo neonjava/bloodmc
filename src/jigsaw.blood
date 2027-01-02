@@ -3,13 +3,11 @@
 ///
 /// Why: jigsaw structures assemble themselves recursively from `worldgen/template_pool/**/*.json`
 /// and `structure/*.nbt` templates connected via `minecraft:jigsaw` blocks, with pool aliases,
-/// terrain-matching projection, and beardifier/bury terrain adaptation.
-/// Done: recursive template pool loading (all 245 official pools), `single_pool_element`,
-/// `legacy_single_pool_element`, `list_pool_element`, `empty_pool_element`, pool aliases
-/// (`direct`, `random`, `random_group`), `start_jigsaw_name` anchoring, priority-ordered BFS
-/// jigsaw attachment with interior/exterior bounding-box checks, `terrain_matching` surface
-/// projection for roads, beardifier box export, and per-worker structure layout caching.
-/// TODO: `feature_pool_element` tree placement inside village/camp decoration pools.
+/// road parts that follow the ground, and ground that is fitted to the buildings.
+/// Done: loading all pools with the size and joints of their parts; putting the parts of a building
+/// (`assembly`) into chunks, roads along the ground; the ground that fits itself to them; a store of
+/// buildings for each worker.
+/// Trees, flowers and hay in pools grow in `growth`, in their turn between the other parts.
 /// Sources: minecraft.wiki `Jigsaw`, `Template pool`, `Village`, `Pillager Outpost`,
 /// `Ancient City`, `Trail Ruins`, `Trial Chambers`, `Bastion Remnant`; official 26.3
 /// `worldgen/template_pool/**/*.json`, `worldgen/structure/*.json`, and `structure/*.nbt`.
@@ -18,14 +16,14 @@ namespace jigsaw
 /// Search radius in chunks around a chunk `(cx, cz)` for nearby jigsaw structure starts.
 /// `116 / 16 = 7.25`, so 8 chunks covers even Ancient Cities and Trial Chambers.
 pub const SEARCH_CHUNKS: i32 = 8
-/// Maximum assembled pieces per single jigsaw structure (guard against runaway pools).
-const MAX_PIECES: u64 = 512
 /// Maximum cached assembled structures per worker thread.
 const MAX_CACHED_PLANS: u64 = 64
 
 /// One element inside a template pool.
 pub struct SinglePart {
     pub location: str
+    /// Its number in `Pools.plans`, if there is such a file.
+    pub plan: Option<u32>
     pub processors: str
     pub keep_air: bool
     pub terrain_matching: bool
@@ -38,23 +36,67 @@ pub enum PoolElem {
     Feature { feature: str }
 }
 
-pub struct WeightedElem {
+/// Something that a pool can give, with its size and joints.
+pub struct Part {
     pub elem: PoolElem
-    pub weight: u32
+    pub shape: assembly.Shape
+    /// How far above its lowest row the ground is.
+    pub ground: i32
+    /// Whether it follows the ground, as roads do.
+    pub follows: bool
 }
 
 pub struct TemplatePool {
     pub name: str
     pub fallback: str
-    pub elements: Vec<WeightedElem>
+    /// Numbers of parts, each as often as it weighs.
+    pub list: Vec<u32>
+    pub tallest: i32
 }
 
-/// All loaded template pools from `$data/generated/data/minecraft/worldgen/template_pool/`.
+/// All pools and parts.
 pub struct Pools {
-    pub by_name: Map<str, TemplatePool>
+    pub pools: Vec<TemplatePool>
+    pub by_name: Map<str, u64>
+    pub parts: Vec<Part>
+    /// All plans that the parts name. Every worker reads them from here.
+    pub plans: Vec<plans.Template>
+    pub store: plans.Store
 }
 
-pub fn Pools.empty() -> Pools { Pools { by_name: Map.new() } }
+pub fn Pools.empty() -> Pools { Pools { pools: [], by_name: Map.new(), parts: [], plans: [], store: plans.Store.empty() } }
+
+/// A small copy with some of the pools, without the plans.
+pub fn Pools.only(p: Pools, names: Vec<str>) -> Pools {
+    let out = Pools.empty()
+    for name in names {
+        if out.by_name.contains(name) { continue }
+        let .Some(n) = p.by_name.lookup_str(name) else { continue }
+        let list: Vec<u32> = []
+        let last = Option<u32>.None
+        for part in p.pools[n].list {
+            if last != .Some(part) { out.parts.push(p.parts[part.to_u64()].clone()) }
+            last = .Some(part)
+            list.push(out.parts.len().to_u32() - 1)
+        }
+        out.by_name.insert(name.clone(), out.pools.len())
+        out.pools.push(TemplatePool { name: name.clone(), fallback: p.pools[n].fallback.clone(), list: move list, tallest: p.pools[n].tallest })
+    }
+    out
+}
+
+/// All plants that parts can be.
+pub fn Pools.plants(p: Pools) -> Vec<str> {
+    let out: Vec<str> = []
+    for one in p.parts { if one.elem is .Feature { feature } { if !out.contains(feature) { out.push(feature.clone()) } } }
+    out
+}
+
+/// Finds a pool, or the one that stands for it in `names`.
+pub fn Pools.find(p: Pools, names: Map<str, str>, name: str) -> Option<u64> {
+    if names.get_view(name) is .Some(other) { return p.by_name.lookup_str(other) }
+    p.by_name.lookup_str(name)
+}
 
 priv fn jpart(v: std.json.Value, key: str) -> std.json.Value { v.get(key) catch { _ => .Null } }
 
@@ -72,6 +114,7 @@ priv fn parse_single(el: std.json.Value, legacy: bool) -> SinglePart {
     let proj = jpart(el, "projection").as_str() ?? "rigid"
     SinglePart {
         location: move loc,
+        plan: .None,
         processors: procs.clone(),
         keep_air: !legacy,
         terrain_matching: proj == "terrain_matching",
@@ -98,7 +141,29 @@ priv fn parse_elem(el: std.json.Value) -> PoolElem {
     }
 }
 
-priv fn load_dir(mut out: Map<str, TemplatePool>, root: str, rel: str) needs { std.sys.Fs } {
+/// The joint that features have: they stand on what calls them.
+priv fn foot() -> assembly.Shape {
+    assembly.Shape { size: (1, 1, 1), joints: [assembly.Joint { at: (0, 0, 0), front: assembly.side("down"), top: assembly.side("south"), name: "minecraft:bottom", target: "minecraft:empty", pool: "minecraft:empty", turns: true, tried: 0, goes_on: 0 }] }
+}
+
+fn larger(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+
+/// Reads the plan of a part once, and gives its size, its joints and its number.
+priv fn shape_of(mut out: Pools, mut known: Map<str, u32>, name: str, t: blocks.Table) -> (assembly.Shape, Option<u32>) needs { std.sys.Fs } {
+    let s = assembly.Shape { size: (0, 0, 0), joints: [] }
+    if known.lookup_str(name) is .None {
+        let .Some(tpl) = plans.load(out.store, name, t) else { return (move s, .None) }
+        known.insert(name.clone(), out.plans.len().to_u32())
+        out.plans.push(tpl)
+    }
+    let plan = known.lookup_str(name)
+    let n = (plan ?? 0).to_u64()
+    s.size = (out.plans[n].sx, out.plans[n].sy, out.plans[n].sz)
+    for j in out.plans[n].jigsaws { s.joints.push(assembly.Joint { at: (j.x, j.y, j.z), front: assembly.side(j.front), top: assembly.side(j.top), name: j.name.clone(), target: j.target.clone(), pool: j.pool.clone(), turns: j.rollable, tried: j.sel_prio, goes_on: j.place_prio }) }
+    (move s, plan)
+}
+
+priv fn load_dir(mut out: Pools, mut known: Map<str, u32>, t: blocks.Table, root: str, rel: str) needs { std.sys.Fs } {
     let dir = if rel.is_empty() { root.clone() } else { "$root/$rel" }
     let entries = std.sys.Fs.list(dir) catch { _ => return }
     for entry in entries {
@@ -108,51 +173,87 @@ priv fn load_dir(mut out: Map<str, TemplatePool>, root: str, rel: str) needs { s
             let raw = registry.read("$dir/${entry.name}") catch { _ => continue }
             let val = std.json.Value.parse_bytes(raw) catch { _ => continue }
             let fallback = (jpart(val, "fallback").as_str() ?? "minecraft:empty").clone()
-            let elems: Vec<WeightedElem> = []
+            let list: Vec<u32> = []
+            let tallest = 0i32
             for item in jlist(jpart(val, "elements")) {
-                let w = (jpart(item, "weight").as_f64() ?? 1.0).to_u32()
-                if w == 0 { continue }
-                elems.push(WeightedElem { elem: parse_elem(jpart(item, "element")), weight: w })
+                let elem = parse_elem(jpart(item, "element"))
+                let shape = assembly.Shape { size: (0, 0, 0), joints: [] }
+                let follows = false
+                let ready: PoolElem = match move elem {
+                    .Empty => .Empty,
+                    .Single { part } => {
+                        let (own, plan) = shape_of(mut out, mut known, part.location, t)
+                        shape = move own
+                        part.plan = plan
+                        follows = part.terrain_matching
+                        .Single { part: move part }
+                    },
+                    .List { parts, terrain_matching } => {
+                        // The first has the joints, and the box goes around all of them.
+                        for i in 0..parts.len() {
+                            let (one, plan) = shape_of(mut out, mut known, parts[i].location, t)
+                            parts[i].plan = plan
+                            shape.size = (larger(shape.size.0, one.size.0), larger(shape.size.1, one.size.1), larger(shape.size.2, one.size.2))
+                            if i == 0 { shape.joints = one.joints.clone() }
+                        }
+                        follows = terrain_matching
+                        .List { parts: move parts, terrain_matching }
+                    },
+                    .Feature { feature } => {
+                        shape = foot()
+                        .Feature { feature: move feature }
+                    },
+                }
+                if shape.size.1 > tallest { tallest = shape.size.1 }
+                let ground = if ready is .Feature { .. } { 0i32 } else { 1i32 }
+                for _ in 0..(jpart(item, "weight").as_f64() ?? 1.0).to_u32() { list.push(out.parts.len().to_u32()) }
+                out.parts.push(Part { elem: move ready, shape: move shape, ground, follows })
             }
             let name = "minecraft:$short"
-            out.insert(name.clone(), TemplatePool { name: move name, fallback: move fallback, elements: move elems })
+            out.by_name.insert(name.clone(), out.pools.len())
+            out.pools.push(TemplatePool { name: move name, fallback: move fallback, list: move list, tallest })
         } else {
-            load_dir(mut out, root, next)
+            load_dir(mut out, mut known, t, root, next)
         }
     }
 }
 
 /// Loads all template pools from `$data/generated/data/minecraft/worldgen/template_pool`.
-pub fn load_pools(data: str) -> Pools needs { std.sys.Fs } {
-    let out: Map<str, TemplatePool> = Map.new()
-    load_dir(mut out, "$data/generated/data/minecraft/worldgen/template_pool", "")
-    Pools { by_name: move out }
+pub fn load_pools(data: str, store: plans.Store, t: blocks.Table) -> Pools needs { std.sys.Fs } {
+    let out = Pools.empty()
+    if !store.has_templates { return out }
+    out.store = store.clone()
+    let known: Map<str, u32> = Map.new()
+    load_dir(mut out, mut known, t, "$data/generated/data/minecraft/worldgen/template_pool", "")
+    out
 }
 
-/// One placed piece in an assembled jigsaw structure.
-pub struct PlacedPiece {
-    pub location: str
-    pub ox: i32
-    pub oy: i32
-    pub oz: i32
-    pub rot: plans.Rotation
-    pub bbox: plans.Box3
-    pub processors: str
-    pub keep_air: bool
-    pub terrain_matching: bool
-    pub ground_delta: i32
-    pub parent_idx: i32
-    pub interior: bool
-}
-
-/// Complete assembled jigsaw structure layout (reused across all chunks it overlaps).
+/// A building that is put together, for all chunks that it stands in.
 pub struct Layout {
     pub struct_name: str
-    pub pieces: Vec<PlacedPiece>
+    pub pieces: Vec<assembly.Piece>
     pub beards: Vec<plans.BeardBox>
+    pub meets: Vec<assembly.Meeting>
     pub total_box: plans.Box3
     pub ignore_waterlogging: bool
-    pub seed: i64
+    /// When its turn is among all that is put into a chunk.
+    pub step: u32
+    pub place: u32
+}
+
+/// What of a building stands in one chunk.
+pub struct Home {
+    pub pieces: Vec<assembly.Piece>
+    pub ignore_waterlogging: bool
+    pub step: u32
+    pub place: u32
+}
+
+/// The buildings that have to do with a chunk.
+pub struct Around {
+    pub homes: Vec<Home>
+    /// How the ground fits itself to them.
+    pub fit: plans.Fit
 }
 
 /// Per-worker cache of assembled jigsaw layouts (plus negative lookup cache for rejected starts).
@@ -177,472 +278,55 @@ priv fn LayoutCache.put(mut c: LayoutCache, key: str, move layout: Layout) {
     c.entries.insert(key.clone(), move layout)
 }
 
-/// Opposite cardinal or vertical direction.
-pub fn opposite_dir(d: str) -> str {
-    match d {
-        "north" => "south",
-        "south" => "north",
-        "east" => "west",
-        "west" => "east",
-        "up" => "down",
-        "down" => "up",
-        _ => d.clone(),
-    }
-}
-
-/// Steps 1 block along direction `d`.
-pub fn step_dir(x: i32, y: i32, z: i32, d: str) -> (i32, i32, i32) {
-    match d {
-        "north" => (x, y, z - 1),
-        "south" => (x, y, z + 1),
-        "east" => (x + 1, y, z),
-        "west" => (x - 1, y, z),
-        "up" => (x, y + 1, z),
-        "down" => (x, y - 1, z),
-        _ => (x, y, z),
-    }
-}
-
-/// Resolves `def.aliases` with `r` into a flat `alias -> target` map.
-priv fn resolve_aliases(aliases: Vec<structures.PoolAlias>, mut r: rng.Old) -> Map<str, str> {
-    let out: Map<str, str> = Map.new()
-    for a in aliases {
-        match a {
-            .Direct { alias, target } => out.insert(alias.clone(), target.clone()),
-            .Random { alias, targets } => {
-                let total = 0u32
-                for t in targets { total += t.1 }
-                if total == 0 { continue }
-                let roll = r.below(total)
-                let acc = 0u32
-                for t in targets {
-                    acc += t.1
-                    if roll < acc { out.insert(alias.clone(), t.0.clone()); break }
-                }
-            },
-            .RandomGroup { groups } => {
-                let total = 0u32
-                for g in groups { total += g.1 }
-                if total == 0 { continue }
-                let roll = r.below(total)
-                let acc = 0u32
-                for g in groups {
-                    acc += g.1
-                    if roll < acc {
-                        for pair in g.0 { out.insert(pair.0.clone(), pair.1.clone()) }
-                        break
-                    }
-                }
-            },
-        }
-    }
-    out
-}
-
-/// Builds a shuffled expansion of weighted pool elements.
-priv fn shuffled_elems(pool: TemplatePool, mut r: rng.Old) -> Vec<PoolElem> {
-    let expanded: Vec<PoolElem> = []
-    for we in pool.elements {
-        // Cap individual weight copies to avoid huge arrays while preserving ratios.
-        let reps = if we.weight > 64 { 64u32 } else { we.weight }
-        for _ in 0..reps { expanded.push(we.elem.clone()) }
-    }
-    let n = expanded.len()
-    let i = n
-    while i > 1 {
-        let j = r.below(i.to_u32()).to_u64()
-        i -= 1
-        let tmp = expanded[i].clone()
-        expanded[i] = expanded[j].clone()
-        expanded[j] = move tmp
-    }
-    expanded
-}
-
-/// Shuffles 4 rotations using `r`.
-priv fn shuffled_rots(mut r: rng.Old) -> [plans.Rotation; 4] {
-    let out: [plans.Rotation; 4] = [.Rot0, .Rot90, .Rot180, .Rot270]
-    let i = 4u32
-    while i > 1 {
-        let j = r.below(i).to_u64()
-        i -= 1
-        let k = i.to_u64()
-        let tmp = out[k]
-        out[k] = out[j]
-        out[j] = tmp
-    }
-    out
-}
-
-priv fn shuffled_indices(len: u64, mut r: rng.Old) -> Vec<u64> {
-    let out: Vec<u64> = Vec.with_capacity(len)
-    for i in 0..len { out.push(i) }
-    let i = len
-    while i > 1 {
-        let j = r.below(i.to_u32()).to_u64()
-        i -= 1
-        let tmp = out[i]
-        out[i] = out[j]
-        out[j] = tmp
-    }
-    out
-}
-
-/// Checks whether candidate box `cbox` fits without colliding against existing pieces.
-priv fn box_fits(cbox: plans.Box3, max_box: plans.Box3, pieces: [PlacedPiece], parent_idx: i32, interior: bool, parent_street: bool, is_street: bool) -> bool {
-    if cbox.min_x < max_box.min_x || cbox.max_x > max_box.max_x || cbox.min_y < max_box.min_y || cbox.max_y > max_box.max_y || cbox.min_z < max_box.min_z || cbox.max_z > max_box.max_z {
-        return false
-    }
-    if interior && !parent_street && parent_idx >= 0 {
-        let pbox = pieces[parent_idx.to_u64()].bbox
-        // Interior piece must stay within parent's box and not collide with sibling interior pieces.
-        if cbox.min_x < pbox.min_x || cbox.max_x > pbox.max_x || cbox.min_y < pbox.min_y || cbox.max_y > pbox.max_y || cbox.min_z < pbox.min_z || cbox.max_z > pbox.max_z {
-            return false
-        }
-        for i in 0..pieces.len {
-            if i.to_i32() == parent_idx { continue }
-            if pieces[i].parent_idx == parent_idx && pieces[i].interior && pieces[i].bbox.intersects(cbox) {
-                return false
-            }
-        }
-        return true
-    }
-    for i in 0..pieces.len {
-        if pieces[i].interior { continue }
-        // Concave L/T village streets (`terrain_matching`) may have houses/streets tucked into their AABB corner.
-        if (parent_street || is_street) && i.to_i32() == parent_idx { continue }
-        if !is_street && pieces[i].terrain_matching { continue }
-        if pieces[i].bbox.intersects(cbox) { return false }
-    }
-    true
-}
-
-/// Computes `ground_delta` for a template (lowest Y of a jigsaw block if any, else 1 for rigid ground pieces).
-priv fn ground_delta_of(def: structures.StructDef) -> i32 {
-    if def.adaptation is .BeardThin {
-        return 1
-    }
-    0
-}
-
-/// Assembles a complete jigsaw structure layout starting at chunk `(cx, cz)`.
-pub fn assemble(atlas: structures.Atlas, pools: Pools, store: plans.Store, mut cache: plans.Cache, def: structures.StructDef, cx: i32, cz: i32, t: blocks.Table) -> Option<Layout> needs { std.sys.Fs } {
-    if !store.has_templates || def.start_pool.is_empty() { return .None }
-    let r = rng.of_large(atlas.seed, cx, cz)
-    let aliases = resolve_aliases(def.aliases, mut r)
-    let start_pool_name = aliases.lookup(def.start_pool) ?? def.start_pool.clone()
-    let .Some(spool) = pools.by_name.lookup(start_pool_name) else { return .None }
-    if spool.elements.is_empty() { return .None }
-
-    // Pick start element and rotation.
-    let total_w = 0u32
-    for we in spool.elements { total_w += we.weight }
-    if total_w == 0 { return .None }
-    let roll = r.below(total_w)
-    let acc = 0u32
-    let start_elem = PoolElem.Empty
-    for we in spool.elements {
-        acc += we.weight
-        if roll < acc { start_elem = we.elem.clone(); break }
-    }
-    let start_parts: Vec<SinglePart> = match move start_elem {
-        .Single { part } => [move part],
-        .List { parts, .. } => move parts,
-        _ => return .None,
-    }
-    if start_parts.is_empty() { return .None }
-    let .Some(stpl) = cache.get_meta(store, start_parts[0].location, t) else { return .None }
-    let srot = plans.rot_of(r.below(4))
-
-    // Start anchor coordinate.
-    let base_y = match def.start_y {
-        .Fixed { y } => y,
-        .Uniform { min_y, max_y } => {
-            let span = if max_y >= min_y { (max_y - min_y + 1).to_u32() } else { 1u32 }
-            min_y + r.below(span).to_i32()
-        },
-    }
-    let ax = cx * 16
-    let az = cz * 16
-    let ox = ax
-    let oy = base_y
-    let oz = az
-    if !def.start_jigsaw.is_empty() {
-        for jb in stpl.jigsaws {
-            if jb.name == def.start_jigsaw {
-                let (tx, ty, tz) = plans.transform_pos(jb.x, jb.y, jb.z, .None, srot)
-                ox = ax - tx
-                oy = base_y - ty
-                oz = az - tz
-                break
-            }
-        }
-    }
-    if !def.project_heightmap.is_empty() && def.dim == dims.OVERWORLD {
-        let with_sea = def.project_heightmap != "OCEAN_FLOOR_WG"
-        let sbox0 = plans.Box3.from_size(ox, oy, oz, stpl.sx, stpl.sy, stpl.sz, .None, srot)
-        let (bcx, _, bcz) = sbox0.center()
-        let h = atlas.overworld.height_at(bcx, bcz, with_sea)
-        oy = h + base_y
-    }
-
-    let sbox = plans.Box3.from_size(ox, oy, oz, stpl.sx, stpl.sy, stpl.sz, .None, srot)
-    let (mid_x, _, mid_z) = sbox.center()
-    let dim_min_y = dims.min_y(def.dim) + def.dim_padding
-    let dim_max_y = (if def.dim == dims.NETHER { 128i32 } else { dims.max_y(def.dim) }) - 1 - def.dim_padding
-    let max_box = plans.Box3 {
-        min_x: mid_x - def.max_dist,
-        min_y: dim_min_y,
-        min_z: mid_z - def.max_dist,
-        max_x: mid_x + def.max_dist,
-        max_y: dim_max_y,
-        max_z: mid_z + def.max_dist,
-    }
-
-    let pieces: Vec<PlacedPiece> = []
+/// Puts a building together and says what of it chunks need.
+pub fn assemble(atlas: structures.Atlas, pools: Pools, def: structures.StructDef, cx: i32, cz: i32) -> Option<Layout> {
+    let b = assembly.build(atlas, pools, def, cx, cz)?
     let beards: Vec<plans.BeardBox> = []
-    for sp in start_parts {
-        let pbox = if sp.location == start_parts[0].location {
-            sbox
-        } else if cache.get_meta(store, sp.location, t) is .Some(ltpl) {
-            plans.Box3.from_size(ox, oy, oz, ltpl.sx, ltpl.sy, ltpl.sz, .None, srot)
-        } else {
-            sbox
-        }
-        let gd = ground_delta_of(def)
-        if !(def.adaptation is .None) {
-            beards.push(plans.BeardBox { box3: pbox, ground_delta: gd, mode: def.adaptation })
-        }
-        pieces.push(PlacedPiece {
-            location: sp.location.clone(),
-            ox,
-            oy,
-            oz,
-            rot: srot,
-            bbox: pbox,
-            processors: sp.processors.clone(),
-            keep_air: sp.keep_air,
-            terrain_matching: sp.terrain_matching,
-            ground_delta: gd,
-            parent_idx: -1,
-            interior: false,
-        })
+    let total = b.pieces[0].space
+    for p in b.pieces {
+        total = total.encapsulate(p.space)
+        if !p.follows && !(def.adaptation is .None) { beards.push(plans.BeardBox { box3: p.space, ground_delta: p.ground, mode: def.adaptation }) }
     }
-
-    let total_box = sbox
-    let queue: Vec<(u64, i32, i32)> = [(0, 0, 0)] // (piece_idx, depth, placement_priority)
-    let max_depth = def.size
-
-    while !queue.is_empty() && pieces.len() < MAX_PIECES {
-        // Pop highest placement_priority (FIFO for equal priorities).
-        let best_q = 0u64
-        for qi in 1..queue.len() {
-            if queue[qi].2 > queue[best_q].2 { best_q = qi }
-        }
-        let (pidx, depth, _) = queue.remove(best_q) catch { _ => break }
-        if depth > max_depth { continue }
-        let parent = pieces[pidx].clone()
-        let .Some(ptpl) = cache.get_meta(store, parent.location, t) else { continue }
-        if ptpl.jigsaws.is_empty() { continue }
-
-        // Shuffle parent jigsaws, then stable-sort by selection_priority descending.
-        let jorder = shuffled_indices(ptpl.jigsaws.len(), mut r)
-        for a in 0..jorder.len() {
-            for b in a + 1..jorder.len() {
-                if ptpl.jigsaws[jorder[b]].sel_prio > ptpl.jigsaws[jorder[a]].sel_prio {
-                    let tmp = jorder[a]
-                    jorder[a] = jorder[b]
-                    jorder[b] = tmp
-                }
-            }
-        }
-
-        for ji in jorder {
-            if pieces.len() >= MAX_PIECES { break }
-            let pj = ptpl.jigsaws[ji]
-            let pool_key = aliases.lookup(pj.pool) ?? pj.pool.clone()
-            if pool_key.is_empty() || pool_key == "minecraft:empty" { continue }
-            let .Some(pool) = pools.by_name.lookup(pool_key) else { continue }
-
-            let (jdx, jdy, jdz) = plans.transform_pos(pj.x, pj.y, pj.z, .None, parent.rot)
-            let px = parent.ox + jdx
-            let py = parent.oy + jdy
-            let pz = parent.oz + jdz
-            let p_front = plans.transform_dir(pj.front, .None, parent.rot)
-            let p_top = plans.transform_dir(pj.top, .None, parent.rot)
-            let want_front = opposite_dir(p_front)
-            let (tx, ty, tz) = step_dir(px, py, pz, p_front)
-            let interior = !parent.terrain_matching && parent.bbox.contains_point(tx, ty, tz)
-
-            // Candidate list: main pool if depth < max_depth, then fallback pool.
-            let cands: Vec<PoolElem> = []
-            if depth < max_depth {
-                for e in shuffled_elems(pool, mut r) { cands.push(e.clone()) }
-            }
-            if !pool.fallback.is_empty() && pool.fallback != "minecraft:empty" {
-                let fb_key = aliases.lookup(pool.fallback) ?? pool.fallback.clone()
-                if pools.by_name.lookup(fb_key) is .Some(fb_pool) {
-                    for e in shuffled_elems(fb_pool, mut r) { cands.push(e.clone()) }
-                }
-            }
-
-            let placed = false
-            for cand in cands {
-                if placed { break }
-                match cand {
-                    .Empty => { placed = true },
-                    .Feature { .. } => (),
-                    .Single { part } => {
-                        let .Some(ctpl) = cache.get_meta(store, part.location, t) else { continue }
-                        let rots = shuffled_rots(mut r)
-                        for crot in rots {
-                            if placed { break }
-                            let corder = shuffled_indices(ctpl.jigsaws.len(), mut r)
-                            for cji in corder {
-                                let cj = ctpl.jigsaws[cji]
-                                if cj.name != pj.target { continue }
-                                let c_front = plans.transform_dir(cj.front, .None, crot)
-                                if c_front != want_front { continue }
-                                if (p_front == "up" || p_front == "down") && !pj.rollable {
-                                    if plans.transform_dir(cj.top, .None, crot) != p_top { continue }
-                                }
-                                let (cdx, cdy, cdz) = plans.transform_pos(cj.x, cj.y, cj.z, .None, crot)
-                                let cox = tx - cdx
-                                let coy = ty - cdy
-                                let coz = tz - cdz
-                                // For rigid pieces attached to terrain-matching streets in Overworld, snap Y to surface.
-                                if parent.terrain_matching && !part.terrain_matching && def.dim == dims.OVERWORLD && !def.project_heightmap.is_empty() {
-                                    let tmp_b = plans.Box3.from_size(cox, coy, coz, ctpl.sx, ctpl.sy, ctpl.sz, .None, crot)
-                                    let (mcx, _, mcz) = tmp_b.center()
-                                    let sh = atlas.overworld.height_at(mcx, mcz, def.project_heightmap != "OCEAN_FLOOR_WG")
-                                    coy = sh - cdy
-                                }
-                                let cbox = plans.Box3.from_size(cox, coy, coz, ctpl.sx, ctpl.sy, ctpl.sz, .None, crot)
-                                if !box_fits(cbox, max_box, pieces, pidx.to_i32(), interior, parent.terrain_matching, part.terrain_matching) { continue }
-
-                                let gd = ground_delta_of(def)
-                                let new_idx = pieces.len()
-                                if !(def.adaptation is .None) && !part.terrain_matching && !interior {
-                                    beards.push(plans.BeardBox { box3: cbox, ground_delta: gd, mode: def.adaptation })
-                                }
-                                pieces.push(PlacedPiece {
-                                    location: part.location.clone(),
-                                    ox: cox,
-                                    oy: coy,
-                                    oz: coz,
-                                    rot: crot,
-                                    bbox: cbox,
-                                    processors: part.processors.clone(),
-                                    keep_air: part.keep_air,
-                                    terrain_matching: part.terrain_matching,
-                                    ground_delta: gd,
-                                    parent_idx: pidx.to_i32(),
-                                    interior,
-                                })
-                                total_box = total_box.encapsulate(cbox)
-                                if depth + 1 <= max_depth {
-                                    queue.push((new_idx, depth + 1, pj.place_prio))
-                                }
-                                placed = true
-                                break
-                            }
-                        }
-                    },
-                    .List { parts, .. } => {
-                        if parts.is_empty() { continue }
-                        let .Some(ctpl) = cache.get_meta(store, parts[0].location, t) else { continue }
-                        let rots = shuffled_rots(mut r)
-                        for crot in rots {
-                            if placed { break }
-                            let corder = shuffled_indices(ctpl.jigsaws.len(), mut r)
-                            for cji in corder {
-                                let cj = ctpl.jigsaws[cji]
-                                if cj.name != pj.target { continue }
-                                let c_front = plans.transform_dir(cj.front, .None, crot)
-                                if c_front != want_front { continue }
-                                if (p_front == "up" || p_front == "down") && !pj.rollable {
-                                    if plans.transform_dir(cj.top, .None, crot) != p_top { continue }
-                                }
-                                let (cdx, cdy, cdz) = plans.transform_pos(cj.x, cj.y, cj.z, .None, crot)
-                                let cox = tx - cdx
-                                let coy = ty - cdy
-                                let coz = tz - cdz
-                                let cbox = plans.Box3.from_size(cox, coy, coz, ctpl.sx, ctpl.sy, ctpl.sz, .None, crot)
-                                if !box_fits(cbox, max_box, pieces, pidx.to_i32(), interior, parent.terrain_matching, parts[0].terrain_matching) { continue }
-
-                                let first_idx = pieces.len()
-                                for sub in parts {
-                                    let sbox_i = if sub.location == parts[0].location {
-                                        cbox
-                                    } else if cache.get_meta(store, sub.location, t) is .Some(st2) {
-                                        plans.Box3.from_size(cox, coy, coz, st2.sx, st2.sy, st2.sz, .None, crot)
-                                    } else {
-                                        cbox
-                                    }
-                                    let gd = ground_delta_of(def)
-                                    if !(def.adaptation is .None) && !sub.terrain_matching && !interior {
-                                        beards.push(plans.BeardBox { box3: sbox_i, ground_delta: gd, mode: def.adaptation })
-                                    }
-                                    pieces.push(PlacedPiece {
-                                        location: sub.location.clone(),
-                                        ox: cox,
-                                        oy: coy,
-                                        oz: coz,
-                                        rot: crot,
-                                        bbox: sbox_i,
-                                        processors: sub.processors.clone(),
-                                        keep_air: sub.keep_air,
-                                        terrain_matching: sub.terrain_matching,
-                                        ground_delta: gd,
-                                        parent_idx: pidx.to_i32(),
-                                        interior,
-                                    })
-                                    total_box = total_box.encapsulate(sbox_i)
-                                }
-                                if depth + 1 <= max_depth {
-                                    queue.push((first_idx, depth + 1, pj.place_prio))
-                                }
-                                placed = true
-                                break
-                            }
-                        }
-                    },
-                }
-            }
-        }
-    }
-
     .Some(Layout {
         struct_name: def.name.clone(),
-        pieces: move pieces,
+        pieces: b.pieces.clone(),
         beards: move beards,
-        total_box,
+        meets: if def.adaptation is .None { [] } else { b.meetings.clone() },
+        total_box: total,
         ignore_waterlogging: def.ignore_waterlogging,
-        seed: atlas.seed ^ (cx.to_i64().wrapping_mul(341_873_128_712) ^ cz.to_i64().wrapping_mul(132_897_987_541)),
+        step: def.step,
+        place: def.place,
     })
 }
 
+/// Adds to `out` what a chunk needs of a building.
+priv fn Layout.near(lay: Layout, cx: i32, cz: i32, mut out: Around) {
+    let x = cx * 16
+    let z = cz * 16
+    if !lay.total_box.intersects_xz(x - 12, z - 12, x + 27, z + 27) { return }
+    for b in lay.beards { if b.box3.intersects_xz(x - 12, z - 12, x + 27, z + 27) { out.fit.boxes.push(b) } }
+    for m in lay.meets { if m.x >= x - 12 && m.x <= x + 27 && m.z >= z - 12 && m.z <= z + 27 { out.fit.meets.push(m) } }
+    let pieces: Vec<assembly.Piece> = []
+    for p in lay.pieces { if p.space.intersects_xz(x, z, x + 15, z + 15) { pieces.push(p) } }
+    if !pieces.is_empty() { out.homes.push(Home { pieces: move pieces, ignore_waterlogging: lay.ignore_waterlogging, step: lay.step, place: lay.place }) }
+}
+
 /// Returns the cached or freshly assembled jigsaw layout for structure `def` at `(scx, scz)`.
-pub fn layout_at(atlas: structures.Atlas, pools: Pools, store: plans.Store, mut pcache: plans.Cache, mut lcache: LayoutCache, def: structures.StructDef, scx: i32, scz: i32, t: blocks.Table) -> Option<Layout> needs { std.sys.Fs } {
-    if !store.has_templates || pools.by_name.is_empty() { return .None }
+pub fn layout_at(atlas: structures.Atlas, pools: Pools, mut lcache: LayoutCache, def: structures.StructDef, scx: i32, scz: i32) -> Option<Layout> {
+    if pools.by_name.is_empty() { return .None }
     let key = "s:${def.name}:$scx:$scz"
     if lcache.entries.get_view(key) is .Some(cached) { return .Some(cached.to_owned()) }
-    let .Some(lay) = assemble(atlas, pools, store, mut pcache, def, scx, scz, t) else { return .None }
+    let .Some(lay) = assemble(atlas, pools, def, scx, scz) else { return .None }
     let copy = lay.clone()
     lcache.put(key, move lay)
     .Some(move copy)
 }
 
-/// Finds all jigsaw structures whose start lies within `SEARCH_CHUNKS` of chunk `(cx, cz)`,
-/// assembling and caching their layouts.
-pub fn nearby_layouts(atlas: structures.Atlas, pools: Pools, store: plans.Store, mut pcache: plans.Cache, mut lcache: LayoutCache, dim: u8, cx: i32, cz: i32, t: blocks.Table) -> Vec<Layout> needs { std.sys.Fs } {
-    if !atlas.loaded || !store.has_templates || pools.by_name.is_empty() { return [] }
-    let out: Vec<Layout> = []
-    let x0 = cx * 16 - 12
-    let z0 = cz * 16 - 12
-    let x1 = cx * 16 + 27
-    let z1 = cz * 16 + 27
-
+/// Finds all buildings of parts that begin within `SEARCH_CHUNKS` of a chunk, and adds what the chunk
+/// needs of them. `mark` is called with each that stands in the chunk.
+pub fn around(atlas: structures.Atlas, pools: Pools, mut lcache: LayoutCache, dim: u8, cx: i32, cz: i32, mark: (Layout) -> ()) -> Around {
+    let out = Around { homes: [], fit: plans.Fit.none() }
+    if !atlas.loaded || pools.by_name.is_empty() { return out }
     for sidx in 0..atlas.sets.len() {
         let .RandomSpread { spacing, separation, salt, triangular, frequency, freq_kind, excl_set, excl_chunks, .. } = atlas.sets[sidx].placement else { continue }
         // Fast check: does this set contain any jigsaw structure in `dim`?
@@ -669,15 +353,16 @@ pub fn nearby_layouts(atlas: structures.Atlas, pools: Pools, store: plans.Store,
                 let key = "$dim:$sidx:$scx:$scz"
                 if lcache.misses.contains(key) { continue }
                 if lcache.entries.get_view(key) is .Some(cached) {
-                    if cached.total_box.intersects_xz(x0, z0, x1, z1) { out.push(cached.to_owned()) }
+                    cached.near(cx, cz, mut out)
+                    mark(cached)
                     continue
                 }
                 let .Some(sname) = atlas.pick_at(sidx, scx, scz, dim) else { lcache.put_miss(key); continue }
                 let .Some(def) = atlas.defs.lookup(sname) else { lcache.put_miss(key); continue }
                 if !(def.kind is .Jigsaw) { lcache.put_miss(key); continue }
-                if assemble(atlas, pools, store, mut pcache, def, scx, scz, t) is .Some(lay) {
-                    let hit = lay.total_box.intersects_xz(x0, z0, x1, z1)
-                    if hit { out.push(lay.clone()) }
+                if assemble(atlas, pools, def, scx, scz) is .Some(lay) {
+                    lay.near(cx, cz, mut out)
+                    mark(lay)
                     lcache.put(key, move lay)
                 } else {
                     lcache.put_miss(key)
@@ -688,140 +373,29 @@ pub fn nearby_layouts(atlas: structures.Atlas, pools: Pools, store: plans.Store,
     out
 }
 
-/// Collects beardifier boxes from `layouts` that are within 12 blocks of chunk `(cx, cz)`.
-pub fn chunk_beards(layouts: [Layout], cx: i32, cz: i32) -> Vec<plans.BeardBox> {
-    if layouts.len == 0 { return [] }
-    let x0 = cx * 16 - 12
-    let z0 = cz * 16 - 12
-    let x1 = cx * 16 + 27
-    let z1 = cz * 16 + 27
-    let out: Vec<plans.BeardBox> = []
-    for lay in layouts {
-        for b in lay.beards {
-            if b.box3.intersects_xz(x0, z0, x1, z1) { out.push(b) }
-        }
-    }
-    out
-}
-
-/// Places a `terrain_matching` piece (e.g. village roads) draped onto the chunk's surface heightmap.
-priv fn place_terrain_matching(mut c: chunk.Chunk, store: plans.Store, tpl: plans.Template, p: PlacedPiece, ignore_waterlogging: bool, seed: i64, t: blocks.Table) {
-    let x0 = c.x * 16
-    let z0 = c.z * 16
-    let x1 = x0 + 15
-    let z1 = z0 + 15
-    if !p.bbox.intersects_xz(x0, z0, x1, z1) { return }
-    // Snapshot surface height of each column in the chunk before placing road blocks.
-    let heights: [i32; 256] = [0i32; 256]
-    for lz in 0..16i32 {
-        for lx in 0..16i32 {
-            let y = c.max_y() - 1
-            while y > c.min_y {
-                let st = c.get(x0 + lx, y, z0 + lz)
-                if t.has(st, blocks.MOTION_NO_LEAVES) || t.has(st, blocks.HAS_WATER) { break }
-                y -= 1
-            }
-            heights[(lz * 16 + lx).to_u64()] = y
-        }
-    }
-    let palette = tpl.palettes[0]
-    let procs = store.processors.lookup(p.processors) ?? plans.empty_processors()
-    for pb in tpl.blocks {
-        if pb.state_idx.to_u64() >= palette.len() { continue }
-        let raw_st = palette[pb.state_idx.to_u64()]
-        if t.block(raw_st) == store.structure_void || (!p.keep_air && raw_st == blocks.AIR) { continue }
-        let (dx, dy, dz) = plans.transform_pos(pb.x, pb.y, pb.z, .None, p.rot)
-        let wx = p.ox + dx
-        let wz = p.oz + dz
-        if wx < x0 || wx > x1 || wz < z0 || wz > z1 { continue }
-        let surf = heights[((wz - z0) * 16 + (wx - x0)).to_u64()]
-        let wy = surf + dy
-        if !c.in_height(wy) { continue }
-
-        let place_st = raw_st
-        let bnum = t.block(raw_st)
-        if bnum == store.jigsaw_block {
-            let fs_str = if pb.nbt is .Some(jnbt) { (jnbt.at("final_state") ?? .Text("minecraft:air")).text() } else { "minecraft:air" }
-            if fs_str == "minecraft:structure_void" { continue }
-            place_st = plans.resolve_state_str(t, fs_str)
-        } else if bnum == store.structure_block {
-            continue
-        }
-        place_st = plans.transform_state(t, place_st, .None, p.rot)
-        let existing = c.get(wx, wy, wz)
-        let br = rng.old(rng.mth_seed(wx, wy, wz) ^ seed)
-        let skip = false
-        for pr in procs.items {
-            match pr {
-                .ProtectedBlocks { tag } => { if !tag.is_empty() && t.is(existing, tag) { skip = true; break } },
-                .Rules { rules } => {
-                    for rule in rules {
-                        let ok_in = match rule.input {
-                            .Always => true,
-                            .BlockMatch { block } => t.block(place_st) == block,
-                            .BlockStateMatch { state } => place_st == state,
-                            .RandomBlockMatch { block, prob } => t.block(place_st) == block && br.part() < prob,
-                            .TagMatch { tag } => t.is(place_st, tag),
-                        }
-                        if !ok_in { continue }
-                        let ok_loc = match rule.location {
-                            .Always => true,
-                            .BlockMatch { block } => t.block(existing) == block,
-                            .BlockStateMatch { state } => existing == state,
-                            .RandomBlockMatch { block, prob } => t.block(existing) == block && br.part() < prob,
-                            .TagMatch { tag } => t.is(existing, tag),
-                        }
-                        if ok_loc {
-                            place_st = plans.transform_state(t, rule.output_state, .None, p.rot)
-                            break
-                        }
-                    }
-                },
-                _ => (),
-            }
-        }
-        if skip { continue }
-        if !ignore_waterlogging && t.has(existing, blocks.HAS_WATER) && t.value(place_st, "waterlogged") == "false" {
-            place_st = t.with(place_st, "waterlogged", "true")
-        }
-        c.set(wx, wy, wz, place_st)
+/// Puts one part into a chunk. `tops` are the first free rows of its bare land.
+pub fn lay(mut c: chunk.Chunk, pools: Pools, home: Home, p: assembly.Piece, world: i64, tops: [i32], mut r: rng.Rng, t: blocks.Table) {
+    match pools.parts[p.part.to_u64()].elem {
+        .Single { part } => lay_one(mut c, pools, home, p, part, world, tops, mut r, t),
+        .List { parts, .. } => for one in parts { lay_one(mut c, pools, home, p, one, world, tops, mut r, t) },
+        _ => (),
     }
 }
 
-/// Places all pieces of `layouts` that overlap `c` into `c`.
-pub fn place_layouts(mut c: chunk.Chunk, store: plans.Store, mut pcache: plans.Cache, layouts: [Layout], t: blocks.Table) needs { std.sys.Fs } {
-    if layouts.len == 0 { return }
-    let x0 = c.x * 16
-    let z0 = c.z * 16
-    let x1 = x0 + 15
-    let z1 = z0 + 15
-    for lay in layouts {
-        if !lay.total_box.intersects_xz(x0, z0, x1, z1) { continue }
-        for p in lay.pieces {
-            if !p.bbox.intersects_xz(x0, z0, x1, z1) { continue }
-            let .Some(tpl) = pcache.get(store, p.location, t) else { continue }
-            if p.terrain_matching {
-                place_terrain_matching(mut c, store, tpl, p, lay.ignore_waterlogging, lay.seed, t)
-            } else {
-                plans.place_into_chunk(
-                    mut c,
-                    store,
-                    tpl,
-                    plans.PlaceOpts {
-                        ox: p.ox,
-                        oy: p.oy,
-                        oz: p.oz,
-                        mirror: .None,
-                        rot: p.rot,
-                        palette_idx: 0,
-                        proc_name: p.processors.clone(),
-                        ignore_waterlogging: lay.ignore_waterlogging,
-                        keep_air: p.keep_air,
-                        seed: lay.seed,
-                    },
-                    t,
-                )
-            }
-        }
+priv fn lay_one(mut c: chunk.Chunk, pools: Pools, home: Home, p: assembly.Piece, part: SinglePart, world: i64, tops: [i32], mut r: rng.Rng, t: blocks.Table) {
+    let .Some(plan) = part.plan else { return }
+    let opts = plans.PlaceOpts {
+        ox: p.at.0,
+        oy: p.at.1,
+        oz: p.at.2,
+        mirror: .None,
+        rot: plans.rot_of(p.turn),
+        palette_idx: 0,
+        proc_name: part.processors.clone(),
+        ignore_waterlogging: home.ignore_waterlogging,
+        keep_air: part.keep_air,
+        seed: 0,
+        world,
     }
+    plans.lay(mut c, pools.store, pools.plans[plan.to_u64()], opts, if part.terrain_matching { .Some(tops) } else { .None }, mut r, t)
 }

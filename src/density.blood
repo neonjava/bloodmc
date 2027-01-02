@@ -531,16 +531,14 @@ pub fn Net.column_values(n: Net, ground: u32, x: i32, z: i32) -> Vec<f32> {
     n.work(mut g, ground, all_g)
 }
 
-/// How high the ground of one column is, without making the chunk.
-/// Returns the Y of the first air block above the highest solid block (or `sea` if `with_sea`
-/// is true and terrain is below `sea`).
-pub fn Net.column_height(n: Net, ground: u32, x: i32, z: i32, sea: i32, with_sea: bool) -> i32 {
+/// The first free row above the ground of one column, without making the chunk.
+pub fn Net.column_height(n: Net, ground: u32, x: i32, z: i32) -> i32 {
     let solid = n.column_values(ground, x, z)
     let row = n.height
     while row > 0 {
         row -= 1
         let y = n.min_y + row.to_i32()
-        if solid[row] > 0.0 || (with_sea && y < sea) { return y + 1 }
+        if solid[row] > 0.0 { return y + 1 }
     }
     n.min_y
 }

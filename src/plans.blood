@@ -1,23 +1,17 @@
-/// Building plans: reading official `structure/*.nbt` templates, turning and mirroring,
-/// processor lists, block entities, loot chests, template entities, waterlogging, and terrain
-/// fitting (`beard_thin`, `beard_box`, `bury`, `encapsulate`).
+/// Building plans: reading the `structure/*.nbt` files of the official game, and placing them.
 ///
-/// Why: almost every vanilla structure (jigsaw villages, outposts, bastions, cities, trial
-/// chambers, igloos, shipwrecks, ocean ruins, ruined portals, fossils, End cities) is assembled
-/// from official `.nbt` building plans and `worldgen/processor_list/*.json` files under `--data`.
-/// Done: gzipped NBT template loader with multi-palette support, full block-state and coordinate
-/// rotation/mirroring, all 4 vanilla processor types (`rule`, `block_rot`, `capped`,
-/// `protected_blocks`), block entities with loot table seeds, roster-filtered entity placement,
-/// waterlogging control, and the vanilla beardifier/bury terrain adaptation kernel.
-/// TODO: custom item-frame / painting entity types (not in `roster.blood`).
-/// Sources: minecraft.wiki `Structure block file format`, `Processor list`, `Jigsaw`;
-/// official 26.3 `data/minecraft/structure/*.nbt` and `worldgen/processor_list/*.json`.
+/// Why: nearly every building is made from such plans, turned, and changed by lists of rules, so that
+/// walls have moss and fields have different crops. The ground then fits itself to the building.
+/// Done: plans with several sets of blocks; turning and mirroring of places and states; all kinds of
+/// rules, with the luck of the official server; chests with their loot; animals and villagers of a plan;
+/// water in what can hold it; the shape of the ground around parts.
+/// TODO: item frames and paintings.
+/// Sources: minecraft.wiki `Structure file`, `Processor list`, `Jigsaw structure`; the data files
+/// `structure/*.nbt` and `worldgen/processor_list/*.json`; blocks and chests of official worlds.
 namespace plans
 
 /// Maximum uncompressed size of a single `.nbt` template file (16 MiB).
 const MAX_TEMPLATE_BYTES: u64 = 16_777_216
-/// Beardifier kernel radius in blocks (24x24x24 centered at 12).
-const BEARD_RAD: i32 = 12
 
 /// Clockwise rotation around Y.
 @derive(Copy, Eq)
@@ -720,54 +714,31 @@ pub fn load_store(data: str, t: blocks.Table) -> Store needs { std.sys.Fs } {
     }
 }
 
-/// Lightweight metadata of a `.nbt` template (size + jigsaw sockets) for fast jigsaw assembly
-/// without cloning all blocks, palettes, or entities on every candidate check.
-pub struct TemplateMeta {
-    pub sx: i32
-    pub sy: i32
-    pub sz: i32
-    pub jigsaws: Vec<JigsawInfo>
+/// Reads one plan. None if there is no such file.
+pub fn load(store: Store, name: str, t: blocks.Table) -> Option<Template> needs { std.sys.Fs } {
+    if !store.has_templates || name.is_empty() || name == "minecraft:empty" { return .None }
+    let short = name.strip_prefix("minecraft:") ?? name
+    read_template("${store.struct_dir}/$short.nbt", name, t)
 }
 
-/// Per-worker lazy cache of loaded `.nbt` templates and their lightweight jigsaw metadata.
+/// The plans that a worker has read, by their numbers.
 pub struct Cache {
-    loaded: Map<str, Option<Template>>
-    meta: Map<str, Option<TemplateMeta>>
+    pub all: Vec<Template>
+    numbers: Map<str, Option<u64>>
 }
 
-pub fn Cache.new() -> Cache { Cache { loaded: Map.new(), meta: Map.new() } }
+pub fn Cache.new() -> Cache { Cache { all: [], numbers: Map.new() } }
 
-/// Returns lightweight `(sx, sy, sz, jigsaws)` metadata for `name` without cloning blocks/NBT.
-pub fn Cache.get_meta(mut cache: Cache, store: Store, name: str, t: blocks.Table) -> Option<TemplateMeta> needs { std.sys.Fs } {
-    if !store.has_templates || name.is_empty() || name == "minecraft:empty" { return .None }
-    if cache.meta.get_view(name) is .Some(hit) { return hit.to_owned() }
-    let short = name.strip_prefix("minecraft:") ?? name
-    let path = "${store.struct_dir}/$short.nbt"
-    let tpl = read_template(path, name, t)
-    let m: Option<TemplateMeta> = match tpl {
-        .Some(ref_t) => .Some(TemplateMeta { sx: ref_t.sx, sy: ref_t.sy, sz: ref_t.sz, jigsaws: ref_t.jigsaws.clone() }),
-        .None => .None,
+/// The number of a plan in `all`, which is read at its first use.
+pub fn Cache.find(mut cache: Cache, store: Store, name: str, t: blocks.Table) -> Option<u64> needs { std.sys.Fs } {
+    if cache.numbers.lookup_str(name) is .Some(known) { return known }
+    let n = Option<u64>.None
+    if load(store, name, t) is .Some(tpl) {
+        n = .Some(cache.all.len())
+        cache.all.push(tpl)
     }
-    cache.loaded.insert(name.clone(), move tpl)
-    cache.meta.insert(name.clone(), m.clone())
-    m
-}
-
-/// Returns the parsed template for `name` (e.g. `"minecraft:village/plains/houses/plains_small_house_1"`),
-/// loading and caching it on first access.
-pub fn Cache.get(mut cache: Cache, store: Store, name: str, t: blocks.Table) -> Option<Template> needs { std.sys.Fs } {
-    if !store.has_templates || name.is_empty() || name == "minecraft:empty" { return .None }
-    if cache.loaded.get_view(name) is .Some(hit) { return hit.to_owned() }
-    let short = name.strip_prefix("minecraft:") ?? name
-    let path = "${store.struct_dir}/$short.nbt"
-    let tpl = read_template(path, name, t)
-    let m: Option<TemplateMeta> = match tpl {
-        .Some(ref_t) => .Some(TemplateMeta { sx: ref_t.sx, sy: ref_t.sy, sz: ref_t.sz, jigsaws: ref_t.jigsaws.clone() }),
-        .None => .None,
-    }
-    cache.meta.insert(name.clone(), move m)
-    cache.loaded.insert(name.clone(), tpl.clone())
-    tpl
+    cache.numbers.insert(name.clone(), n)
+    n
 }
 
 /// Placement options for placing a template into a chunk.
@@ -784,6 +755,8 @@ pub struct PlaceOpts {
     pub seed: i64
     pub integrity: f32 = 1.0
     pub chest_loot: str = ""
+    /// The seed of the world, for rules with a limit.
+    pub world: i64 = 0
 }
 
 /// Replaces any existing block entity tag at `(wx, wy, wz)` in `c.tags` with `new_tag`.
@@ -817,9 +790,92 @@ pub fn clear_block_entity(mut c: chunk.Chunk, wx: i32, wy: i32, wz: i32) {
     }
 }
 
-/// Places a template into `c` (strictly clipped to `c`'s 16x16 XZ footprint).
-/// Applies rotation/mirroring, processors, waterlogging, block entities, loot seeds and roster entities.
+/// Blocks that hold things. Each of them draws a number when a plan is placed, also without a loot table.
+/// Measured: with these, all 93 chests, pots and dispensers of the trial chambers of an official world
+/// have the luck that is drawn here.
+const HOLDERS: [str; 7] = ["chest", "trapped_chest", "barrel", "dispenser", "dropper", "hopper", "decorated_pot"]
+
+/// What the first `count` rules of a list make of a block, and the loot that they hide in it. None if
+/// it is left out. The luck of a place is its own, and the same for every rule list.
+/// `capped` has for the lists with a limit which blocks were drawn.
+priv fn treated(procs: ProcessorList, count: u64, state: u16, at: wire.Block, there: u16, n: u64, capped: Vec<Map<u64, (u16, str)>>, t: blocks.Table) -> Option<(u16, str)> {
+    let now = state
+    let loot = ""
+    for i in 0..count {
+        let r = rng.old(rng.mth_seed(at.x, at.y, at.z))
+        match procs.items[i] {
+            .ProtectedBlocks { tag } => if !tag.is_empty() && t.is(there, tag) { return .None },
+            .BlockRot { integrity, rottable, tag } => {
+                let can = if !tag.is_empty() { t.is(now, tag) } else { rottable.is_empty() || rottable.contains(t.block(now)) }
+                if can && integrity < 1.0 && r.part() > integrity { return .None }
+            },
+            .Rules { rules } => {
+                for rule in rules {
+                    if pred_matches(rule.input, now, t, mut r) && pred_matches(rule.location, there, t, mut r) {
+                        now = rule.output_state
+                        if !rule.append_loot.is_empty() { loot = rule.append_loot.clone() }
+                        break
+                    }
+                }
+            },
+            .Capped { .. } => if capped[i].lookup(n) is .Some((other, hidden)) {
+                now = other
+                if !hidden.is_empty() { loot = hidden }
+            },
+        }
+    }
+    .Some((now, move loot))
+}
+
+/// Draws the blocks for the rule lists that have a limit. They are drawn from the whole plan, so that
+/// all chunks that it stands in agree. Measured: this finds all 99 blocks that hide something in the
+/// trail ruins of an official world.
+priv fn draw_capped(procs: ProcessorList, tpl: Template, opts: PlaceOpts, t: blocks.Table) -> Vec<Map<u64, (u16, str)>> {
+    let out: Vec<Map<u64, (u16, str)>> = []
+    for i in 0..procs.items.len() {
+        out.push(Map.new())
+        let .Capped { limit, rules } = procs.items[i] else { continue }
+        let r = rng.legacy_forks(opts.world).at(opts.ox, opts.oy, opts.oz)
+        let all: Vec<u32> = []
+        for k in 0..tpl.blocks.len() { all.push(k.to_u32()) }
+        let k = all.len()
+        while k > 1 {
+            let other = r.below(k.to_u32()).to_u64()
+            k -= 1
+            let one = all[k]
+            all[k] = all[other]
+            all[other] = one
+        }
+        let left = limit
+        for number in all {
+            if left == 0 { break }
+            let n = number.to_u64()
+            let pb = tpl.blocks[n]
+            let (dx, dy, dz) = transform_pos(pb.x, pb.y, pb.z, opts.mirror, opts.rot)
+            let at = wire.Block { x: opts.ox + dx, y: opts.oy + dy, z: opts.oz + dz }
+            let .Some((now, _)) = treated(procs, i, tpl.palettes[0][pb.state_idx.to_u64()], at, blocks.AIR, n, out, t) else { continue }
+            let r2 = rng.old(rng.mth_seed(at.x, at.y, at.z))
+            for rule in rules {
+                if pred_matches(rule.input, now, t, mut r2) {
+                    out[i].insert(n, (rule.output_state, rule.append_loot.clone()))
+                    left -= 1
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Places a plan into `c`, as far as it stands there, with its own luck for chests.
 pub fn place_into_chunk(mut c: chunk.Chunk, store: Store, tpl: Template, opts: PlaceOpts, t: blocks.Table) {
+    let r = rng.of_seed(opts.seed)
+    lay(mut c, store, tpl, opts, .None, mut r, t)
+}
+
+/// Places a plan into `c`, as far as it stands there. `r` has the luck of chests. `tops` are the first
+/// free rows of the bare land by z and x if the plan follows the ground, else nothing.
+pub fn lay(mut c: chunk.Chunk, store: Store, tpl: Template, opts: PlaceOpts, tops: Option<[i32]>, mut r: rng.Rng, t: blocks.Table) {
     let x0 = c.x * 16
     let z0 = c.z * 16
     let x1 = x0 + 15
@@ -830,151 +886,71 @@ pub fn place_into_chunk(mut c: chunk.Chunk, store: Store, tpl: Template, opts: P
     let pidx = if opts.palette_idx < tpl.palettes.len() { opts.palette_idx } else { 0u64 }
     let palette = tpl.palettes[pidx]
     let procs = store.processors.lookup(opts.proc_name) ?? empty_processors()
+    let capped = draw_capped(procs, tpl, opts, t)
+    let turned: Vec<u16> = []
+    for one in palette { turned.push(transform_state(t, one, opts.mirror, opts.rot)) }
 
-    // Pre-compute deterministic capped rule targets across the whole template so chunk boundaries agree.
-    let capped_out: Map<u64, (u16, str)> = Map.new()
-    for p in procs.items {
-        if p is .Capped { limit, rules } {
-            if limit == 0 || rules.is_empty() { continue }
-            let cands: Vec<u64> = []
-            for bi in 0..tpl.blocks.len() {
-                let pb = tpl.blocks[bi]
-                if pb.state_idx.to_u64() >= palette.len() { continue }
-                let st = palette[pb.state_idx.to_u64()]
-                for rule in rules {
-                    let dummy = rng.old(opts.seed ^ bi.to_i64())
-                    if pred_matches(rule.input, st, t, mut dummy) {
-                        cands.push(bi)
-                        break
-                    }
-                }
-            }
-            // Fisher-Yates shuffle with deterministic placement seed.
-            let sr = rng.old(opts.seed ^ 0x517C_C1B7)
-            let n = cands.len()
-            let k = n
-            while k > 1 {
-                let j = sr.below(k.to_u32()).to_u64()
-                k -= 1
-                let tmp = cands[k]
-                cands[k] = cands[j]
-                cands[j] = tmp
-            }
-            let applied = 0u32
-            for bi in cands {
-                if applied >= limit { break }
-                let pb = tpl.blocks[bi]
-                let st = palette[pb.state_idx.to_u64()]
-                for rule in rules {
-                    let rr = rng.old(opts.seed ^ (bi.to_i64().wrapping_mul(31)))
-                    if pred_matches(rule.input, st, t, mut rr) {
-                        capped_out.insert(bi, (rule.output_state, rule.append_loot.clone()))
-                        applied += 1
-                        break
-                    }
-                }
-            }
-        }
-    }
-
-    // Place blocks clipped to this chunk.
     let markers: Vec<(i32, i32, i32, str)> = []
     for bi in 0..tpl.blocks.len() {
         let pb = tpl.blocks[bi]
-        if pb.state_idx.to_u64() >= palette.len() { continue }
+        let (dx, dy, dz) = transform_pos(pb.x, pb.y, pb.z, opts.mirror, opts.rot)
+        let wx = opts.ox + dx
+        let wz = opts.oz + dz
+        if wx < x0 || wx > x1 || wz < z0 || wz > z1 { continue }
         let raw_st = palette[pb.state_idx.to_u64()]
         if t.block(raw_st) == store.structure_void { continue }
         if !opts.keep_air && raw_st == blocks.AIR { continue }
-
-        let (dx, dy, dz) = transform_pos(pb.x, pb.y, pb.z, opts.mirror, opts.rot)
-        let wx = opts.ox + dx
+        // The rules see the plan at its own height, also where it follows the ground.
         let wy = opts.oy + dy
-        let wz = opts.oz + dz
-        if wx < x0 || wx > x1 || wz < z0 || wz > z1 || !c.in_height(wy) { continue }
 
-        // Resolve jigsaw -> final_state; structure_block -> data marker + air.
-        let place_st = raw_st
-        let be_tag = pb.nbt.clone()
+        // A joint turns into what it says; what is written in a structure block is done later.
+        let state = raw_st
+        let be_tag = Option<nbt.Tag>.None
         let bnum = t.block(raw_st)
         if bnum == store.jigsaw_block {
-            let fs_str = if be_tag is .Some(jnbt) { (jnbt.at("final_state") ?? .Text("minecraft:air")).text() } else { "minecraft:air" }
+            let fs_str = if pb.nbt is .Some(jnbt) { (jnbt.at("final_state") ?? .Text("minecraft:air")).text() } else { "minecraft:air" }
             if fs_str == "minecraft:structure_void" { continue }
-            place_st = resolve_state_str(t, fs_str)
-            be_tag = .None
+            state = resolve_state_str(t, fs_str)
         } else if bnum == store.structure_block {
-            if be_tag is .Some(snbt) {
+            if pb.nbt is .Some(snbt) {
                 let meta = (snbt.at("metadata") ?? .Text("")).text()
                 if !meta.is_empty() { markers.push((wx, wy, wz, move meta)) }
             }
-            place_st = blocks.AIR
-            be_tag = .None
-        }
+            state = blocks.AIR
+        } else if pb.nbt is .Some(inside) { be_tag = .Some(inside.clone()) }
 
-        // Transform block state by mirror and rotation.
-        place_st = transform_state(t, place_st, opts.mirror, opts.rot)
-        let existing = c.get(wx, wy, wz)
+        let here = wire.Block { x: wx, y: wy, z: wz }
+        let there = if c.in_height(wy) { c.get(wx, wy, wz) } else { blocks.AIR }
+        let own = rng.old(rng.mth_seed(wx, wy, wz))
+        if opts.integrity < 1.0 && own.part() > opts.integrity { continue }
+        let .Some((place_st, extra_loot)) = treated(procs, procs.items.len(), state, here, there, bi, capped, t) else { continue }
+        place_st = if place_st == raw_st { turned[pb.state_idx.to_u64()] } else { transform_state(t, place_st, opts.mirror, opts.rot) }
 
-        // Each place has its own luck, the same one whichever chunk asks.
-        let br = rng.old(rng.mth_seed(wx, wy, wz) ^ opts.seed)
-        if opts.integrity < 1.0 && br.part() >= opts.integrity { continue }
-        let skip = false
-        let extra_loot = ""
-        for p in procs.items {
-            match p {
-                .ProtectedBlocks { tag } => {
-                    if !tag.is_empty() && t.is(existing, tag) { skip = true; break }
-                },
-                .BlockRot { integrity, rottable, tag } => {
-                    let can_rot = if !tag.is_empty() {
-                        t.is(place_st, tag)
-                    } else if !rottable.is_empty() {
-                        rottable.contains(t.block(place_st))
-                    } else {
-                        true
-                    }
-                    if can_rot && integrity < 1.0 && br.part() >= integrity { skip = true; break }
-                },
-                .Rules { rules } => {
-                    for rule in rules {
-                        if pred_matches(rule.input, place_st, t, mut br) && pred_matches(rule.location, existing, t, mut br) {
-                            place_st = transform_state(t, rule.output_state, opts.mirror, opts.rot)
-                            if !rule.append_loot.is_empty() { extra_loot = rule.append_loot.clone() }
-                            break
-                        }
-                    }
-                },
-                .Capped { .. } => {
-                    if capped_out.lookup(bi) is .Some((cst, cloot)) {
-                        place_st = transform_state(t, cst, opts.mirror, opts.rot)
-                        if !cloot.is_empty() { extra_loot = cloot }
-                    }
-                },
-            }
-        }
-        if skip { continue }
-
-        // Waterlogging: if existing block has water and we allow waterlogging, set waterlogged=true.
-        if !opts.ignore_waterlogging && t.has(existing, blocks.HAS_WATER) && t.value(place_st, "waterlogged") == "false" {
+        let y = if tops is .Some(free) { free[((wz - z0) * 16 + wx - x0).to_u64()] - 1 + dy } else { wy }
+        if !c.in_height(y) { continue }
+        // Water stays in what can hold it.
+        if !opts.ignore_waterlogging && t.has(c.get(wx, y, wz), blocks.HAS_WATER) && t.value(place_st, "waterlogged") == "false" {
             place_st = t.with(place_st, "waterlogged", "true")
         }
+        c.set(wx, y, wz, place_st)
 
-        c.set(wx, wy, wz, place_st)
-
-        // Block entity & loot table handling.
         if !extra_loot.is_empty() {
             let tag = be_tag ?? .Group([nbt.field("id", .Text("minecraft:brushable_block"))])
-            tag = tag.put("x", .Int(wx)).put("y", .Int(wy)).put("z", .Int(wz)).put("keepPacked", .Byte(0))
-            tag = tag.put("LootTable", .Text(extra_loot)).put("LootTableSeed", .Long(br.long().cast_unsigned()))
-            set_block_entity(mut c, wx, wy, wz, move tag)
+            tag = tag.put("x", .Int(wx)).put("y", .Int(y)).put("z", .Int(wz)).put("keepPacked", .Byte(0))
+            let hidden = rng.old(rng.mth_seed(wx, wy, wz))
+            let luck = hidden.long()
+            set_block_entity(mut c, wx, y, wz, tag.put("LootTable", .Text(extra_loot)).put("LootTableSeed", .Long(luck.cast_unsigned())))
         } else if be_tag is .Some(raw_be) {
-            let tag = raw_be.put("x", .Int(wx)).put("y", .Int(wy)).put("z", .Int(wz)).put("keepPacked", .Byte(0))
-            if tag.at("LootTable") is .Some(_) {
-                let cur_seed = (tag.at("LootTableSeed") ?? .Long(0)).whole() ?? 0
-                if cur_seed == 0 { tag = tag.put("LootTableSeed", .Long(br.long().cast_unsigned())) }
+            let tag = raw_be.put("x", .Int(wx)).put("y", .Int(y)).put("z", .Int(wz)).put("keepPacked", .Byte(0))
+            let name = support.short(t, place_st)
+            for one in HOLDERS {
+                if one != name { continue }
+                let luck = r.wide()
+                if tag.at("LootTable") is .Some(_) { tag = tag.put("LootTableSeed", .Long(luck.cast_unsigned())) }
             }
-            set_block_entity(mut c, wx, wy, wz, move tag)
+            set_block_entity(mut c, wx, y, wz, move tag)
         } else {
-            clear_block_entity(mut c, wx, wy, wz)
+            clear_block_entity(mut c, wx, y, wz)
         }
     }
 
@@ -1064,68 +1040,107 @@ pub fn place_into_chunk(mut c: chunk.Chunk, store: Store, tpl: Template, opts: P
     }
 }
 
-// ---------------------------------------------------------------------------
-// Ground Fitting (Vanilla Beardifier: `beard_thin`, `beard_box`, `bury`, `encapsulate`)
-// ---------------------------------------------------------------------------
-
-/// One structure piece's terrain-adaptation box for the beardifier.
+/// How the ground fits itself to one part of a building.
 @derive(Copy, Eq)
 pub struct BeardBox {
     pub box3: Box3
+    /// How far above its lowest row the ground is.
     pub ground_delta: i32
     pub mode: structures.Adaptation
 }
 
-/// Vanilla beardifier kernel contribution at integer offset `(dx, dy, dz)` within `[-12..11]`.
-pub fn beard_kernel(dx: i32, dy: i32, dz: i32) -> f32 {
-    if dx < -BEARD_RAD || dx >= BEARD_RAD || dy < -BEARD_RAD || dy >= BEARD_RAD || dz < -BEARD_RAD || dz >= BEARD_RAD {
-        return 0.0
-    }
-    let fx = dx.to_f64()
-    let fy = dy.to_f64() + 0.5
-    let fz = dz.to_f64()
-    let d2 = fx * fx + fz * fz + fy * fy
-    let denom = fx * fx + fz * fz + fy * fy * 0.5
-    if denom < 1.0e-6 { return 0.0 }
-    (-fy / denom * (-d2 / 16.0).exp()).to_f32()
+/// All that changes the ground near a chunk.
+pub struct Fit {
+    pub boxes: Vec<BeardBox>
+    pub meets: Vec<assembly.Meeting>
 }
 
-/// Computes total beardifier density contribution at world block `(x, y, z)` from `boxes`.
-pub fn beard_density(boxes: [BeardBox], x: i32, y: i32, z: i32) -> f32 {
-    if boxes.len == 0 { return 0.0 }
+pub fn Fit.none() -> Fit { Fit { boxes: [], meets: [] } }
+
+pub fn Fit.is_empty(f: Fit) -> bool { f.boxes.is_empty() && f.meets.is_empty() }
+
+/// Further away than this nothing changes.
+pub const REACH: i32 = 12
+/// How much a part counts, and the place where two parts meet.
+const PARTS_PULL: f32 = 0.8
+const MEETS: f32 = 0.4
+
+/// How much ground a place gains or loses: `wide` is how far away it is to the side, squared, `up` how
+/// many rows above the ground it is, and `off` how many rows away from the part.
+/// Measured: around parts of official villages that stand alone, the ground begins between 0.050 and
+/// 0.052 at 3 blocks away in the first row, at 0.0139 to 0.0140 at 6 blocks in the fourth, and so on.
+/// This fits all of these, and changing a weight by a tenth makes more blocks wrong around every kind of
+/// village and city.
+fn pull(wide: i32, up: i32, off: i32) -> f32 {
+    let w = wide.to_f64()
+    let u = up.to_f64() + 0.5
+    let o = off.to_f64() + 0.5
+    (-u / (2.0 * (w + u * u)).sqrt() * (-(w + o * o) / 16.0).exp()).to_f32()
+}
+
+/// How far outside of two limits a number is.
+fn beyond(v: i32, low: i32, high: i32) -> i32 { if v < low { low - v } else if v > high { v - high } else { 0 } }
+
+/// What changes the ground in one column: how far to the side each part and each meeting of parts is.
+pub struct Column {
+    boxes: Vec<(BeardBox, i32)>
+    meets: Vec<(i32, i32)>
+    low: i32
+    high: i32
+}
+
+pub fn Fit.column(f: Fit, x: i32, z: i32) -> Column {
+    let c = Column { boxes: [], meets: [], low: std.i32.MAX, high: std.i32.MIN }
+    for m in f.meets {
+        let wide = (x - m.x) * (x - m.x) + (z - m.z) * (z - m.z)
+        if wide > 2 * REACH * REACH { continue }
+        c.meets.push((wide, m.y))
+        c.stretch(m.y, m.y)
+    }
+    for b in f.boxes {
+        let dx = beyond(x, b.box3.min_x, b.box3.max_x)
+        let dz = beyond(z, b.box3.min_z, b.box3.max_z)
+        if dx >= REACH || dz >= REACH { continue }
+        c.boxes.push((b, dx * dx + dz * dz))
+        c.stretch(b.box3.min_y, b.box3.max_y)
+    }
+    c
+}
+
+priv fn Column.stretch(mut c: Column, low: i32, high: i32) {
+    if low - REACH < c.low { c.low = low - REACH }
+    if high + REACH + 1 > c.high { c.high = high + REACH + 1 }
+}
+
+/// How much ground all parts together give to a place, or take from it.
+pub fn Fit.at(f: Fit, x: i32, y: i32, z: i32) -> f32 { f.column(x, z).at(y) }
+
+pub fn Column.at(c: Column, y: i32) -> f32 {
+    if y < c.low || y > c.high { return 0.0 }
     let sum = 0.0f32
-    for b in boxes {
-        let bx = b.box3
-        let dx = if x < bx.min_x { bx.min_x - x } else if x > bx.max_x { x - bx.max_x } else { 0 }
-        let dz = if z < bx.min_z { bx.min_z - z } else if z > bx.max_z { z - bx.max_z } else { 0 }
-        if dx >= BEARD_RAD || dz >= BEARD_RAD { continue }
+    for (wide, ground) in c.meets {
+        let up = y - ground
+        if up >= -REACH && up < REACH { sum += pull(wide, up, up) * MEETS }
+    }
+    for (b, wide) in c.boxes {
+        let up = y - b.box3.min_y - b.ground_delta
         match b.mode {
             .None => (),
-            .BeardThin => {
-                let dy = y - (bx.min_y + b.ground_delta)
-                if dy >= -BEARD_RAD && dy < BEARD_RAD {
-                    sum += beard_kernel(dx, dy, dz) * 0.8
-                }
-            },
+            .BeardThin => if up >= -REACH && up < REACH { sum += pull(wide, up, up) * PARTS_PULL },
             .BeardBox => {
-                let gy = bx.min_y + b.ground_delta
-                let dy = if y < gy { y - gy } else if y > bx.max_y { y - bx.max_y } else { 0 }
-                if dy >= -BEARD_RAD && dy < BEARD_RAD {
-                    let k = if y >= gy && y <= bx.max_y && dx == 0 && dz == 0 { -1.0f32 } else { beard_kernel(dx, dy, dz) }
-                    sum += k * 0.8
-                }
+                let off = beyond(y, b.box3.min_y + b.ground_delta, b.box3.max_y)
+                if off < REACH { sum += pull(wide, up, off) * PARTS_PULL }
             },
+            // Earth around the ground of the part: 6 blocks to the side, 12 up and down.
             .Bury => {
-                let dy = if y < bx.min_y { bx.min_y - y } else if y > bx.max_y { y - bx.max_y } else { 0 }
-                let d = (dx * dx + dy * dy + dz * dz).to_f64().sqrt()
-                let v = 1.0 - d / 6.0
-                if v > 0.0 { sum += v.to_f32() }
+                let far = (wide.to_f64() + (up * up).to_f64() / 4.0).sqrt() / 6.0
+                if far < 1.0 { sum += (1.0 - far).to_f32() }
             },
+            // Earth on all sides of the part, 12 blocks far.
             .Encapsulate => {
-                let dy = if y < bx.min_y { bx.min_y - y } else if y > bx.max_y { y - bx.max_y } else { 0 }
-                let d = (dx * dx + dy * dy + dz * dz).to_f64().sqrt()
-                let v = 1.0 - d / 6.0
-                if v > 0.0 { sum += v.to_f32() * 0.8 }
+                let off = beyond(y, b.box3.min_y, b.box3.max_y)
+                let far = (wide + off * off).to_f64().sqrt() / 12.0
+                if far < 1.0 { sum += (1.0 - far).to_f32() * PARTS_PULL }
             },
         }
     }

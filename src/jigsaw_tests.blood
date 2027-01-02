@@ -1,17 +1,17 @@
-/// Unit tests for jigsaw connector matching, direction opposites, and layout helpers.
+/// Tests for buildings of parts.
 namespace jigsaw_tests
 
-test "opposite_dir and step_dir cover all 6 directions" {
-    assert jigsaw.opposite_dir("north") == "south"
-    assert jigsaw.opposite_dir("south") == "north"
-    assert jigsaw.opposite_dir("east") == "west"
-    assert jigsaw.opposite_dir("west") == "east"
-    assert jigsaw.opposite_dir("up") == "down"
-    assert jigsaw.opposite_dir("down") == "up"
-    assert jigsaw.step_dir(10, 64, 20, "north") == (10, 64, 19)
-    assert jigsaw.step_dir(10, 64, 20, "south") == (10, 64, 21)
-    assert jigsaw.step_dir(10, 64, 20, "east") == (11, 64, 20)
-    assert jigsaw.step_dir(10, 64, 20, "west") == (9, 64, 20)
-    assert jigsaw.step_dir(10, 64, 20, "up") == (10, 65, 20)
-    assert jigsaw.step_dir(10, 64, 20, "down") == (10, 63, 20)
+test "sides have numbers by turns to the right" {
+    assert assembly.side("north") == 0
+    assert assembly.side("west") == 3
+    assert assembly.side("down") == 5
+}
+
+test "pools are found by the names that stand for them" {
+    let p = jigsaw.Pools.empty()
+    p.by_name.insert("minecraft:a", 4)
+    let names: Map<str, str> = Map.new()
+    assert p.find(names, "minecraft:b") == .None
+    names.insert("minecraft:b", "minecraft:a")
+    assert p.find(names, "minecraft:b") == .Some(4)
 }

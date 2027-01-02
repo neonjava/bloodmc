@@ -125,8 +125,14 @@ pub struct StructDef {
     pub start_y: StartY
     pub project_heightmap: str
     pub size: i32
+    /// When it is put into a chunk: a step of all that is done there, and its place among the buildings of it.
+    pub step: u32
+    pub place: u32
     pub max_dist: i32
-    pub dim_padding: i32
+    pub max_high: i32
+    /// Rows at the bottom and top of the world that stay free.
+    pub pad_low: i32
+    pub pad_high: i32
     pub ignore_waterlogging: bool
     pub expansion_hack: bool
     pub aliases: Vec<PoolAlias>
@@ -158,6 +164,8 @@ pub struct Atlas {
     /// Biome ID lookup for `#minecraft:required_ocean_monument_surrounding`.
     pub monument_surround: Vec<bool>
     pub overworld: land.Sampler
+    /// The pools that buildings begin with. With their first part the biome is asked.
+    pub starts: jigsaw.Pools
     pub nether: nether.Sampler
     pub end: end_land.Sampler
     /// Cached stronghold chunks `(cx, cz)` for this seed (computed on first use).
@@ -177,6 +185,7 @@ pub fn empty() -> Atlas {
         tags: Map.new(),
         monument_surround: [],
         overworld: land.Sampler.empty(),
+        starts: jigsaw.Pools.empty(),
         nether: nether.Sampler.empty(),
         end: end_land.Sampler.empty(),
         strongholds: [],
@@ -186,6 +195,12 @@ pub fn empty() -> Atlas {
 }
 
 priv fn part(v: std.json.Value, key: str) -> std.json.Value { v.get(key) catch { _ => .Null } }
+
+/// A number that may also be given as one of several in a group.
+priv fn number(v: std.json.Value, key: str, or: i32) -> i32 {
+    if v.as_f64() is .Some(n) { return n.to_i32() }
+    (part(v, key).as_f64() ?? or.to_f64()).to_i32()
+}
 
 priv fn list_of(v: std.json.Value) -> Vec<std.json.Value> {
     if v.is_null() { return [] }
@@ -350,6 +365,9 @@ priv fn parse_aliases(v: std.json.Value) -> Vec<PoolAlias> {
     out
 }
 
+/// What is done to bare land, in this order.
+const STEPS: [str; 11] = ["raw_generation", "lakes", "local_modifications", "underground_structures", "surface_structures", "strongholds", "underground_ores", "underground_decoration", "fluid_springs", "vegetal_decoration", "top_layer_modification"]
+
 /// Loads all structure sets, structure definitions and tags from `$data/generated/data/minecraft/`.
 /// If the folders are absent, returns an empty Atlas so the server starts cleanly without structures.
 pub fn load(data: str, seed: i64, r: registry.Registries, overworld: land.Sampler, nether_s: nether.Sampler, end_s: end_land.Sampler) -> Atlas needs { std.sys.Fs } {
@@ -362,6 +380,7 @@ pub fn load(data: str, seed: i64, r: registry.Registries, overworld: land.Sample
         tags: Map.new(),
         monument_surround: [],
         overworld: overworld.clone(),
+        starts: jigsaw.Pools.empty(),
         nether: nether_s.clone(),
         end: end_s.clone(),
         strongholds: [],
@@ -385,7 +404,9 @@ pub fn load(data: str, seed: i64, r: registry.Registries, overworld: land.Sample
     a.monument_surround = Vec.filled<bool>(bcount, false)
     add_biome_ref(mut a.monument_surround, btag_dir, "#minecraft:required_ocean_monument_surrounding", r, bcount, 0)
 
-    // 1. Load structure definitions.
+    // 1. Load structure definitions. Their places in each step are by their names.
+    let counts: [u32; 11] = [0; 11]
+    struct_files.sort_by_key { f => f.name.clone() }
     for entry in struct_files {
         if !entry.name.ends_with(".json") { continue }
         let short = (entry.name.strip_suffix(".json") ?? "").clone()
@@ -404,7 +425,14 @@ pub fn load(data: str, seed: i64, r: registry.Registries, overworld: land.Sample
             parse_start_y(part(val, "start_height"), dim)
         }
         let name = "minecraft:$short"
+        let asked = part(val, "step").as_str() ?? ""
+        let step = 0u64
+        for i in 0..STEPS.len { if STEPS[i] == asked { step = i } }
+        let place = counts[step]
+        counts[step] += 1
         let def = StructDef {
+            step: step.to_u32(),
+            place,
             name: name.clone(),
             kind,
             dim,
@@ -415,8 +443,10 @@ pub fn load(data: str, seed: i64, r: registry.Registries, overworld: land.Sample
             start_y,
             project_heightmap: (part(val, "project_start_to_heightmap").as_str() ?? "").clone(),
             size: (part(val, "size").as_f64() ?? 0.0).to_i32(),
-            max_dist: (part(val, "max_distance_from_center").as_f64() ?? 80.0).to_i32(),
-            dim_padding: (part(val, "dimension_padding").as_f64() ?? 0.0).to_i32(),
+            max_dist: number(part(val, "max_distance_from_center"), "horizontal", 80),
+            max_high: number(part(val, "max_distance_from_center"), "vertical", 4_096),
+            pad_low: number(part(val, "dimension_padding"), "bottom", 0),
+            pad_high: number(part(val, "dimension_padding"), "top", 0),
             ignore_waterlogging: (part(val, "liquid_settings").as_str() ?? "") == "ignore_waterlogging",
             expansion_hack: part(val, "use_expansion_hack").as_bool() ?? false,
             aliases: parse_aliases(part(val, "pool_aliases")),
@@ -649,6 +679,29 @@ priv fn Atlas.likes(a: Atlas) -> Vec<bool> {
     preferred.clone()
 }
 
+/// Keeps what is needed of the pools to know where buildings of parts can be.
+pub fn Atlas.learn(mut a: Atlas, pools: jigsaw.Pools) {
+    let names: Vec<str> = []
+    for name in a.defs.keys() {
+        let .Some(def) = a.defs.lookup(name) else { continue }
+        if def.start_pool.is_empty() { continue }
+        names.push(def.start_pool.clone())
+        for one in def.aliases {
+            match one {
+                .Direct { target, .. } => names.push(target.clone()),
+                .Random { targets, .. } => for t in targets { names.push(t.0.clone()) },
+                .RandomGroup { groups } => for g in groups { for pair in g.0 { names.push(pair.1.clone()) } },
+            }
+        }
+    }
+    a.starts = pools.only(names)
+}
+
+/// The first free row above the ground of a column.
+pub fn Atlas.height(a: Atlas, dim: u8, x: i32, z: i32, with_sea: bool) -> i32 {
+    if dim == dims.OVERWORLD { a.overworld.height_at(x, z, with_sea) } else { 0 }
+}
+
 /// Finds the chunks of all strongholds. This takes a while, so it is done only when somebody asks.
 pub fn Atlas.ensure_strongholds(mut a: Atlas) {
     if a.strongholds_ready { return }
@@ -804,21 +857,8 @@ pub fn Atlas.can_generate(a: Atlas, def: StructDef, cx: i32, cz: i32) -> bool {
             b < def.biomes.len() && def.biomes[b]
         },
         .Jigsaw => {
-            let x = cx * 16
-            let z = cz * 16
-            let y = match def.start_y {
-                .Fixed { y } => y,
-                .Uniform { min_y, max_y } => {
-                    let r = rng.of_large(a.seed, cx, cz)
-                    let span = if max_y >= min_y { (max_y - min_y + 1).to_u32() } else { 1u32 }
-                    min_y + r.below(span).to_i32()
-                },
-            }
-            if !def.project_heightmap.is_empty() {
-                let with_sea = def.project_heightmap != "OCEAN_FLOOR_WG"
-                y = a.overworld.height_at(x, z, with_sea) + y
-            }
-            let b = a.overworld.biome_at(x, y, z).to_u64()
+            let .Some(begin) = assembly.first(a, a.starts, def, cx, cz) else { return false }
+            let b = a.overworld.biome_at(begin.middle.x, begin.middle.y, begin.middle.z).to_u64()
             b < def.biomes.len() && def.biomes[b]
         },
         .OceanRuin | .RuinedPortal | .Igloo | .SwampHut => {
@@ -857,7 +897,7 @@ pub fn Atlas.pick_at(a: Atlas, set_idx: u64, cx: i32, cz: i32, dim: u8) -> Optio
         }
         return .None
     }
-    // Multi-entry weighted selection using vanilla carver RNG (of_large).
+    // Multi-entry weighted selection with the luck of the chunk (`rng.of_large`).
     let pool: Vec<(u64, u32)> = []
     let total = 0u32
     for i in 0..entries.len() {

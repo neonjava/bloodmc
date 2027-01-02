@@ -57,10 +57,10 @@ pub fn Nether.new(data: str, seed: i64, t: blocks.Table, r: registry.Registries)
 
 /// Generates base Nether terrain (density + nether_cave + lava sea + surface rules + biomes).
 pub fn Nether.make(l: Nether, x: i32, z: i32, t: blocks.Table) -> chunk.Chunk {
-    l.make_bearded(x, z, t, [])
+    l.make_bearded(x, z, t, plans.Fit.none())
 }
 
-pub fn Nether.make_bearded(l: Nether, x: i32, z: i32, t: blocks.Table, beards: [plans.BeardBox]) -> chunk.Chunk {
+pub fn Nether.make_bearded(l: Nether, x: i32, z: i32, t: blocks.Table, fit: plans.Fit) -> chunk.Chunk {
     let c = chunk.Chunk.empty_for(x, z, dims.min_y(dims.NETHER), dims.sections(dims.NETHER))
     let corners = density.corners(l.net, x, z)
     let g = density.full(l.net, x, z, mut corners)
@@ -69,14 +69,14 @@ pub fn Nether.make_bearded(l: Nether, x: i32, z: i32, t: blocks.Table, beards: [
     let solid = l.net.work(mut g, l.ground, all)
     let cut = l.caves.cut(x, z)
     let high = NOISE_HEIGHT
-    let has_beard = beards.len > 0
+    let has_beard = !fit.is_empty()
     let raw: Vec<u16> = Vec.with_capacity(solid.len())
     for i in 0..solid.len() {
         let v = solid[i]
         let y = (i % high).to_i32()
         if has_beard {
             let col = (i / high).to_i32()
-            v += plans.beard_density(beards, x * 16 + (col & 15), y, z * 16 + (col >> 4))
+            v += fit.at(x * 16 + (col & 15), y, z * 16 + (col >> 4))
         }
         if v > 0.0 {
             raw.push(l.netherrack)
@@ -189,7 +189,7 @@ pub fn Sampler.column(s: Sampler, x: i32, z: i32) -> Vec<f32> {
 }
 
 /// Generates a Nether chunk with all biome features decorated.
-/// `make` gives the bare land with the buildings in it.
-pub fn Nether.grown(l: Nether, x: i32, z: i32, t: blocks.Table, store: std.sync.Mutex<area.Store>, make: (i32, i32) -> area.Raw) -> (chunk.Chunk, Vec<growth.Spill>) needs { std.sys.Clock } {
-    l.growth.grown(store, x, z, t, make)
+/// `make` gives the bare land and the parts of buildings that come into it.
+pub fn Nether.grown(l: Nether, x: i32, z: i32, t: blocks.Table, store: std.sync.Mutex<area.Store>, pools: jigsaw.Pools, make: (i32, i32) -> area.Raw) -> (chunk.Chunk, Vec<growth.Spill>) needs { std.sys.Clock } {
+    l.growth.grown(store, x, z, t, pools, make)
 }

@@ -71,23 +71,22 @@ priv struct Tools {
     atlas: structures.Atlas
 }
 
-/// Bare land with the buildings on it. The heights are those before the buildings came, as the
-/// official game keeps them, and plants and ores come later, so that they go around the walls.
+/// Bare land, and which parts of buildings come into it later. The heights are those of the bare land,
+/// as the official game keeps them.
+/// TODO: buildings of one plan and those built by rules also have their turn among the plants.
 priv fn raise(k: Known, mut w: Tools, dim: u8, x: i32, z: i32) -> area.Raw needs { std.sys.Fs } {
-    let lays = jigsaw.nearby_layouts(w.atlas, k.pools, k.plans, mut w.plans, mut w.layouts, dim, x, z, k.table)
-    let beards = jigsaw.chunk_beards(lays, x, z)
-    let c = if dim == dims.NETHER { k.nether.make_bearded(x, z, k.table, beards) } else { k.land.make_bearded(x, z, k.table, mut w.memory, beards) }
+    let zones = chunk.Chunk.empty_for(x, z, dims.min_y(dim), 0)
+    let near = jigsaw.around(w.atlas, k.pools, mut w.layouts, dim, x, z) { lay => struct_spawns.add_jigsaw(mut zones, k.struct_spawns, lay) }
+    let c = if dim == dims.NETHER { k.nether.make_bearded(x, z, k.table, near.fit) } else { k.land.make_bearded(x, z, k.table, mut w.memory, near.fit) }
+    c.zones = zones.zones.clone()
     let raw = area.Raw.new(move c, k.table)
-    build(k, mut w, mut raw.c, dim, lays)
+    raw.homes = near.homes.clone()
+    build(k, mut w, mut raw.c, dim)
     raw
 }
 
-/// Puts the parts of all buildings into a chunk.
-priv fn build(k: Known, mut w: Tools, mut c: chunk.Chunk, dim: u8, lays: [jigsaw.Layout]) needs { std.sys.Fs } {
-    if !lays.is_empty() {
-        jigsaw.place_layouts(mut c, k.plans, mut w.plans, lays, k.table)
-        struct_spawns.add_jigsaw(mut c, k.struct_spawns, lays)
-    }
+/// Puts the other buildings into a chunk.
+priv fn build(k: Known, mut w: Tools, mut c: chunk.Chunk, dim: u8) needs { std.sys.Fs } {
     singles.apply_chunk(mut c, w.atlas, k.plans, mut w.plans, k.struct_spawns, dim, k.table)
     built.apply_chunk(mut c, mut w.atlas, k.plans, mut w.plans, mut w.built, k.struct_spawns, dim, k.table)
 }
@@ -111,19 +110,19 @@ pub fn work(k: Known, over: std.sync.Mutex<area.Store>, under: std.sync.Mutex<ar
                 let (made, spill): (chunk.Chunk, Vec<growth.Spill>) = if old.is_some() {
                     (chunk.Chunk.empty_for(x, z, dims.min_y(dim), dims.sections(dim)), [])
                 } else if dim == dims.OVERWORLD {
-                    k.land.grown(x, z, k.table, over) { a, b => raise(k, mut tools, dim, a, b) }
+                    k.land.grown(x, z, k.table, over, k.pools) { a, b => raise(k, mut tools, dim, a, b) }
                 } else if dim == dims.NETHER {
-                    k.nether.grown(x, z, k.table, under) { a, b => raise(k, mut tools, dim, a, b) }
+                    k.nether.grown(x, z, k.table, under, k.pools) { a, b => raise(k, mut tools, dim, a, b) }
                 } else {
                     // Nothing of the End grows over a border but chorus, which stands clear of the cities.
                     let (c, more) = k.end.grown(x, z, k.table)
-                    build(k, mut tools, mut c, dim, [])
+                    build(k, mut tools, mut c, dim)
                     c.compact()
                     (move c, move more)
                 }
                 let one = move old ?? made
                 if !fresh {
-                    struct_spawns.collect_loaded(mut one, tools.atlas, k.pools, k.plans, mut tools.plans, mut tools.layouts, mut tools.built, k.struct_spawns, dim, k.table)
+                    struct_spawns.collect_loaded(mut one, tools.atlas, k.pools, mut tools.layouts, mut tools.built, k.struct_spawns, dim, k.table)
                 }
                 let shade = light.Shade.of_dim(one, k.table, dims.has_sky(dim))
                 .Made { dim, one: move one, shade: move shade, spill: move spill, fresh, broken }

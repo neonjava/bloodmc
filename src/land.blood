@@ -108,13 +108,13 @@ priv fn Land.find_start(l: Land, t: blocks.Table) -> wire.Block {
 }
 
 pub fn Land.make(l: Land, x: i32, z: i32, t: blocks.Table, mut m: caves.Memory) -> chunk.Chunk {
-    l.make_bearded(x, z, t, mut m, [])
+    l.make_bearded(x, z, t, mut m, plans.Fit.none())
 }
 
-pub fn Land.make_bearded(l: Land, x: i32, z: i32, t: blocks.Table, mut m: caves.Memory, beards: [plans.BeardBox]) -> chunk.Chunk {
+pub fn Land.make_bearded(l: Land, x: i32, z: i32, t: blocks.Table, mut m: caves.Memory, fit: plans.Fit) -> chunk.Chunk {
     let c = chunk.Chunk.empty(x, z)
     if l.hills is .Some(h) {
-        l.shape(h, mut c, t, mut m, beards)
+        l.shape(h, mut c, t, mut m, fit)
         return c
     }
     c.fill_rows(chunk.MIN_Y, DIRT_FROM, l.bedrock)
@@ -125,10 +125,10 @@ pub fn Land.make_bearded(l: Land, x: i32, z: i32, t: blocks.Table, mut m: caves.
 }
 
 /// A chunk with all that grows in it, and what reaches into the ones beside it.
-/// `make` gives the bare land with the buildings in it.
-pub fn Land.grown(l: Land, x: i32, z: i32, t: blocks.Table, store: std.sync.Mutex<area.Store>, make: (i32, i32) -> area.Raw) -> (chunk.Chunk, Vec<growth.Spill>) needs { std.sys.Clock } {
+/// `make` gives the bare land and the parts of buildings that come into it.
+pub fn Land.grown(l: Land, x: i32, z: i32, t: blocks.Table, store: std.sync.Mutex<area.Store>, pools: jigsaw.Pools, make: (i32, i32) -> area.Raw) -> (chunk.Chunk, Vec<growth.Spill>) needs { std.sys.Clock } {
     match l.growth {
-        .Some(g) => if l.hills is .Some(_) { g.grown(store, x, z, t, make) } else { (make(x, z).c, []) },
+        .Some(g) => if l.hills is .Some(_) { g.grown(store, x, z, t, pools, make) } else { (make(x, z).c, []) },
         .None => (make(x, z).c, []),
     }
 }
@@ -151,6 +151,7 @@ pub struct Sampler {
     depth: u32
     guess: u32
     places: Vec<u32>
+    waters: caves.Waters
     plains: u8
     flat: bool
 }
@@ -163,6 +164,7 @@ pub fn Sampler.empty() -> Sampler {
         depth: 0,
         guess: 0,
         places: [],
+        waters: caves.Waters.none(),
         plains: 0,
         flat: true,
     }
@@ -177,6 +179,7 @@ pub fn Land.sampler(l: Land) -> Sampler {
             depth: h.depth,
             guess: h.guess,
             places: h.places.clone(),
+            waters: h.caves.waters.clone(),
             plains: l.plains,
             flat: false,
         },
@@ -187,6 +190,7 @@ pub fn Land.sampler(l: Land) -> Sampler {
             depth: 0,
             guess: 0,
             places: [],
+            waters: caves.Waters.none(),
             plains: l.plains,
             flat: true,
         },
@@ -218,10 +222,25 @@ pub fn Sampler.biome_at(s: Sampler, x: i32, y: i32, z: i32) -> u8 {
     s.biome_quart(x >> 2, y >> 2, z >> 2)
 }
 
-/// First free Y above solid terrain (or above sea level when `with_sea` is true).
+/// The first free row above the ground, or with `with_sea` above its water too. Water stands where it
+/// stands in the finished land: a hollow below the sea can be dry.
 pub fn Sampler.height_at(s: Sampler, x: i32, z: i32, with_sea: bool) -> i32 {
     if s.flat { return GRASS_AT + 1 }
-    s.net.column_height(s.ground, x, z, SEA, with_sea)
+    let solid = s.net.column_values(s.ground, x, z)
+    let m = caves.Memory.new()
+    let pools = s.waters.pools(s.net, mut m, x >> 4, z >> 4)
+    let row = solid.len()
+    while row > 0 {
+        row -= 1
+        let y = chunk.MIN_Y + row.to_i32()
+        if solid[row] > 0.0 { return y + 1 }
+        match s.waters.fill(s.net, mut pools, mut m, x, y, z, solid[row]) {
+            .Air => (),
+            .Stone => return y + 1,
+            _ => if with_sea { return y + 1 },
+        }
+    }
+    chunk.MIN_Y
 }
 
 /// Fast preliminary surface level estimate at `(x, z)`.
@@ -231,18 +250,26 @@ pub fn Sampler.preliminary_height(s: Sampler, x: i32, z: i32) -> i32 {
     s.net.at(mut g, s.guess, x, 0, z).floor().to_i32()
 }
 
+/// Reads plants that buildings have.
+pub fn Land.learn(mut l: Land, names: Vec<str>, t: blocks.Table) needs { std.sys.Fs } fails { registry.Problem } {
+    let .Some(g) = l.growth.clone() else { return }
+    g.learn(names, t)?
+    l.growth = .Some(move g)
+}
+
 /// Where players appear.
 pub fn Land.spawn(l: Land) -> wire.Block { l.start }
 
 /// Makes a chunk by the formulas. The blocks are held by column first, from the bottom up.
-priv fn Land.shape(l: Land, h: Hills, mut c: chunk.Chunk, t: blocks.Table, mut m: caves.Memory, beards: [plans.BeardBox]) {
+priv fn Land.shape(l: Land, h: Hills, mut c: chunk.Chunk, t: blocks.Table, mut m: caves.Memory, fit: plans.Fit) {
     let corners = density.corners(h.net, c.x, c.z)
     let g = density.full(h.net, c.x, c.z, mut corners)
     let all: Vec<u32> = Vec.with_capacity(g.y.len())
     for i in 0..g.y.len() { all.push(i.to_u32()) }
     let solid = h.net.work(mut g, h.ground, all)
     let high = chunk.HEIGHT
-    let has_beard = beards.len > 0
+    let has_beard = !fit.is_empty()
+    let near = plans.Fit.none().column(0, 0)
     let raw: Vec<u16> = Vec.with_capacity(solid.len())
     let cut = h.caves.cut(c.x, c.z)
     let pools = h.caves.waters.pools(h.net, mut m, c.x, c.z)
@@ -255,7 +282,10 @@ priv fn Land.shape(l: Land, h: Hills, mut c: chunk.Chunk, t: blocks.Table, mut m
         let wx = c.x * 16 + (col & 15)
         let wy = (i % high).to_i32() + chunk.MIN_Y
         let wz = c.z * 16 + (col >> 4)
-        if has_beard { base_v += plans.beard_density(beards, wx, wy, wz) }
+        if has_beard {
+            if i % high == 0 { near = fit.column(wx, wz) }
+            base_v += near.at(wy)
+        }
         let v = base_v
         let carved = !cut.is_empty() && cut[i]
         if v > 0.0 {

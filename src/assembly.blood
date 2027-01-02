@@ -1,0 +1,358 @@
+/// Puts buildings together from parts that fit at their joints, as villages and trial chambers are.
+///
+/// Why: a plan has jigsaw blocks that say which pool the next part comes from and how it is joined. Chance
+/// decides which part, so every draw has to happen in the order of the official server, or all that
+/// comes after is another building.
+/// Done: height, turn and first part; names for pools; parts by weight and then those of the fallback
+/// pool; order of joints and parts; room inside of a part and around it; extra height for villages;
+/// parts that follow the ground; where the ground stands at each part and joint.
+/// Checked: the lists of parts in worlds of the official server, which keeps them in its region files:
+/// the same parts in the same order for all bastions, trial chambers, ancient cities and trail ruins.
+/// Sources: minecraft.wiki `Jigsaw structure` and `Template pool`; those lists for what the wiki leaves open.
+namespace assembly
+
+/// Sides by turns to the right from north, then up and down.
+const SIDES: [str; 6] = ["north", "east", "south", "west", "up", "down"]
+const UP: u8 = 4
+const DOWN: u8 = 5
+/// Parts no higher than this, in villages, keep room above for what may be joined inside of them.
+const LOW_PART: i32 = 16
+
+/// One way out of a part, or into it.
+pub struct Joint {
+    pub at: (i32, i32, i32)
+    pub front: u8
+    pub top: u8
+    pub name: str
+    pub target: str
+    pub pool: str
+    pub turns: bool
+    /// Joints with more are tried first, and what is put there goes on first.
+    pub tried: i32
+    pub goes_on: i32
+}
+
+/// The size of a part and its joints.
+pub struct Shape {
+    pub size: (i32, i32, i32)
+    pub joints: Vec<Joint>
+}
+
+/// A part in its place.
+@derive(Copy)
+pub struct Piece {
+    /// Its number in `jigsaw.Pools.parts`.
+    pub part: u32
+    pub at: (i32, i32, i32)
+    pub turn: u32
+    pub space: plans.Box3
+    /// How far above its lowest row the ground is.
+    pub ground: i32
+    pub follows: bool
+}
+
+/// Where two parts meet, at the height of the ground.
+@derive(Copy)
+pub struct Meeting {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+}
+
+pub struct Building {
+    pub pieces: Vec<Piece>
+    pub meetings: Vec<Meeting>
+}
+
+/// Room that parts share: they must be within `border` and not touch each other.
+priv struct Room {
+    border: plans.Box3
+    full: Vec<plans.Box3>
+}
+
+pub fn side(name: str) -> u8 {
+    for i in 0..SIDES.len { if SIDES[i] == name { return i.to_u8() } }
+    0
+}
+
+fn turned_side(s: u8, turn: u32) -> u8 { if s >= UP { s } else { (s + turn.to_u8()) % 4 } }
+
+fn across(s: u8) -> u8 {
+    if s == UP { DOWN } else if s == DOWN { UP } else { (s + 2) % 4 }
+}
+
+fn step(s: u8) -> (i32, i32, i32) {
+    match s {
+        0 => (0, 0, -1),
+        1 => (1, 0, 0),
+        2 => (0, 0, 1),
+        3 => (-1, 0, 0),
+        4 => (0, 1, 0),
+        _ => (0, -1, 0),
+    }
+}
+
+fn turned(p: (i32, i32, i32), turn: u32) -> (i32, i32, i32) {
+    match turn {
+        0 => p,
+        1 => (-p.2, p.1, p.0),
+        2 => (-p.0, p.1, -p.2),
+        _ => (p.2, p.1, -p.0),
+    }
+}
+
+fn plus(a: (i32, i32, i32), b: (i32, i32, i32)) -> (i32, i32, i32) { (a.0 + b.0, a.1 + b.1, a.2 + b.2) }
+
+fn holds(b: plans.Box3, p: (i32, i32, i32)) -> bool { p.0 >= b.min_x && p.0 <= b.max_x && p.1 >= b.min_y && p.1 <= b.max_y && p.2 >= b.min_z && p.2 <= b.max_z }
+
+fn within(a: plans.Box3, b: plans.Box3) -> bool { a.min_x >= b.min_x && a.max_x <= b.max_x && a.min_y >= b.min_y && a.max_y <= b.max_y && a.min_z >= b.min_z && a.max_z <= b.max_z }
+
+fn Room.fits(r: Room, b: plans.Box3) -> bool {
+    if !within(b, r.border) { return false }
+    for o in r.full { if o.intersects(b) { return false } }
+    true
+}
+
+fn space(at: (i32, i32, i32), size: (i32, i32, i32), turn: u32) -> plans.Box3 {
+    plans.Box3.from_size(at.0, at.1, at.2, size.0, size.1, size.2, .None, plans.rot_of(turn))
+}
+
+/// The middle of a part. Halves go towards 0, also below it.
+fn middle(b: plans.Box3) -> (i32, i32) { ((b.min_x + b.max_x) / 2, (b.min_z + b.max_z) / 2) }
+
+priv fn mix(mut list: Vec<u32>, mut r: rng.Old) {
+    let n = list.len()
+    while n > 1 {
+        let k = r.below(n.to_u32()).to_u64()
+        n -= 1
+        let other = list[n]
+        list[n] = list[k]
+        list[k] = other
+    }
+}
+
+/// The joints of a part in the order that they are tried.
+priv fn order(s: Shape, mut r: rng.Old) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..s.joints.len() { out.push(i.to_u32()) }
+    mix(mut out, mut r)
+    // Those that are to be tried first move ahead; equal ones stay as they are.
+    for i in 1..out.len() {
+        let one = out[i]
+        let k = i
+        while k > 0 && s.joints[out[k - 1].to_u64()].tried < s.joints[one.to_u64()].tried {
+            out[k] = out[k - 1]
+            k -= 1
+        }
+        out[k] = one
+    }
+    out
+}
+
+/// How much height a low part needs for what may be joined inside of it.
+priv fn inner_height(pools: jigsaw.Pools, names: Map<str, str>, s: Shape, turn: u32) -> i32 {
+    let own = space((0, 0, 0), s.size, turn)
+    if own.max_y - own.min_y + 1 > LOW_PART { return 0 }
+    let most = 0i32
+    for j in s.joints {
+        if !holds(own, plus(turned(j.at, turn), step(turned_side(j.front, turn)))) { continue }
+        let .Some(p) = pools.find(names, j.pool) else { continue }
+        let more = pools.pools[p].tallest
+        if pools.find(names, pools.pools[p].fallback) is .Some(f) { if pools.pools[f].tallest > more { more = pools.pools[f].tallest } }
+        if more > most { most = more }
+    }
+    most
+}
+
+/// The pools that stand for others in this building. They are drawn at the place where it begins.
+priv fn stand_ins(list: Vec<structures.PoolAlias>, mut r: rng.Rng) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for one in list {
+        match one {
+            .Direct { alias, target } => out.insert(alias.clone(), target.clone()),
+            .Random { alias, targets } => {
+                let sum = 0u32
+                for t in targets { sum += t.1 }
+                if sum == 0 { continue }
+                let left = r.below(sum)
+                for t in targets {
+                    if left < t.1 {
+                        out.insert(alias.clone(), t.0.clone())
+                        break
+                    }
+                    left -= t.1
+                }
+            },
+            .RandomGroup { groups } => {
+                let sum = 0u32
+                for t in groups { sum += t.1 }
+                if sum == 0 { continue }
+                let left = r.below(sum)
+                for t in groups {
+                    if left < t.1 {
+                        for pair in t.0 { out.insert(pair.0.clone(), pair.1.clone()) }
+                        break
+                    }
+                    left -= t.1
+                }
+            },
+        }
+    }
+    out
+}
+
+/// The beginning of a building: its first part, its middle, the luck for the rest, and the pools that
+/// stand for others. In the middle the biome is asked.
+pub struct Begin {
+    pub piece: Piece
+    pub middle: wire.Block
+    luck: rng.Old
+    names: Map<str, str>
+}
+
+pub fn first(atlas: structures.Atlas, pools: jigsaw.Pools, def: structures.StructDef, x: i32, z: i32) -> Option<Begin> {
+    let r = rng.of_large(atlas.seed, x, z)
+    let y = match def.start_y {
+        .Fixed { y } => y,
+        .Uniform { min_y, max_y } => min_y + r.below((max_y - min_y + 1).to_u32()).to_i32(),
+    }
+    let names: Map<str, str> = if def.aliases.is_empty() { Map.new() } else {
+        let own = rng.legacy_forks(atlas.seed).at(x * 16, y, z * 16)
+        stand_ins(def.aliases, mut own)
+    }
+    let turn = r.below(4)
+    let pool = pools.find(names, def.start_pool)?
+    if pools.pools[pool].list.is_empty() { return .None }
+    let part = pools.pools[pool].list[r.below(pools.pools[pool].list.len().to_u32()).to_u64()]
+    let one = pools.parts[part.to_u64()]
+    if one.elem is .Empty { return .None }
+    let at = (x * 16, y, z * 16)
+    if !def.start_jigsaw.is_empty() {
+        let found = false
+        for i in order(one.shape, mut r) {
+            let j = one.shape.joints[i.to_u64()]
+            if j.name != def.start_jigsaw { continue }
+            let p = turned(j.at, turn)
+            at = (at.0 - p.0, at.1 - p.1, at.2 - p.2)
+            found = true
+            break
+        }
+        if !found { return .None }
+    }
+    let (mx, mz) = middle(space(at, one.shape.size, turn))
+    if !def.project_heightmap.is_empty() {
+        let up = atlas.height(def.dim, mx, mz, !def.project_heightmap.starts_with("OCEAN_FLOOR"))
+        at = (at.0, at.1 + up, at.2)
+        y += up
+    }
+    at = (at.0, at.1 - one.ground, at.2)
+    .Some(Begin { piece: Piece { part, at, turn, space: space(at, one.shape.size, turn), ground: one.ground, follows: one.follows }, middle: wire.Block { x: mx, y, z: mz }, luck: r, names: move names })
+}
+
+/// Builds all of it.
+pub fn build(atlas: structures.Atlas, pools: jigsaw.Pools, def: structures.StructDef, x: i32, z: i32) -> Option<Building> {
+    let start = first(atlas, pools, def, x, z)?
+    let begin = start.piece
+    let (mx, my, mz) = (start.middle.x, start.middle.y, start.middle.z)
+    let r = start.luck
+    let names = start.names.clone()
+    let bottom = dims.min_y(def.dim) + def.pad_low
+    let top = (if def.dim == dims.NETHER { 128 } else { dims.max_y(def.dim) }) - 1 - def.pad_high
+    if begin.space.min_y < bottom || begin.space.max_y > top { return .None }
+    let border = plans.Box3 {
+        min_x: mx - def.max_dist,
+        min_y: if my - def.max_high > bottom { my - def.max_high } else { bottom },
+        min_z: mz - def.max_dist,
+        max_x: mx + def.max_dist,
+        max_y: if my + def.max_high < top { my + def.max_high } else { top },
+        max_z: mz + def.max_dist,
+    }
+    let rooms: Vec<Room> = [Room { border, full: [begin.space] }]
+    let room_of: Vec<u64> = [0]
+    let out = Building { pieces: [begin], meetings: [] }
+    let heights: Map<u64, i32> = Map.new()
+    // What is still to be gone on from: the piece, how deep it is, and how early its turn is.
+    let waiting: Vec<(u64, i32, i32)> = [(0, 0, 0)]
+    while !waiting.is_empty() {
+        let next = 0u64
+        for i in 1..waiting.len() { if waiting[i].2 > waiting[next].2 { next = i } }
+        let (from, deep, _) = waiting.remove(next) catch { _ => break }
+        let p = out.pieces[from]
+        let shape = pools.parts[p.part.to_u64()].shape
+        let inner = Option<u64>.None
+        for ji in order(shape, mut r) {
+            let j = shape.joints[ji.to_u64()]
+            let front = turned_side(j.front, p.turn)
+            let high = turned(j.at, p.turn)
+            let here = plus(p.at, high)
+            let there = plus(here, step(front))
+            let pool = pools.find(names, j.pool) ?? continue
+            let rest = pools.find(names, pools.pools[pool].fallback) ?? continue
+            if pools.pools[pool].list.is_empty() && pools.pools[pool].name != "minecraft:empty" { continue }
+            let room = if holds(p.space, there) {
+                if inner is .None {
+                    inner = .Some(rooms.len())
+                    rooms.push(Room { border: p.space, full: [] })
+                }
+                inner ?? 0
+            } else { room_of[from] }
+            let tries: Vec<u32> = []
+            if deep != def.size {
+                tries = pools.pools[pool].list.clone()
+                mix(mut tries, mut r)
+            }
+            let more = pools.pools[rest].list.clone()
+            mix(mut more, mut r)
+            for one in more { tries.push(one) }
+            let ground_here = Option<i32>.None
+            let done = false
+            for t in tries {
+                let c = pools.parts[t.to_u64()]
+                // Nothing at all is a choice too.
+                if c.elem is .Empty { break }
+                let turns: Vec<u32> = [0, 1, 2, 3]
+                mix(mut turns, mut r)
+                for turn in turns {
+                    let extra = if def.expansion_hack { inner_height(pools, names, c.shape, turn) } else { 0 }
+                    for ci in order(c.shape, mut r) {
+                        let q = c.shape.joints[ci.to_u64()]
+                        if q.name != j.target || turned_side(q.front, turn) != across(front) { continue }
+                        if !j.turns && turned_side(q.top, turn) != turned_side(j.top, p.turn) { continue }
+                        let low = turned(q.at, turn)
+                        // How much higher the one joint is in its part than the other.
+                        let lift = high.1 - low.1 + step(front).1
+                        let y = if !p.follows && !c.follows { p.at.1 + lift } else {
+                            if ground_here is .None {
+                                let key = wire.pack(wire.Block { x: here.0, y: 0, z: here.2 })
+                                if heights.lookup(key) is .None { heights.insert(key, atlas.height(def.dim, here.0, here.2, true)) }
+                                ground_here = heights.lookup(key)
+                            }
+                            (ground_here ?? 0) - low.1
+                        }
+                        let at = (there.0 - low.0, y, there.2 - low.2)
+                        let own = space(at, c.shape.size, turn)
+                        let needs = own
+                        if extra > 0 {
+                            let tall = if extra + 1 > own.max_y - own.min_y { extra + 1 } else { own.max_y - own.min_y }
+                            needs.max_y = own.min_y + tall
+                        }
+                        if !rooms[room].fits(needs) { continue }
+                        rooms[room].full.push(needs)
+                        let ground = if c.follows { c.ground } else { p.ground - lift }
+                        let level = if !p.follows { here.1 } else if !c.follows { y + low.1 } else { ground_here ?? 0 }
+                        out.meetings.push(Meeting { x: there.0, y: level - high.1 + p.ground, z: there.2 })
+                        out.meetings.push(Meeting { x: here.0, y: level - low.1 + ground, z: here.2 })
+                        if deep < def.size { waiting.push((out.pieces.len(), deep + 1, j.goes_on)) }
+                        room_of.push(room)
+                        out.pieces.push(Piece { part: t, at, turn, space: needs, ground, follows: c.follows })
+                        done = true
+                        break
+                    }
+                    if done { break }
+                }
+                if done { break }
+            }
+        }
+    }
+    .Some(move out)
+}

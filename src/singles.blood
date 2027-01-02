@@ -214,8 +214,8 @@ priv fn place_igloo(mut c: chunk.Chunk, atlas: structures.Atlas, store: plans.St
     let oy = surf - 1
     let seed = atlas.seed ^ scx.to_i64().wrapping_mul(31) ^ scz.to_i64().wrapping_mul(97)
 
-    if pcache.get(store, "minecraft:igloo/top", t) is .Some(top_tpl) {
-        plans.place_into_chunk(mut c, store, top_tpl, plans.PlaceOpts {
+    if pcache.find(store, "minecraft:igloo/top", t) is .Some(top_tpl) {
+        plans.place_into_chunk(mut c, store, pcache.all[top_tpl], plans.PlaceOpts {
             ox, oy, oz, mirror: .None, rot, palette_idx: 0, proc_name: "",
             ignore_waterlogging: false, keep_air: true, seed,
         }, t)
@@ -226,10 +226,10 @@ priv fn place_igloo(mut c: chunk.Chunk, atlas: structures.Atlas, store: plans.St
         let segs = (r.below(8) + 4).to_i32()
         let depth = segs * 3
         let (mdx, _, mdz) = plans.transform_pos(2, 0, 3, .None, rot)
-        if pcache.get(store, "minecraft:igloo/middle", t) is .Some(mid_tpl) {
+        if pcache.find(store, "minecraft:igloo/middle", t) is .Some(mid_tpl) {
             for k in 0..segs {
                 let my = oy - 3 - k * 3
-                plans.place_into_chunk(mut c, store, mid_tpl, plans.PlaceOpts {
+                plans.place_into_chunk(mut c, store, pcache.all[mid_tpl], plans.PlaceOpts {
                     ox: ox + mdx, oy: my, oz: oz + mdz, mirror: .None, rot, palette_idx: 0, proc_name: "",
                     ignore_waterlogging: false, keep_air: true, seed: seed ^ k.to_i64(),
                 }, t)
@@ -238,8 +238,8 @@ priv fn place_igloo(mut c: chunk.Chunk, atlas: structures.Atlas, store: plans.St
         // Remove the trapdoor-covering carpet/snow block at the top of the ladder shaft (3, 0, 4).
         let trapdoor = t.id("minecraft:oak_trapdoor[facing=north,half=bottom,open=false,waterlogged=false]") ?? blocks.AIR
         put_rot(mut c, ox, oy, oz, rot, 3, 0, 4, trapdoor, t)
-        if pcache.get(store, "minecraft:igloo/bottom", t) is .Some(bot_tpl) {
-            plans.place_into_chunk(mut c, store, bot_tpl, plans.PlaceOpts {
+        if pcache.find(store, "minecraft:igloo/bottom", t) is .Some(bot_tpl) {
+            plans.place_into_chunk(mut c, store, pcache.all[bot_tpl], plans.PlaceOpts {
                 ox, oy: oy - depth - 6, oz, mirror: .None, rot, palette_idx: 0, proc_name: "",
                 ignore_waterlogging: false, keep_air: true, seed: seed ^ 77,
                 chest_loot: "minecraft:chests/igloo_chest",
@@ -260,15 +260,15 @@ priv fn place_shipwreck(mut c: chunk.Chunk, atlas: structures.Atlas, store: plan
     } else {
         SHIP_OCEAN[r.below(SHIP_OCEAN.len.to_u32()).to_u64()]
     }
-    let .Some(tpl) = pcache.get(store, name, t) else { return }
-    let pal_idx = if tpl.palettes.len() > 1 { r.below(tpl.palettes.len().to_u32()).to_u64() } else { 0u64 }
+    let .Some(tpl) = pcache.find(store, name, t) else { return }
+    let pal_idx = if pcache.all[tpl].palettes.len() > 1 { r.below(pcache.all[tpl].palettes.len().to_u32()).to_u64() } else { 0u64 }
     let ox = scx * 16
     let oz = scz * 16
     let h = atlas.overworld.height_at(ox + 8, oz + 8, def.is_beached)
     let oy = if def.is_beached { h - 4 } else { h - 2 }
     if oy < -50 { oy = -50 }
     let seed = atlas.seed ^ scx.to_i64().wrapping_mul(131) ^ scz.to_i64().wrapping_mul(197)
-    plans.place_into_chunk(mut c, store, tpl, plans.PlaceOpts {
+    plans.place_into_chunk(mut c, store, pcache.all[tpl], plans.PlaceOpts {
         ox, oy, oz, mirror: .None, rot, palette_idx: pal_idx, proc_name: "",
         ignore_waterlogging: false, keep_air: false, seed,
     }, t)
@@ -293,8 +293,8 @@ priv fn place_ocean_ruin(mut c: chunk.Chunk, atlas: structures.Atlas, store: pla
     let seed = atlas.seed ^ scx.to_i64().wrapping_mul(257) ^ scz.to_i64().wrapping_mul(311)
     let loot_main = if is_big { "minecraft:chests/underwater_ruin_big" } else { "minecraft:chests/underwater_ruin_small" }
 
-    if pcache.get(store, main_name, t) is .Some(tpl) {
-        plans.place_into_chunk(mut c, store, tpl, plans.PlaceOpts {
+    if pcache.find(store, main_name, t) is .Some(tpl) {
+        plans.place_into_chunk(mut c, store, pcache.all[tpl], plans.PlaceOpts {
             ox, oy, oz, mirror: .None, rot, palette_idx: 0, proc_name: "",
             ignore_waterlogging: false, keep_air: false, seed,
             integrity: if is_big { 0.9 } else { 0.8 },
@@ -315,8 +315,8 @@ priv fn place_ocean_ruin(mut c: chunk.Chunk, atlas: structures.Atlas, store: pla
             } else {
                 RUIN_COLD_SMALL[r.below(RUIN_COLD_SMALL.len.to_u32()).to_u64()]
             }
-            if pcache.get(store, sname, t) is .Some(stpl) {
-                plans.place_into_chunk(mut c, store, stpl, plans.PlaceOpts {
+            if pcache.find(store, sname, t) is .Some(stpl) {
+                plans.place_into_chunk(mut c, store, pcache.all[stpl], plans.PlaceOpts {
                     ox: sx, oy: sy, oz: sz, mirror: .None, rot: srot, palette_idx: 0, proc_name: "",
                     ignore_waterlogging: false, keep_air: false, seed: seed ^ (k.to_i64() + 1) * 17,
                     integrity: 0.8,
@@ -339,7 +339,7 @@ priv fn place_ruined_portal(mut c: chunk.Chunk, atlas: structures.Atlas, store: 
     } else {
         PORTALS_NORMAL[r.below(PORTALS_NORMAL.len.to_u32()).to_u64()]
     }
-    let .Some(tpl) = pcache.get(store, name, t) else { return }
+    let .Some(tpl) = pcache.find(store, name, t) else { return }
     let rot = plans.rot_of(r.below(4))
     let mirror: plans.Mirror = if r.part() < 0.5 { .None } else { .LeftRight }
     let ox = scx * 16
@@ -359,7 +359,7 @@ priv fn place_ruined_portal(mut c: chunk.Chunk, atlas: structures.Atlas, store: 
         atlas.overworld.height_at(ox + 4, oz + 4, true) - 1
     }
     let seed = atlas.seed ^ scx.to_i64().wrapping_mul(389) ^ scz.to_i64().wrapping_mul(421)
-    plans.place_into_chunk(mut c, store, tpl, plans.PlaceOpts {
+    plans.place_into_chunk(mut c, store, pcache.all[tpl], plans.PlaceOpts {
         ox, oy, oz, mirror, rot, palette_idx: 0, proc_name: "",
         ignore_waterlogging: false, keep_air: false, seed,
     }, t)
@@ -369,7 +369,7 @@ priv fn place_ruined_portal(mut c: chunk.Chunk, atlas: structures.Atlas, store: 
     let magma = t.id("minecraft:magma_block") ?? netherrack
     let crying = t.id("minecraft:crying_obsidian") ?? blocks.AIR
     let obsidian = t.id("minecraft:obsidian") ?? blocks.AIR
-    let bbox = plans.Box3.from_size(ox, oy, oz, tpl.sx, tpl.sy, tpl.sz, mirror, rot)
+    let bbox = plans.Box3.from_size(ox, oy, oz, pcache.all[tpl].sx, pcache.all[tpl].sy, pcache.all[tpl].sz, mirror, rot)
     let x0 = c.x * 16
     let z0 = c.z * 16
     let min_x = if bbox.min_x - 4 > x0 { bbox.min_x - 4 } else { x0 }
@@ -729,9 +729,9 @@ priv fn place_nether_fossil(mut c: chunk.Chunk, atlas: structures.Atlas, store: 
 
     let rot = plans.rot_of(r.below(4))
     let name = FOSSILS[r.below(FOSSILS.len.to_u32()).to_u64()]
-    let .Some(tpl) = pcache.get(store, name, t) else { return }
+    let .Some(tpl) = pcache.find(store, name, t) else { return }
     let seed = atlas.seed ^ scx.to_i64().wrapping_mul(701) ^ scz.to_i64().wrapping_mul(709)
-    plans.place_into_chunk(mut c, store, tpl, plans.PlaceOpts {
+    plans.place_into_chunk(mut c, store, pcache.all[tpl], plans.PlaceOpts {
         ox: bx, oy: y, oz: bz, mirror: .None, rot, palette_idx: 0, proc_name: "",
         ignore_waterlogging: true, keep_air: false, seed,
     }, t)
@@ -825,8 +825,8 @@ priv fn place_end_city(mut c: chunk.Chunk, atlas: structures.Atlas, store: plans
     let seed = atlas.seed ^ scx.to_i64().wrapping_mul(811) ^ scz.to_i64().wrapping_mul(823)
     for pi in 0..pieces.len() {
         let p = pieces[pi]
-        let .Some(tpl) = pcache.get(store, p.name, t) else { continue }
-        plans.place_into_chunk(mut c, store, tpl, plans.PlaceOpts {
+        let .Some(tpl) = pcache.find(store, p.name, t) else { continue }
+        plans.place_into_chunk(mut c, store, pcache.all[tpl], plans.PlaceOpts {
             ox: p.ox, oy: p.oy, oz: p.oz, mirror: .None, rot: p.rot, palette_idx: 0, proc_name: "",
             ignore_waterlogging: true, keep_air: true, seed: seed ^ pi.to_i64(),
             chest_loot: "minecraft:chests/end_city_treasure",

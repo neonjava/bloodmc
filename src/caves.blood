@@ -61,6 +61,9 @@ pub struct Waters {
     forks: rng.Forks
 }
 
+/// For worlds without hills, where nobody asks.
+pub fn Waters.none() -> Waters { Waters { barrier: 0, dry: 0, floods: 0, spread: 0, lava: 0, surface: 0, forks: rng.legacy_forks(0) } }
+
 pub struct Caves {
     carvers: Vec<Carver>
     seed: i64

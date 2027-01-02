@@ -200,7 +200,7 @@ pub fn growth_seed(world: i64, x: i32, z: i32) -> i64 {
 }
 
 /// Two draws of 32 bits; the lower one counts as a number with a sign.
-priv fn Rng.wide(mut r: Rng) -> i64 {
+pub fn Rng.wide(mut r: Rng) -> i64 {
     let high = r.long() >> 32
     let low = (r.long() >> 32).to_u32().cast_signed().to_i64()
     (high << 32).cast_signed().wrapping_add(low)
