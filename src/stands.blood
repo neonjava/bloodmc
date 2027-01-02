@@ -81,14 +81,14 @@ pub fn touch(mut g: game.Game, fd: i32, p: game.Player, mut b: beasts.Beast, slo
     }
     let had = b.gear[to]
     if s.count > 1 && !had.is_empty() { return false }
-    b.gear[to] = if s.is_empty() { items.NOTHING } else { items.Stack { item: s.item, count: 1, damage: s.damage, magic: s.magic, work: s.work } }
+    b.gear[to] = if s.is_empty() { items.NOTHING } else { s.with_count(1) }
     if s.is_empty() {
         let .Some(i) = g.players.index_of_opt(fd) else { return true }
         g.players.with_value_mut(i) { mut q => q.slots[slot] = had }
         g.show_slot(fd, slot)
     } else { hands.use_up(mut g, fd, slot, had) }
     if !s.is_empty() { g.noise(g.items.kind(s).wears, b.at, game.BLOCKS, 1.0, 1.0, -1) }
-    b.tell(mut g, ids.PLAY_OUT_SET_EQUIPMENT, gear.shown(b.id, b.gear, true))
+    b.tell(mut g, ids.PLAY_OUT_SET_EQUIPMENT, gear.shown(g.items, b.id, b.gear, true))
     true
 }
 

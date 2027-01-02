@@ -27,7 +27,7 @@ priv fn begin(mut b: beasts.Beast, mut g: game.Game, gold: u16) {
     b.stared = LOOKS
     b.path.clear()
     g.noise("minecraft:entity.piglin.admiring_item", b.at, game.HOSTILE, 1.0, 1.0, -1)
-    b.tell(mut g, ids.PLAY_OUT_SET_EQUIPMENT, gear.shown(b.id, b.gear, true))
+    b.tell(mut g, ids.PLAY_OUT_SET_EQUIPMENT, gear.shown(g.items, b.id, b.gear, true))
 }
 
 /// A player offers something. True if it is taken.
@@ -48,7 +48,7 @@ pub fn think(mut b: beasts.Beast, mut g: game.Game) -> bool {
         if b.prey is .Some(_) { b.stared = 0 }
         if b.stared > 0 { return true }
         b.gear[OFF] = items.NOTHING
-        b.tell(mut g, ids.PLAY_OUT_SET_EQUIPMENT, gear.shown(b.id, b.gear, true))
+        b.tell(mut g, ids.PLAY_OUT_SET_EQUIPMENT, gear.shown(g.items, b.id, b.gear, true))
         if b.prey is .None { give(b, mut g) }
         return b.prey is .None
     }

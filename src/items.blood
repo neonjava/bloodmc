@@ -65,6 +65,9 @@ pub struct Kind {
 pub struct Items {
     pub kinds: Vec<Kind>
     ids: Map<str, u16>
+    /// What few items carry, and the numbers of the same things (`extras`).
+    pub extras: Vec<extras.Extra>
+    pub numbers: Map<str, u32>
 }
 
 /// Some items in one slot. No items is the count 0.
@@ -80,6 +83,8 @@ pub struct Stack {
     pub work: u8
     /// Dyed leather color: 0 = undyed, `0x0100_0000 | rgb` = dyed.
     pub dye: u32 = 0
+    /// Its number in `Items.extras`: a name or what is inside. 0 is nothing.
+    pub extra: u32 = 0
 }
 
 pub const NOTHING: Stack = Stack { item: 0, count: 0, damage: 0, magic: 0, work: 0, dye: 0 }
@@ -87,11 +92,11 @@ pub const NOTHING: Stack = Stack { item: 0, count: 0, damage: 0, magic: 0, work:
 pub fn Stack.is_empty(s: Stack) -> bool { s.count == 0 }
 
 pub fn Stack.with_count(s: Stack, count: u8) -> Stack {
-    if count == 0 { NOTHING } else { Stack { item: s.item, count, damage: s.damage, magic: s.magic, work: s.work, dye: s.dye } }
+    if count == 0 { NOTHING } else { Stack { item: s.item, count, damage: s.damage, magic: s.magic, work: s.work, dye: s.dye, extra: s.extra } }
 }
 
 /// Whether two stacks may become one.
-pub fn Stack.fits(s: Stack, other: Stack) -> bool { s.item == other.item && s.damage == other.damage && s.magic == other.magic && s.work == other.work && s.dye == other.dye }
+pub fn Stack.fits(s: Stack, other: Stack) -> bool { s.item == other.item && s.damage == other.damage && s.magic == other.magic && s.work == other.work && s.dye == other.dye && s.extra == other.extra }
 
 pub fn Items.id(t: Items, name: str) -> Option<u16> { t.ids.lookup_str(name) }
 
@@ -173,7 +178,7 @@ pub fn load(dir: str, times: str, r: registry.Registries, b: blocks.Table) -> It
         ids.insert(name.clone(), kinds.len().to_u16())
         kinds.push(move kind)
     }
-    Items { kinds: move kinds, ids: move ids }
+    Items { kinds: move kinds, ids: move ids, extras: [], numbers: Map.new() }
 }
 
 /// Reads one report.
@@ -391,11 +396,16 @@ const POTION: u32 = 53
 const MOST_PARTS: u32 = 64
 
 /// Writes a stack for a client.
-pub fn Stack.put(s: Stack, mut out: std.bytes.Bytes) {
+pub fn Items.put(t: Items, s: Stack, mut out: std.bytes.Bytes) {
     wire.put_varint(mut out, s.count.to_u32())
     if s.count == 0 { return }
     wire.put_varint(mut out, s.item.to_u32())
-    wire.put_varint(mut out, (if s.damage > 0 { 1u32 } else { 0u32 }) + (if s.magic > 0 { 1u32 } else { 0u32 }) + (if s.work > 0 { 1u32 } else { 0u32 }) + (if s.dye > 0 { 1u32 } else { 0u32 }))
+    t.put_parts(s, mut out)
+}
+
+/// What an item is beside its kind and count.
+pub fn Items.put_parts(t: Items, s: Stack, mut out: std.bytes.Bytes) {
+    wire.put_varint(mut out, (if s.damage > 0 { 1u32 } else { 0u32 }) + (if s.magic > 0 { 1u32 } else { 0u32 }) + (if s.work > 0 { 1u32 } else { 0u32 }) + (if s.dye > 0 { 1u32 } else { 0u32 }) + extras.count(t, s))
     wire.put_varint(mut out, 0)
     if effects.potion_of(s) is .Some(n) {
         wire.put_varint(mut out, POTION)
@@ -424,6 +434,7 @@ pub fn Stack.put(s: Stack, mut out: std.bytes.Bytes) {
         wire.put_varint(mut out, DYED_COLOR)
         out.push_u32_be(s.dye & 0x00FF_FFFF)
     }
+    extras.put(t, s, mut out)
 }
 
 /// The entry of a stack in a save file.
@@ -440,6 +451,7 @@ pub fn Items.saved(t: Items, s: Stack) -> Vec<nbt.Field> {
     }
     if s.work > 0 { more.push(nbt.field("minecraft:repair_cost", .Int(((1u32 << (s.work & 15).to_u32()) - 1).to_i32()))) }
     if s.dye > 0 { more.push(nbt.field("minecraft:dyed_color", .Int((s.dye & 0x00FF_FFFF).cast_signed()))) }
+    extras.saved(t, s, mut more)
     if !more.is_empty() { out.push(nbt.field("components", .Group(move more))) }
     out
 }
@@ -451,9 +463,10 @@ pub fn Items.restored(t: Items, tag: nbt.Tag) -> Stack {
     let .Some(item) = t.id(if name.contains(":") { name } else { "minecraft:$name" }) else { return NOTHING }
     let count = (tag.at("count") ?? .Int(1)).whole() ?? 0
     if count < 1 || count > 99 { return NOTHING }
-    let brew = ((tag.at("components") ?? .Group([])).at("minecraft:potion_contents") ?? .Group([])).at("potion") ?? .Text("")
-    if effects.potion_named(brew.text()) is .Some(damage) { return Stack { item, count: count.to_u8(), damage, magic: 0, work: 0, dye: 0 } }
     let parts = tag.at("components") ?? .Group([])
+    let extra = extras.marked(t, parts)
+    let brew = ((tag.at("components") ?? .Group([])).at("minecraft:potion_contents") ?? .Group([])).at("potion") ?? .Text("")
+    if effects.potion_named(brew.text()) is .Some(damage) { return Stack { item, count: count.to_u8(), damage, magic: 0, work: 0, dye: 0, extra } }
     let list = parts.at(if item == BOOK { "minecraft:stored_enchantments" } else { "minecraft:enchantments" }) ?? .Group([])
     let charm = 0u64
     for i in 0..magic.NAMES.len {
@@ -464,7 +477,7 @@ pub fn Items.restored(t: Items, tag: nbt.Tag) -> Stack {
         if dc.whole() is .Some(rgb) { dye = 0x0100_0000 | (rgb.to_i32().cast_unsigned() & 0x00FF_FFFF) }
     }
     let worn = ((tag.at("components") ?? .Int(0)).at("minecraft:damage") ?? .Int(0)).whole() ?? 0
-    Stack { item, count: count.to_u8(), damage: if worn > 0 && worn < effects.BREW.to_i64() { worn.to_u16() } else { 0 }, magic: charm, work: worked((((parts.at("minecraft:repair_cost") ?? .Int(0)).whole() ?? 0) & 65_535).to_u32()), dye }
+    Stack { item, count: count.to_u8(), damage: if worn > 0 && worn < effects.BREW.to_i64() { worn.to_u16() } else { 0 }, magic: charm, work: worked((((parts.at("minecraft:repair_cost") ?? .Int(0)).whole() ?? 0) & 65_535).to_u32()), dye, extra }
 }
 
 /// How often something was worked on, from the price that this has: 1, 3, 7 and so on.

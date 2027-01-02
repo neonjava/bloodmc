@@ -54,7 +54,7 @@ pub fn set(mut g: game.Game, id: u32, move m: Mark) { if m.says_nothing() { forg
 pub fn forget(mut g: game.Game, id: u32) { if g.marks.contains(id) { let _ = g.marks.remove(id) } }
 
 /// A name as files hold it: plain text, or a group with it.
-fn plain(t: nbt.Tag) -> str { if t is .Group(_) { (t.at("text") ?? .Text("")).text() } else { t.text() } }
+pub fn plain(t: nbt.Tag) -> str { if t is .Group(_) { (t.at("text") ?? .Text("")).text() } else { t.text() } }
 
 priv fn yes(t: nbt.Tag, name: str) -> bool { ((t.at(name) ?? .Byte(0)).whole() ?? 0) != 0 }
 

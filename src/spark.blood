@@ -552,7 +552,7 @@ priv fn throw(mut g: game.Game, at: wire.Block, state: u16, name: str) {
     let one = items.Stack { item: slots[i].item, count: 1, damage: slots[i].damage, magic: slots[i].magic, work: slots[i].work }
     let side = face.named(g.table.value(state, "facing")) ?? face.NORTH
     if name == "dispenser" && uses(mut g, face.step(at, side), side, one) is .Some(rest) {
-        slots[i] = if slots[i].count == 1 { rest } else { items.Stack { item: one.item, count: slots[i].count - 1, damage: one.damage, magic: one.magic, work: one.work } }
+        slots[i] = if slots[i].count == 1 { rest } else { one.with_count(slots[i].count - 1) }
         // What is left over from one of several needs another slot.
         if slots[i] != rest && !rest.is_empty() {
             let put = false
@@ -576,7 +576,7 @@ priv fn throw(mut g: game.Game, at: wire.Block, state: u16, name: str) {
         let pace = g.dice.real() * 0.1 + 0.2
         things.toss(mut g, one, to, body.Place { x: out.x.to_f64() * pace, y: 0.2, z: out.z.to_f64() * pace })
     }
-    slots[i] = if slots[i].count == 1 { items.NOTHING } else { items.Stack { item: one.item, count: slots[i].count - 1, damage: one.damage, magic: one.magic, work: one.work } }
+    slots[i] = if slots[i].count == 1 { items.NOTHING } else { one.with_count(slots[i].count - 1) }
     windows.keep(mut g, at, slots)
     windows.refresh(mut g, at)
 }

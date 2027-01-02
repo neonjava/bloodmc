@@ -160,13 +160,27 @@ pub fn words(text: str) -> Vec<str> {
         c.gap()
         if c.at >= c.text.len() { return out }
         let from = c.at
-        let picks = c.now() == '@'
+        // Lists and groups of data are words of their own, which their reader joins again.
+        let picks = c.now() != '[' && c.now() != '{'
         while c.at < c.text.len() && c.now() != ' ' {
             if picks && c.now() == '[' { let _ = c.group() } else { c.at += 1 }
         }
         if c.at > c.text.len() { c.at = c.text.len() }
         out.push(c.text[from..c.at].clone())
     }
+}
+
+/// The text of the value behind `key=` in the brackets of an item.
+pub fn value_of(word: str, key: str) -> Option<str> {
+    let parts = word.split("$key=")
+    if parts.len() < 2 || !word.contains("[") { return .None }
+    let rest = word[parts[0].len() + key.len() + 1..].clone()
+    let c = Cursor { text: rest, at: 0 }
+    c.gap()
+    let from = c.at
+    if c.now() == '{' || c.now() == '[' { return .Some(c.group()) }
+    let _ = c.said() catch { _ => return .None }
+    .Some(c.text[from..c.at].clone())
 }
 
 /// Reads a word of a command. `kinds` are the names of all entities.
@@ -638,6 +652,8 @@ test "selectors are read" {
 }
 
 test "brackets keep words together" {
+    assert(value_of("box[custom_name=\"A b\",container=[{slot:1}]]", "custom_name") == .Some("\"A b\""))
+    assert(value_of("box[container=[{slot:1}]]", "container") == .Some("[{slot:1}]"))
     assert(words("kill  @e[type=cow, name=\"a ] b\"] now") == ["kill", "@e[type=cow, name=\"a ] b\"]", "now"])
     assert(words("say [a b]") == ["say", "[a", "b]"])
 }

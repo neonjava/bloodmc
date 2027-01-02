@@ -3,11 +3,14 @@
 /// Why: good tools are too dear to lose.
 /// Done: repair with material or with a second one, books, the official costs, the growing price
 /// of work done before, too expensive work, anvils that wear and break.
-/// TODO: names.
+/// Names: they cost one level and no later price.
+/// TODO: the level that each half of a stack costs.
 /// Sources: minecraft.wiki `Anvil mechanics`; the official data files at run time.
 namespace anvil
 
 pub const TOO_MUCH: u32 = 40
+/// The longest name.
+const LONGEST: u64 = 50
 
 /// What comes out, what it costs in levels, and how many of the second thing it takes.
 @derive(Copy)
@@ -79,13 +82,58 @@ pub fn make(g: game.Game, one: items.Stack, two: items.Stack, free: bool) -> Wor
     Work { made, cost, uses }
 }
 
+/// What comes out for a player, with the name that they wrote.
+pub fn planned(g: game.Game, p: game.Player) -> Work {
+    let one = p.bench[1]
+    let free = p.mode == join.CREATIVE
+    let w = make(g, one, p.bench[2], free)
+    if one.is_empty() || p.written is .None || p.label == one.extra { return w }
+    if p.bench[2].is_empty() {
+        let made = one
+        made.extra = p.label
+        let cost = 1 + earlier(one)
+        // A name alone is never too much.
+        return Work { made, cost: if cost >= TOO_MUCH { TOO_MUCH - 1 } else { cost }, uses: 0 }
+    }
+    if w.cost == 0 { return w }
+    w.cost += 1
+    if w.cost >= TOO_MUCH && !free { w.made = items.NOTHING } else { w.made.extra = p.label }
+    w
+}
+
+/// Finds the number for the name that stands in the field and the item that lies there.
+pub fn label(mut g: game.Game, fd: i32) {
+    let .Some(i) = g.players.index_of_opt(fd) else { return }
+    let p = g.players.values_view()[i]
+    let .Some(name) = p.written.clone() else { return }
+    let one = p.bench[1]
+    let extra = if one.is_empty() { 0u32 } else { extras.named(mut g.items, one, name).extra }
+    g.players.with_value_mut(i) { mut q => q.label = extra }
+}
+
+/// A player writes a name.
+pub fn write(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.Malformed } {
+    let name = wire.text(mut r, 32_767)?
+    wire.finish(r)?
+    let .Some(i) = g.players.index_of_opt(fd) else { return }
+    if !(g.players.values_view()[i].open is .Anvil { .. }) || name.len() > LONGEST * 4 || !talk.clean(name) { return }
+    let letters = 0u64
+    for k in 0..name.len() { if name.byte(k) & 192 != 128 { letters += 1 } }
+    if letters > LONGEST { return }
+    let plain = name.trim().clone()
+    g.players.with_value_mut(i) { mut q => q.written = .Some(plain.clone()) }
+    label(mut g, fd)
+    windows.show(mut g, fd)
+    tell(mut g, fd)
+}
+
 /// Tells the price to who looks into it.
 pub fn tell(mut g: game.Game, fd: i32) {
     let .Some(p) = g.players.lookup(fd) else { return }
     let b = std.bytes.Bytes.new()
     wire.put_varint(mut b, p.window)
     b.push_u16_be(0)
-    b.push_u16_be((make(g, p.bench[1], p.bench[2], p.mode == join.CREATIVE).cost & 32_767).to_u16())
+    b.push_u16_be((planned(g, p).cost & 32_767).to_u16())
     g.send(fd, ids.PLAY_OUT_CONTAINER_SET_DATA, b)
 }
 

@@ -21,6 +21,8 @@ pub enum Open {
     Magic { at: wire.Block }
     Anvil { at: wire.Block }
     Cart { id: u32, size: u64 }
+    /// The chest that is another one for each player.
+    Ender { at: wire.Block }
     /// A villager or wandering trader.
     Merchant { entity: u32 }
 }
@@ -42,6 +44,8 @@ priv struct Pane {
     cursor: items.Stack
     thrown: Vec<items.Stack>
     creative: bool
+    /// Whether it is a shulker box, which takes no others.
+    picky: bool
 }
 
 const BOX: u64 = 27
@@ -71,12 +75,12 @@ priv fn Pane.is_output(p: Pane, slot: u64) -> bool {
     match p.open {
         .Own | .Bench { .. } => slot == 0,
         .Oven { .. } | .Anvil { .. } | .Merchant { .. } => slot == 2,
-        .Box { .. } | .Stand { .. } | .Magic { .. } | .Cart { .. } => false,
+        .Box { .. } | .Stand { .. } | .Magic { .. } | .Cart { .. } | .Ender { .. } => false,
     }
 }
 
 priv fn Pane.takes(p: Pane, t: items.Items, slot: u64, s: items.Stack) -> bool {
-    if p.is_output(slot) { return false }
+    if p.is_output(slot) || p.picky && slot < p.front && boxes.is_box(t.kind(s).name) { return false }
     if p.open is .Own && slot >= 5 && slot < 9 { return t.kind(s).worn.to_u64() == slot }
     if p.open is .Magic { .. } && slot == 1 { return t.kind(s).name == "minecraft:lapis_lazuli" }
     if p.open is .Stand { .. } && slot < brewing.REAGENT { return brewing.is_bottle(t.kind(s).name) }
@@ -143,7 +147,7 @@ priv fn Pane.route(p: Pane, g: game.Game, slot: u64, s: items.Stack) -> (u64, u6
     let end = start + CARRIED
     let next = if slot < bar { (bar, end, false) } else { (start, bar, false) }
     match p.open {
-        .Box { .. } | .Cart { .. } => if slot < start { (start, end, true) } else { (0, start, false) },
+        .Box { .. } | .Cart { .. } | .Ender { .. } => if slot < start { (start, end, true) } else { (0, start, false) },
         .Oven { at } => {
             if slot == 2 { return (start, end, true) }
             if slot < start { return (start, end, false) }
@@ -426,7 +430,7 @@ pub fn blank(g: game.Game, at: wire.Block) -> nbt.Tag {
 
 /// The window of a player as it is now.
 priv fn pane(g: game.Game, p: game.Player) -> Pane {
-    let out = Pane { open: p.open, slots: [], front: 0, cursor: p.cursor, thrown: [], creative: p.mode == join.CREATIVE }
+    let out = Pane { open: p.open, slots: [], front: 0, cursor: p.cursor, thrown: [], creative: p.mode == join.CREATIVE, picky: false }
     match p.open {
         .Own => {
             out.slots = p.slots.clone()
@@ -435,15 +439,17 @@ priv fn pane(g: game.Game, p: game.Player) -> Pane {
         },
         .Bench { .. } => { out.slots = p.bench.clone() },
         .Magic { .. } => { out.slots = p.bench[1..3].to_vec() },
-        .Anvil { .. } => { out.slots = [p.bench[1], p.bench[2], anvil.make(g, p.bench[1], p.bench[2], p.mode == join.CREATIVE).made] },
+        .Anvil { .. } => { out.slots = [p.bench[1], p.bench[2], anvil.planned(g, p).made] },
         .Merchant { entity } => { out.slots = [p.bench[1], p.bench[2], trades.preview(g, p, entity, p.bench[1], p.bench[2]).0] },
         .Oven { at } => { out.slots = stored(g, at, OVEN) },
         .Stand { at } => { out.slots = stored(g, at, brewing.SLOTS) },
         .Box { at, other } => {
             out.slots = stored(g, at, room(g, at))
+            out.picky = boxes.is_box(g.table.block_name(g.world.block(at) ?? blocks.AIR))
             if other is .Some(half) { for s in stored(g, half, BOX) { out.slots.push(s) } }
         },
         .Cart { id, size } => { out.slots = carts.slots_of(g, id, size) },
+        .Ender { .. } => { out.slots = p.ender.clone() },
     }
     out.front = out.slots.len()
     for i in 9..game.SLOTS - 1 { out.slots.push(p.slots[i]) }
@@ -461,6 +467,7 @@ priv fn put_back(mut g: game.Game, fd: i32, p: Pane) {
             for k in 0..CARRIED { q.slots[9 + k] = p.slots[p.front + k] }
         }
         if p.open is .Magic { .. } || p.open is .Anvil { .. } || p.open is .Merchant { .. } { for k in 0..2u64 { q.bench[k + 1] = p.slots[k] } }
+        if p.open is .Ender { .. } { q.ender = p.slots[0..BOX].to_vec() }
         if p.open is .Bench { .. } { q.bench = p.slots[0..BENCH].to_vec() }
     }
     match p.open {
@@ -487,6 +494,7 @@ priv fn put_back(mut g: game.Game, fd: i32, p: Pane) {
         },
         .Magic { at } => charms.tell(mut g, fd, at),
         .Anvil { .. } => {
+            anvil.label(mut g, fd)
             show(mut g, fd)
             anvil.tell(mut g, fd)
         },
@@ -506,7 +514,7 @@ pub fn refresh(mut g: game.Game, at: wire.Block) {
     for fd in g.players.keys() {
         let looks = match g.players.get_view(fd) {
             .Some(p) => match p.open {
-                .Own | .Bench { .. } | .Magic { .. } | .Anvil { .. } | .Cart { .. } | .Merchant { .. } => false,
+                .Own | .Bench { .. } | .Magic { .. } | .Anvil { .. } | .Cart { .. } | .Merchant { .. } | .Ender { .. } => false,
                 .Oven { at: there } => there == at,
                 .Stand { at: there } => there == at,
                 .Box { at: there, other } => there == at || other == .Some(at),
@@ -539,8 +547,8 @@ pub fn show(mut g: game.Game, fd: i32) {
     wire.put_varint(mut b, if p.open is .Own { 0 } else { p.window })
     wire.put_varint(mut b, p.window_state)
     wire.put_varint(mut b, w.slots.len().to_u32())
-    for s in w.slots { s.put(mut b) }
-    p.cursor.put(mut b)
+    for s in w.slots { g.items.put(s, mut b) }
+    g.items.put(p.cursor, mut b)
     g.send(fd, ids.PLAY_OUT_CONTAINER_SET_CONTENT, b)
 }
 
@@ -656,7 +664,7 @@ pub fn click(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire.Ma
         }
         return
     }
-    let work = anvil.make(g, p.bench[1], p.bench[2], p.mode == join.CREATIVE)
+    let work = anvil.planned(g, p)
     if p.open is .Anvil { .. } && at == 2 && p.mode != join.CREATIVE && p.xp.level < work.cost {
         show(mut g, fd)
         return
@@ -723,6 +731,7 @@ pub fn leave(mut g: game.Game, fd: i32) {
         for k in 0..5u64 { q.slots[k] = items.NOTHING }
         q.bench = Vec.filled<items.Stack>(BENCH, items.NOTHING)
         q.open = .Own
+        q.written = .None
     }
     let any = false
     for s in back {
@@ -736,6 +745,7 @@ pub fn leave(mut g: game.Game, fd: i32) {
     if open is .Box { at, other } {
         lid(mut g, at, other, false)
     }
+    if open is .Ender { at } { lid(mut g, at, .None, false) }
 }
 
 /// Closes any open merchant window connected to `entity`, safely returning payment items.
@@ -762,9 +772,11 @@ priv fn shut(mut g: game.Game, fd: i32) {
 priv fn lid(mut g: game.Game, at: wire.Block, other: Option<wire.Block>, opened: bool) {
     let count = 0u8
     for p in g.players.values_view() {
-        if p.open is .Box { at: there, .. } && there == at && p.mode != join.SPECTATOR { count += 1 }
+        if p.mode != join.SPECTATOR && (p.open is .Box { at: there, .. } && there == at || p.open is .Ender { at: there } && there == at) { count += 1 }
     }
     let state = g.world.block(at) ?? return
+    // These have no lid.
+    if support.short(g.table, state) == "hopper" || support.short(g.table, state) == "dispenser" || support.short(g.table, state) == "dropper" { return }
     if g.table.block_name(state) == "minecraft:barrel" {
         g.change(at, g.table.with(state, "open", if count > 0 { "true" } else { "false" }))
     } else {
@@ -779,7 +791,7 @@ priv fn lid(mut g: game.Game, at: wire.Block, other: Option<wire.Block>, opened:
         }
     }
     if opened && count == 1 || !opened && count == 0 {
-        let kind = if g.table.block_name(state) == "minecraft:barrel" { "barrel" } else { coppers.lid_of(support.short(g.table, state)) }
+        let kind = if g.table.block_name(state) == "minecraft:barrel" { "barrel" } else if boxes.is_box(g.table.block_name(state)) { "shulker_box" } else if g.table.block_name(state) == "minecraft:ender_chest" { "ender_chest" } else { coppers.lid_of(support.short(g.table, state)) }
         g.sound("minecraft:block.$kind.${if opened { "open" } else { "close" }}", at, 0.5, 0.9 + g.dice.part() * 0.1)
     }
 }
@@ -844,6 +856,14 @@ pub fn open(mut g: game.Game, fd: i32, at: wire.Block, state: u16) -> bool {
         "dispenser" => (.Box { at, other: .None }, 6, "container.dispenser"),
         "dropper" => (.Box { at, other: .None }, 6, "container.dropper"),
         "barrel" => (.Box { at, other: .None }, 2, "container.barrel"),
+        "ender_chest" => {
+            if covered(g, at) { return true }
+            (.Ender { at }, 2, "container.enderchest")
+        },
+        _ if name.ends_with("shulker_box") => {
+            if !boxes.opens(g, at, state) { return true }
+            (.Box { at, other: .None }, 20, "container.shulkerBox")
+        },
         "chest" | "trapped_chest" | "copper_chest" | "exposed_copper_chest" | "weathered_copper_chest" | "oxidized_copper_chest" | "waxed_copper_chest" | "waxed_exposed_copper_chest" | "waxed_weathered_copper_chest" | "waxed_oxidized_copper_chest" => {
             let half = other_half(g, at, state)
             // A full block above keeps the lid shut.
@@ -872,10 +892,12 @@ pub fn open(mut g: game.Game, fd: i32, at: wire.Block, state: u16) -> bool {
     let b = std.bytes.Bytes.new()
     wire.put_varint(mut b, window)
     wire.put_varint(mut b, plan.1)
-    wire.put_translated(mut b, plan.2)
+    let named = if g.world.tag(at) is .Some(tag) { marks.plain(tag.at("CustomName") ?? .Text("")) } else { "" }
+    if named.is_empty() { wire.put_translated(mut b, plan.2) } else { wire.put_component(mut b, named) }
     g.send(fd, ids.PLAY_OUT_OPEN_SCREEN, b)
     show(mut g, fd)
     match plan.0 {
+        .Ender { .. } => lid(mut g, at, .None, true),
         .Box { at: first, other } => lid(mut g, first, other, true),
         .Oven { .. } => {
             let _ = g.ovens.insert(wire.pack(at))
@@ -1094,6 +1116,7 @@ pub fn tick(mut g: game.Game) {
             .Stand { at } => at,
             .Magic { at } => at,
             .Anvil { at } => at,
+            .Ender { at } => at,
         }
         let dx = p.x - place.x.to_f64() - 0.5
         let dy = p.y + 1.6 - place.y.to_f64() - 0.5
@@ -1106,7 +1129,8 @@ pub fn tick(mut g: game.Game) {
 priv fn has_window(name: str) -> bool {
     match name {
         "crafting_table" | "furnace" | "blast_furnace" | "smoker" | "barrel" | "chest" | "trapped_chest" | "brewing_stand" | "hopper" | "dispenser" | "dropper" | "enchanting_table" | "anvil" | "chipped_anvil" | "damaged_anvil" => true,
-        _ => name.ends_with("copper_chest"),
+        "ender_chest" => true,
+        _ => name.ends_with("copper_chest") || name.ends_with("shulker_box"),
     }
 }
 
@@ -1114,6 +1138,8 @@ priv fn has_window(name: str) -> bool {
 pub fn spill(mut g: game.Game, at: wire.Block) {
     if g.world.tag(at) is .None { return }
     cages.fill(mut g, at, BOX)
-    for s in stored(g, at, BOX) { if !s.is_empty() { things.pop(mut g, at, s) } }
+    // What is in a shulker box stays there.
+    let whole = boxes.is_box(g.table.block_name(g.world.block(at) ?? blocks.AIR))
+    for s in stored(g, at, BOX) { if !whole && !s.is_empty() { things.pop(mut g, at, s) } }
     g.world.drop_tag(at)
 }

@@ -81,8 +81,13 @@ pub struct Player {
     pub open: windows.Open
     pub window: u32
     pub selected_trade: u32
+    /// The name that they write in an anvil, and the number of what its item carries with it.
+    pub written: Option<str>
+    pub label: u32
     pub cursor: items.Stack
     pub bench: Vec<items.Stack>
+    /// What they keep in ender chests.
+    pub ender: Vec<items.Stack>
     pub drag: windows.Drag
     pub health: health.Health
     pub eats: Option<health.Meal>
@@ -257,6 +262,14 @@ pub fn Game.file_of(g: Game, p: Player) -> nbt.Tag {
     let t = marks.write(g, p.entity, p.health.write(p.file.without("Tags")))
     t = t.put("Pos", .List([.Double(p.x), .Double(p.y), .Double(p.z)]))
     t = t.put("Rotation", .List([.Float(p.yaw), .Float(p.pitch)]))
+    let kept: Vec<nbt.Tag> = []
+    for i in 0..p.ender.len() {
+        if p.ender[i].is_empty() { continue }
+        let fields = g.items.saved(p.ender[i])
+        fields.push(nbt.field("Slot", .Byte(i.to_u8())))
+        kept.push(.Group(move fields))
+    }
+    t = t.put("EnderItems", .List(move kept))
     t = t.put("Dimension", .Text(dims.name(g.dim)))
     t = t.put("playerGameType", .Int(p.mode.to_i32()))
     t = t.put("SelectedItemSlot", .Int(p.held.to_i32()))
@@ -299,6 +312,10 @@ priv fn restore(mut p: Player, kinds: items.Items, move file: nbt.Tag) -> u8 {
         let slot = (entry.at("Slot") ?? .Int(-1)).whole() ?? -1
         if slot < 0 || slot > 35 { continue }
         p.slots[if slot < 9 { slot.to_u64() + BAR } else { slot.to_u64() }] = kinds.restored(entry)
+    }
+    for entry in (file.at("EnderItems") ?? .List([])).list() {
+        let slot = (entry.at("Slot") ?? .Int(-1)).whole() ?? -1
+        if slot >= 0 && slot < 27 { p.ender[slot.to_u64()] = kinds.restored(entry) }
     }
     let worn = file.at("equipment") ?? .Group([])
     for pair in WORN {
@@ -600,8 +617,11 @@ pub fn Game.join(mut g: Game, fd: i32, move file: Option<nbt.Tag>) {
         open: .Own,
         window: 0,
         selected_trade: 0,
+        written: .None,
+        label: 0,
         cursor: items.NOTHING,
         bench: Vec.filled<items.Stack>(10, items.NOTHING),
+        ender: Vec.filled<items.Stack>(27, items.NOTHING),
         drag: windows.no_drag(),
         health: health.new(),
         pearl: 0,
@@ -628,7 +648,7 @@ pub fn Game.join(mut g: Game, fd: i32, move file: Option<nbt.Tag>) {
         file: .Group([]),
     }
     let join_dim = dims.OVERWORLD
-    if move file is .Some(old) { join_dim = restore(mut p, g.items, old.clone()) }
+    if move file is .Some(old) { join_dim = restore(mut p, g.items, extras.learn(mut g.items, old)) }
     g.focus(join_dim)
     g.conns.with_value_mut(i) { mut c => join.enter(mut c, info, join_dim, entity, p.mode, age, ow_time, end_time) }
     let entry = listed(p)
@@ -809,6 +829,7 @@ pub fn Game.packet(mut g: Game, fd: i32, packet: framing.Packet) fails { wire.Ma
         ids.PLAY_IN_PLAYER_ACTION => hands.action(mut g, fd, mut r)?,
         ids.PLAY_IN_CONTAINER_BUTTON_CLICK => charms.press(mut g, fd, mut r)?,
         ids.PLAY_IN_CONTAINER_CLICK => windows.click(mut g, fd, mut r)?,
+        ids.PLAY_IN_RENAME_ITEM => anvil.write(mut g, fd, mut r)?,
         ids.PLAY_IN_CONTAINER_CLOSE => windows.closed(mut g, fd, mut r)?,
         ids.PLAY_IN_SELECT_TRADE => trades.select(mut g, fd, mut r)?,
         ids.PLAY_IN_SIGN_UPDATE => signs.written(mut g, fd, mut r)?,
@@ -1060,7 +1081,7 @@ pub fn Game.meet(mut g: Game, fd: i32) {
         let there = g.appearance(o)
         g.send(fd, ids.PLAY_OUT_ADD_ENTITY, there)
         g.send(fd, ids.PLAY_OUT_SET_ENTITY_DATA, health.looks(o))
-        g.send(fd, ids.PLAY_OUT_SET_EQUIPMENT, fight.wears(o))
+        g.send(fd, ids.PLAY_OUT_SET_EQUIPMENT, fight.wears(g, o))
     }
 }
 
@@ -1126,9 +1147,10 @@ pub fn Game.harvest(mut g: Game, at: wire.Block, except: i32, tool: items.Stack)
     let state = g.world.block(at) ?? blocks.AIR
     let name = g.table.name(state)
     let block = g.table.block_name(state)
+    let extra = boxes.packed(mut g, at)
     g.shatter(at, except)
     if !g.rules.on("block_drops") { return }
-    for one in g.loot.block(block, name, tool, mut g.dice) { things.pop(mut g, at, items.Stack { item: one.0, count: one.1.to_u8(), damage: 0, magic: 0, work: 0 }) }
+    for one in g.loot.block(block, name, tool, mut g.dice) { things.pop(mut g, at, items.Stack { item: one.0, count: one.1.to_u8(), damage: 0, magic: 0, work: 0, extra: if g.items.kinds[one.0.to_u64()].name == block { extra } else { 0 } }) }
 }
 
 /// Breaks a block, with what others see and hear of it. `except` breaks it themself and knows.
@@ -1186,7 +1208,7 @@ pub fn Game.show_all_slots(mut g: Game, fd: i32) {
     wire.put_varint(mut b, 0)
     wire.put_varint(mut b, p.window_state)
     wire.put_varint(mut b, p.slots.len().to_u32())
-    for s in p.slots { s.put(mut b) }
+    for s in p.slots { g.items.put(s, mut b) }
     // Nothing is held by the mouse.
     wire.put_varint(mut b, 0)
     g.send(fd, ids.PLAY_OUT_CONTAINER_SET_CONTENT, b)
@@ -1201,7 +1223,7 @@ pub fn Game.show_slot(mut g: Game, fd: i32, slot: u64) {
         wire.put_varint(mut b, 0)
         wire.put_varint(mut b, p.window_state)
         b.push_u16_be(slot.to_u16())
-        p.slots[slot].put(mut b)
+        g.items.put(p.slots[slot], mut b)
     }
     g.send(fd, ids.PLAY_OUT_CONTAINER_SET_SLOT, b)
 }

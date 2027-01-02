@@ -663,10 +663,11 @@ pub fn use_item(mut g: game.Game, fd: i32, mut r: std.bytes.Reader) fails { wire
     let slot = if hand == 0 { game.BAR + p.held } else { game.SLOTS - 1 }
     let s = p.slots[slot]
     if s.is_empty() { return }
-    let k = g.items.kind(s)
+    let eats = g.items.kind(s).eats
+    let always = g.items.kind(s).nutrition == 0 || g.items.kind(s).always
     if fight.put_on(mut g, fd, slot) || shots.draw(mut g, fd, slot) || end_portal.throw_eye(mut g, fd, slot) || throws.throw(mut g, fd, slot) || shield.raise(mut g, fd, slot) || boats.place(mut g, fd, slot) || flow.bucket(mut g, fd, slot) || flow.bottle(mut g, fd, slot) { return }
-    if k.eats == 0 || k.nutrition > 0 && !k.always && p.health.food >= FULL && p.mode != join.CREATIVE { return }
-    let meal = Meal { slot, item: s.item, left: k.eats }
+    if eats == 0 || !always && p.health.food >= FULL && p.mode != join.CREATIVE { return }
+    let meal = Meal { slot, item: s.item, left: eats }
     let .Some(i) = g.players.index_of_opt(fd) else { return }
     g.players.with_value_mut(i) { mut q => q.eats = .Some(meal) }
 }
@@ -721,7 +722,7 @@ priv fn chew(mut g: game.Game, fd: i32) {
     }
     if p.mode != join.CREATIVE {
         let empty = if g.items.id(rest) is .Some(item) { items.Stack { item, count: 1, damage: 0, magic: 0, work: 0 } } else { items.NOTHING }
-        let now = if s.count == 1 { empty } else { items.Stack { item: s.item, count: s.count - 1, damage: s.damage, magic: s.magic, work: s.work } }
+        let now = if s.count == 1 { empty } else { s.with_count(s.count - 1) }
         g.players.with_value_mut(i) { mut q => q.slots[m.slot] = now }
         g.show_slot(fd, m.slot)
         if s.count > 1 && !empty.is_empty() && g.give(fd, empty) > 0 { things.throw(mut g, fd, empty) }

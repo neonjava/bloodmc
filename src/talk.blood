@@ -30,7 +30,7 @@ pub fn line(key: str, parts: [str], color: str) -> std.bytes.Bytes {
     b
 }
 
-priv fn clean(text: str) -> bool {
+pub fn clean(text: str) -> bool {
     let b = std.bytes.Bytes.new()
     b.push_str(text)
     for i in 0..b.len() { if b.byte(i) < 32 || b.byte(i) == 127 { return false } }
@@ -101,10 +101,10 @@ priv fn after(words: [str], n: u64) -> str {
 priv fn need(words: [str], n: u64) fails { Wrong } { if words.len() < n { fail wrong("command.unknown.command", "") } }
 
 /// The item that a word means, with its potion and enchantments.
-priv fn item_of(g: game.Game, word: str) -> items.Stack fails { Wrong } {
+priv fn item_of(mut g: game.Game, word: str) -> items.Stack fails { Wrong } {
     let named = word.split("[")[0].clone()
     let item = if named.contains(":") { named } else { "minecraft:$named" }
-    // Only the potion is read of what stands in the brackets.
+    // Of what stands in the brackets only these are read: potion, enchantments, name, content.
     let brew = 0u16
     if word.contains("potion_contents=") {
         let inside = word.split("potion_contents=")[1].replace("{potion:", "").replace("}", "").replace("]", "").replace("\"", "")
@@ -118,7 +118,14 @@ priv fn item_of(g: game.Game, word: str) -> items.Stack fails { Wrong } {
         charm = all
     }
     let .Some(id) = g.items.id(item) else { fail wrong("argument.item.id.invalid", item) }
-    items.Stack { item: id, count: 1, damage: brew, magic: charm, work: 0 }
+    let parts = nbt.Tag.Group([])
+    for key in ["custom_name", "container"] {
+        let .Some(text) = targets.value_of(word, key) else { continue }
+        let inner = snbt.read("{x:$text}") catch { _ => fail wrong("arguments.item.malformed", text) }
+        parts = parts.put("minecraft:$key", inner.at("x") ?? .Int(0))
+    }
+    let extra = extras.marked(g.items, extras.learn(mut g.items, parts))
+    items.Stack { item: id, count: 1, damage: brew, magic: charm, work: 0, extra }
 }
 
 /// The place of a slot by its name, such as `armor.head` or `container.3`.
@@ -390,7 +397,7 @@ priv fn run_ctx(mut g: game.Game, ctx: Context, words: [str]) fails { Wrong } {
             },
             "give" => {
                 need(words, 3)?
-                let one_item = item_of(g, words[2])?
+                let one_item = item_of(mut g, words[2])?
                 let id = one_item.item
                 let item = g.items.kinds[id.to_u64()].name.clone()
                 let count = if words.len() > 3 { std.num.parse_u32(words[3]) catch { _ => fail wrong("parsing.int.invalid", words[3]) } } else { 1 }
@@ -402,9 +409,9 @@ priv fn run_ctx(mut g: game.Game, ctx: Context, words: [str]) fails { Wrong } {
                     while left > 0 {
                         let n = if left > most { most } else { left }
                         left -= n
-                        let s = items.Stack { item: id, count: n.to_u8(), damage: one_item.damage, magic: one_item.magic, work: 0 }
+                        let s = items.Stack { item: id, count: n.to_u8(), damage: one_item.damage, magic: one_item.magic, work: 0, extra: one_item.extra }
                         let over = g.give(one, s)
-                        if over > 0 { things.throw(mut g, one, items.Stack { item: id, count: over, damage: one_item.damage, magic: one_item.magic, work: 0 }) }
+                        if over > 0 { things.throw(mut g, one, items.Stack { item: id, count: over, damage: one_item.damage, magic: one_item.magic, work: 0, extra: one_item.extra }) }
                     }
                     tell.push(("commands.give.success.single", ["$count", "[${item.strip_prefix("minecraft:") ?? item}]", name_of(g, one)]))
                 }
@@ -458,6 +465,43 @@ priv fn run_ctx(mut g: game.Game, ctx: Context, words: [str]) fails { Wrong } {
                 for one in all { let _ = targets.end(mut g, one) }
                 if all.len() == 1 { tell.push(("commands.kill.success.single", [all[0].name.clone()])) } else { tell.push(("commands.kill.success.multiple", ["${all.len()}"])) }
             },
+            "xp" | "experience" => {
+                need(words, 3)?
+                let list = who(mut g, ctx, words[2])?
+                let levels = words.len() > 4 && words[4] == "levels" || words[1] == "query" && words.len() > 3 && words[3] == "levels"
+                let what = if levels { "levels" } else { "points" }
+                if words[1] == "query" {
+                    g.focus_player(list[0])
+                    let .Some(p) = g.players.lookup(list[0]) else { return }
+                    tell.push(("commands.experience.query.$what", [name_of(g, list[0]), "${if levels { p.xp.level } else { (p.xp.progress * orbs.needed(p.xp.level).to_f32()).round().to_u32() }}"]))
+                } else {
+                    need(words, 4)?
+                    if words[1] != "add" && words[1] != "set" { fail wrong("command.unknown.argument", words[1]) }
+                    let n = std.num.parse_i32(words[3]) catch { _ => fail wrong("parsing.int.invalid", words[3]) }
+                    if words[1] == "set" && n < 0 { fail wrong("argument.integer.low", words[3]) }
+                    let done = 0u64
+                    for one in list {
+                        g.focus_player(one)
+                        let .Some(i) = g.players.index_of_opt(one) else { continue }
+                        let p = g.players.values_view()[i].xp
+                        if words[1] == "add" {
+                            if levels {
+                                let sum = p.level.to_i64() + n.to_i64()
+                                p.level = if sum < 0 { 0 } else if sum > 1_000_000 { 1_000_000 } else { sum.to_u32() }
+                            } else { p.shift(n.to_i64()) }
+                        } else if levels { p.level = n.to_u32() } else {
+                            // No more points than the level has room for.
+                            if n.to_u32() >= orbs.needed(p.level) { continue }
+                            p.progress = n.to_f32() / orbs.needed(p.level).to_f32()
+                        }
+                        g.players.with_value_mut(i) { mut q => q.xp = p }
+                        orbs.tell(mut g, one)
+                        done += 1
+                    }
+                    if done == 0 { fail wrong("commands.experience.set.points.invalid", "") }
+                    if list.len() == 1 { tell.push(("commands.experience.${words[1]}.$what.success.single", ["$n", name_of(g, list[0])])) } else { tell.push(("commands.experience.${words[1]}.$what.success.multiple", ["$n", "${list.len()}"])) }
+                }
+            },
             "gamerule" => {
                 need(words, 2)?
                 let name = words[1].strip_prefix("minecraft:") ?? words[1]
@@ -481,7 +525,7 @@ priv fn run_ctx(mut g: game.Game, ctx: Context, words: [str]) fails { Wrong } {
                 let at = if in_block { 6u64 } else { 4u64 }
                 need(words, at + 3)?
                 if words[at + 1] != "with" { fail wrong("command.unknown.argument", words[at + 1]) }
-                let s = item_of(g, words[at + 2])?
+                let s = item_of(mut g, words[at + 2])?
                 if words.len() > at + 3 {
                     let n = std.num.parse_u32(words[at + 3]) catch { _ => fail wrong("parsing.int.invalid", words[at + 3]) }
                     if n == 0 || n > g.items.kinds[s.item.to_u64()].stack.to_u32() { fail wrong("parsing.int.invalid", words[at + 3]) }
@@ -765,6 +809,12 @@ priv fn commands() -> Vec<Node> {
     out.push(word("summon", [part("entity", .Beast, [part("pos", .Place, [])]).or_end()]))
     out.push(word("setblock", [part("pos", .Place, [part("block", .State, [])])]))
     out.push(word("fill", [part("from", .Place, [part("to", .Place, [part("block", .State, [])])])]))
+    for name in ["xp", "experience"] {
+        let much: Vec<Node> = []
+        for way in ["add", "set"] { much.push(word(way, [part("target", .Players, [part("amount", .Number { low: if way == "set" { 0 } else { std.i32.MIN }, high: std.i32.MAX }, [word("points", []), word("levels", [])]).or_end()])])) }
+        much.push(word("query", [part("target", .Players, [word("points", []), word("levels", [])])]))
+        out.push(word(name, move much))
+    }
     out.push(word("tag", [part("targets", .Entities, [word("list", []), word("add", [part("name", .Text, [])]), word("remove", [part("name", .Text, [])])])]))
     out.push(word("execute", [word("in", [part("dimension", .Text, [word("run", [part("command", .Rest, [])])])])]))
     out

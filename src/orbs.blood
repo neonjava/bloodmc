@@ -273,3 +273,21 @@ priv fn mend(mut g: game.Game, fd: i32, points: u32) -> u32 {
     }
     0
 }
+
+/// Takes or gives points as a command does, also across levels.
+pub fn Points.shift(mut p: Points, by: i64) {
+    if by >= 0 {
+        let _ = p.add(by.to_u32())
+        return
+    }
+    let left = -by
+    let here = (p.progress.to_f64() * needed(p.level).to_f64()).round().to_i64()
+    while left > here && p.level > 0 {
+        left -= here
+        p.level -= 1
+        here = needed(p.level).to_i64()
+    }
+    here = if left > here { 0 } else { here - left }
+    p.progress = here.to_f32() / needed(p.level).to_f32()
+    p.total = p.total.saturating_sub((-by).to_u32())
+}

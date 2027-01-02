@@ -95,7 +95,7 @@ pub fn pop(mut g: game.Game, at: wire.Block, stack: items.Stack) {
         let z = at.z.to_f64() + 0.5 + (g.dice.real() * 2.0 - 1.0) * POP_SPREAD
         let vx = (g.dice.real() * 2.0 - 1.0) * POP_SIDEWAYS
         let vz = (g.dice.real() * 2.0 - 1.0) * POP_SIDEWAYS
-        add(mut g, items.Stack { item: stack.item, count: some, damage: stack.damage, magic: stack.magic, work: stack.work }, body.Place { x, y, z }, body.Place { x: vx, y: POP_UP, z: vz }, DELAY)
+        add(mut g, stack.with_count(some), body.Place { x, y, z }, body.Place { x: vx, y: POP_UP, z: vz }, DELAY)
     }
 }
 
@@ -135,12 +135,12 @@ priv fn Item.appearance(i: Item, kind: u32) -> std.bytes.Bytes {
     b
 }
 
-priv fn Item.looks(i: Item) -> std.bytes.Bytes {
+priv fn Item.looks(i: Item, g: game.Game) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()
     wire.put_varint(mut b, i.id)
     b.push_byte(STACK_AT)
     wire.put_varint(mut b, TYPE_SLOT)
-    i.stack.put(mut b)
+    g.items.put(i.stack, mut b)
     b.push_byte(END)
     b
 }
@@ -181,7 +181,7 @@ priv fn Item.show(mut i: Item, mut g: game.Game) {
         }
         if sees && i.seen.insert(fd) {
             g.send(fd, ids.PLAY_OUT_ADD_ENTITY, i.appearance(g.item_type))
-            g.send(fd, ids.PLAY_OUT_SET_ENTITY_DATA, i.looks())
+            g.send(fd, ids.PLAY_OUT_SET_ENTITY_DATA, i.looks(g))
             marks.show(mut g, fd, i.id)
         } else if !sees && i.seen.remove(fd) {
             g.send(fd, ids.PLAY_OUT_REMOVE_ENTITIES, gone(i.id))
@@ -284,12 +284,12 @@ priv fn taken(mut g: game.Game, mut i: Item) -> bool {
         wire.put_varint(mut b, entity)
         wire.put_varint(mut b, got.to_u32())
         for other in i.seen.items_view() { g.send(other, ids.PLAY_OUT_TAKE_ITEM_ENTITY, b) }
-        i.stack = items.Stack { item: i.stack.item, count: left, damage: i.stack.damage, magic: i.stack.magic, work: i.stack.work }
+        i.stack = i.stack.with_count(left)
         if left == 0 {
             for other in i.seen.items_view() { g.send(other, ids.PLAY_OUT_REMOVE_ENTITIES, gone(i.id)) }
             return true
         }
-        for other in i.seen.items_view() { g.send(other, ids.PLAY_OUT_SET_ENTITY_DATA, i.looks()) }
+        for other in i.seen.items_view() { g.send(other, ids.PLAY_OUT_SET_ENTITY_DATA, i.looks(g)) }
     }
     false
 }
@@ -311,7 +311,7 @@ priv fn join_up(mut g: game.Game) {
             if list[b].delay > list[a].delay { list[a].delay = list[b].delay }
             dead.insert(b)
             for fd in list[b].seen.items_view() { g.send(fd, ids.PLAY_OUT_REMOVE_ENTITIES, gone(list[b].id)) }
-            for fd in list[a].seen.items_view() { g.send(fd, ids.PLAY_OUT_SET_ENTITY_DATA, list[a].looks()) }
+            for fd in list[a].seen.items_view() { g.send(fd, ids.PLAY_OUT_SET_ENTITY_DATA, list[a].looks(g)) }
         }
     }
     if dead.is_empty() { return }

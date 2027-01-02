@@ -167,14 +167,14 @@ priv fn seen_items(p: game.Player) -> Vec<items.Stack> {
 }
 
 /// What a player wears and holds.
-pub fn wears(p: game.Player) -> std.bytes.Bytes {
+pub fn wears(g: game.Game, p: game.Player) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()
     wire.put_varint(mut b, p.entity)
     let all = seen_items(p)
     for i in 0..all.len() {
         // All but the last are marked.
         b.push_byte(i.to_u8() | (if i + 1 < all.len() { 128u8 } else { 0u8 }))
-        all[i].put(mut b)
+        g.items.put(all[i], mut b)
     }
     b
 }
@@ -185,7 +185,7 @@ pub fn tick(mut g: game.Game, fd: i32) {
     let p = g.players.values_view()[i]
     let now = seen_items(p)
     if now == p.shown { return }
-    let b = wears(p)
+    let b = wears(g, p)
     let x = p.cx
     let z = p.cz
     // Another weapon has to be raised first.
@@ -212,8 +212,8 @@ pub fn put_on(mut g: game.Game, fd: i32, slot: u64) -> bool {
     // Several, such as heads, leave the rest in the hand.
     if s.count > 1 && !old.is_empty() { return false }
     g.players.with_value_mut(i) { mut q =>
-        q.slots[worn] = items.Stack { item: s.item, count: 1, damage: s.damage, magic: s.magic, work: s.work }
-        q.slots[slot] = if s.count > 1 { items.Stack { item: s.item, count: s.count - 1, damage: s.damage, magic: s.magic, work: s.work } } else { old }
+        q.slots[worn] = s.with_count(1)
+        q.slots[slot] = if s.count > 1 { s.with_count(s.count - 1) } else { old }
     }
     g.show_slot(fd, worn)
     g.show_slot(fd, slot)

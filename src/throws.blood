@@ -97,7 +97,7 @@ pub fn throw(mut g: game.Game, fd: i32, slot: u64) -> bool {
     let rise = (p.pitch.to_f64() - how.2) * std.f64.PI / 180.0
     let way = body.Place { x: -turn.sin() * up.cos(), y: -rise.sin(), z: turn.cos() * up.cos() }
     let me = fight.Striker { entity: p.entity, name: p.name.clone(), at }
-    launch(mut g, me, .Some(fd), what, items.Stack { item: s.item, count: 1, damage: s.damage, magic: s.magic, work: s.work }, body.Place { x: p.x, y: p.y + EYES - 0.1, z: p.z }, way, how.1, 1.0)
+    launch(mut g, me, .Some(fd), what, s.with_count(1), body.Place { x: p.x, y: p.y + EYES - 0.1, z: p.z }, way, how.1, 1.0)
     hands.use_up(mut g, fd, slot, items.NOTHING)
     true
 }
@@ -144,7 +144,7 @@ priv fn Thrown.show(mut t: Thrown, mut g: game.Game) {
             let m = std.bytes.Bytes.new()
             wire.put_varint(mut m, t.id)
             m.push_bytes([8u8, 7u8])
-            t.looks.put(mut m)
+            g.items.put(t.looks, mut m)
             m.push_byte(255)
             g.send(fd, ids.PLAY_OUT_SET_ENTITY_DATA, m)
         } else if !sees && t.seen.remove(fd) {

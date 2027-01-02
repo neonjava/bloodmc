@@ -395,6 +395,17 @@ pub fn World.tag(w: World, at: wire.Block) -> Option<nbt.Tag> {
     .None
 }
 
+/// Where the blocks with data are in a chunk.
+pub fn World.tagged(w: World, x: i32, z: i32) -> Vec<wire.Block> {
+    let out: Vec<wire.Block> = []
+    let .Some(c) = w.chunks.get_view(key(x, z)) else { return out }
+    for tag in c.one.tags {
+        let (.Some(a), .Some(b), .Some(d)) = ((tag.at("x") ?? .Text("")).whole(), (tag.at("y") ?? .Text("")).whole(), (tag.at("z") ?? .Text("")).whole()) else { continue }
+        out.push(wire.Block { x: a.to_i32(), y: b.to_i32(), z: d.to_i32() })
+    }
+    out
+}
+
 pub fn World.put_tag(mut w: World, at: wire.Block, tag: nbt.Tag) {
     let .Some(i) = w.chunks.index_of_opt(key(at.x >> 4, at.z >> 4)) else { return }
     w.chunks.with_value_mut(i) { mut v =>

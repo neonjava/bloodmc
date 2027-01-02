@@ -90,7 +90,7 @@ pub fn step(g: game.Game, mut slots: Vec<items.Stack>, mut left: i32, mut fuel: 
     false
 }
 
-priv fn less(s: items.Stack) -> items.Stack { if s.count < 2 { items.NOTHING } else { items.Stack { item: s.item, count: s.count - 1, damage: s.damage, magic: s.magic, work: s.work } } }
+priv fn less(s: items.Stack) -> items.Stack { if s.count < 2 { items.NOTHING } else { s.with_count(s.count - 1) } }
 
 /// Shows on the block which places hold a bottle.
 pub fn dress(mut g: game.Game, at: wire.Block, slots: [items.Stack]) {

@@ -1,0 +1,151 @@
+/// What only few items carry: a name of their own, and what is inside of a shulker box.
+///
+/// Why: a stack is a handful of numbers that is copied all the time. The rare rest is kept once in a
+/// list, and the stack holds its number there, so that equal ones still stack.
+/// Done: plain names, content of boxes, in files and for clients.
+/// TODO: names with colours, lore, what bundles hold; letting go of what nobody has any more.
+/// Sources: items given on the official 26.3 server; minecraft.wiki `Data component format`.
+namespace extras
+
+pub struct Extra {
+    pub name: str
+    pub inside: Vec<items.Stack>
+}
+
+const NAMED: u32 = 6
+const HOLDS: u32 = 77
+/// Most slots that a box may have in a file.
+const MOST: u64 = 27
+/// The mark that a stack of a file gets when it is read, with its number in the list.
+const MARK: str = "bloodmc:extra"
+
+pub fn nothing() -> Extra { Extra { name: "", inside: [] } }
+
+fn Extra.says_nothing(e: Extra) -> bool {
+    for s in e.inside { if !s.is_empty() { return false } }
+    e.name.is_empty()
+}
+
+pub fn of(t: items.Items, s: items.Stack) -> Extra {
+    if s.extra == 0 || s.extra.to_u64() > t.extras.len() { return nothing() }
+    t.extras[s.extra.to_u64() - 1].clone()
+}
+
+/// The number of this, the same one for the same things. 0 if it says nothing.
+pub fn number(mut t: items.Items, move e: Extra) -> u32 {
+    if e.says_nothing() { return 0 }
+    let key = e.name.clone()
+    for i in 0..e.inside.len() {
+        let s = e.inside[i]
+        if !s.is_empty() { key = "$key\n$i ${s.item} ${s.count} ${s.damage} ${s.magic} ${s.work} ${s.dye} ${s.extra}" }
+    }
+    if t.numbers.lookup(key) is .Some(n) { return n }
+    t.extras.push(move e)
+    let n = t.extras.len().to_u32()
+    t.numbers.insert(move key, n)
+    n
+}
+
+/// A stack with this name, or without one if it is empty.
+pub fn named(mut t: items.Items, s: items.Stack, name: str) -> items.Stack {
+    let e = of(t, s)
+    e.name = name.clone()
+    let out = s
+    out.extra = number(mut t, move e)
+    out
+}
+
+/// How many parts of an item this is for clients.
+pub fn count(t: items.Items, s: items.Stack) -> u32 {
+    if s.extra == 0 { return 0 }
+    let e = of(t, s)
+    (if e.name.is_empty() { 0u32 } else { 1u32 }) + (if e.inside.is_empty() { 0u32 } else { 1u32 })
+}
+
+pub fn put(t: items.Items, s: items.Stack, mut out: std.bytes.Bytes) {
+    if s.extra == 0 { return }
+    let e = of(t, s)
+    if !e.name.is_empty() {
+        wire.put_varint(mut out, NAMED)
+        wire.put_component(mut out, e.name)
+    }
+    if e.inside.is_empty() { return }
+    let last = 0u64
+    for i in 0..e.inside.len() { if !e.inside[i].is_empty() { last = i + 1 } }
+    wire.put_varint(mut out, HOLDS)
+    wire.put_varint(mut out, last.to_u32())
+    for i in 0..last {
+        if e.inside[i].is_empty() {
+            out.push_byte(0)
+            continue
+        }
+        out.push_byte(1)
+        // Here the kind comes before the count.
+        wire.put_varint(mut out, e.inside[i].item.to_u32())
+        wire.put_varint(mut out, e.inside[i].count.to_u32())
+        t.put_parts(e.inside[i], mut out)
+    }
+}
+
+/// The parts of an item in a file.
+pub fn saved(t: items.Items, s: items.Stack, mut more: Vec<nbt.Field>) {
+    if s.extra == 0 { return }
+    let e = of(t, s)
+    if !e.name.is_empty() { more.push(nbt.field("minecraft:custom_name", .Text(e.name.clone()))) }
+    if e.inside.is_empty() { return }
+    let list: Vec<nbt.Tag> = []
+    for i in 0..e.inside.len() { if !e.inside[i].is_empty() { list.push(.Group([nbt.field("slot", .Int(i.to_i32())), nbt.field("item", .Group(t.saved(e.inside[i])))])) } }
+    more.push(nbt.field("minecraft:container", .List(move list)))
+}
+
+/// The number that `learn` left in a stack of a file.
+pub fn marked(t: items.Items, parts: nbt.Tag) -> u32 {
+    let n = (parts.at(MARK) ?? .Int(0)).whole() ?? 0
+    if n > 0 && n <= t.extras.len().to_i64() { n.to_u32() } else { 0 }
+}
+
+/// Whether there is anything to learn in this.
+pub fn mentions(tag: nbt.Tag) -> bool {
+    match tag {
+        .Group(fields) => {
+            for f in fields { if f.name == "minecraft:custom_name" || f.name == "minecraft:container" || mentions(f.tag) { return true } }
+            false
+        },
+        .List(all) => {
+            for one in all { if mentions(one) { return true } }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// Reads the names and boxes of all stacks in something from a file, however deep, and marks them.
+pub fn learn(mut t: items.Items, tag: nbt.Tag) -> nbt.Tag {
+    match tag {
+        .Group(fields) => {
+            let out: Vec<nbt.Field> = []
+            for f in fields { if f.name != MARK { out.push(nbt.field(f.name, learn(mut t, f.tag))) } }
+            let e = nothing()
+            for f in out {
+                if f.name == "minecraft:custom_name" { e.name = marks.plain(f.tag) }
+                if f.name == "minecraft:container" {
+                    for one in f.tag.list() {
+                        let slot = (one.at("slot") ?? .Int(-1)).whole() ?? -1
+                        if slot < 0 || slot.to_u64() >= MOST { continue }
+                        while e.inside.len() <= slot.to_u64() { e.inside.push(items.NOTHING) }
+                        e.inside[slot.to_u64()] = t.restored(one.at("item") ?? .Group([]))
+                    }
+                }
+            }
+            let n = number(mut t, move e)
+            if n > 0 { out.push(nbt.field(MARK, .Int(n.to_i32()))) }
+            .Group(move out)
+        },
+        .List(all) => {
+            let out: Vec<nbt.Tag> = []
+            for one in all { out.push(learn(mut t, one)) }
+            .List(move out)
+        },
+        _ => tag.clone(),
+    }
+}

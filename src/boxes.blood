@@ -1,0 +1,54 @@
+/// Shulker boxes: what is in them stays there when they are carried.
+///
+/// Why: a box that is broken becomes an item with all of its content, and a box again where it is put.
+/// Done: opening with room for the lid, packing, unpacking, names, no box inside of a box.
+/// TODO: the lid that pushes creatures away, dyeing.
+/// Sources: a box opened, mined and covered on the official 26.3 server; minecraft.wiki `Shulker Box`.
+namespace boxes
+
+const SLOTS: u64 = 27
+
+pub fn is_box(name: str) -> bool { name.ends_with("shulker_box") }
+
+/// Whether its lid has room, on the side that it looks to.
+pub fn opens(g: game.Game, at: wire.Block, state: u16) -> bool {
+    let next = face.step(at, face.named(g.table.value(state, "facing")) ?? face.UP)
+    let other = g.world.block(next) ?? return false
+    !g.table.has(other, blocks.SOLID)
+}
+
+/// The number of the name of this block and of what is in it if it is a box, for the item that it becomes.
+pub fn packed(mut g: game.Game, at: wire.Block) -> u32 {
+    let box = is_box(g.table.block_name(g.world.block(at) ?? blocks.AIR))
+    let .Some(tag) = g.world.tag(at) else { return 0 }
+    let name = marks.plain(tag.at("CustomName") ?? .Text(""))
+    if !box { return if name.is_empty() { 0 } else { extras.number(mut g.items, extras.Extra { name, inside: [] }) } }
+    cages.fill(mut g, at, SLOTS)
+    let inside = windows.stored(g, at, SLOTS)
+    let any = false
+    for s in inside { if !s.is_empty() { any = true } }
+    extras.number(mut g.items, extras.Extra { name, inside: if any { inside } else { [] } })
+}
+
+/// In creative mode a full box is not lost, and an empty one leaves nothing.
+pub fn saved(mut g: game.Game, at: wire.Block) {
+    if !is_box(g.table.block_name(g.world.block(at) ?? blocks.AIR)) { return }
+    let extra = packed(mut g, at)
+    if extra == 0 { return }
+    let .Some(item) = g.items.id(g.table.block_name(g.world.block(at) ?? blocks.AIR)) else { return }
+    things.pop(mut g, at, items.Stack { item, count: 1, damage: 0, magic: 0, work: 0, extra })
+}
+
+/// A block was put down: it gets the name of its item, and a box what was in it.
+pub fn filled(mut g: game.Game, at: wire.Block, s: items.Stack) {
+    if s.extra == 0 { return }
+    let name = g.table.block_name(g.world.block(at) ?? blocks.AIR)
+    let short = name.strip_prefix("minecraft:") ?? name
+    if hoppers.size(short) == 0 && short != "ender_chest" { return }
+    let e = extras.of(g.items, s)
+    if is_box(name) && !e.inside.is_empty() { windows.keep(mut g, at, e.inside) }
+    if !e.name.is_empty() {
+        let tag = windows.blank(g, at).put("CustomName", .Text(e.name.clone()))
+        g.world.put_tag(at, tag)
+    }
+}

@@ -210,7 +210,7 @@ pub fn take_above(mut g: game.Game, at: wire.Block, mut own: Vec<items.Stack>) -
             let s = slots[k]
             if s.is_empty() { continue }
             if !hoppers.drop_in(mut own, 0, hoppers.SIZE, s, g.items.kind(s).stack, false) { continue }
-            slots[k] = if s.count < 2 { items.NOTHING } else { items.Stack { item: s.item, count: s.count - 1, damage: s.damage, magic: s.magic, work: s.work } }
+            slots[k] = if s.count < 2 { items.NOTHING } else { s.with_count(s.count - 1) }
             g.carts[ci].items = move slots
             windows.refresh_cart(mut g, c.id)
             return true
@@ -237,7 +237,7 @@ pub fn put_into(mut g: game.Game, to: wire.Block, mut own: Vec<items.Stack>) -> 
             let s = own[i]
             if s.is_empty() { continue }
             if !hoppers.drop_in(mut slots, 0, len, s, g.items.kind(s).stack, false) { continue }
-            own[i] = if s.count < 2 { items.NOTHING } else { items.Stack { item: s.item, count: s.count - 1, damage: s.damage, magic: s.magic, work: s.work } }
+            own[i] = if s.count < 2 { items.NOTHING } else { s.with_count(s.count - 1) }
             g.carts[ci].items = move slots
             windows.refresh_cart(mut g, c.id)
             return true
@@ -716,7 +716,7 @@ priv fn Cart.hopper_suck(mut c: Cart, mut g: game.Game) {
                     let s = slots[i]
                     if s.is_empty() { continue }
                     if !hoppers.drop_in(mut c.items, 0, c.items.len(), s, g.items.kind(s).stack, false) { continue }
-                    slots[i] = if s.count < 2 { items.NOTHING } else { items.Stack { item: s.item, count: s.count - 1, damage: s.damage, magic: s.magic, work: s.work } }
+                    slots[i] = if s.count < 2 { items.NOTHING } else { s.with_count(s.count - 1) }
                     windows.keep(mut g, place, slots)
                     windows.refresh(mut g, place)
                     took = true
@@ -740,7 +740,7 @@ priv fn Cart.hopper_suck(mut c: Cart, mut g: game.Game) {
             if one.stack.is_empty() || one.at.x < x0 || one.at.x > x1 || one.at.z < z0 || one.at.z > z1 || one.at.y < y0 || one.at.y > y1 { continue }
             let left = one.stack
             while !left.is_empty() && hoppers.drop_in(mut c.items, 0, c.items.len(), left, g.items.kind(left).stack, false) {
-                left = if left.count < 2 { items.NOTHING } else { items.Stack { item: left.item, count: left.count - 1, damage: left.damage, magic: left.magic, work: left.work } }
+                left = if left.count < 2 { items.NOTHING } else { left.with_count(left.count - 1) }
             }
             if left.count == one.stack.count { continue }
             things.shrink(mut g, i, left)

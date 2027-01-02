@@ -113,6 +113,6 @@ pub fn touch(mut g: game.Game, fd: i32, p: game.Player, mut b: beasts.Beast, slo
         g.noise("minecraft:entity.allay.item_given", b.at, 6, 2.0, 1.0, fd)
         hands.use_up(mut g, fd, slot, items.NOTHING)
     } else { return false }
-    b.tell(mut g, ids.PLAY_OUT_SET_EQUIPMENT, gear.held(b.id, b.gear))
+    b.tell(mut g, ids.PLAY_OUT_SET_EQUIPMENT, gear.held(g.items, b.id, b.gear))
     true
 }

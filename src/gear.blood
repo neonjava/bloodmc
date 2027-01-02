@@ -86,7 +86,7 @@ pub fn is_empty(has: [items.Stack]) -> bool {
 }
 
 /// The packet that shows what it has, or also where it has nothing.
-pub fn shown(id: u32, has: [items.Stack], all: bool) -> std.bytes.Bytes {
+pub fn shown(t: items.Items, id: u32, has: [items.Stack], all: bool) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     wire.put_varint(mut out, id)
     let last = 0u64
@@ -95,17 +95,17 @@ pub fn shown(id: u32, has: [items.Stack], all: bool) -> std.bytes.Bytes {
         if !all && has[i].is_empty() { continue }
         // The high bit says that more follows.
         out.push_byte(if i < last { i.to_u8() | 128 } else { i.to_u8() })
-        has[i].put(mut out)
+        t.put(has[i], mut out)
     }
     out
 }
 
 /// The packet that shows only what is in its hand.
-pub fn held(id: u32, has: [items.Stack]) -> std.bytes.Bytes {
+pub fn held(t: items.Items, id: u32, has: [items.Stack]) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     wire.put_varint(mut out, id)
     out.push_byte(0)
-    has[0].put(mut out)
+    t.put(has[0], mut out)
     out
 }
 

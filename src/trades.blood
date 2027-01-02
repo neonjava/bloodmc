@@ -457,7 +457,7 @@ pub fn send_offers(mut g: game.Game, fd: i32, entity: u32) {
     wire.put_varint(mut b, f.offers.len().to_u32())
     for o in f.offers {
         put_cost(o.buy_a, mut b)
-        o.sell.put(mut b)
+        g.items.put(o.sell, mut b)
         let has_b = !o.buy_b.is_empty()
         wire.put_bool(mut b, has_b)
         if has_b { put_cost(o.buy_b, mut b) }

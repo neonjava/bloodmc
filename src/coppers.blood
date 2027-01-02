@@ -168,7 +168,7 @@ priv fn shut(mut b: beasts.Beast, mut g: game.Game) {
     b.later.0 = 0
     if done {
         b.grudges.clear()
-        b.tell(mut g, ids.PLAY_OUT_SET_EQUIPMENT, gear.held(b.id, b.gear))
+        b.tell(mut g, ids.PLAY_OUT_SET_EQUIPMENT, gear.held(g.items, b.id, b.gear))
     } else { remember(mut b, at) }
 }
 
@@ -252,7 +252,7 @@ pub fn touch(mut g: game.Game, fd: i32, p: game.Player, mut b: beasts.Beast, slo
         if b.gear[0].is_empty() { return false }
         things.scatter(mut g, b.at, b.gear[0])
         b.gear[0] = items.NOTHING
-        b.tell(mut g, ids.PLAY_OUT_SET_EQUIPMENT, gear.held(b.id, b.gear))
+        b.tell(mut g, ids.PLAY_OUT_SET_EQUIPMENT, gear.held(g.items, b.id, b.gear))
         return true
     }
     let used = g.items.kind(s).name.clone()
