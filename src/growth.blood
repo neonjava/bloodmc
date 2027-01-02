@@ -5,7 +5,7 @@
 /// Each chunk is decorated by itself; what reaches into the next ones is handed over as a spill.
 /// What lies in caves and in the sea is in `hidden`.
 /// TODO: the exact places of the official game, the shapes of fancy, cherry and mangrove trees,
-/// bees and vines on trees, dungeons, coral.
+/// dungeons, icebergs.
 /// Sources: minecraft.wiki `Feature` and `Tree`; the official data files.
 namespace growth
 
@@ -94,6 +94,7 @@ priv enum Kind {
     Huge { mushroom: huge.Mushroom }
     Ice { spike: spikes.Spike }
     Fossil { of: fossils.Fossil }
+    Stamp { of: stamps.Stamps }
     /// A coral with arms, made of another feature block by block.
     Coral { claw: bool, of: u32 }
     /// A tree at the top of a column of roots.
@@ -544,6 +545,10 @@ priv fn Growth.feature(mut g: Growth, v: std.json.Value, name: str, t: blocks.Ta
             },
         },
         "minecraft:coral_tree" | "minecraft:coral_claw" => .Coral { claw: kind == "minecraft:coral_claw", of: g.place(density.part(v, "feature")?, "$name block", t)? },
+        "minecraft:template" => match stamps.read(v, g.dir, t) {
+            .Some(of) => .Stamp { of: move of },
+            .None => .Nothing,
+        },
         "minecraft:fossil" => match fossils.read(v, g.dir, t) {
             .Some(of) => .Fossil { of: move of },
             .None => .Nothing,
@@ -1195,6 +1200,7 @@ pub fn Growth.run(g: Growth, mut s: Site, t: blocks.Table, id: u32, root: u32, f
                 for x in at.x..at.x + 16 { g.frost.column(mut s.c, t, x, s.top(t, x, z, false), z) }
             }
         },
+        .Stamp { of } => { of.put(mut s, t, at, mut r) },
         .Coral { claw, of } => { if claw { corals.claw(g, mut s, t, of, at, mut r, step) } else { corals.tree(g, mut s, t, of, at, mut r, step) } },
         .Rooted { of, plant } => {
             if !s.inside(at.x, at.z) || !t.has(s.look(at), blocks.IS_AIR) { return }

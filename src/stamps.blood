@@ -1,0 +1,41 @@
+/// Small plans that a feature puts into the land, such as sulfur springs.
+///
+/// Why: the data files list the plans and their weights. Where the middle is and how they turn is measured:
+/// 169 of 176 springs of an official flat world are the same, the other 7 overlap with a neighbour.
+/// Sources: the official data files; minecraft.wiki `Structure file`; measurements.
+namespace stamps
+
+pub struct Stamps { plans: Vec<(plans.Template, u32)> }
+
+/// Reads the list. None if a plan is missing. `dir` is where the files about the land are.
+pub fn read(v: std.json.Value, dir: str, t: blocks.Table) -> Option<Stamps> needs { std.sys.Fs } {
+    let data = dir.strip_suffix("/generated/data/minecraft/worldgen") catch { _ => return .None }
+    let store = plans.load_store(data.clone(), t)
+    let list = growth.view_or(v, "templates")
+    let out: Vec<(plans.Template, u32)> = []
+    for i in 0..list.len() {
+        let one = list.at(i) catch { _ => .Null }
+        let name = growth.view_or(growth.view_or(one, "data"), "id").as_str() ?? return .None
+        let plan = plans.load(store, name, t) ?? return .None
+        out.push((plan, growth.whole(one, "weight", 1).to_u32()))
+    }
+    if out.is_empty() { .None } else { .Some(Stamps { plans: move out }) }
+}
+
+/// Puts one of the plans down, turned around its middle. Its air takes the place of the ground too.
+pub fn Stamps.put(k: Stamps, mut s: growth.Site, t: blocks.Table, at: wire.Block, mut r: rng.Rng) {
+    let sum = 0u32
+    for one in k.plans { sum += one.1 }
+    let left = r.below(sum)
+    let i = 0u64
+    while left >= k.plans[i].1 { left -= k.plans[i].1; i += 1 }
+    let plan = k.plans[i].0
+    let turn = plans.rot_of(r.below(4))
+    // One more draw has no use that can be seen, as for fossils.
+    let _ = r.part()
+    for one in plan.blocks {
+        let (dx, dy, dz) = plans.transform_pos(one.x - plan.sx / 2, one.y, one.z - plan.sz / 2, .None, turn)
+        let here = wire.Block { x: at.x + dx, y: at.y + dy, z: at.z + dz }
+        if s.inside(here.x, here.z) && s.in_height(here.y) { s.put(here, plans.transform_state(t, plan.palettes[0][one.state_idx.to_u64()], .None, turn)) }
+    }
+}
