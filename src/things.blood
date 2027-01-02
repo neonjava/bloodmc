@@ -196,6 +196,7 @@ priv fn Item.move_on(mut i: Item, g: game.Game) {
         i.v.x *= 0.99
         i.v.z *= 0.99
         if i.v.y < 0.06 { i.v.y += 0.0005 }
+        i.v.y = bubbles.push(g, i.at, TALL, i.v.y)
     } else {
         i.v.y -= GRAVITY
     }
@@ -232,6 +233,7 @@ pub fn tick(mut g: game.Game) {
             i.v = body.Place { x: i.v.x + push.x, y: i.v.y + push.y, z: i.v.z + push.z }
             i.lies = false
         }
+        if i.lies && bubbles.push(g, i.at, TALL, 0.0) > 0.0 { i.lies = false }
         // One that lies still looks for its ground only now and then.
         if !i.lies || i.v.x.abs() > 0.003 || i.v.z.abs() > 0.003 || (i.age + i.id) % 4 == 0 { i.move_on(g) }
         // The stream pushes a second time after the move.
@@ -248,7 +250,8 @@ pub fn tick(mut g: game.Game) {
             continue
         }
         i.show(mut g)
-        if i.age % TELL_EVERY == 0 { i.tell(mut g) }
+        // In a column of bubbles others have to hear of every tick.
+        if i.age % TELL_EVERY == 0 || !i.lies && i.v.y.abs() > 0.01 && bubbles.push(g, i.at, TALL, 0.0) != 0.0 { i.tell(mut g) }
         if i.delay == 0 && taken(mut g, mut i) { continue }
         if i.delay == 0 && village_life.pickup_item(mut g, i.id, i.at, mut i.stack) {
             for other in i.seen.items_view() { g.send(other, ids.PLAY_OUT_REMOVE_ENTITIES, gone(i.id)) }

@@ -255,7 +255,7 @@ priv fn look(g: game.Game, p: game.Player) -> Around {
     }
     let eye = p.y + eyes(p)
     let (there, high) = fluid(g, low(p.x), low(eye), low(p.z))
-    a.drowns = there is .Water && (eye < eye.floor() + high || fluid(g, low(p.x), low(eye) + 1, low(p.z)).0 is .Water)
+    a.drowns = there is .Water && support.short(g.table, g.world.block(wire.Block { x: low(p.x), y: low(eye), z: low(p.z) }) ?? blocks.AIR) != bubbles.COLUMN && (eye < eye.floor() + high || fluid(g, low(p.x), low(eye) + 1, low(p.z)).0 is .Water)
     for x in low(p.x - HALF * 0.8)..low(p.x + HALF * 0.8) + 1 {
         for z in low(p.z - HALF * 0.8)..low(p.z + HALF * 0.8) + 1 {
             let state = g.world.block(wire.Block { x, y: low(eye), z }) ?? blocks.AIR

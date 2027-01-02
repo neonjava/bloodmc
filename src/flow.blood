@@ -392,7 +392,7 @@ pub fn bucket(mut g: game.Game, fd: i32, slot: u64) -> bool {
         let .Some(f) = fluid_of(g.table, state) else { return true }
         if !f.source { return true }
         let logged = g.table.value(state, "waterlogged") == "true"
-        if !logged && !g.table.has(state, blocks.LIQUID) { return true }
+        if !logged && !g.table.has(state, blocks.LIQUID) && support.short(g.table, state) != bubbles.COLUMN { return true }
         g.change(spot, if logged { g.table.with(state, "waterlogged", "false") } else { blocks.AIR })
         g.settle([spot])
         g.noise("minecraft:item.bucket.fill${if f.lava { "_lava" } else { "" }}", middle, game.PLAYERS, 1.0, 1.0, fd)

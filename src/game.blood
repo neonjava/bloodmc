@@ -1001,6 +1001,7 @@ pub fn Game.change(mut g: Game, at: wire.Block, state: u16) -> bool {
     end_portal.on_block_changed(mut g, at, old, state)
     golems.check_built(mut g, at, state)
     coppers.check_built(mut g, at, state)
+    bubbles.stir(mut g, at, state)
     withers.check_built(mut g, at, state)
     true
 }

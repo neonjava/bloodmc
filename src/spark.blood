@@ -481,6 +481,7 @@ pub fn touch(mut g: game.Game, at: wire.Block, state: u16) -> bool {
 
 /// What a block does that waited.
 priv fn act(mut g: game.Game, at: wire.Block) {
+    if bubbles.settle(mut g, at, support.short(g.table, g.world.block(at) ?? blocks.AIR)) { return }
     let (name, state) = name_at(g, at)
     match name {
         "redstone_torch" | "redstone_wall_torch" => {

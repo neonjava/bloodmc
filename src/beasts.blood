@@ -1483,6 +1483,7 @@ priv fn Beast.move_freely(mut b: Beast, mut g: game.Game) -> bool {
         b.head = b.yaw
         b.pitch = (-std.f64.atan2(b.v.y, (b.v.x * b.v.x + b.v.z * b.v.z).sqrt()) * 180.0 / std.f64.PI).to_f32()
     }
+    if wet { b.v.y = bubbles.push(g, b.at, tall, b.v.y) }
     let m = body.go(g.table, g.world, b.at, half, tall, b.v)
     if wet { b.stroke(mut g, m.at) }
     if m.hit_wall && gait != .Hops { b.turns = 0 }
@@ -1593,6 +1594,7 @@ priv fn Beast.move_on(mut b: Beast, mut g: game.Game) {
         b.v.z = (b.v.z * (1.0 - hold) + z * hold) * 0.8 + z * 0.1
         b.v.y = b.v.y * 0.8 + 0.025
         if g.world.block(face.step(block(b), face.UP)) is .Some(over) { if g.table.has(over, blocks.LIQUID) { b.v.y += 0.02 } else if x != 0.0 || z != 0.0 { b.v.y += 0.015 } }
+        b.v.y = bubbles.push(g, b.at, tall, b.v.y)
         b.peak = b.at.y
     } else {
         // In the air it can hardly steer.

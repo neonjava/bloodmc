@@ -1,0 +1,102 @@
+/// Bubble columns: where they stand, and how they push what is in them.
+///
+/// Why: soul sand and magma under water move items, creatures and players up and down.
+/// Done: columns that form and go with the block below them, the push of items and creatures.
+/// TODO: boats that shake and sink.
+/// Sources: blocks, an item and a cow watched on the official 26.3 server in both columns;
+/// minecraft.wiki `Bubble Column` for the push at the top.
+namespace bubbles
+
+/// Ticks until a column begins above its block, and until it is gone.
+const RISES: u64 = 20
+const GOES: u64 = 5
+/// What each block of a column adds to the speed upwards in a tick, and how fast that makes at most.
+const UP: (f64, f64) = (0.06, 0.7)
+const DOWN: (f64, f64) = (0.03, 0.3)
+/// The same under open air.
+const TOP_UP: (f64, f64) = (0.1, 1.8)
+const TOP_DOWN: (f64, f64) = (0.03, 0.9)
+
+pub const COLUMN: str = "bubble_column"
+
+/// What a block does to the water above it: pulls it down, or lifts it.
+fn drags(name: str) -> Option<bool> {
+    match name {
+        "magma_block" => .Some(true),
+        "soul_sand" => .Some(false),
+        _ => .None,
+    }
+}
+
+/// A block changed: the columns around look at themselves after a while.
+pub fn stir(mut g: game.Game, at: wire.Block, state: u16) {
+    if drags(support.short(g.table, state)) is .Some(_) { spark.delay(mut g, at, RISES) }
+    let below = face.step(at, face.DOWN)
+    let under = support.short(g.table, g.world.block(below) ?? blocks.AIR)
+    if drags(under) is .Some(_) { spark.delay(mut g, below, RISES) }
+    if under == COLUMN && support.short(g.table, state) != COLUMN { spark.delay(mut g, below, GOES) }
+    let above = face.step(at, face.UP)
+    if support.short(g.table, g.world.block(above) ?? blocks.AIR) == COLUMN && support.short(g.table, state) != COLUMN { spark.delay(mut g, above, GOES) }
+}
+
+/// The time came for a block that `stir` named. True if it was one of these.
+pub fn settle(mut g: game.Game, at: wire.Block, name: str) -> bool {
+    if drags(name) is .Some(pulls) {
+        fill(mut g, face.step(at, face.UP), .Some(pulls))
+        return true
+    }
+    if name != COLUMN { return false }
+    let under = g.world.block(face.step(at, face.DOWN)) ?? return true
+    let short = support.short(g.table, under)
+    fill(mut g, at, if short == COLUMN { .Some(g.table.value(under, "drag") == "true") } else { drags(short) })
+    true
+}
+
+/// Makes the water from here up a column, or a column water again.
+priv fn fill(mut g: game.Game, from: wire.Block, pulls: Option<bool>) {
+    let (.Some(water), .Some(column)) = (g.table.id("minecraft:water"), g.table.id("minecraft:bubble_column")) else { return }
+    let next = match pulls {
+        .Some(down) => g.table.with(column, "drag", if down { "true" } else { "false" }),
+        .None => water,
+    }
+    let at = from
+    while g.world.in_height(at.y) {
+        let state = g.world.block(at) ?? return
+        if state != water && support.short(g.table, state) != COLUMN || state == next { return }
+        let _ = g.change(at, next)
+        at = face.step(at, face.UP)
+    }
+}
+
+/// How fast something is after one block of a column pushed it.
+fn pushed(v: f64, pulls: bool, top: bool) -> f64 {
+    if pulls {
+        let (by, most) = if top { TOP_DOWN } else { DOWN }
+        if v - by < -most { -most } else { v - by }
+    } else {
+        let (by, most) = if top { TOP_UP } else { UP }
+        if v + by > most { most } else { v + by }
+    }
+}
+
+/// The speed upwards of something with a body, after all blocks of columns that it is in.
+pub fn push(g: game.Game, at: body.Place, tall: f64, v: f64) -> f64 {
+    let out = v
+    let x = at.x.floor().to_i32()
+    let z = at.z.floor().to_i32()
+    for y in at.y.floor().to_i32()..(at.y + tall - 0.001).floor().to_i32() + 1 {
+        let state = g.world.block(wire.Block { x, y, z }) ?? return out
+        if support.short(g.table, state) != COLUMN { continue }
+        out = pushed(out, g.table.value(state, "drag") == "true", g.world.block(wire.Block { x, y: y + 1, z }) == .Some(blocks.AIR))
+    }
+    out
+}
+
+test "columns push as officially measured" {
+    let v = 0.0f64
+    for _ in 0..30 { v = pushed(v, false, false) }
+    assert(v == 0.7)
+    for _ in 0..60 { v = pushed(v, true, false) }
+    assert(v == -0.3)
+    assert(drags("soul_sand") == .Some(false) && drags("stone") is .None)
+}
