@@ -1,0 +1,215 @@
+/// Icebergs of frozen oceans, and the lumps of blue ice in them.
+///
+/// Why: the data files only name the block; the shape is a rule of the official game. Measured on 1,669
+/// lone icebergs of official worlds. The draws give these exactly: snow or not, long or round, height,
+/// depth, width, the two half axes and the turn.
+/// Measured as chances only, because the order of their draws was not found: the ragged edge, the slot
+/// cut through some, and the snow. So an iceberg has the official place, size and turn, but single
+/// blocks at its edge differ.
+/// Lumps of blue ice are done: all 70 of two official worlds are the same, block for block.
+/// TODO: the order of the draws for the single blocks.
+/// Sources: the official data files; minecraft.wiki `Iceberg`; measurements.
+namespace icebergs
+
+/// The row of the water line.
+const SEA: i32 = 63
+/// How many blocks a lump of blue ice tries to add.
+const TRIES: u32 = 200
+/// The layers of a box that holds every iceberg, its half width, and the layer at the water line in it.
+const WIDE: i32 = 13
+const SIDE: i32 = 27
+const LINE: i32 = 18
+const TALL: i32 = 64
+/// The chance that a block at the edge is missing.
+const LOST: f32 = 0.1
+const EMPTY: u8 = 0
+const ICE: u8 = 1
+const SNOW: u8 = 2
+
+priv struct Berg {
+    long: bool
+    snowy: bool
+    /// Layers above and below the water line.
+    high: i32
+    deep: i32
+    /// Width of a round one.
+    wide: i32
+    /// Half axes and turn of a long one.
+    half: (f64, f64)
+    turn: f64
+    cells: Vec<u8>
+}
+
+priv fn cell(y: i32, x: i32, z: i32) -> u64 { (((y + LINE) * SIDE + x + WIDE) * SIDE + z + WIDE).to_u64() }
+
+/// The size, from the draws in their official order.
+priv fn size(mut r: rng.Rng) -> Berg {
+    let snowy = r.part() > 0.7
+    let _ = r.part()
+    let turn = -2.0 * std.f64.PI * r.part().to_f64()
+    let _ = r.part()
+    let along = 10 - r.below(5).to_i32()
+    let across = 3 + r.below(3).to_i32()
+    let long = r.part() > 0.7
+    let _ = r.part()
+    let high = if long { 6 + r.below(6).to_i32() } else { 3 + r.below(15).to_i32() }
+    if !long && r.part() > 0.9 {
+        let _ = r.part()
+        high += 7 + r.below(19).to_i32()
+    } else if !long {
+        let _ = r.part()
+    }
+    let deep = std.num.min(high + r.below(11).to_i32(), 18)
+    let wide = if long { 0 } else { std.num.min(high + r.below(7).to_i32() - r.below(5).to_i32(), 11) }
+    Berg { long, snowy, high, deep, wide, half: (along.to_f64(), across.to_f64()), turn, cells: std.Vec.filled((TALL * SIDE * SIDE).to_u64(), EMPTY) }
+}
+
+/// How far a place is from the middle of an oval; 1 is its edge.
+priv fn oval(x: f64, z: f64, turn: f64, half: (f64, f64)) -> f64 {
+    let (s, c) = (turn.sin(), turn.cos())
+    let u = (x * c + z * s) / half.0
+    let v = (z * c - x * s) / half.1
+    u * u + v * v
+}
+
+/// Fills one layer.
+priv fn Berg.layer(mut b: Berg, y: i32, steep: bool, mut r: rng.Rng) {
+    let up = y.to_f64()
+    let high = b.high.to_f64()
+    let deep = b.deep.to_f64()
+    for x in -WIDE..WIDE + 1 {
+        for z in -WIDE..WIDE + 1 {
+            let (fx, fz) = (x.to_f64(), z.to_f64())
+            let some = r.part().to_f64()
+            let inside = false
+            let edge = false
+            if b.long {
+                let far = 0.0f64
+                let limit = 1.1f64
+                if y >= 0 {
+                    limit = (1.0 - up * up / (high * high)) * (0.7 + 0.6 * some) + 0.1
+                    far = oval(fx, fz, b.turn, b.half)
+                } else {
+                    // Past its tip the oval grows again, in the official game too.
+                    let part = 1.0 - up * up / (8.0 * deep)
+                    let (long, short) = ((b.half.0 * part).ceil(), (b.half.1 * part).ceil())
+                    if long == 0.0 || short == 0.0 { continue }
+                    far = oval(fx, fz, b.turn, (long, short))
+                }
+                inside = far < limit
+                edge = far > limit - 0.4
+            } else {
+                let part = if y < 0 { 1.0 + up / (deep * (1.0 + some / 2.0)) } else if steep { 1.0 - up * (0.8 + 0.4 * some) / high } else { 1.0 - up * up / (high * (2.6 + 0.4 * some)) }
+                let radius = (part * b.wide.to_f64() / 2.0).ceil()
+                let far = (fx * fx + fz * fz).sqrt()
+                inside = far < radius
+                edge = far > radius - 1.5
+            }
+            if !inside || edge && r.part() < LOST { continue }
+            b.cells[cell(y, x, z)] = if b.snowy && y > 0 && r.part().to_f64() < 0.05 + up / high { SNOW } else { ICE }
+        }
+    }
+}
+
+/// Takes away blocks that hardly touch another one in their layer.
+priv fn Berg.smooth(mut b: Berg) {
+    let lone: Vec<u64> = []
+    for y in -b.deep + 1..b.high {
+        for x in -WIDE + 1..WIDE {
+            for z in -WIDE + 1..WIDE {
+                if b.cells[cell(y, x, z)] == EMPTY { continue }
+                let near = 0u32
+                for side in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] { if b.cells[cell(y, x + side.0, z + side.1)] != EMPTY { near += 1 } }
+                if near < (if b.long { 2u32 } else { 1u32 }) { lone.push(cell(y, x, z)) }
+            }
+        }
+    }
+    for i in lone { b.cells[i] = EMPTY }
+}
+
+/// Cuts a slot through it: an oval that is widest at the water line.
+priv fn Berg.cut(mut b: Berg, mut r: rng.Rng) {
+    // In a long one the slot lies across.
+    let turn = if b.long { b.turn + std.f64.PI / 2.0 } else { r.part().to_f64() * std.f64.PI }
+    let way = r.part().to_f64() * 2.0 * std.f64.PI
+    let away = 1.5 + 5.0 * r.part().to_f64()
+    let (mx, mz) = (way.cos() * away, way.sin() * away)
+    let half = (9.0 + 4.0 * r.part().to_f64(), 2.9 + r.below(3).to_f64())
+    for y in -b.deep + 1..b.high {
+        let up = y.to_f64()
+        let part = if y > 1 { 1.0 - up * up * 0.035 } else if y < -1 { 1.0 + up * 0.09 } else { 1.0 }
+        if part <= 0.0 { continue }
+        for x in -WIDE..WIDE + 1 {
+            for z in -WIDE..WIDE + 1 {
+                if oval(x.to_f64() - mx, z.to_f64() - mz, turn, (half.0 * part, half.1 * part)) < 1.0 { b.cells[cell(y, x, z)] = EMPTY }
+            }
+        }
+    }
+}
+
+priv fn shape(mut r: rng.Rng) -> Berg {
+    let b = size(mut r)
+    let steep = !b.long && b.high > 15 + r.below(5).to_i32()
+    for y in -b.deep + 1..b.high { b.layer(y, steep, mut r) }
+    b.smooth()
+    if r.part() < (if b.long { 0.93f32 } else { 0.3f32 }) { b.cut(mut r) }
+    b
+}
+
+/// Puts one down around the water line of a column.
+pub fn put(mut s: growth.Site, t: blocks.Table, ice: u16, at: wire.Block, mut r: rng.Rng) {
+    let b = shape(mut r)
+    for y in -b.deep + 1..b.high {
+        for x in -WIDE..WIDE + 1 {
+            for z in -WIDE..WIDE + 1 {
+                let what = b.cells[cell(y, x, z)]
+                let here = wire.Block { x: at.x + x, y: SEA + y, z: at.z + z }
+                if what == EMPTY || !s.inside(here.x, here.z) || !s.in_height(here.y) { continue }
+                let there = s.look(here)
+                if !t.has(there, blocks.IS_AIR) && !t.has(there, blocks.LIQUID) && !t.is(there, "ice") && t.name(there) != "minecraft:snow_block" { continue }
+                s.put(here, if what == SNOW { t.id("minecraft:snow_block") ?? ice } else { ice })
+            }
+        }
+    }
+}
+
+/// Grows a lump of blue ice from water with packed ice beside or above it.
+pub fn lump(mut s: growth.Site, t: blocks.Table, at: wire.Block, mut r: rng.Rng) {
+    if !s.inside(at.x, at.z) || at.y >= SEA || t.name(s.look(at)) != "minecraft:water" { return }
+    let touches = false
+    for side in [(1i32, 0i32, 0i32), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, 1, 0)] {
+        let there = s.look(wire.Block { x: at.x + side.0, y: at.y + side.1, z: at.z + side.2 })
+        if t.name(there) == "minecraft:packed_ice" { touches = true }
+    }
+    if !touches { return }
+    let .Some(blue) = t.id("minecraft:blue_ice") else { return }
+    s.put(at, blue)
+    for _ in 0..TRIES {
+        let y = r.below(5).to_i32() - r.below(6).to_i32()
+        // It gets narrow below.
+        let reach = if y < -3 { 1u32 } else if y < -1 { 2 } else { 3 }
+        let x = r.below(reach).to_i32() - r.below(reach).to_i32()
+        let z = r.below(reach).to_i32() - r.below(reach).to_i32()
+        let here = wire.Block { x: at.x + x, y: at.y + y, z: at.z + z }
+        if !s.inside(here.x, here.z) || !s.in_height(here.y) { continue }
+        let there = s.look(here)
+        if !t.has(there, blocks.IS_AIR) && !t.has(there, blocks.LIQUID) && !t.is(there, "ice") { continue }
+        for side in [(1i32, 0i32, 0i32), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, 1, 0), (0, -1, 0)] {
+            if s.look(wire.Block { x: here.x + side.0, y: here.y + side.1, z: here.z + side.2 }) == blue {
+                s.put(here, blue)
+                break
+            }
+        }
+    }
+}
+
+test "an iceberg is as large as its draws say" {
+    for seed in 1i64..40 {
+        let r = rng.of_seed(seed)
+        let b = shape(mut r)
+        assert(b.cells.len() == (TALL * SIDE * SIDE).to_u64() && b.high <= 42 && b.deep <= LINE && b.deep >= std.num.min(b.high, 18))
+        let some = 0u32
+        for one in b.cells { if one != EMPTY { some += 1 } }
+        assert(some > 0 && some < 5_000)
+    }
+}

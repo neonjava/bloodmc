@@ -5,7 +5,7 @@
 /// Done: all kinds that the Overworld uses but those below.
 /// Clusters, points and columns of dripstone are measured block for block on official worlds that
 /// hold nothing else.
-/// TODO: the exact shapes of icebergs, coral and pools.
+/// TODO: the exact shapes of pools.
 /// Sources: minecraft.wiki `Feature` and the pages of the blocks; the official data files.
 namespace hidden
 
