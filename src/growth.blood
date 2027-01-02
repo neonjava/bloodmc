@@ -809,9 +809,9 @@ priv fn Site.climb(mut s: Site, t: blocks.Table, at: wire.Block, state: u16, mut
 
 /// The first free row above all that stands in a column, plants too.
 priv fn Site.crown(s: Site, t: blocks.Table, x: i32, z: i32) -> i32 {
-    let y = s.top(t, x, z, false)
-    while s.in_height(y) && !t.has(s.look(wire.Block { x, y, z }), blocks.IS_AIR) { y += 1 }
-    y
+    let y = s.c.max_y() - 1
+    while y > s.c.min_y && t.has(s.c.get(x, y, z), blocks.IS_AIR) { y -= 1 }
+    y + 1
 }
 
 /// The first free row above the ground, or above the water.
