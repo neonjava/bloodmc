@@ -375,6 +375,24 @@ pub fn bottle(mut g: game.Game, fd: i32, slot: u64) -> bool {
     true
 }
 
+/// Lays a lily pad or frogspawn on the water one looks at. False if the slot holds neither.
+pub fn float(mut g: game.Game, fd: i32, slot: u64) -> bool {
+    let .Some(p) = g.players.lookup(fd) else { return false }
+    let used = g.items.kind(p.slots[slot]).name.clone()
+    if !support.floats((used.strip_prefix("minecraft:") ?? "").clone()) { return false }
+    if p.mode != join.SURVIVAL && p.mode != join.CREATIVE { return true }
+    let .Some(found) = look(g, p, true) else { return true }
+    let to = face.step(found.0, face.UP)
+    let .Some(state) = g.table.id(used) else { return true }
+    if !g.world.in_height(to.y) || !g.table.has(g.world.block(to) ?? return true, blocks.IS_AIR) || !support.stays(g.table, g.world, to, state) { return true }
+    g.change(to, state)
+    g.settle([to])
+    let middle = body.Place { x: to.x.to_f64() + 0.5, y: to.y.to_f64() + 0.5, z: to.z.to_f64() + 0.5 }
+    g.noise(if used == "minecraft:lily_pad" { "minecraft:block.lily_pad.place" } else { "minecraft:block.frogspawn.place" }, middle, game.BLOCKS, 1.0, 0.8, fd)
+    hands.use_up(mut g, fd, slot, items.NOTHING)
+    true
+}
+
 /// Uses a bucket. True if the item is one.
 pub fn bucket(mut g: game.Game, fd: i32, slot: u64) -> bool {
     let .Some(p) = g.players.lookup(fd) else { return false }

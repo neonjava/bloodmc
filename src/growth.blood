@@ -859,6 +859,7 @@ fn Site.stands(s: Site, t: blocks.Table, x: i32, y: i32, z: i32, state: u16) -> 
     }
     if name == "spore_blossom" { return support.holds(t, s.c.get(x, y + 1, z), face.DOWN, .Middle) }
     let ground = support.ground_of(t, state, name)
+    if support.floats(name) { if support.is_still(t, below) { return !t.has(s.c.get(x, y, z), blocks.LIQUID | blocks.HAS_WATER) } }
     if ground.is_empty() { t.has(below, blocks.SOLID) && !t.is(below, "leaves") } else { t.is(below, ground) }
 }
 

@@ -307,5 +307,15 @@ pub fn stays(t: blocks.Table, w: world.World, at: wire.Block, state: u16) -> boo
     }
     if t.value(state, "half") == "upper" && !t.is(state, "stairs") { return t.block(below) == t.block(state) }
     let ground = ground_of(t, state, name)
+    if floats(name) { return !t.has(w.block(at) ?? 0, blocks.LIQUID | blocks.HAS_WATER) && (is_still(t, below) || !ground.is_empty() && t.is(below, ground)) }
     if ground.is_empty() { true } else { t.is(below, ground) }
+}
+
+/// What lies on water.
+pub fn floats(name: str) -> bool { name == "lily_pad" || name == "frogspawn" }
+
+/// Whether still water fills the block.
+pub fn is_still(t: blocks.Table, state: u16) -> bool {
+    if !t.has(state, blocks.HAS_WATER) { return false }
+    short(t, state) != "water" || t.value(state, "level") == "0"
 }
