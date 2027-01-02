@@ -339,6 +339,16 @@ priv fn Land.shape(l: Land, h: Hills, mut c: chunk.Chunk, t: blocks.Table, mut m
         let tz = z.to_f32() / 16.0
         let north = guesses[0] + tx * (guesses[1] - guesses[0])
         let south = guesses[2] + tx * (guesses[3] - guesses[2])
+        // A pillar of rock stands on the dry ground and is made of what the rules below say.
+        let over = c.biomes[((tops[col] + 1 - chunk.MIN_Y) >> 2).to_u64() * 16 + (z >> 2) * 4 + (x >> 2)]
+        if h.pillars.rock(h.net, over, c.x * 16 + x.to_i32(), c.z * 16 + z.to_i32()) is .Some(top) {
+            let y = top
+            while y > tops[col] && raw[col * high + (y - chunk.MIN_Y).to_u64()] == blocks.AIR {
+                raw[col * high + (y - chunk.MIN_Y).to_u64()] = l.stone
+                y -= 1
+            }
+            if top > tops[col] { tops[col] = top }
+        }
         let p = h.rules.column(h.net, c.x * 16 + x.to_i32(), c.z * 16 + z.to_i32(), north + tz * (south - north))
         let west = tops[if x > 0 { col - 1 } else { col }]
         let east = tops[if x < 15 { col + 1 } else { col }]

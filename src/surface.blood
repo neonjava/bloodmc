@@ -3,7 +3,7 @@
 /// Why: the land is made of stone first; the material rules of the official data files then say
 /// which stone becomes what.
 /// Done: all conditions and rules of the Overworld.
-/// TODO: the pillars of eroded badlands, the soft borders of biomes.
+/// TODO: the soft borders of biomes.
 /// Sources: minecraft.wiki `Surface rule`; RustMC's tests against the official server.
 namespace surface
 

@@ -1,10 +1,11 @@
-/// Ice pillars that belong to the ground of frozen oceans.
+/// Pillars that belong to the ground: ice in frozen oceans, rock in eroded badlands.
 ///
 /// Why: most packed ice of a frozen ocean is not an iceberg of `icebergs` but made with the land, by three
-/// noises of the data files. Their rule is not in the files, so it is measured: a world of nothing but
-/// these pillars is rebuilt block by block from seed, holes and snow included.
+/// noises of the data files, and so are the pillars of eroded badlands. Their rules are not in the files,
+/// so they are measured: worlds of nothing but these pillars are rebuilt block by block from the seed,
+/// holes and snow included.
 /// Sources: the official data files for the noises; minecraft.wiki `Noise`; measurements of an official
-/// world with flat ground (100,000 columns).
+/// worlds with flat ground (100,000 columns each).
 namespace pillars
 
 /// The row of the water line.
@@ -26,7 +27,20 @@ const DEEPER: f64 = 7.0
 const HOLES: f64 = 0.01
 const HOLES_BELOW: f64 = 0.15
 
+/// The same for the rock of eroded badlands, counted from this row.
+const ROCK_FROM: f64 = 64.0
+const ROCK_WIDE: f64 = 0.2
+const ROCK_ROOF: f64 = 0.75
+const ROCK_BY_SURFACE: f64 = 170.156
+const ROCK_BY_PILLAR: f64 = 562.5
+const ROCK_CAP: f64 = 24.0
+const ROCK_BY_ROOF: f64 = 75.0
+
 pub struct Pillars {
+    rock_surface: u32
+    rock_pillar: u32
+    rock_roof: u32
+    rock_biome: u8
     surface: u32
     pillar: u32
     roof: u32
@@ -40,6 +54,8 @@ pub fn load(mut n: density.Net, t: blocks.Table, r: registry.Registries) -> Pill
     let biomes: Vec<u8> = []
     for name in ["minecraft:frozen_ocean", "minecraft:deep_frozen_ocean"] { biomes.push(r.id("minecraft:worldgen/biome", name)?.to_u8()) }
     Pillars {
+        rock_surface: n.noise("minecraft:badlands_surface")?, rock_pillar: n.noise("minecraft:badlands_pillar")?, rock_roof: n.noise("minecraft:badlands_pillar_roof")?,
+        rock_biome: r.id("minecraft:worldgen/biome", "minecraft:eroded_badlands")?.to_u8(),
         surface: n.noise("minecraft:iceberg_surface")?, pillar: n.noise("minecraft:iceberg_pillar")?, roof: n.noise("minecraft:iceberg_pillar_roof")?,
         frost: frost.new(t)?, biomes: move biomes, ice: t.need("minecraft:packed_ice")?, snow: t.need("minecraft:snow_block")?,
     }
@@ -84,4 +100,16 @@ pub fn Pillars.put(p: Pillars, n: density.Net, mut cells: Vec<u16>, start: u64, 
         }
         y -= 1
     }
+}
+
+/// The highest row of the rock pillar in a column, if the biome has them there.
+pub fn Pillars.rock(p: Pillars, n: density.Net, biome: u8, x: i32, z: i32) -> Option<i32> {
+    if biome != p.rock_biome { return .None }
+    let (fx, fz) = (x.to_f64(), z.to_f64())
+    let thick = n.sample(p.rock_pillar, fx * ROCK_WIDE, 0.0, fz * ROCK_WIDE).to_f64()
+    if thick <= 0.0 { return .None }
+    let wave = n.sample(p.rock_surface, fx, 0.0, fz).to_f64()
+    let cap = (n.sample(p.rock_roof, fx * ROCK_ROOF, 0.0, fz * ROCK_ROOF).to_f64().abs() * ROCK_BY_ROOF).ceil() + ROCK_CAP
+    let high = std.num.min(std.num.min(wave * wave * ROCK_BY_SURFACE, thick * thick * ROCK_BY_PILLAR), cap)
+    .Some((ROCK_FROM + high).floor().to_i32())
 }
